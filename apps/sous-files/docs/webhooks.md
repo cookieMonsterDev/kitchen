@@ -1,0 +1,146 @@
+# Webhooks
+
+sous-files tells your API what happened to uploads by sending events to one endpoint. It follows [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md), so its libraries can verify every request.
+
+Set the endpoint with `SOUS_FILES_WEBHOOK_URL` and the signing secret with `SOUS_FILES_WEBHOOK_SECRETS`. Use `https` outside a private network: the signature protects an event from changes, not from being read. Create a secret with:
+
+```sh
+echo "whsec_$(openssl rand -base64 32)"
+```
+
+## Events
+
+| Type | Sent when |
+| --- | --- |
+| `upload.completed` | The file is in the bucket and passed verification |
+| `upload.rejected` | A file arrived but differs from what the upload promised |
+| `upload.expired` | No file arrived before the end of the grace period |
+| `file.ready` | Nothing is left to do for the file. Without processing this comes right after `upload.completed` |
+| `job.completed` | Comes with processing: a job stored its outputs |
+| `job.failed` | Comes with processing: a job failed for good |
+
+With processing, `file.ready` will be sent when all jobs have ended, and again after a retried job.
+
+An upload can still complete after it expired, when its file is found later. This needs a [request for a check](api.md#ask-for-a-check), because an expired upload is no longer checked by itself. Treat `upload.completed` as final and `upload.expired` as "no file so far".
+
+Answer `2xx` to types you do not know and ignore fields you do not know. Both may be added.
+
+## Body
+
+`upload.completed` and `file.ready` have the same shape:
+
+```json
+{
+  "type": "upload.completed",
+  "timestamp": "2026-12-23T09:31:12.345678Z",
+  "data": {
+    "upload": {
+      "id": "upl_019b4a0c5d7e7c3a9f10b2d4e6f80123",
+      "status": "completed",
+      "bucket": "photos",
+      "key": "users/42/cat.png",
+      "owner": "user-42",
+      "external_id": "7f3a",
+      "metadata": { "album": "pets" },
+      "created_at": "2026-12-23T09:30:58.12Z"
+    },
+    "file": {
+      "size": 48213,
+      "content_type": "image/png",
+      "checksum_sha256": "n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=",
+      "version": { "etag": "\"9f86d081884c7d65\"", "version_id": null }
+    }
+  }
+}
+```
+
+- `timestamp` is when the event happened.
+- `external_id` is the ID of [your own record](api.md#link-it-to-your-own-record), or `null`. It, `metadata` and `owner` are what the upload was created with.
+- `checksum_sha256` is base64, or `null` when it is not known.
+- `version` identifies the exact bytes that were verified. `version_id` is `null` in a bucket without versioning.
+
+`upload.rejected` has no file and gives the reason. `code` is for programs, `message` for people. The [API](api.md#read-an-upload) lists the codes:
+
+```json
+{
+  "type": "upload.rejected",
+  "timestamp": "2026-12-23T09:31:12.345678Z",
+  "data": {
+    "upload": { "id": "upl_019b4a0c5d7e7c3a9f10b2d4e6f80123", "status": "rejected", "…": "…" },
+    "file": null,
+    "rejection": { "code": "size_mismatch", "message": "the file has 12 bytes instead of 48213" }
+  }
+}
+```
+
+`upload.expired` has the same `upload` with the status `expired`, and `"file": null`.
+
+## Headers
+
+| Header | Value |
+| --- | --- |
+| `webhook-id` | ID of the event, the same for every try and redelivery |
+| `webhook-timestamp` | Unix time of this try, in seconds |
+| `webhook-signature` | One `v1,<base64>` for each configured secret, separated by spaces |
+| `traceparent` | Trace of the request that created the upload, if it had one. With [telemetry](telemetry.md#traces-across-services), always present |
+| `content-type` | `application/json` |
+| `user-agent` | `sous-files/<version>` |
+
+## Verify
+
+Verify the body as you received it, before parsing. With the [`standardwebhooks`](https://www.npmjs.com/package/standardwebhooks) package:
+
+```ts
+import { Webhook } from "standardwebhooks";
+
+const webhook = new Webhook(process.env.SOUS_FILES_WEBHOOK_SECRET!);
+
+export async function POST(request: Request): Promise<Response> {
+  const body = await request.text();
+  let event;
+  try {
+    event = webhook.verify(body, Object.fromEntries(request.headers)) as { type: string; data: unknown };
+  } catch {
+    return new Response("invalid signature", { status: 400 });
+  }
+  await enqueueOnce(request.headers.get("webhook-id")!, event); // your own queue
+  return new Response(null, { status: 204 });
+}
+```
+
+There are [libraries for other languages](https://github.com/standard-webhooks/standard-webhooks/tree/main/libraries). To verify without one:
+
+1. Reject the request if `webhook-timestamp` is more than 5 minutes away from now.
+2. Decode the part of your secret after `whsec_` from base64. This is the key.
+3. Join `webhook-id`, `webhook-timestamp` and the raw body with dots: `<id>.<timestamp>.<body>`.
+4. Compute its HMAC-SHA256 with the key and encode it in base64.
+5. Accept the request if any signature in `webhook-signature` equals `v1,<result>`. Compare in constant time.
+
+## Answer
+
+Answer with any `2xx` status within 15 seconds. Store the event and do slow work afterwards. The body of the answer is ignored.
+
+Everything else is a failed try: another status, a timeout, a connection error, or a redirect, which is never followed.
+
+- **Expect duplicates.** Every event is delivered at least once. An event is repeated when your answer gets lost, for example. Remember each `webhook-id` you handled, ideally in the same transaction as its effect, and answer `2xx` to one you know.
+- **Expect any order.** Events are sent in parallel and retried separately, so `file.ready` can arrive before `upload.completed`. Decide by `data.upload.status`, not by arrival.
+
+## Retries
+
+A failed event is sent again after about 5 seconds. The wait then doubles up to 6 hours, with 10% of random variation. After 24 tries, which take about 3 days, the event is `failed` and is not sent again by itself.
+
+With a `429` or `503` answer you can send `Retry-After`, in seconds or as a date. It is honoured when it is longer than the planned wait, up to 6 hours.
+
+`GET /v1/uploads/{id}` lists the events of an upload with their status, tries and last error.
+
+## Redelivery
+
+[Ask for a redelivery](api.md#redeliver-an-event) to send an event again, whether it failed or was delivered. It keeps its `webhook-id` and body.
+
+## Rotate the secret
+
+1. Create a new secret and put it first: `SOUS_FILES_WEBHOOK_SECRETS="whsec_new whsec_old"`. Restart every node. Each request now carries a signature for both.
+2. Switch your receiver to the new secret.
+3. Remove the old secret from `SOUS_FILES_WEBHOOK_SECRETS` and restart every node.
+
+No event fails verification in between, so there is no need to stop anything.

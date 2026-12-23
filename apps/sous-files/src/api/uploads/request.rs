@@ -1,0 +1,270 @@
+use axum::http::HeaderMap;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::{api::error::ApiError, content_type, model::Metadata, storage::is_sha256};
+
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
+const MAX_KEY_BYTES: usize = 1024;
+/// Of `owner` and `external_id`.
+const MAX_NAME_BYTES: usize = 255;
+const MAX_METADATA_BYTES: usize = 8 * 1024;
+
+/// Job outputs of the file `<name>` are stored under `<name>.outputs/`.
+const RESERVED_SUFFIX: &str = ".outputs";
+
+/// The body of a request to create an upload.
+///
+/// [`Self::hash`] depends on the names and order of the fields. Keep them, and leave out new
+/// optional fields when they are absent, or requests made before an update stop repeating.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRequest {
+    pub bucket: String,
+    pub key: String,
+    pub content_type: String,
+    pub size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checksum_sha256: Option<String>,
+    pub owner: String,
+    /// Names the caller's own record of the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Metadata::is_empty")]
+    pub metadata: Metadata,
+}
+
+impl CreateRequest {
+    /// Checks everything that does not depend on the configuration.
+    pub fn validate(&self) -> Result<(), ApiError> {
+        if !is_valid_key(&self.key) {
+            return Err(ApiError::invalid_request(
+                "key must have 1 to 1024 bytes, no control characters, and no segment that is \
+                 empty, . or .., or ends in .outputs",
+            ));
+        }
+        // HTTP clients trim header values, and the presigned URL would then not match.
+        let is_trimmed = self.content_type.trim() == self.content_type;
+        if !is_trimmed || content_type::essence(&self.content_type).is_none() {
+            return Err(ApiError::invalid_request(
+                "content_type must look like image/png",
+            ));
+        }
+        if !self.checksum_sha256.as_deref().is_none_or(is_sha256) {
+            return Err(ApiError::invalid_request(
+                "checksum_sha256 must be the 32 bytes of a SHA-256 in base64",
+            ));
+        }
+        if !is_name(&self.owner) {
+            return Err(ApiError::invalid_request(
+                "owner must have 1 to 255 bytes and no control characters",
+            ));
+        }
+        if !self.external_id.as_deref().is_none_or(is_name) {
+            return Err(ApiError::invalid_request(
+                "external_id must have 1 to 255 bytes and no control characters",
+            ));
+        }
+        if to_json(&self.metadata).len() > MAX_METADATA_BYTES {
+            return Err(ApiError::invalid_request(
+                "metadata must have at most 8192 bytes as JSON",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Identifies the request, whatever the order and spacing of its JSON.
+    pub fn hash(&self) -> String {
+        hex::encode(Sha256::digest(to_json(self)))
+    }
+}
+
+pub fn idempotency_key(headers: &HeaderMap) -> Result<String, ApiError> {
+    headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .filter(|key| (1..=MAX_IDEMPOTENCY_KEY_BYTES).contains(&key.len()))
+        .filter(|key| key.bytes().all(|byte| byte.is_ascii_graphic()))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ApiError::invalid_request(
+                "the Idempotency-Key header must have 1 to 255 visible ASCII characters",
+            )
+        })
+}
+
+/// The trace of the caller. An invalid one is ignored, as W3C Trace Context asks.
+pub fn traceparent(headers: &HeaderMap) -> Option<String> {
+    let text = headers.get("traceparent")?.to_str().ok()?;
+    let is_zero = |id: &str| id.bytes().all(|byte| byte == b'0');
+    let mut parts = text.split('-');
+    let is_valid = parts.clone().map(str::len).eq([2, 32, 16, 2])
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+        && parts.next() != Some("ff")
+        && !parts.take(2).any(is_zero);
+    is_valid.then(|| text.to_owned())
+}
+
+fn is_valid_key(key: &str) -> bool {
+    key.len() <= MAX_KEY_BYTES
+        && !key.contains(char::is_control)
+        && key.split('/').all(|segment| {
+            !matches!(segment, "" | "." | "..") && !segment.ends_with(RESERVED_SUFFIX)
+        })
+}
+
+fn is_name(text: &str) -> bool {
+    (1..=MAX_NAME_BYTES).contains(&text.len()) && !text.contains(char::is_control)
+}
+
+fn to_json(value: &impl Serialize) -> String {
+    serde_json::to_string(value).expect("requests serialize to JSON")
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{http::HeaderValue, response::IntoResponse};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    const SHA256: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+
+    /// A valid request with `field` replaced.
+    fn request(field: &str, value: Value) -> CreateRequest {
+        let mut body = json!({
+            "bucket": "photos",
+            "key": "ann/cat.png",
+            "content_type": "image/png",
+            "size": 42,
+            "owner": "ann",
+        });
+        body[field] = value;
+        serde_json::from_value(body).unwrap()
+    }
+
+    #[test]
+    fn accepts_valid_fields() {
+        for (field, value) in [
+            ("key", json!("a")),
+            ("key", json!("Größe/..a/b.outputs.png")),
+            ("key", json!("k".repeat(1024))),
+            ("content_type", json!("text/plain; charset=utf-8")),
+            ("size", json!(0)),
+            ("checksum_sha256", json!(SHA256)),
+            ("checksum_sha256", json!(null)),
+            ("owner", json!("o".repeat(255))),
+            ("external_id", json!("file 7")),
+            ("external_id", json!(null)),
+            (
+                "metadata",
+                json!({ "note": "two\nlines", "tags": [1, null] }),
+            ),
+        ] {
+            let result = request(field, value.clone()).validate();
+            assert!(result.is_ok(), "{field} {value}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn names_the_invalid_field() {
+        for (field, value) in [
+            ("key", json!("")),
+            ("key", json!("/a")),
+            ("key", json!("a//b")),
+            ("key", json!("a/")),
+            ("key", json!("a/./b")),
+            ("key", json!("../a")),
+            ("key", json!("a\0b")),
+            ("key", json!("a\u{85}b")),
+            ("key", json!("cat.png.outputs/thumbnail.webp")),
+            ("key", json!("k".repeat(1025))),
+            ("content_type", json!("png")),
+            ("content_type", json!("image/png ")),
+            ("content_type", json!("image/png\r\nx: y")),
+            ("checksum_sha256", json!("abc")),
+            ("checksum_sha256", json!(SHA256.trim_end_matches('='))),
+            ("checksum_sha256", json!("e3b0c44298fc1c149afbf4c8996fb924")),
+            ("owner", json!("")),
+            ("owner", json!("ann\0")),
+            ("owner", json!("o".repeat(256))),
+            ("external_id", json!("")),
+            ("external_id", json!("7\n")),
+            ("metadata", json!({ "note": "n".repeat(8192) })),
+        ] {
+            let error = request(field, value.clone()).validate().unwrap_err();
+            let message = format!("{error:?}");
+            assert!(message.contains(&format!("\"{field} must")), "{message}");
+            assert_eq!(error.into_response().status(), 422, "{field} {value}");
+        }
+    }
+
+    /// Stored hashes are compared with those of later versions.
+    #[test]
+    fn keeps_hashes_stable() {
+        let plain = request("owner", json!("ann"));
+        assert_eq!(
+            to_json(&plain),
+            r#"{"bucket":"photos","key":"ann/cat.png","content_type":"image/png","size":42,"owner":"ann"}"#
+        );
+        assert_eq!(
+            plain.hash(),
+            "2056b16d01555670dfaf4f0fbea5934e518fb0b3b0bbcd7086a5a91b9300779b"
+        );
+        assert_eq!(request("metadata", json!({})).hash(), plain.hash());
+        assert_eq!(request("external_id", json!(null)).hash(), plain.hash());
+        assert_ne!(request("external_id", json!("7")).hash(), plain.hash());
+        assert_ne!(request("size", json!(43)).hash(), plain.hash());
+    }
+
+    #[test]
+    fn hashes_metadata_in_any_order() {
+        let hash = |metadata| request("metadata", serde_json::from_str(metadata).unwrap()).hash();
+        assert_eq!(
+            hash(r#"{"a":{"x":1,"y":2},"b":3}"#),
+            hash(r#"{"b": 3, "a": {"y": 2, "x": 1}}"#)
+        );
+    }
+
+    #[test]
+    fn reads_only_usable_idempotency_keys() {
+        let read = |value: &str| {
+            let value = HeaderValue::from_bytes(value.as_bytes()).unwrap();
+            idempotency_key(&HeaderMap::from_iter([(
+                "idempotency-key".parse().unwrap(),
+                value,
+            )]))
+        };
+        assert_eq!(read("order-7").unwrap(), "order-7");
+        assert!(read(&"k".repeat(255)).is_ok());
+        for invalid in ["", "a b", "é", &"k".repeat(256)] {
+            assert!(read(invalid).is_err(), "{invalid:?}");
+        }
+        assert!(idempotency_key(&HeaderMap::new()).is_err());
+    }
+
+    #[test]
+    fn ignores_an_invalid_traceparent() {
+        let read = |value: &'static str| {
+            let value = HeaderValue::from_static(value);
+            traceparent(&HeaderMap::from_iter([(
+                "traceparent".parse().unwrap(),
+                value,
+            )]))
+        };
+        let valid = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        assert_eq!(read(valid).as_deref(), Some(valid));
+        for invalid in [
+            "",
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331",
+            "00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01",
+            "ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            "00-00000000000000000000000000000000-b7ad6b7169203331-01",
+            "00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01",
+        ] {
+            assert_eq!(read(invalid), None, "{invalid:?}");
+        }
+    }
+}

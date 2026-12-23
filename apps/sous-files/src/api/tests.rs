@@ -1,0 +1,485 @@
+//! Requests against the router with a real SQLite store. Requests that reach the bucket are
+//! covered by the end-to-end tests.
+
+use std::{num::NonZeroU32, time::Duration};
+
+use axum::{
+    body::{Body, to_bytes},
+    http::{HeaderMap, Request, StatusCode},
+};
+use jiff::Timestamp;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use super::*;
+use crate::{
+    config::{BucketConfig, Provider},
+    model::{EventType, NewUpload, Upload},
+    storage::Bucket,
+    store::{CheckReason, CreateOutcome, testing::TestDatabase},
+    testing::{LEASE, NO_LIMITS, api_key, bucket_config, file, new_upload, upload_settings},
+    webhooks::upload_event,
+};
+
+struct Node {
+    router: Router,
+    store: Store,
+    _database: TestDatabase,
+}
+
+struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Value,
+}
+
+impl Answer {
+    fn assert_error(&self, status: u16, code: &str) {
+        assert_eq!(self.status, status, "{}", self.body);
+        assert_eq!(self.body["error"]["code"], code, "{}", self.body);
+        assert!(self.body["error"]["message"].is_string(), "{}", self.body);
+        assert_eq!(self.headers["content-type"], "application/json");
+    }
+
+    fn retry_after(&self) -> u64 {
+        self.headers["retry-after"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+}
+
+fn bucket() -> Bucket {
+    let config = BucketConfig {
+        content_types: vec!["image/*".to_owned().try_into().unwrap()],
+        ..bucket_config(Provider::Seaweedfs, "http://bucket.invalid")
+    };
+    Bucket::new(config, reqwest::Client::new())
+}
+
+impl Node {
+    async fn start() -> Self {
+        let limited = ApiKey {
+            key_prefixes: vec!["ann/".to_owned(), "bob/".to_owned()],
+            ..api_key("limited")
+        };
+        let slow = ApiKey {
+            requests_per_second: NonZeroU32::MIN,
+            ..api_key("slow")
+        };
+        Self::with(vec![api_key("web"), limited, slow], 10).await
+    }
+
+    async fn with(api_keys: Vec<ApiKey>, max_concurrent_requests: u32) -> Self {
+        let database = TestDatabase::new();
+        let store = database.open().await;
+        let config = ApiConfig {
+            api_keys,
+            uploads: upload_settings(),
+            max_concurrent_requests,
+            telemetry: Telemetry::default(),
+        };
+        // `videos` exists, but no API key may use it.
+        let buckets = ["photos", "videos"].map(|alias| (alias.to_owned(), Arc::new(bucket())));
+        Self {
+            router: router(store.clone(), Arc::new(Buckets::from(buckets)), config),
+            store,
+            _database: database,
+        }
+    }
+
+    async fn send(&self, request: Request<Body>) -> Answer {
+        let response = self.router.clone().oneshot(request).await.unwrap();
+        let (parts, body) = response.into_parts();
+        let body = to_bytes(body, usize::MAX).await.unwrap();
+        Answer {
+            status: parts.status,
+            headers: parts.headers,
+            body: serde_json::from_slice(&body).unwrap_or_default(),
+        }
+    }
+
+    async fn call(&self, method: &str, path: &str) -> Answer {
+        self.call_as("web", method, path).await
+    }
+
+    async fn call_as(&self, api_key: &str, method: &str, path: &str) -> Answer {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {api_key}-secret"));
+        self.send(request.body(Body::empty()).unwrap()).await
+    }
+
+    async fn create(&self, body: &Value) -> Answer {
+        self.send(create_request("web", body.to_string())).await
+    }
+
+    /// Records the upload that [`upload_request`] asks for, created `age` ago.
+    async fn record(&self, age: Duration) -> Upload {
+        let request: uploads::CreateRequest = serde_json::from_value(upload_request()).unwrap();
+        let created_at = Timestamp::now() - age;
+        let upload = NewUpload {
+            id: "upl_1".to_owned(),
+            idempotency_key: "request-1".to_owned(),
+            request_hash: request.hash(),
+            created_at,
+            expires_at: created_at + Duration::from_secs(60),
+            metadata: request.metadata,
+            ..new_upload(&request.key)
+        };
+        let outcome = self.store.create_upload(upload, NO_LIMITS).await.unwrap();
+        assert!(matches!(outcome, CreateOutcome::Created(_)));
+        self.store.upload("web", "upl_1").await.unwrap().unwrap().0
+    }
+
+    /// Records the upload of [`Self::record`] with its file. Returns the ID of the event.
+    async fn record_completed(&self) -> String {
+        let upload = self.record(Duration::ZERO).await;
+        let event = upload_event(EventType::UploadCompleted, &upload);
+        let event_id = event.id.clone();
+        let checks = self
+            .store
+            .take_checks("photos", CheckReason::Schedule, 1, LEASE)
+            .await
+            .unwrap();
+        let is_recorded = self
+            .store
+            .complete_upload(&checks[0].lease, &file(), vec![event])
+            .await
+            .unwrap();
+        assert!(is_recorded);
+        event_id
+    }
+}
+
+fn upload_request() -> Value {
+    json!({
+        "bucket": "photos",
+        "key": "ann/cat.png",
+        "content_type": "image/png",
+        "size": 42,
+        "owner": "ann",
+        "metadata": { "album": "été\0" },
+    })
+}
+
+fn create_request(api_key: &str, body: impl Into<Body>) -> Request<Body> {
+    Request::post("/v1/uploads")
+        .header("authorization", format!("Bearer {api_key}-secret"))
+        .header("content-type", "application/json")
+        .header("idempotency-key", "request-1")
+        .body(body.into())
+        .unwrap()
+}
+
+fn unfinished_body() -> Body {
+    Body::from_stream(futures_util::stream::pending::<Result<Vec<u8>, String>>())
+}
+
+#[tokio::test]
+async fn requires_a_known_api_key() {
+    let node = Node::start().await;
+    for authorization in [
+        "",
+        "Bearer",
+        "Bearer ",
+        "Bearer other-secret",
+        "Basic web-secret",
+        "web-secret",
+    ] {
+        let request = Request::get("/v1/uploads/upl_1").header("authorization", authorization);
+        let answer = node.send(request.body(Body::empty()).unwrap()).await;
+        answer.assert_error(401, "unauthorized");
+        assert_eq!(answer.headers["www-authenticate"], "Bearer");
+    }
+    let request = Request::get("/v1/uploads/upl_1").header("authorization", "bearer web-secret");
+    let answer = node.send(request.body(Body::empty()).unwrap()).await;
+    answer.assert_error(404, "not_found");
+}
+
+#[tokio::test]
+async fn limits_the_requests_of_one_api_key() {
+    let node = Node::start().await;
+    let path = "/v1/uploads/upl_1";
+    assert_eq!(node.call_as("slow", "GET", path).await.status, 404);
+
+    let answer = node.call_as("slow", "GET", path).await;
+    answer.assert_error(429, "rate_limited");
+    assert_eq!(answer.retry_after(), 1);
+    assert_eq!(node.call_as("web", "GET", path).await.status, 404);
+}
+
+#[tokio::test]
+async fn refuses_requests_beyond_its_capacity_but_not_probes() {
+    let node = Node::with(vec![api_key("web")], 0).await;
+    let answer = node.call("GET", "/v1/uploads/upl_1").await;
+    answer.assert_error(503, "unavailable");
+    assert_eq!(answer.retry_after(), 1);
+    for path in ["/health/live", "/health/ready"] {
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        assert_eq!(node.send(request).await.status, 200);
+    }
+}
+
+#[tokio::test]
+async fn one_api_key_leaves_slots_for_others() {
+    let node = Node::with(vec![api_key("web"), api_key("other")], 4).await;
+    let unfinished = || {
+        node.router
+            .clone()
+            .oneshot(create_request("web", unfinished_body()))
+    };
+    let mut open = [Box::pin(unfinished()), Box::pin(unfinished())];
+    for request in &mut open {
+        assert!(futures_util::poll!(request).is_pending());
+    }
+
+    let refused = node.call("GET", "/v1/uploads/upl_1").await;
+    refused.assert_error(429, "rate_limited");
+    assert_eq!(refused.retry_after(), 1);
+    let answer = node.call_as("other", "GET", "/v1/uploads/upl_1").await;
+    answer.assert_error(404, "not_found");
+}
+
+#[tokio::test]
+async fn frees_the_slot_of_a_finished_request() {
+    let node = Node::with(vec![api_key("web")], 1).await;
+    for _ in 0..3 {
+        assert_eq!(node.call("GET", "/v1/uploads/upl_1").await.status, 404);
+    }
+}
+
+#[tokio::test]
+async fn gives_up_on_a_slow_body() {
+    let node = Node::start().await;
+    tokio::time::pause();
+    let answer = node.send(create_request("web", unfinished_body())).await;
+    answer.assert_error(503, "unavailable");
+}
+
+#[tokio::test]
+async fn hides_database_failures() {
+    let node = Node::start().await;
+    node.store.close().await;
+    let created = node.create(&upload_request()).await;
+    let read = node.call("GET", "/v1/uploads/upl_1").await;
+    let checked = node.call("POST", "/v1/uploads/upl_1/check").await;
+    let probe = Request::get("/health/ready").body(Body::empty()).unwrap();
+    for answer in [created, read, checked, node.send(probe).await] {
+        answer.assert_error(503, "unavailable");
+        assert_eq!(answer.retry_after(), 1);
+        assert!(!answer.body.to_string().contains("pool"));
+    }
+}
+
+#[tokio::test]
+async fn answers_every_failure_as_json() {
+    let node = Node::start().await;
+    node.call("GET", "/nothing")
+        .await
+        .assert_error(404, "not_found");
+    let answer = node.call("DELETE", "/v1/uploads").await;
+    answer.assert_error(405, "method_not_allowed");
+    assert_eq!(answer.headers["allow"], "POST");
+    node.call("POST", "/health/live")
+        .await
+        .assert_error(405, "method_not_allowed");
+
+    for id in ["upl_1", "a%00b", "%ff"] {
+        node.call("GET", &format!("/v1/uploads/{id}"))
+            .await
+            .assert_error(404, "not_found");
+        node.call("POST", &format!("/v1/uploads/{id}/check"))
+            .await
+            .assert_error(404, "not_found");
+        node.call("POST", &format!("/v1/events/{id}/redeliver"))
+            .await
+            .assert_error(404, "not_found");
+    }
+
+    for (body, status, code) in [
+        ("{".to_owned(), 400, "malformed_json"),
+        (String::new(), 400, "malformed_json"),
+        (format!("{} x", upload_request()), 400, "malformed_json"),
+        (" ".repeat(64 * 1024 + 1), 413, "body_too_large"),
+    ] {
+        node.send(create_request("web", body))
+            .await
+            .assert_error(status, code);
+    }
+    let mut request = create_request("web", upload_request().to_string());
+    request.headers_mut().remove("content-type");
+    node.send(request)
+        .await
+        .assert_error(415, "unsupported_media_type");
+}
+
+#[tokio::test]
+async fn names_the_problem_of_a_request() {
+    let node = Node::start().await;
+    for (field, value) in [
+        ("recipe", json!("none")),
+        ("size", json!(-1)),
+        ("size", json!("42")),
+        ("key", json!("ann/../cat.png")),
+        ("metadata", json!([])),
+        ("owner", Value::Null),
+    ] {
+        let mut request = upload_request();
+        request[field] = value;
+        let answer = node.create(&request).await;
+        answer.assert_error(422, "invalid_request");
+        let message = answer.body["error"]["message"].as_str().unwrap();
+        assert!(message.contains(field), "{message}");
+    }
+    let mut request = create_request("web", upload_request().to_string());
+    request.headers_mut().remove("idempotency-key");
+    let answer = node.send(request).await;
+    answer.assert_error(422, "invalid_request");
+    assert!(answer.body.to_string().contains("Idempotency-Key"));
+}
+
+#[tokio::test]
+async fn hides_which_buckets_exist() {
+    let node = Node::start().await;
+    let mut request = upload_request();
+    request["bucket"] = "videos".into();
+    let not_allowed = node.create(&request).await;
+    request["bucket"] = "music".into();
+    let not_configured = node.create(&request).await;
+    not_allowed.assert_error(403, "forbidden");
+    assert_eq!(not_allowed.body, not_configured.body);
+}
+
+#[tokio::test]
+async fn limits_an_api_key_to_its_prefixes() {
+    let node = Node::start().await;
+    let mut request = upload_request();
+    request["key"] = "eve/cat.png".into();
+    let answer = node
+        .send(create_request("limited", request.to_string()))
+        .await;
+    answer.assert_error(403, "forbidden");
+
+    // The size is checked after the prefix, so this one was allowed.
+    request["key"] = "bob/cat.png".into();
+    request["size"] = 1001.into();
+    let answer = node
+        .send(create_request("limited", request.to_string()))
+        .await;
+    answer.assert_error(422, "file_too_large");
+}
+
+#[tokio::test]
+async fn applies_the_limits_of_the_bucket() {
+    let node = Node::start().await;
+    let mut request = upload_request();
+    request["content_type"] = "video/mp4".into();
+    let answer = node.create(&request).await;
+    answer.assert_error(422, "content_type_not_allowed");
+}
+
+#[tokio::test]
+async fn repeats_a_request_without_an_expired_url() {
+    let node = Node::start().await;
+    node.record(Duration::from_secs(61)).await;
+    let answer = node.create(&upload_request()).await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.body["id"], "upl_1");
+    assert_eq!(answer.body["status"], "pending");
+    assert_eq!(answer.body.get("request"), None);
+}
+
+#[tokio::test]
+async fn refuses_an_idempotency_key_with_a_different_body() {
+    let node = Node::start().await;
+    node.record(Duration::ZERO).await;
+    let mut request = upload_request();
+    request["size"] = 43.into();
+    let answer = node.create(&request).await;
+    answer.assert_error(409, "idempotency_conflict");
+}
+
+#[tokio::test]
+async fn shows_an_upload_only_to_its_api_key() {
+    let node = Node::start().await;
+    let event_id = node.record_completed().await;
+    for (method, path) in [
+        ("GET", "/v1/uploads/upl_1".to_owned()),
+        ("POST", "/v1/uploads/upl_1/check".to_owned()),
+        ("POST", format!("/v1/events/{event_id}/redeliver")),
+    ] {
+        let answer = node.call_as("limited", method, &path).await;
+        answer.assert_error(404, "not_found");
+    }
+}
+
+#[tokio::test]
+async fn describes_a_completed_upload() {
+    let node = Node::start().await;
+    let event_id = node.record_completed().await;
+    let mut answer = node.call("GET", "/v1/uploads/upl_1").await;
+    assert_eq!(answer.status, 200);
+    for time in ["created_at", "expires_at", "finished_at"] {
+        let text = answer.body[time].take();
+        text.as_str().unwrap().parse::<Timestamp>().unwrap();
+    }
+    answer.body["events"][0]["created_at"].take();
+    assert_eq!(
+        answer.body,
+        json!({
+            "id": "upl_1",
+            "status": "completed",
+            "bucket": "photos",
+            "key": "ann/cat.png",
+            "content_type": "image/png",
+            "size": 42,
+            "checksum_sha256": null,
+            "owner": "ann",
+            "external_id": null,
+            "metadata": { "album": "été\0" },
+            "created_at": null,
+            "expires_at": null,
+            "finished_at": null,
+            "file": {
+                "size": 42,
+                "content_type": "image/png",
+                "checksum_sha256": null,
+                "version": { "etag": "\"1\"", "version_id": null },
+            },
+            "rejection": null,
+            "events": [{
+                "id": event_id,
+                "type": "upload.completed",
+                "status": "pending",
+                "tries": 0,
+                "last_error": null,
+                "created_at": null,
+            }],
+        })
+    );
+    // The request is done, so repeating it offers no URL.
+    let repeated = node.create(&upload_request()).await;
+    assert_eq!(repeated.status, 200);
+    assert_eq!(repeated.body["status"], "completed");
+    assert_eq!(repeated.body.get("request"), None);
+}
+
+#[tokio::test]
+async fn accepts_a_check_and_a_redelivery() {
+    let node = Node::start().await;
+    let event_id = node.record_completed().await;
+    let answer = node.call("POST", "/v1/uploads/upl_1/check").await;
+    assert_eq!(answer.status, 202);
+    assert_eq!(answer.body["status"], "completed");
+    assert_eq!(answer.body.get("events"), None);
+
+    let answer = node
+        .call("POST", &format!("/v1/events/{event_id}/redeliver"))
+        .await;
+    assert_eq!(answer.status, 202);
+    assert_eq!(answer.body["id"], event_id.as_str());
+    assert_eq!(answer.body["status"], "pending");
+}

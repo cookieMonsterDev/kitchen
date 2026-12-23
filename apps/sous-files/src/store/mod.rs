@@ -1,64 +1,89 @@
-//! Durable state in SQLite (one node) or PostgreSQL (many nodes).
-//!
-//! Both databases run the same SQL. `docs/decisions.md` explains how.
+//! Durable state in one SQLite file, which the nodes of a machine can share.
 
+mod events;
+mod lease;
+mod row;
 #[cfg(test)]
-mod testing;
+pub mod testing;
+#[cfg(test)]
+mod tests;
+mod uploads;
+mod writer;
 
-use std::time::Duration;
+use std::{path::Path, sync::Arc, time::Duration};
 
 use sqlx::{
-    AnyPool, Executor, Sqlite,
-    any::{AnyPoolOptions, install_default_drivers},
-    migrate::{MigrateDatabase, Migrator},
+    SqlitePool,
+    error::DatabaseError,
+    migrate::{MigrateError, Migrator},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+};
+use tokio::{
+    sync::Notify,
+    time::{Instant, sleep},
 };
 
-use crate::config::{DatabaseConfig, DatabaseUrl};
+use writer::Writer;
 
-const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+pub use lease::{Lease, Leased, Queue};
+pub use uploads::{CheckReason, CreateOutcome, IdempotencyLookup, WaitingLimits};
+
+/// Connections for reads, which run next to each other and to a write.
+const READERS: u32 = 16;
+
+/// How long a write waits for the one of another node.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a starting node waits for another one that prepares the file.
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error(transparent)]
-    Database(#[from] sqlx::Error),
+    #[error("the database failed: {0}")]
+    Database(Arc<sqlx::Error>),
+    #[error("too many writes are waiting")]
+    Busy,
     #[error("cannot migrate the schema: {0}")]
-    Migration(#[from] sqlx::migrate::MigrateError),
+    Migration(#[from] MigrateError),
+}
+
+impl From<sqlx::Error> for StoreError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(Arc::new(error))
+    }
 }
 
 #[derive(Clone)]
 pub struct Store {
-    reader: AnyPool,
-    /// SQLite allows one writer at a time, so its writes share a single connection.
-    /// For PostgreSQL this is the same pool as `reader`.
-    writer: AnyPool,
+    reader: SqlitePool,
+    writer: Writer,
+    /// Wakes this node's workers without waiting for their next poll.
+    pub checks_wanted: Arc<Notify>,
+    pub deliveries_wanted: Arc<Notify>,
 }
 
 impl Store {
-    /// Connects and applies pending migrations.
-    pub async fn open(config: &DatabaseConfig) -> Result<Self, StoreError> {
-        install_default_drivers();
-        let (reader, writer) = match &config.url {
-            DatabaseUrl::Sqlite(url) => {
-                Sqlite::create_database(url).await?;
-                let writer = sqlite_pool(1).connect(url).await?;
-                let reader = sqlite_pool(config.max_connections).connect(url).await?;
-                (reader, writer)
-            }
-            DatabaseUrl::Postgres(url) => {
-                let pool = AnyPoolOptions::new()
-                    .max_connections(config.max_connections)
-                    .acquire_timeout(ACQUIRE_TIMEOUT)
-                    .connect(url)
-                    .await?;
-                (pool.clone(), pool)
-            }
-        };
-        migrator().run(&writer).await?;
-        Ok(Self { reader, writer })
+    /// Opens the file, or creates it, and applies pending migrations.
+    pub async fn open(path: &Path) -> Result<Self, StoreError> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Full)
+            .busy_timeout(BUSY_TIMEOUT);
+        Ok(Self {
+            writer: Writer::start(prepare(&options).await?),
+            reader: connect(READERS, options).await?,
+            checks_wanted: Arc::default(),
+            deliveries_wanted: Arc::default(),
+        })
     }
 
+    /// Fails when the database cannot be read.
     pub async fn ping(&self) -> Result<(), StoreError> {
-        self.reader.execute("SELECT 1").await?;
+        sqlx::query("SELECT id FROM uploads LIMIT 1")
+            .fetch_optional(&self.reader)
+            .await?;
         Ok(())
     }
 
@@ -68,81 +93,52 @@ impl Store {
     }
 }
 
+async fn connect(connections: u32, options: SqliteConnectOptions) -> sqlx::Result<SqlitePool> {
+    SqlitePoolOptions::new()
+        .max_connections(connections)
+        .acquire_timeout(BUSY_TIMEOUT)
+        // There is no network on which a connection could be lost.
+        .test_before_acquire(false)
+        .connect_with(options)
+        .await
+}
+
+/// Prepares the file while other nodes may be doing the same. SQLite does not always wait by
+/// itself, for example not while another node turns on WAL.
+async fn prepare(options: &SqliteConnectOptions) -> Result<SqlitePool, StoreError> {
+    let deadline = Instant::now() + PREPARE_TIMEOUT;
+    loop {
+        match migrate(options.clone()).await {
+            Err(StoreError::Database(error)) if is_locked(&error) && Instant::now() < deadline => {
+                sleep(Duration::from_millis(20)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn is_locked(error: &sqlx::Error) -> bool {
+    // Newer codes of SQLite add more detail above the lowest byte.
+    const SQLITE_BUSY: i32 = 5;
+    let code = error.as_database_error().and_then(DatabaseError::code);
+    code.and_then(|code| code.parse::<i32>().ok())
+        .is_some_and(|code| code & 0xff == SQLITE_BUSY)
+}
+
+/// Applies all pending migrations in one transaction, and returns the pool for writes. SQLite
+/// runs one write at a time, so more connections would only wait.
+async fn migrate(options: SqliteConnectOptions) -> Result<SqlitePool, StoreError> {
+    let pool = connect(1, options).await?;
+    let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+    migrator().run(&mut *transaction).await?;
+    transaction.commit().await?;
+    Ok(pool)
+}
+
 /// During a rolling update an older node can restart after a newer one has migrated, so
 /// migrations this version does not know are accepted.
 fn migrator() -> Migrator {
     let mut migrator = sqlx::migrate!();
     migrator.set_ignore_missing(true);
     migrator
-}
-
-fn sqlite_pool(max_connections: u32) -> AnyPoolOptions {
-    AnyPoolOptions::new()
-        .max_connections(max_connections)
-        .acquire_timeout(ACQUIRE_TIMEOUT)
-        .after_connect(|connection, _| {
-            Box::pin(async move {
-                connection
-                    .execute(
-                        "PRAGMA journal_mode = WAL; \
-                         PRAGMA synchronous = FULL; \
-                         PRAGMA foreign_keys = ON; \
-                         PRAGMA busy_timeout = 5000;",
-                    )
-                    .await?;
-                Ok(())
-            })
-        })
-}
-
-#[cfg(test)]
-mod tests {
-    use sqlx::Executor;
-
-    use super::testing::{TestDatabase, store_tests};
-
-    store_tests!(
-        answers_a_ping,
-        reopens_a_migrated_database,
-        opens_after_a_newer_version_migrated,
-        rolls_back_an_unfinished_transaction,
-    );
-
-    async fn answers_a_ping(database: TestDatabase) {
-        database.open().await.ping().await.unwrap();
-    }
-
-    async fn reopens_a_migrated_database(database: TestDatabase) {
-        database.open().await.close().await;
-        database.open().await.ping().await.unwrap();
-    }
-
-    async fn opens_after_a_newer_version_migrated(database: TestDatabase) {
-        let store = database.open().await;
-        store
-            .writer
-            .execute(
-                "INSERT INTO _sqlx_migrations \
-                 (version, description, success, checksum, execution_time) \
-                 VALUES (9999, 'from a newer version', TRUE, 'x', 0)",
-            )
-            .await
-            .unwrap();
-        store.close().await;
-
-        database.open().await.ping().await.unwrap();
-    }
-
-    async fn rolls_back_an_unfinished_transaction(database: TestDatabase) {
-        let store = database.open().await;
-        let mut transaction = store.writer.begin().await.unwrap();
-        transaction
-            .execute("CREATE TABLE unfinished (id BIGINT)")
-            .await
-            .unwrap();
-        drop(transaction);
-
-        let result = store.reader.execute("SELECT id FROM unfinished").await;
-        assert!(result.is_err());
-    }
 }

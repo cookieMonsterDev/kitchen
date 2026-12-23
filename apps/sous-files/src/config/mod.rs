@@ -1,46 +1,60 @@
 //! Process configuration, read once at startup from environment variables.
 
+mod api_keys;
+mod buckets;
 mod env;
+mod secret;
+mod telemetry;
+mod webhook;
 
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     net::{Ipv4Addr, SocketAddr},
     num::NonZeroU32,
+    path::PathBuf,
     time::Duration,
 };
 
 use tracing_subscriber::EnvFilter;
-use url::Url;
 
 use env::EnvReader;
 
-const POSTGRES_PARAMETERS: [&str; 7] = [
-    "application_name",
-    "host",
-    "options",
-    "sslcert",
-    "sslkey",
-    "sslmode",
-    "sslrootcert",
-];
+pub use api_keys::{ApiKey, SecretHash};
+pub use buckets::{BucketConfig, Provider};
+pub use secret::Secret;
+pub use telemetry::TelemetryConfig;
+pub use webhook::WebhookConfig;
+
+/// The longest expiry S3 accepts for a presigned URL.
+const MAX_URL_LIFETIME_SECONDS: u32 = 7 * 24 * 60 * 60;
 
 pub struct Config {
     pub listen_addr: SocketAddr,
-    pub database: DatabaseConfig,
+    pub database_path: PathBuf,
+    /// Buckets by alias.
+    pub buckets: BTreeMap<String, BucketConfig>,
+    pub api_keys: Vec<ApiKey>,
+    pub webhook: WebhookConfig,
+    pub uploads: UploadSettings,
+    pub max_concurrent_requests: u32,
+    pub lease_duration: Duration,
+    /// Set when telemetry is exported.
+    pub telemetry: Option<TelemetryConfig>,
     pub log_filter: EnvFilter,
     pub shutdown_timeout: Duration,
     /// Variables with the app's prefix that no setting uses, reported once logging works.
     pub unknown_variables: Vec<String>,
 }
 
-pub struct DatabaseConfig {
-    pub url: DatabaseUrl,
-    pub max_connections: u32,
-}
-
-pub enum DatabaseUrl {
-    Sqlite(String),
-    Postgres(String),
+#[derive(Clone, Copy)]
+pub struct UploadSettings {
+    pub url_lifetime: Duration,
+    pub grace_period: Duration,
+    /// Delay of the first scheduled check. Later delays double.
+    pub first_check_after: Duration,
+    /// Limits the scheduled checks this node starts for each bucket.
+    pub scheduled_checks_per_second: NonZeroU32,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -75,23 +89,41 @@ impl Config {
         let mut env = EnvReader::new(variables);
 
         let listen_addr = listen_addr(&mut env);
-        let database = DatabaseConfig {
-            url: database_url(&mut env),
-            max_connections: env
-                .parsed("DATABASE_MAX_CONNECTIONS", NonZeroU32::new(16).unwrap())
-                .get(),
-        };
+        let database_path = database_path(&mut env);
+        let buckets = env
+            .toml("BUCKETS")
+            .and_then(|entries| resolved(&mut env, "BUCKETS", buckets::resolve(entries)));
+        let api_keys = env.toml("API_KEYS").and_then(|entries| {
+            let aliases = buckets.iter().flat_map(BTreeMap::keys);
+            // Without valid buckets every reference to one would be reported too.
+            buckets.as_ref()?;
+            resolved(&mut env, "API_KEYS", api_keys::resolve(entries, aliases))
+        });
+        let webhook = webhook::read(&mut env);
+        let uploads = upload_settings(&mut env);
+        let max_concurrent_requests = env.parsed("MAX_CONCURRENT_REQUESTS", non_zero(1024)).get();
+        let lease_duration = seconds(env.parsed("LEASE_SECONDS", non_zero(30)));
+        let telemetry = telemetry::read(&mut env);
         let log_filter = env.parsed("LOG", EnvFilter::new("info"));
         let shutdown_timeout =
             Duration::from_secs(env.parsed("SHUTDOWN_TIMEOUT_SECONDS", 30_u32).into());
 
         let (problems, unknown_variables) = env.finish();
-        if !problems.is_empty() {
+        let (Some(buckets), Some(api_keys), Some(webhook), true) =
+            (buckets, api_keys, webhook, problems.is_empty())
+        else {
             return Err(ConfigError(problems));
-        }
+        };
         Ok(Self {
             listen_addr,
-            database,
+            database_path,
+            buckets,
+            api_keys,
+            webhook,
+            uploads,
+            max_concurrent_requests,
+            lease_duration,
+            telemetry,
             log_filter,
             shutdown_timeout,
             unknown_variables,
@@ -99,123 +131,211 @@ impl Config {
     }
 }
 
-fn database_url(env: &mut EnvReader) -> DatabaseUrl {
-    let url = env.required("DATABASE_URL");
-    let (problem, url) = if let Some(rest) = url.strip_prefix("sqlite:") {
-        (sqlite_url_problem(rest), DatabaseUrl::Sqlite(url))
-    } else if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-        (postgres_url_problem(&url), DatabaseUrl::Postgres(url))
-    } else {
-        let problem = "must start with sqlite: or postgres://".to_owned();
-        // An empty value is already reported as missing.
-        (
-            (!url.is_empty()).then_some(problem),
-            DatabaseUrl::Postgres(url),
-        )
-    };
-    if let Some(problem) = problem {
-        env.problem("DATABASE_URL", problem);
+fn resolved<T>(env: &mut EnvReader, name: &str, result: Result<T, String>) -> Option<T> {
+    result.map_err(|problem| env.problem(name, problem)).ok()
+}
+
+fn non_zero(value: u32) -> NonZeroU32 {
+    NonZeroU32::new(value).expect("the default is not zero")
+}
+
+fn seconds(value: NonZeroU32) -> Duration {
+    Duration::from_secs(value.get().into())
+}
+
+fn upload_settings(env: &mut EnvReader) -> UploadSettings {
+    let url_lifetime = env.parsed("UPLOAD_URL_LIFETIME_SECONDS", non_zero(3600));
+    if url_lifetime.get() > MAX_URL_LIFETIME_SECONDS {
+        env.problem(
+            "UPLOAD_URL_LIFETIME_SECONDS",
+            format!("must be at most {MAX_URL_LIFETIME_SECONDS}"),
+        );
     }
-    url
+    UploadSettings {
+        url_lifetime: seconds(url_lifetime),
+        grace_period: Duration::from_secs(env.parsed("UPLOAD_GRACE_SECONDS", 3600_u32).into()),
+        first_check_after: seconds(env.parsed("FIRST_CHECK_SECONDS", non_zero(30))),
+        scheduled_checks_per_second: env.parsed("SCHEDULED_CHECKS_PER_SECOND", non_zero(50)),
+    }
 }
 
-/// A database in memory would lose every acknowledged upload.
-fn sqlite_url_problem(rest: &str) -> Option<String> {
-    let (path, parameters) = rest.split_once('?').unwrap_or((rest, ""));
-    let is_file = !path.trim_start_matches('/').is_empty()
-        && !path.contains(":memory:")
-        && !parameters.contains("mode=memory");
-    (!is_file).then(|| "must name a SQLite file".to_owned())
-}
-
-/// The name of an unsupported parameter stays out of the message: with an unescaped `?`
-/// in the password, it is part of the password.
-fn postgres_url_problem(url: &str) -> Option<String> {
-    let url = match Url::parse(url) {
-        Ok(url) => url,
-        Err(error) => return Some(format!("is invalid: {error}")),
-    };
-    let is_supported = url
-        .query_pairs()
-        .all(|(name, _)| POSTGRES_PARAMETERS.contains(&name.as_ref()));
-    (!is_supported).then(|| {
-        format!(
-            "has an unsupported parameter, expected only {}",
-            POSTGRES_PARAMETERS.join(", ")
-        )
-    })
+/// SQLite gives names such as `:memory:` a meaning of their own. A database in memory would
+/// lose every acknowledged upload.
+fn database_path(env: &mut EnvReader) -> PathBuf {
+    let path = PathBuf::from(env.required("DATABASE_PATH"));
+    // A missing value is already reported.
+    if path.is_relative() && !path.as_os_str().is_empty() {
+        env.problem("DATABASE_PATH", "must be an absolute path");
+    }
+    path
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn load(variables: &[(&str, &str)]) -> Result<Config, ConfigError> {
+    const BUCKETS: &str = r#"[photos]
+        provider = "aws"
+        bucket = "example-photos"
+        region = "eu-central-1"
+        access_key_id = "AKIA"
+        secret_access_key = "hunter2"
+    "#;
+    const API_KEYS: &str = r#"[web]
+        secret_sha256 = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
+        buckets = ["photos"]
+    "#;
+
+    /// Loads a valid configuration with `changes` applied. An empty value unsets.
+    fn load(changes: &[(&str, &str)]) -> Result<Config, ConfigError> {
+        let mut variables = BTreeMap::from([
+            ("DATABASE_PATH", "/data/sous-files.db"),
+            ("BUCKETS", BUCKETS),
+            ("API_KEYS", API_KEYS),
+            ("WEBHOOK_URL", "https://api.example.com/webhooks"),
+            ("WEBHOOK_SECRETS", "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"),
+        ]);
+        variables.extend(changes.iter().copied());
         Config::from_variables(
             variables
-                .iter()
+                .into_iter()
                 .map(|(name, value)| (format!("SOUS_FILES_{name}").into(), value.into())),
         )
     }
 
+    fn problem(changes: &[(&str, &str)]) -> String {
+        let message = load(changes).err().unwrap().to_string();
+        assert!(!message.contains("hunter2"), "{message}");
+        message
+    }
+
     #[test]
     fn applies_defaults() {
-        let config = load(&[("DATABASE_URL", "sqlite:///data/sous-files.db")]).unwrap();
+        let config = load(&[]).unwrap();
         assert_eq!(config.listen_addr.port(), 8080);
-        assert_eq!(config.database.max_connections, 16);
         assert_eq!(config.shutdown_timeout, Duration::from_secs(30));
     }
 
     #[test]
     fn lists_all_problems_at_once_without_values() {
-        let message = load(&[
-            ("DATABASE_URL", "mysql://user:hunter2@host/db"),
-            ("DATABASE_MAX_CONNECTIONS", "0"),
+        let message = problem(&[
+            ("DATABASE_PATH", "hunter2.db"),
+            ("MAX_CONCURRENT_REQUESTS", "0"),
             ("LOG", "sous_files=loud"),
-        ])
-        .err()
-        .unwrap()
-        .to_string();
-        for name in ["DATABASE_URL", "DATABASE_MAX_CONNECTIONS", "LOG"] {
+        ]);
+        for name in ["DATABASE_PATH", "MAX_CONCURRENT_REQUESTS", "LOG"] {
             assert!(
                 message.contains(&format!("SOUS_FILES_{name} ")),
                 "{message}"
             );
         }
-        assert!(!message.contains("hunter2"), "{message}");
     }
 
     #[test]
-    fn rejects_unusable_database_urls() {
-        for url in [
-            "sqlite:",
-            "sqlite::memory:",
-            "sqlite://data.db?mode=memory",
-            "postgres://user:hunter2@host:port/db",
-            "postgres://host/db?sslpassword=hunter2",
-            "postgres://user:12?hunter2@host/db",
-        ] {
-            let message = load(&[("DATABASE_URL", url)]).err().unwrap().to_string();
-            assert!(!message.contains("hunter2"), "{message}");
-        }
-    }
-
-    #[test]
-    fn accepts_a_postgres_url_with_tls() {
-        let url = "postgres://user:password@host/db?sslmode=verify-full";
-        assert!(load(&[("DATABASE_URL", url)]).is_ok());
+    fn rejects_a_database_in_memory() {
+        problem(&[("DATABASE_PATH", ":memory:")]);
+        problem(&[("DATABASE_PATH", "file::memory:")]);
     }
 
     #[test]
     fn hides_a_secret_put_in_the_file_variable() {
-        let message = load(&[("DATABASE_URL_FILE", "postgres://user:hunter2@host/db")])
-            .err()
-            .unwrap()
-            .to_string();
+        let message = problem(&[
+            ("WEBHOOK_SECRETS", ""),
+            ("WEBHOOK_SECRETS_FILE", "whsec_hunter2"),
+        ]);
         assert!(
-            message.contains("SOUS_FILES_DATABASE_URL_FILE"),
+            message.contains("SOUS_FILES_WEBHOOK_SECRETS_FILE"),
             "{message}"
         );
-        assert!(!message.contains("hunter2"), "{message}");
+    }
+
+    #[test]
+    fn fills_in_what_a_provider_implies() {
+        let config = load(&[]).unwrap();
+        let bucket = &config.buckets["photos"];
+        let expected = "https://s3.eu-central-1.amazonaws.com/";
+        assert_eq!(bucket.endpoint.as_str(), expected);
+        assert_eq!(bucket.public_endpoint, bucket.endpoint);
+        assert_eq!(config.api_keys[0].id, "web");
+        assert_eq!(config.webhook.keys[0].len(), 24);
+    }
+
+    #[test]
+    fn explains_problems_in_toml_without_quoting_it() {
+        for (original, replacement, expected) in [
+            ("\"aws\"", "\"r2\"", "bucket photos: endpoint is required"),
+            ("region", "regoin", "line 4: unknown field `regoin`"),
+            ("\"hunter2\"", "\"hunter2", "line 6"),
+            ("\"AKIA\"", "7", "line 5"),
+        ] {
+            let buckets = BUCKETS.replace(original, replacement);
+            let message = problem(&[("BUCKETS", &buckets)]);
+            assert!(message.contains(expected), "{message}");
+        }
+        let keys = API_KEYS.replace("photos", "videos");
+        let message = problem(&[("API_KEYS", &keys)]);
+        assert!(
+            message.contains("bucket videos is not configured"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn reads_telemetry_headers_only_for_enabled_telemetry() {
+        let headers = "Authorization=Basic%20aHVudGVyMg==, x-team = a%2Cb ,";
+        assert!(load(&[]).unwrap().telemetry.is_none());
+        let is_ignored = load(&[("OTEL_HEADERS", headers)])
+            .unwrap()
+            .telemetry
+            .is_none();
+        assert!(is_ignored);
+
+        let config = load(&[("OTEL_ENABLED", "true"), ("OTEL_HEADERS", headers)]).unwrap();
+        let headers: Vec<_> = config
+            .telemetry
+            .as_ref()
+            .unwrap()
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.expose()))
+            .collect();
+        let expected = [("authorization", "Basic aHVudGVyMg=="), ("x-team", "a,b")];
+        assert_eq!(headers, expected);
+    }
+
+    #[test]
+    fn rejects_invalid_telemetry_settings_without_quoting_them() {
+        for headers in [
+            "hunter2",
+            "=hunter2",
+            "x-token=",
+            "x token=hunter2",
+            "x-token=hunter2%0A",
+            "x-token=hunter2%FF",
+        ] {
+            let message = problem(&[("OTEL_ENABLED", "true"), ("OTEL_HEADERS", headers)]);
+            assert!(
+                message.contains("SOUS_FILES_OTEL_HEADERS must"),
+                "{message}"
+            );
+        }
+        let message = problem(&[("OTEL_ENABLED", "yes")]);
+        assert!(message.contains("SOUS_FILES_OTEL_ENABLED is"), "{message}");
+    }
+
+    #[test]
+    fn rejects_two_aliases_of_one_bucket() {
+        let buckets = format!("{BUCKETS}\n{}", BUCKETS.replace("photos]", "images]"));
+        let message = problem(&[("BUCKETS", &buckets)]);
+        assert!(
+            message.contains("bucket photos: images is the same bucket"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn rejects_a_weak_webhook_secret() {
+        problem(&[("WEBHOOK_SECRETS", "hunter2")]);
+        problem(&[("WEBHOOK_SECRETS", "whsec_aHVudGVyMg==")]);
     }
 }

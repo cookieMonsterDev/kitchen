@@ -4,6 +4,8 @@
 
 use std::{collections::BTreeMap, ffi::OsString, fmt::Display, fs, str::FromStr};
 
+use serde::de::DeserializeOwned;
+
 pub const PREFIX: &str = "SOUS_FILES_";
 const FILE_SUFFIX: &str = "_FILE";
 
@@ -81,6 +83,22 @@ impl EnvReader {
             self.problem(name, format!("is invalid: {error}"));
             default
         })
+    }
+
+    /// Parses `name` as a TOML document.
+    pub fn toml<T: DeserializeOwned>(&mut self, name: &str) -> Option<T> {
+        let text = self.required(name);
+        if text.is_empty() {
+            return None;
+        }
+        toml::from_str(&text)
+            .map_err(|error| {
+                // The error's own text quotes the line, which can hold a secret.
+                let start = error.span().map_or(0, |span| span.start);
+                let line = text[..start].matches('\n').count() + 1;
+                self.problem(name, format!("line {line}: {}", error.message()));
+            })
+            .ok()
     }
 
     pub fn problem(&mut self, name: &str, message: impl Display) {

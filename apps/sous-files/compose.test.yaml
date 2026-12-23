@@ -2,16 +2,42 @@
 name: sous-files-test
 
 services:
-  postgres:
-    image: postgres:18.7-alpine3.25@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+  # Enforces create-only uploads and stores checksums.
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.59@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef
+    command: mini -dir=/data
     environment:
-      POSTGRES_PASSWORD: postgres
-    command: postgres -c max_connections=300
+      AWS_ACCESS_KEY_ID: test-access
+      AWS_SECRET_ACCESS_KEY: test-secret
+      S3_BUCKET: files
     ports:
-      - "127.0.0.1:55432:5432"
+      - "127.0.0.1:58333:8333"
     tmpfs:
-      - /var/lib/postgresql
-    healthcheck:
-      test: pg_isready -U postgres -h 127.0.0.1
-      interval: 1s
-      retries: 30
+      - /data
+
+  # Has no create-only uploads.
+  garage:
+    image: dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013
+    command: /garage server --single-node --default-bucket
+    environment:
+      GARAGE_DEFAULT_ACCESS_KEY: GK000000000000000000000000
+      GARAGE_DEFAULT_SECRET_KEY: "1111111111111111111111111111111111111111111111111111111111111111"
+      GARAGE_DEFAULT_BUCKET: files
+    configs:
+      - source: garage
+        target: /etc/garage.toml
+    ports:
+      - "127.0.0.1:53900:3900"
+
+configs:
+  garage:
+    content: |
+      metadata_dir = "/var/lib/garage/meta"
+      data_dir = "/var/lib/garage/data"
+      db_engine = "sqlite"
+      replication_factor = 1
+      rpc_bind_addr = "[::]:3901"
+      rpc_secret = "0000000000000000000000000000000000000000000000000000000000000000"
+      [s3_api]
+      s3_region = "garage"
+      api_bind_addr = "[::]:3900"

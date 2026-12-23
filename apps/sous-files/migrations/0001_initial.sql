@@ -1,5 +1,5 @@
--- Runs on SQLite and PostgreSQL. See "Database" in docs/decisions.md for the column
--- types and for `due_at` with `lease_token`, which make each table a work queue.
+-- See "Database" in docs/decisions.md for the times and flags, and for `due_at` with
+-- `lease_token`, which make each table a work queue.
 
 CREATE TABLE uploads (
     id                  TEXT PRIMARY KEY,
@@ -9,34 +9,37 @@ CREATE TABLE uploads (
     bucket              TEXT NOT NULL,
     object_key          TEXT NOT NULL,
     -- 1 while no other upload may use the same bucket and key.
-    holds_key           BIGINT NOT NULL,
+    holds_key           INTEGER NOT NULL,
     content_type        TEXT NOT NULL,
-    size                BIGINT NOT NULL,
+    size                INTEGER NOT NULL,
     checksum_sha256     TEXT,
     owner               TEXT NOT NULL,
+    external_id         TEXT,
     recipe              TEXT,
     metadata            TEXT NOT NULL,
     traceparent         TEXT,
     multipart           TEXT,
     status              TEXT NOT NULL,
-    created_at          BIGINT NOT NULL,
-    expires_at          BIGINT NOT NULL,
-    checks_end_at       BIGINT NOT NULL,
-    due_at              BIGINT,
-    check_count         BIGINT NOT NULL,
+    created_at          INTEGER NOT NULL,
+    expires_at          INTEGER NOT NULL,
+    checks_end_at       INTEGER NOT NULL,
+    due_at              INTEGER,
     -- 1 when a signal arrived during a running check, which may have looked too early.
-    check_requested     BIGINT NOT NULL,
+    check_requested     INTEGER NOT NULL,
     lease_token         TEXT,
+    -- Checks started since the bucket last gave an answer.
+    tries               INTEGER NOT NULL DEFAULT 0,
     -- 1 while a rejected file still has to be deleted from the bucket.
-    deletes_file        BIGINT NOT NULL,
+    deletes_file        INTEGER NOT NULL,
     file                TEXT,
     rejection           TEXT,
-    finished_at         BIGINT
-);
+    finished_at         INTEGER
+) STRICT;
 
 CREATE UNIQUE INDEX uploads_idempotency ON uploads (api_key_id, idempotency_key);
 CREATE UNIQUE INDEX uploads_held_key ON uploads (bucket, object_key) WHERE holds_key = 1;
-CREATE INDEX uploads_check_queue ON uploads (due_at) WHERE due_at IS NOT NULL;
+CREATE INDEX uploads_check_queue ON uploads (bucket, check_requested, due_at)
+    WHERE due_at IS NOT NULL;
 CREATE INDEX uploads_waiting ON uploads (api_key_id, owner) WHERE status = 'pending';
 
 CREATE TABLE jobs (
@@ -48,15 +51,15 @@ CREATE TABLE jobs (
     -- 'image' or 'video': the concurrency limit the job counts against.
     class               TEXT NOT NULL,
     status              TEXT NOT NULL,
-    attempts            BIGINT NOT NULL,
-    max_attempts        BIGINT NOT NULL,
-    due_at              BIGINT,
+    attempts            INTEGER NOT NULL,
+    max_attempts        INTEGER NOT NULL,
+    due_at              INTEGER,
     lease_token         TEXT,
     outputs             TEXT,
     error               TEXT,
-    created_at          BIGINT NOT NULL,
-    finished_at         BIGINT
-);
+    created_at          INTEGER NOT NULL,
+    finished_at         INTEGER
+) STRICT;
 
 CREATE UNIQUE INDEX jobs_upload_name ON jobs (upload_id, name);
 CREATE INDEX jobs_queue ON jobs (class, due_at) WHERE due_at IS NOT NULL;
@@ -68,13 +71,13 @@ CREATE TABLE events (
     payload             TEXT NOT NULL,
     traceparent         TEXT,
     status              TEXT NOT NULL,
-    tries               BIGINT NOT NULL,
-    due_at              BIGINT,
+    tries               INTEGER NOT NULL,
+    due_at              INTEGER,
     lease_token         TEXT,
     last_error          TEXT,
-    created_at          BIGINT NOT NULL,
-    delivered_at        BIGINT
-);
+    created_at          INTEGER NOT NULL,
+    delivered_at        INTEGER
+) STRICT;
 
 CREATE INDEX events_upload ON events (upload_id);
 CREATE INDEX events_queue ON events (due_at) WHERE due_at IS NOT NULL;

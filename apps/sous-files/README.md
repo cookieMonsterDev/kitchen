@@ -2,28 +2,66 @@
 
 A self-hosted server that replaces the cloud functions apps use to confirm bucket uploads. It issues presigned URLs, detects and verifies the uploaded files, processes them with ffmpeg, and reports to your API through webhooks.
 
-> **Status:** in development. This version starts, prepares its database and answers health checks. The upload API follows.
+> **Status:** in development. Uploads, verification and webhooks work. Processing with ffmpeg follows.
 
+- [API](docs/api.md)
+- [Webhooks](docs/webhooks.md)
 - [Configuration](docs/configuration.md)
+- [Storage providers, CORS and permissions](docs/storage.md)
+- [Telemetry](docs/telemetry.md)
 - [Design decisions](docs/decisions.md)
 - [Glossary](GLOSSARY.md)
 
+## How it works
+
+1. Your backend [creates an upload](docs/api.md#create-an-upload), with the ID of its own record of the file, and passes the presigned URL to the browser or app.
+2. The client sends the file directly to your bucket.
+3. sous-files finds the file, verifies it, and tells your API with a [webhook](docs/webhooks.md), which names your record.
+
 ## Run it
 
-From the repository root:
+This needs Docker for a local bucket. From the repository root:
 
 ```sh
-SOUS_FILES_DATABASE_URL=sqlite:///tmp/sous-files.db cargo run -p sous-files
-curl -i http://localhost:8080/health/ready
+docker compose -f apps/sous-files/compose.test.yaml up --detach --wait seaweedfs
+
+export SOUS_FILES_DATABASE_PATH=/tmp/sous-files.db
+export SOUS_FILES_WEBHOOK_URL=http://localhost:3000/webhooks
+export SOUS_FILES_WEBHOOK_SECRETS="whsec_$(openssl rand -base64 32)"
+export SOUS_FILES_BUCKETS='
+  [photos]
+  provider = "seaweedfs"
+  bucket = "files"
+  endpoint = "http://127.0.0.1:58333"
+  access_key_id = "test-access"
+  secret_access_key = "test-secret"
+'
+export SOUS_FILES_API_KEYS="
+  [web]
+  secret_sha256 = '$(printf local-secret | openssl dgst -sha256 -r | cut -d' ' -f1)'
+  buckets = ['photos']
+"
+cargo run -p sous-files
 ```
 
-Or as a container, which includes ffmpeg:
+Then create an upload from another terminal:
+
+```sh
+curl http://localhost:8080/v1/uploads \
+  -H 'Authorization: Bearer local-secret' \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: first' \
+  -d '{"bucket":"photos","key":"ann/hello.txt","content_type":"text/plain","size":5,"owner":"ann"}'
+```
+
+For a server, build the image, which includes ffmpeg, and put the same settings into its environment. The database is a SQLite file in the volume `/data`, so no database server is needed:
 
 ```sh
 docker build -f apps/sous-files/Dockerfile -t sous-files .
-docker run -p 8080:8080 -v sous-files-data:/data \
-  -e SOUS_FILES_DATABASE_URL=sqlite:///data/sous-files.db sous-files
+docker run -p 8080:8080 -v sous-files-data:/data --env-file sous-files.env sous-files
 ```
+
+An environment file cannot hold values of several lines. Mount the buckets and API keys as files and set `SOUS_FILES_BUCKETS_FILE` and `SOUS_FILES_API_KEYS_FILE`.
 
 The image runs as the non-root user `10001` and builds for `linux/amd64` and `linux/arm64`.
 
@@ -31,7 +69,7 @@ The image runs as the non-root user `10001` and builds for `linux/amd64` and `li
 
 ```sh
 cargo test -p sous-files                    # no services needed
-apps/sous-files/scripts/test-e2e.sh         # everything, with SQLite and PostgreSQL
+apps/sous-files/scripts/test-e2e.sh         # everything
 apps/sous-files/scripts/test-e2e.sh --image # the same, against the Docker image
 ```
 

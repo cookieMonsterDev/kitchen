@@ -8,6 +8,10 @@ The domain language of this app. Use these words in code, docs, and reviews.
 One promise by a client to place one file at one key of a bucket. It is `pending` until it becomes `completed`, `rejected` or `expired`.
 _Avoid_: transfer, asset
 
+**Waiting upload**:
+An upload that is `pending`. Limits count these.
+_Avoid_: open upload, active upload
+
 **File**:
 The bytes a client stored for an upload, together with what verification learned about them.
 _Avoid_: object (except for the provider's own API), blob
@@ -24,12 +28,16 @@ _Avoid_: client, account, token
 The person or tenant in the user's own product on whose behalf an upload is requested. Limits apply per owner.
 _Avoid_: user, customer
 
+**External ID**:
+The ID of the caller's own record of the file. sous-files only stores and returns it.
+_Avoid_: reference, foreign ID
+
 **Idempotency key**:
 A value chosen by the caller that identifies one request to create an upload, so repeating the request returns the same upload.
 _Avoid_: request ID
 
 **Signal**:
-Any hint that a file may have arrived: the completion call, a bucket event, or the check schedule. A signal is never proof.
+Any hint from outside that a file may have arrived: the completion call or a bucket event. It is never proof, and leads to a check. Scheduled checks need no signal.
 _Avoid_: notification, callback
 
 **Check**:
@@ -76,14 +84,18 @@ _Avoid_: message, notification
 Sending one event to the webhook endpoint, repeated until the endpoint accepts it or the retries end.
 _Avoid_: dispatch, push
 
+**Try**:
+One request to the webhook endpoint for a delivery, or one check since the bucket last gave an answer. Counting tries spaces out the next ones.
+_Avoid_: attempt (used for jobs)
+
 **Redelivery**:
 A new series of delivery tries for an event, started by the user.
 _Avoid_: replay
 
-## Cluster
+## Nodes
 
 **Node**:
-One running sous-files process.
+One running sous-files process. Nodes on one machine can share a database file.
 _Avoid_: instance, worker, server
 
 **Role**:

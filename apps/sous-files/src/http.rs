@@ -1,0 +1,165 @@
+//! Serves HTTP/1.1. Unlike `axum::serve`, it limits what clients can hold before they have
+//! sent a request.
+
+use std::{sync::Arc, time::Duration};
+
+use axum::Router;
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    server::graceful::GracefulShutdown,
+    service::TowerToHyperService,
+};
+use tokio::{net::TcpListener, sync::Semaphore, time::sleep};
+use tokio_io_timeout::TimeoutStream;
+use tracing::warn;
+
+use crate::worker::Shutdown;
+
+/// Time to send the headers of a request. It includes the time a connection is idle, and
+/// proxies keep idle connections for 60 seconds. A proxy that reuses one just as it is
+/// closed reports an error to its client.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// Together these two bound the memory that connections use. Further clients wait.
+pub const MAX_CONNECTIONS: usize = 4096;
+const MAX_BUFFER_BYTES: usize = 32 * 1024;
+
+/// Time for a client to read some more of its answer.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Time for others to free the resource, usually file descriptors, that accepting lacked.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Serves until `shutdown.stop`, and then finishes open requests until `shutdown.abort`.
+pub async fn serve(listener: TcpListener, router: Router, shutdown: Shutdown) {
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .header_read_timeout(HEADER_TIMEOUT)
+        .max_buf_size(MAX_BUFFER_BYTES);
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let connections = GracefulShutdown::new();
+
+    loop {
+        let accept = async {
+            let slot = Arc::clone(&slots).acquire_owned().await;
+            let slot = slot.expect("the semaphore is never closed");
+            Ok::<_, std::io::Error>((listener.accept().await?, slot))
+        };
+        let Some(accepted) = shutdown.stop.run_until_cancelled(accept).await else {
+            break;
+        };
+        let ((stream, _), slot) = match accepted {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                warn!(%error, "cannot accept a connection");
+                sleep(ACCEPT_RETRY_DELAY).await;
+                continue;
+            }
+        };
+        let service = TowerToHyperService::new(router.clone());
+        let mut stream = TimeoutStream::new(stream);
+        stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        let connection = http.serve_connection(TokioIo::new(Box::pin(stream)), service);
+        let connection = connections.watch(connection);
+        let abort = shutdown.abort.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            // A failure concerns only this client, who may simply have gone away.
+            let _ = abort.run_until_cancelled(connection).await;
+        });
+    }
+    drop(listener);
+    connections.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use axum::routing::get;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        task::JoinHandle,
+        time::{Instant, timeout},
+    };
+
+    use super::*;
+
+    const SOON: Duration = Duration::from_secs(5);
+
+    /// More than the buffers of a connection hold.
+    const LARGE: usize = 64 * 1024 * 1024;
+
+    async fn start(shutdown: &Shutdown) -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let slow = get(async || {
+            sleep(Duration::from_millis(200)).await;
+            "done"
+        });
+        let router = Router::new()
+            .route("/slow", slow)
+            .route("/large", get(async || vec![0; LARGE]));
+        (
+            address,
+            tokio::spawn(serve(listener, router, shutdown.clone())),
+        )
+    }
+
+    async fn send(address: SocketAddr, text: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        stream.write_all(text.as_bytes()).await.unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn finishes_an_open_request_after_the_stop() {
+        let shutdown = Shutdown::default();
+        let (address, server) = start(&shutdown).await;
+        let mut stream = send(address, "GET /slow HTTP/1.1\r\nhost: a\r\n\r\n").await;
+        sleep(Duration::from_millis(50)).await;
+        shutdown.stop.cancel();
+
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).await.unwrap();
+        assert!(answer.ends_with("done"), "{answer}");
+        timeout(SOON, server).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_request_cannot_outlast_the_abort() {
+        let shutdown = Shutdown::default();
+        let (address, server) = start(&shutdown).await;
+        let mut stream = send(address, "GET /slow HTTP/1.1\r\n").await;
+        sleep(Duration::from_millis(50)).await;
+        shutdown.stop.cancel();
+        sleep(Duration::from_millis(50)).await;
+        assert!(!server.is_finished());
+
+        shutdown.abort.cancel();
+        timeout(SOON, server).await.unwrap().unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).await.unwrap_or(0), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closes_a_connection_without_a_complete_request() {
+        let (address, _server) = start(&Shutdown::default()).await;
+        let started_at = Instant::now();
+        let mut stream = send(address, "GET /slow HTTP/1.1\r\n").await;
+        assert_eq!(stream.read(&mut [0; 1]).await.unwrap_or(0), 0);
+        assert_eq!(started_at.elapsed().as_secs(), HEADER_TIMEOUT.as_secs());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closes_a_connection_whose_client_reads_nothing() {
+        let (address, _server) = start(&Shutdown::default()).await;
+        let mut stream = send(address, "GET /large HTTP/1.1\r\nhost: a\r\n\r\n").await;
+        sleep(WRITE_TIMEOUT * 2).await;
+
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer).await;
+        assert!(answer.len() < LARGE);
+    }
+}

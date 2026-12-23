@@ -1,0 +1,119 @@
+//! The loop behind every kind of background work: take due work under a lease, run it with
+//! bounded concurrency, and hand back what a shutdown interrupts.
+
+use std::{future::Future, sync::Arc, time::Duration};
+
+use tokio::{
+    sync::Notify,
+    task::JoinSet,
+    time::{Instant, MissedTickBehavior, interval_at, sleep},
+};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, warn};
+
+use crate::store::{Lease, Store, StoreError};
+
+/// How soon a node notices work that another node or the clock made due.
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Default)]
+pub struct Shutdown {
+    /// Take no more work.
+    pub stop: CancellationToken,
+    /// Give up the work that is still running.
+    pub abort: CancellationToken,
+}
+
+/// Runs until `shutdown.stop`, then waits for the work that is under way.
+///
+/// `take` leases at most the given number of items. `wanted` wakes the loop early.
+pub async fn run<T, Work>(
+    name: &'static str,
+    concurrency: usize,
+    wanted: Arc<Notify>,
+    shutdown: Shutdown,
+    take: impl AsyncFn(u32) -> Result<Vec<T>, StoreError>,
+    work: impl Fn(T) -> Work,
+) where
+    Work: Future<Output = ()> + Send + 'static,
+{
+    let mut running = JoinSet::new();
+    while !shutdown.stop.is_cancelled() {
+        // Created before work is taken, so that it catches a wake-up in the meantime.
+        let wanted = wanted.notified();
+        let free = concurrency - running.len();
+        let taken = if free == 0 {
+            Vec::new()
+        } else {
+            take(free as u32).await.unwrap_or_else(|error| {
+                warn!(worker = name, %error, "cannot take work");
+                Vec::new()
+            })
+        };
+        let is_full = taken.len() == free;
+        for item in taken {
+            running.spawn(work(item));
+        }
+        tokio::select! {
+            () = shutdown.stop.cancelled() => {}
+            () = wanted => {}
+            // Otherwise there is room already, and nothing more was due.
+            Some(result) = running.join_next(), if is_full => log_panic(name, result),
+            () = sleep(POLL_INTERVAL) => {}
+        }
+        while let Some(result) = running.try_join_next() {
+            log_panic(name, result);
+        }
+    }
+    while let Some(result) = running.join_next().await {
+        log_panic(name, result);
+    }
+}
+
+fn log_panic(name: &'static str, result: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = result {
+        // The lease ends by itself and the work is tried again.
+        error!(worker = name, %error, "work panicked");
+    }
+}
+
+/// Keeps the leases on running work.
+#[derive(Clone)]
+pub struct LeaseKeeper {
+    pub store: Store,
+    pub duration: Duration,
+    pub abort: CancellationToken,
+}
+
+impl LeaseKeeper {
+    /// Runs `work` while renewing its lease. Returns `None` when the lease was lost or the
+    /// shutdown gave up on it; the work is then dropped, and in the second case handed
+    /// back.
+    pub async fn hold<T>(&self, lease: &Lease, work: impl Future<Output = T>) -> Option<T> {
+        let period = self.duration / 3;
+        let mut renewals = interval_at(Instant::now() + period, period);
+        renewals.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                result = &mut work => return Some(result),
+                () = self.abort.cancelled() => {
+                    if let Err(error) = self.store.release_lease(lease).await {
+                        warn!(id = lease.id, %error, "cannot hand work back early");
+                    }
+                    return None;
+                }
+                _ = renewals.tick() => match self.store.renew_lease(lease, self.duration).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        warn!(id = lease.id, "lost the lease on running work");
+                        return None;
+                    }
+                    // The lease may outlast a short database failure, so keep working.
+                    // Results are only recorded under a valid lease.
+                    Err(error) => warn!(id = lease.id, %error, "cannot renew a lease"),
+                },
+            }
+        }
+    }
+}

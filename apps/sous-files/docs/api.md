@@ -1,0 +1,213 @@
+# API
+
+Requests and answers are JSON. Times are RFC 3339 in UTC, sizes are bytes and checksums are base64. The [glossary](../GLOSSARY.md) defines the terms, and [Configuration](configuration.md) covers API keys, buckets and limits.
+
+| Endpoint | Purpose |
+| --- | --- |
+| [`POST /v1/uploads`](#create-an-upload) | Create an upload and get its presigned URL |
+| [`GET /v1/uploads/{id}`](#read-an-upload) | Read an upload and its events |
+| [`POST /v1/uploads/{id}/check`](#ask-for-a-check) | Report that the file was sent |
+| [`POST /v1/events/{id}/redeliver`](#redeliver-an-event) | Send a webhook event again |
+| `GET /health/live` | `200` while the process runs |
+| `GET /health/ready` | `200` while the node can read its database, otherwise `503` |
+
+## Authentication
+
+Every endpoint except the health endpoints needs an API key:
+
+```
+Authorization: Bearer <key>
+```
+
+An API key belongs on your backend, never in a browser or an app. It sees only the uploads it created; those of other keys answer `404`.
+
+## Create an upload
+
+```sh
+curl -X POST https://files.example.com/v1/uploads \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: avatar-7f3a" \
+  -d '{
+    "bucket": "photos",
+    "key": "ann/cat.png",
+    "content_type": "image/png",
+    "size": 48213,
+    "owner": "ann",
+    "external_id": "7f3a",
+    "metadata": { "album": "pets" }
+  }'
+```
+
+| Field | Rule |
+| --- | --- |
+| `bucket` | Alias of a configured bucket |
+| `key` | 1 to 1024 bytes, no control characters. No segment between `/` may be empty, `.` or `..`, or end in `.outputs` |
+| `content_type` | The type the file is stored with, such as `image/png`. Parameters are allowed, commas are not |
+| `size` | Exact size of the file |
+| `checksum_sha256` | Optional. SHA-256 of the file, in base64 rather than hexadecimal |
+| `owner` | 1 to 255 bytes, no control characters |
+| `external_id` | Optional. [The ID of your own record](#link-it-to-your-own-record), with 1 to 255 bytes and no control characters |
+| `metadata` | Optional. Any JSON object of at most 8 KiB, returned in answers and webhooks |
+
+Unknown fields are refused. The answer is `201`:
+
+```json
+{
+  "id": "upl_01a2a3e8f640704cb667567975fb636f",
+  "status": "pending",
+  "bucket": "photos",
+  "key": "ann/cat.png",
+  "content_type": "image/png",
+  "size": 48213,
+  "checksum_sha256": null,
+  "owner": "ann",
+  "external_id": "7f3a",
+  "metadata": { "album": "pets" },
+  "created_at": "2026-01-15T10:00:00Z",
+  "expires_at": "2026-01-15T11:00:00Z",
+  "finished_at": null,
+  "file": null,
+  "rejection": null,
+  "request": {
+    "method": "PUT",
+    "url": "https://…",
+    "headers": { "content-type": "image/png" }
+  }
+}
+```
+
+`request` appears only in this answer. Anyone who has its URL can store the file until `expires_at`, so keep it out of logs.
+
+### Link it to your own record
+
+Most APIs keep a record of each file in their own database. Create that record first and send its ID as `external_id`. Every answer and every [webhook](webhooks.md#body) returns it, so your webhook handler knows which record to update.
+
+The same ID also makes a good `Idempotency-Key`: if your API stops before it has stored the answer, it can repeat the request and gets the same upload. A second upload for the same record, for example after the first one expired, needs another key, such as `7f3a-2`. sous-files does not require `external_id` to be unique.
+
+### Repeat a request safely
+
+`Idempotency-Key` is required: 1 to 255 visible ASCII characters, unique for each upload of an API key. After a timeout or a `5xx`, send the same request with the same key:
+
+- The same body returns the same upload with `200`. `request` has the same URL, and is missing once the upload is no longer `pending` or the URL has expired.
+- A different body returns `409 idempotency_conflict`. The order and spacing of the JSON do not matter.
+
+### Send the file
+
+Send `request` from your backend, or pass it to the browser or app that has the file:
+
+```js
+await fetch(request.url, {
+  method: request.method,
+  headers: request.headers,
+  body: file,
+});
+```
+
+- Set exactly the returned headers.
+- The body must be exactly `size` bytes. `Content-Length` is signed too: browsers set it themselves, while a backend that streams must set it instead of using chunked encoding.
+- A browser also needs a CORS rule on the bucket that allows `PUT` and the returned headers from your origin.
+
+Any `2xx` answer of the provider means that the file is stored. Then [ask for a check](#ask-for-a-check). `403` usually means that the URL has expired or the request differs from what was signed. `412`, or `409` at some providers, means that the key already has a file. After a repeated `PUT` that can be your own, so ask for a check as well.
+
+An upload keeps its key until it is `expired`, or `rejected` and its file is deleted. To try again after that, create a new upload with a new `Idempotency-Key`.
+
+## Read an upload
+
+```sh
+curl https://files.example.com/v1/uploads/upl_01a2a3e8f640704cb667567975fb636f \
+  -H "Authorization: Bearer $API_KEY"
+```
+
+The answer is `200` with the upload as above, without `request` and with its `events`, oldest first. For a completed upload these fields are filled in:
+
+```json
+{
+  "status": "completed",
+  "finished_at": "2026-01-15T10:00:09Z",
+  "file": {
+    "size": 48213,
+    "content_type": "image/png",
+    "checksum_sha256": null,
+    "version": { "etag": "\"9b2cf535f27731c974343645a3985328\"", "version_id": null }
+  },
+  "events": [
+    {
+      "id": "evt_01a2a3e91b0c7a30b5d1c2f4e6a78901",
+      "type": "upload.completed",
+      "status": "delivered",
+      "tries": 1,
+      "last_error": null,
+      "created_at": "2026-01-15T10:00:09Z"
+    }
+  ]
+}
+```
+
+| `status` | Meaning |
+| --- | --- |
+| `pending` | Waiting for the file, or verifying it |
+| `completed` | The file is stored and verified. `file.version` identifies the verified bytes |
+| `rejected` | The file did not match the upload. `rejection` has a `code` and a `message` |
+| `expired` | No file arrived in time. It is only checked again when you ask for it, and can then still become `completed` |
+
+A rejection has one of these codes:
+
+| `rejection.code` | Meaning |
+| --- | --- |
+| `size_mismatch` | The file has another size |
+| `content_type_mismatch` | The file is stored with another content type. Not checked for `application/octet-stream` |
+| `content_mismatch` | The first bytes clearly belong to another type, such as HTML sent as `image/png` |
+| `checksum_mismatch` | The file has another SHA-256 checksum |
+
+An event is `pending` until your endpoint accepts it (`delivered`) or the retries end (`failed`).
+
+## Ask for a check
+
+```sh
+curl -X POST https://files.example.com/v1/uploads/upl_01a2a3e8f640704cb667567975fb636f/check \
+  -H "Authorization: Bearer $API_KEY"
+```
+
+Call this when the client reports that it has sent the file. The answer is `202` with the upload as it is now; the result follows as a webhook. Without this call the file of a `pending` upload is still found, only later. An `expired` upload is checked only by this call, as long as no newer upload has its key. For a completed or rejected upload the call changes nothing.
+
+## Redeliver an event
+
+```sh
+curl -X POST https://files.example.com/v1/events/evt_01a2a3e91b0c7a30b5d1c2f4e6a78901/redeliver \
+  -H "Authorization: Bearer $API_KEY"
+```
+
+Starts a new series of tries, also for an event that was already delivered. While a try is running, the new series starts only if that try fails. The answer is `202` with the event, in the form shown under `events`.
+
+## Errors
+
+```json
+{ "error": { "code": "key_taken", "message": "another file or upload has this key" } }
+```
+
+Decide by `code`; the text of `message` may change.
+
+| Status | `code` | Meaning | Send again? |
+| --- | --- | --- | --- |
+| `400` | `malformed_json` | The body is not JSON | No |
+| `401` | `unauthorized` | The API key is missing or unknown | No |
+| `403` | `forbidden` | The API key may not use this bucket and key, or the bucket is not configured | No |
+| `404` | `not_found` | No such path, upload or event for this API key | No |
+| `405` | `method_not_allowed` | The path does not support the method | No |
+| `409` | `idempotency_conflict` | The `Idempotency-Key` belongs to a different request | With a new `Idempotency-Key` |
+| `409` | `key_taken` | Another file or upload has the key | With another `key` |
+| `413` | `body_too_large` | The request body exceeds 64 KiB | No |
+| `415` | `unsupported_media_type` | `Content-Type` is not `application/json` | No |
+| `422` | `invalid_request` | A field or the `Idempotency-Key` is invalid; `message` names it | No |
+| `422` | `file_too_large` | `size` exceeds the limit of the bucket | No |
+| `422` | `content_type_not_allowed` | The bucket does not accept the `content_type` | No |
+| `429` | `rate_limited` | The API key sends too many requests, or has too many open at once | After `Retry-After` |
+| `429` | `too_many_waiting_uploads` | The API key or the owner has too many `pending` uploads | After `Retry-After` |
+| `503` | `unavailable` | The node is at capacity, a request took over 30 seconds, or the database or bucket is unavailable | After `Retry-After` |
+
+`Retry-After` is in seconds. Add a random delay when many clients wait at the same time.
+
+## Limits
+
+Each API key has [limits](configuration.md#api-keys) for its request rate and its waiting uploads. It can also have at most half of `SOUS_FILES_MAX_CONCURRENT_REQUESTS` open at a node, so that it cannot block the others.

@@ -71,11 +71,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libwebp7 libx264-164 zlib1g \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin sous \
-    && install -d -o sous -g sous /data
+    && install -d -m 0700 -o sous -g sous /data
 COPY --from=ffmpeg /build/COPYING.GPLv2 /usr/share/doc/ffmpeg/
 COPY --from=ffmpeg /opt/ffmpeg/bin/ /usr/local/bin/
 COPY --from=server /sous-files /usr/local/bin/
 USER sous
+ENV SOUS_FILES_DATABASE_PATH=/data/sous-files.db
 VOLUME /data
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=5s --start-period=30s CMD ["sous-files", "healthcheck"]

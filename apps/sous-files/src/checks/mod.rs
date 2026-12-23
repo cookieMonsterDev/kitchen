@@ -1,0 +1,596 @@
+//! Looks for the files of waiting uploads and verifies them.
+
+mod schedule;
+mod signatures;
+#[cfg(test)]
+mod testing;
+mod verification;
+
+use std::{sync::Arc, time::Duration};
+
+use futures_util::future::join_all;
+use jiff::Timestamp;
+use tracing::{debug, info, warn};
+
+use crate::{
+    config::UploadSettings,
+    model::{EventType, File, Rejection, Upload, UploadStatus},
+    storage::{Bucket, Buckets, StorageError},
+    store::{Lease, Leased, Store, StoreError},
+    telemetry::{Outcome, Telemetry, Work},
+    webhooks::upload_event,
+    worker::{self, LeaseKeeper, Shutdown},
+};
+use schedule::{DueChecks, next_check_at, next_deletion_at, retry_at};
+use verification::{Finding, inspect};
+
+/// Checks a node runs at the same time for one bucket. Every bucket has its own places, so
+/// that one that hangs does not delay the others.
+const CONCURRENCY: usize = 64;
+
+/// Runs due checks until the shutdown.
+pub async fn run(
+    keeper: LeaseKeeper,
+    buckets: Arc<Buckets>,
+    settings: UploadSettings,
+    telemetry: Telemetry,
+    shutdown: Shutdown,
+) {
+    report_removed_buckets(&keeper.store, &buckets).await;
+    let loops = buckets.iter().map(|(alias, bucket)| {
+        let due_checks = DueChecks::new(
+            keeper.store.clone(),
+            alias,
+            keeper.duration,
+            settings.scheduled_checks_per_second,
+        );
+        let checker = Checker {
+            store: keeper.store.clone(),
+            bucket: Arc::clone(bucket),
+            first_check_after: settings.first_check_after,
+        };
+        let (keeper, telemetry) = (&keeper, &telemetry);
+        let start_check = move |Leased { lease, item }: Leased<Upload>| {
+            let keeper = keeper.clone();
+            let checker = checker.clone();
+            let traceparent = item.traceparent.clone();
+            let check = async move {
+                let result = keeper.hold(&lease, checker.run(&lease, item)).await;
+                result.unwrap_or(Err("interrupted"))
+            };
+            telemetry
+                .clone()
+                .record_work(Work::Check, traceparent, check)
+        };
+        worker::run(
+            "checks",
+            CONCURRENCY,
+            Arc::clone(&keeper.store.checks_wanted),
+            shutdown.clone(),
+            async move |limit| due_checks.take(limit).await,
+            start_check,
+        )
+    });
+    join_all(loops).await;
+}
+
+/// Nothing checks the uploads of a bucket that is no longer configured.
+async fn report_removed_buckets(store: &Store, buckets: &Buckets) {
+    match store.unfinished_uploads().await {
+        Ok(unfinished) => {
+            for (bucket, uploads) in unfinished {
+                if !buckets.contains_key(&bucket) {
+                    warn!(
+                        bucket,
+                        uploads, "uploads wait for a bucket that is not configured"
+                    );
+                }
+            }
+        }
+        Err(error) => warn!(%error, "cannot look for uploads of removed buckets"),
+    }
+}
+
+/// Carries the taken checks of one bucket to their end. The methods that record a result
+/// return `false` when the lease was lost, in which case they have changed nothing. An
+/// [`Outcome`] is only for telemetry.
+#[derive(Clone)]
+struct Checker {
+    store: Store,
+    bucket: Arc<Bucket>,
+    first_check_after: Duration,
+}
+
+impl Checker {
+    async fn run(&self, lease: &Lease, upload: Upload) -> Outcome {
+        let (outcome, recorded) = match upload.status {
+            UploadStatus::Pending | UploadStatus::Expired => self.check(lease, upload).await,
+            UploadStatus::Rejected => self.delete_file(lease, &upload).await,
+            // Never due: completing it clears its due time, and a signal leaves it alone.
+            UploadStatus::Completed => (
+                Ok("completed"),
+                self.store.postpone_check(lease, None).await,
+            ),
+        };
+        match recorded {
+            Ok(true) => return outcome,
+            Ok(false) => warn!(upload_id = lease.id, "dropped the result of a lost check"),
+            // The upload becomes due again when the lease ends.
+            Err(error) => {
+                warn!(upload_id = lease.id, %error, "cannot record the result of a check");
+            }
+        }
+        Err("unrecorded")
+    }
+
+    async fn check(&self, lease: &Lease, upload: Upload) -> (Outcome, Result<bool, StoreError>) {
+        // Read before looking, so that an upload expires only if its file was still absent
+        // at the end of the grace period.
+        let started_at = Timestamp::now();
+        match inspect(&self.bucket, &upload).await {
+            Ok(Finding::Verified(file)) => {
+                (Ok("completed"), self.complete(lease, upload, file).await)
+            }
+            Ok(Finding::Rejected(rejection)) => {
+                (Ok("rejected"), self.reject(lease, upload, rejection).await)
+            }
+            Ok(Finding::Absent) => (
+                Ok("absent"),
+                self.report_absent(lease, upload, started_at).await,
+            ),
+            Err(error) => (
+                Err("failed"),
+                self.retry_later(lease, &upload, &error).await,
+            ),
+        }
+    }
+
+    async fn complete(
+        &self,
+        lease: &Lease,
+        mut upload: Upload,
+        file: File,
+    ) -> Result<bool, StoreError> {
+        upload.status = UploadStatus::Completed;
+        upload.file = Some(file.clone());
+        let events = [EventType::UploadCompleted, EventType::FileReady]
+            .map(|kind| upload_event(kind, &upload));
+        let is_recorded = self
+            .store
+            .complete_upload(lease, &file, events.into())
+            .await?;
+        if is_recorded {
+            info!(upload_id = upload.id, outcome = "completed", "checked");
+        }
+        Ok(is_recorded)
+    }
+
+    async fn reject(
+        &self,
+        lease: &Lease,
+        mut upload: Upload,
+        rejection: Rejection,
+    ) -> Result<bool, StoreError> {
+        upload.status = UploadStatus::Rejected;
+        upload.rejection = Some(rejection.clone());
+        let deletes_file = !self.bucket.config.keeps_rejected;
+        let event = upload_event(EventType::UploadRejected, &upload);
+        let is_recorded = self
+            .store
+            .reject_upload(lease, &rejection, deletes_file, event)
+            .await?;
+        if is_recorded {
+            info!(
+                upload_id = upload.id,
+                outcome = "rejected",
+                code = rejection.code,
+                "checked"
+            );
+        }
+        Ok(is_recorded)
+    }
+
+    async fn report_absent(
+        &self,
+        lease: &Lease,
+        mut upload: Upload,
+        now: Timestamp,
+    ) -> Result<bool, StoreError> {
+        if upload.status == UploadStatus::Expired {
+            debug!(upload_id = upload.id, outcome = "still expired", "checked");
+            return self.store.postpone_check(lease, None).await;
+        }
+        if now < upload.checks_end_at {
+            debug!(upload_id = upload.id, outcome = "absent", "checked");
+            let next = next_check_at(&upload, self.first_check_after, now);
+            return self.store.postpone_check(lease, Some(next)).await;
+        }
+        upload.status = UploadStatus::Expired;
+        let event = upload_event(EventType::UploadExpired, &upload);
+        let is_recorded = self.store.expire_upload(lease, event).await?;
+        if is_recorded {
+            info!(upload_id = upload.id, outcome = "expired", "checked");
+        }
+        Ok(is_recorded)
+    }
+
+    async fn delete_file(
+        &self,
+        lease: &Lease,
+        upload: &Upload,
+    ) -> (Outcome, Result<bool, StoreError>) {
+        if self.bucket.config.keeps_rejected {
+            return (
+                Ok("rejected"),
+                self.store.finish_deletion(lease, None).await,
+            );
+        }
+        let started_at = Timestamp::now();
+        if let Err(error) = self.bucket.delete(&upload.key).await {
+            return (Err("failed"), self.retry_later(lease, upload, &error).await);
+        }
+        info!(upload_id = upload.id, "deleted a rejected file");
+        let next = next_deletion_at(upload, started_at);
+        (Ok("deleted"), self.store.finish_deletion(lease, next).await)
+    }
+
+    /// A failure says nothing about the file, so it changes only the time of the next try.
+    async fn retry_later(
+        &self,
+        lease: &Lease,
+        upload: &Upload,
+        error: &StorageError,
+    ) -> Result<bool, StoreError> {
+        let next = retry_at(upload, Timestamp::now());
+        warn!(
+            upload_id = upload.id,
+            bucket = upload.bucket,
+            %error,
+            is_retried = next.is_some(),
+            "cannot finish a check"
+        );
+        self.store.retry_check(lease, next).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::{
+        net::TcpListener,
+        time::{sleep, timeout},
+    };
+
+    use super::*;
+    use crate::{
+        config::{BucketConfig, Provider},
+        model::{EventStatus, NewUpload},
+        store::{CheckReason, testing::TestDatabase},
+        testing::{
+            LEASE, NO_LIMITS, bucket_config, file, lease_keeper, new_upload, upload_settings,
+        },
+    };
+
+    const UNREACHABLE: &str = "http://127.0.0.1:1";
+
+    fn bucket_at(endpoint: &str) -> Bucket {
+        let config = bucket_config(Provider::Garage, endpoint);
+        Bucket::new(config, reqwest::Client::new())
+    }
+
+    fn bucket_that_keeps_rejected() -> Bucket {
+        let config = BucketConfig {
+            keeps_rejected: true,
+            ..bucket_config(Provider::Garage, UNREACHABLE)
+        };
+        Bucket::new(config, reqwest::Client::new())
+    }
+
+    fn url(listener: &TcpListener) -> String {
+        format!("http://{}", listener.local_addr().unwrap())
+    }
+
+    struct Fixture {
+        checker: Checker,
+        _database: TestDatabase,
+    }
+
+    impl Fixture {
+        /// Its bucket cannot be reached.
+        async fn new() -> Self {
+            Self::with_bucket(bucket_at(UNREACHABLE)).await
+        }
+
+        async fn with_bucket(bucket: Bucket) -> Self {
+            let database = TestDatabase::new();
+            Self {
+                checker: Checker {
+                    store: database.open().await,
+                    bucket: Arc::new(bucket),
+                    first_check_after: Duration::ZERO,
+                },
+                _database: database,
+            }
+        }
+
+        /// It has no age yet, so postponed checks are due at once.
+        async fn create(&self) -> String {
+            let mut upload = new_upload("a.png");
+            upload.created_at += Duration::from_secs(60);
+            let id = upload.id.clone();
+            let store = &self.checker.store;
+            store.create_upload(upload, NO_LIMITS).await.unwrap();
+            id
+        }
+
+        async fn take(&self, reason: CheckReason) -> Option<(Lease, Upload)> {
+            let mut taken = self
+                .checker
+                .store
+                .take_checks("photos", reason, 10, LEASE)
+                .await
+                .unwrap();
+            assert!(taken.len() <= 1);
+            taken.pop().map(|taken| (taken.lease, taken.item))
+        }
+
+        async fn read(&self, id: &str) -> (Upload, Vec<String>) {
+            let (upload, events) = self.checker.store.upload("web", id).await.unwrap().unwrap();
+            assert!(events.iter().all(|e| e.status == EventStatus::Pending));
+            (upload, events.into_iter().map(|event| event.kind).collect())
+        }
+
+        async fn signal(&self, id: &str) {
+            self.checker.store.request_check("web", id).await.unwrap();
+        }
+
+        async fn assert_nothing_is_due(&self) {
+            for reason in [CheckReason::Signal, CheckReason::Schedule] {
+                assert!(self.take(reason).await.is_none(), "{reason:?}");
+            }
+        }
+
+        /// The first retry is due after a second.
+        async fn wait_for_retry(&self) {
+            assert!(self.take(CheckReason::Schedule).await.is_none());
+            sleep(Duration::from_millis(1100)).await;
+            assert!(self.take(CheckReason::Schedule).await.is_some());
+        }
+
+        async fn expire(&self, id: &str) {
+            let (lease, upload) = self.take(CheckReason::Schedule).await.unwrap();
+            assert_eq!(upload.id, id);
+            let end = upload.checks_end_at;
+            assert!(
+                self.checker
+                    .report_absent(&lease, upload, end)
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    fn rejection() -> Rejection {
+        Rejection {
+            code: "size_mismatch".to_owned(),
+            message: "too small".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_due_checks_until_the_shutdown() {
+        let bucket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixture = Fixture::with_bucket(bucket_at(&url(&bucket))).await;
+        let id = fixture.create().await;
+        let shutdown = Shutdown::default();
+        let running = tokio::spawn(run(
+            lease_keeper(&fixture.checker.store, &shutdown),
+            Arc::new(Buckets::from([(
+                "photos".to_owned(),
+                Arc::clone(&fixture.checker.bucket),
+            )])),
+            upload_settings(),
+            Telemetry::default(),
+            shutdown.clone(),
+        ));
+
+        let (request, _) = bucket.accept().await.unwrap();
+        shutdown.stop.cancel();
+        drop((request, bucket));
+        running.await.unwrap();
+        // The check that was under way ended and gave its lease back.
+        fixture.signal(&id).await;
+        assert!(fixture.take(CheckReason::Signal).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_bucket_that_hangs_does_not_delay_another() {
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let buckets = [("photos", &silent), ("videos", &other)]
+            .map(|(alias, listener)| (alias.to_owned(), Arc::new(bucket_at(&url(listener)))));
+        let database = TestDatabase::new();
+        let store = database.open().await;
+        let create = async |bucket: &str, key: String| {
+            let upload = NewUpload {
+                bucket: bucket.to_owned(),
+                ..new_upload(&key)
+            };
+            let id = upload.id.clone();
+            store.create_upload(upload, NO_LIMITS).await.unwrap();
+            store.request_check("web", &id).await.unwrap();
+        };
+        for number in 0..2 * CONCURRENCY {
+            create("photos", format!("{number}.png")).await;
+        }
+        let shutdown = Shutdown::default();
+        tokio::spawn(run(
+            lease_keeper(&store, &shutdown),
+            Arc::new(Buckets::from(buckets)),
+            upload_settings(),
+            Telemetry::default(),
+            shutdown.clone(),
+        ));
+        for _ in 0..CONCURRENCY {
+            silent.accept().await.unwrap();
+        }
+
+        create("videos", "a.mp4".to_owned()).await;
+        let asked = timeout(Duration::from_secs(1), other.accept()).await;
+        asked.expect("the other bucket is checked").unwrap();
+        shutdown.stop.cancel();
+        shutdown.abort.cancel();
+    }
+
+    #[tokio::test]
+    async fn completes_an_upload_and_reports_the_file_ready() {
+        let fixture = Fixture::new().await;
+        let id = fixture.create().await;
+        let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+        let checker = &fixture.checker;
+        assert!(
+            checker
+                .complete(&lease, upload.clone(), file())
+                .await
+                .unwrap()
+        );
+
+        let (completed, events) = fixture.read(&id).await;
+        assert_eq!(completed.status, UploadStatus::Completed);
+        assert_eq!(completed.file, Some(file()));
+        assert_eq!(
+            events,
+            [
+                EventType::UploadCompleted.as_str(),
+                EventType::FileReady.as_str()
+            ]
+        );
+        let delivery = checker.store.take_deliveries(1, LEASE).await.unwrap();
+        let payload = &delivery[0].item.payload;
+        assert!(payload.contains("\"status\":\"completed\""), "{payload}");
+
+        assert!(!checker.complete(&lease, upload, file()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_absent_file_expires_the_upload_only_after_the_grace_period() {
+        let fixture = Fixture::new().await;
+        let id = fixture.create().await;
+        let checker = &fixture.checker;
+        let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+        let now = Timestamp::now();
+        assert!(checker.report_absent(&lease, upload, now).await.unwrap());
+        assert_eq!(fixture.read(&id).await.0.status, UploadStatus::Pending);
+
+        let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+        let end = upload.checks_end_at;
+        assert!(checker.report_absent(&lease, upload, end).await.unwrap());
+        let (expired, events) = fixture.read(&id).await;
+        assert_eq!(expired.status, UploadStatus::Expired);
+        assert_eq!(events, [EventType::UploadExpired.as_str()]);
+        assert!(fixture.take(CheckReason::Schedule).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_late_signal_checks_an_expired_upload_once_more() {
+        let fixture = Fixture::new().await;
+        let id = fixture.create().await;
+        fixture.expire(&id).await;
+
+        fixture.signal(&id).await;
+        let (lease, upload) = fixture.take(CheckReason::Signal).await.unwrap();
+        let now = Timestamp::now();
+        let checker = &fixture.checker;
+        assert!(checker.report_absent(&lease, upload, now).await.unwrap());
+        let (expired, events) = fixture.read(&id).await;
+        assert_eq!(expired.status, UploadStatus::Expired);
+        assert_eq!(events, [EventType::UploadExpired.as_str()]);
+        assert!(fixture.take(CheckReason::Schedule).await.is_none());
+
+        fixture.signal(&id).await;
+        let (lease, upload) = fixture.take(CheckReason::Signal).await.unwrap();
+        assert!(checker.complete(&lease, upload, file()).await.unwrap());
+        assert_eq!(fixture.read(&id).await.0.status, UploadStatus::Completed);
+    }
+
+    #[tokio::test]
+    async fn a_failing_bucket_changes_nothing_but_the_next_check() {
+        let fixture = Fixture::new().await;
+        let id = fixture.create().await;
+        let (lease, mut upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+        upload.checks_end_at = upload.created_at;
+        assert_eq!(fixture.checker.run(&lease, upload).await, Err("failed"));
+
+        let (waiting, events) = fixture.read(&id).await;
+        assert_eq!(waiting.status, UploadStatus::Pending);
+        assert!(events.is_empty());
+        fixture.wait_for_retry().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_deletion_is_tried_again() {
+        let fixture = Fixture::new().await;
+        let id = fixture.create().await;
+        let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+        let checker = &fixture.checker;
+        assert!(checker.reject(&lease, upload, rejection()).await.unwrap());
+
+        let (lease, upload) = fixture.take(CheckReason::Signal).await.unwrap();
+        assert_eq!(upload.status, UploadStatus::Rejected);
+        assert_eq!(checker.run(&lease, upload).await, Err("failed"));
+        fixture.wait_for_retry().await;
+        assert_eq!(
+            fixture.read(&id).await.1,
+            [EventType::UploadRejected.as_str()]
+        );
+    }
+
+    #[tokio::test]
+    async fn keeps_a_rejected_file_even_when_a_signal_arrived_during_its_check() {
+        let fixture = Fixture::with_bucket(bucket_that_keeps_rejected()).await;
+        let id = fixture.create().await;
+        let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+        fixture.signal(&id).await;
+        let checker = &fixture.checker;
+        assert!(checker.reject(&lease, upload, rejection()).await.unwrap());
+
+        fixture.assert_nothing_is_due().await;
+        let (rejected, events) = fixture.read(&id).await;
+        assert_eq!(rejected.rejection, Some(rejection()));
+        assert_eq!(events, [EventType::UploadRejected.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn keeps_a_rejected_file_when_the_bucket_is_changed_to_keep_them() {
+        let mut fixture = Fixture::new().await;
+        fixture.create().await;
+        let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+        let checker = &fixture.checker;
+        assert!(checker.reject(&lease, upload, rejection()).await.unwrap());
+
+        fixture.checker.bucket = Arc::new(bucket_that_keeps_rejected());
+        let (lease, upload) = fixture.take(CheckReason::Signal).await.unwrap();
+        assert_eq!(fixture.checker.run(&lease, upload).await, Ok("rejected"));
+        fixture.assert_nothing_is_due().await;
+    }
+
+    #[tokio::test]
+    async fn a_signal_during_the_completing_check_changes_nothing() {
+        let fixture = Fixture::new().await;
+        let id = fixture.create().await;
+        let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+        fixture.signal(&id).await;
+        let checker = &fixture.checker;
+        assert!(checker.complete(&lease, upload, file()).await.unwrap());
+
+        fixture.assert_nothing_is_due().await;
+        let (completed, events) = fixture.read(&id).await;
+        assert_eq!(completed.status, UploadStatus::Completed);
+        assert_eq!(
+            events,
+            [
+                EventType::UploadCompleted.as_str(),
+                EventType::FileReady.as_str()
+            ]
+        );
+    }
+}
