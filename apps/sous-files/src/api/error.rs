@@ -62,7 +62,7 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, code, message, None)
     }
 
-    pub fn invalid_request(message: &'static str) -> Self {
+    pub fn invalid_request(message: impl Into<Cow<'static, str>>) -> Self {
         Self::unprocessable("invalid_request", message)
     }
 

@@ -115,7 +115,7 @@ async fn explains_invalid_requests() {
         ("key", json!("a/./b")),
         ("key", json!("a\u{0}b")),
         ("key", json!("cat.png.outputs/small.webp")),
-        ("key", json!("k".repeat(1025))),
+        ("key", json!("k".repeat(901))),
         ("content_type", json!("png")),
         ("size", json!(-1)),
         ("size", json!("5")),

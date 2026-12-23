@@ -82,6 +82,11 @@ impl Client {
         Answer::to(self.request(Method::POST, &path)).await
     }
 
+    pub async fn retry_job(&self, job_id: &str) -> Answer {
+        let path = format!("/v1/jobs/{job_id}/retry");
+        Answer::to(self.request(Method::POST, &path)).await
+    }
+
     pub async fn redeliver(&self, event_id: &str) -> Answer {
         let path = format!("/v1/events/{event_id}/redeliver");
         Answer::to(self.request(Method::POST, &path)).await

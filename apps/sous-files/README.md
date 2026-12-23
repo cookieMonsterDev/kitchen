@@ -2,10 +2,11 @@
 
 A self-hosted server that replaces the cloud functions apps use to confirm bucket uploads. It issues presigned URLs, detects and verifies the uploaded files, processes them with ffmpeg, and reports to your API through webhooks.
 
-> **Status:** in development. Uploads, verification and webhooks work. Processing with ffmpeg follows.
+> **Status:** in development. Uploads, verification, webhooks, thumbnails and image conversion work. Video and audio follow.
 
 - [API](docs/api.md)
 - [Webhooks](docs/webhooks.md)
+- [Processing: recipes, thumbnails and conversion](docs/processing.md)
 - [Configuration](docs/configuration.md)
 - [Storage providers, CORS and permissions](docs/storage.md)
 - [Telemetry](docs/telemetry.md)
@@ -17,6 +18,7 @@ A self-hosted server that replaces the cloud functions apps use to confirm bucke
 1. Your backend [creates an upload](docs/api.md#create-an-upload), with the ID of its own record of the file, and passes the presigned URL to the browser or app.
 2. The client sends the file directly to your bucket.
 3. sous-files finds the file, verifies it, and tells your API with a [webhook](docs/webhooks.md), which names your record.
+4. If you configured a [recipe](docs/processing.md), sous-files makes thumbnails and converts the image, stores these outputs next to the file in your bucket, and sends another webhook.
 
 ## Run it
 
@@ -61,7 +63,7 @@ docker build -f apps/sous-files/Dockerfile -t sous-files .
 docker run -p 8080:8080 -v sous-files-data:/data --env-file sous-files.env sous-files
 ```
 
-An environment file cannot hold values of several lines. Mount the buckets and API keys as files and set `SOUS_FILES_BUCKETS_FILE` and `SOUS_FILES_API_KEYS_FILE`.
+An environment file cannot hold values of several lines. Mount the buckets, API keys and recipes as files and set `SOUS_FILES_BUCKETS_FILE`, `SOUS_FILES_API_KEYS_FILE` and `SOUS_FILES_RECIPES_FILE`.
 
 The image runs as the non-root user `10001` and builds for `linux/amd64` and `linux/arm64`.
 
@@ -69,11 +71,11 @@ The image runs as the non-root user `10001` and builds for `linux/amd64` and `li
 
 ```sh
 cargo test -p sous-files                    # no services needed
-apps/sous-files/scripts/test-e2e.sh         # everything
-apps/sous-files/scripts/test-e2e.sh --image # the same, against the Docker image
+apps/sous-files/scripts/test-e2e.sh         # also with real buckets
+apps/sous-files/scripts/test-e2e.sh --image # the same against the Docker image
 ```
 
-The script needs Docker. It starts the pinned services of [`compose.test.yaml`](compose.test.yaml) and removes them afterwards.
+Jobs and the sandbox around ffmpeg are tested only with `--image`, because they need the ffmpeg of the image and Linux. Without it, their tests do nothing and pass. Two others need the plain program, so run both. The script needs Docker. It starts the pinned services of [`compose.test.yaml`](compose.test.yaml) and removes them afterwards.
 
 ## Licenses
 

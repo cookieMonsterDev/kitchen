@@ -2,7 +2,7 @@
 
 Every setting is an environment variable. Each also has a `_FILE` form that names a file holding the value, for example `SOUS_FILES_WEBHOOK_SECRETS_FILE=/run/secrets/webhook`. Setting both forms is an error.
 
-An invalid configuration stops startup with a list of the problems. Unknown `SOUS_FILES_` variables are logged and ignored, so an older version still starts during a rollback. Nodes that share a database need the same buckets, API keys and webhook settings.
+An invalid configuration stops startup with a list of the problems. Unknown `SOUS_FILES_` variables are logged and ignored, so an older version still starts during a rollback. Nodes that share a database need the same buckets, API keys, recipes and webhook settings.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -11,12 +11,19 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | `SOUS_FILES_API_KEYS` | required | [API keys](#api-keys), in TOML |
 | `SOUS_FILES_WEBHOOK_URL` | required | Where [events](webhooks.md) are sent |
 | `SOUS_FILES_WEBHOOK_SECRETS` | required | Signing secrets such as `whsec_…`, separated by spaces, the current one first |
+| `SOUS_FILES_RECIPES` | none | [Recipes](processing.md#recipes), in TOML. Without them nothing is processed |
+| `SOUS_FILES_ROLE` | `all` | What the node does: `all`, `api` or `processing`. See [Roles](#roles) |
 | `SOUS_FILES_LISTEN_ADDR` | `0.0.0.0:8080` | Address of the HTTP server |
 | `SOUS_FILES_UPLOAD_URL_LIFETIME_SECONDS` | `3600` | How long a presigned URL works, at most 7 days |
 | `SOUS_FILES_UPLOAD_GRACE_SECONDS` | `3600` | How long to look for a file after its URL has expired |
 | `SOUS_FILES_FIRST_CHECK_SECONDS` | `30` | Delay of the first scheduled check. Later delays double, up to 15 minutes |
 | `SOUS_FILES_SCHEDULED_CHECKS_PER_SECOND` | `50` | Scheduled checks a node starts per second for each bucket. Requested checks, and the first deletion of a rejected file, are not limited |
 | `SOUS_FILES_MAX_CONCURRENT_REQUESTS` | `1024` | Open API requests per node. More are answered with `503`. One API key can have half of them, and gets `429` beyond that |
+| `SOUS_FILES_IMAGE_JOBS` | `2` | Image [jobs](processing.md#limits) for which a node runs ffmpeg at the same time |
+| `SOUS_FILES_IMAGE_TIMEOUT_SECONDS` | `120` | Time for each run of ffmpeg on an image |
+| `SOUS_FILES_IMAGE_MEMORY_BYTES` | `2684354560` | Memory for each run of ffmpeg on an image, at least 256 MiB |
+| `SOUS_FILES_MAX_IMAGE_PIXELS` | `50000000` | The largest image a job accepts, as width times height |
+| `SOUS_FILES_TEMP_DIR` | that of the system, `/tmp` in the image | Absolute path for the [temporary files](processing.md#temporary-disk) of jobs |
 | `SOUS_FILES_LEASE_SECONDS` | `30` | How long after a crash another node takes over the work. Running work renews its lease |
 | `SOUS_FILES_SHUTDOWN_TIMEOUT_SECONDS` | `30` | How long to finish open work after `SIGTERM` |
 | `SOUS_FILES_LOG` | `info` | [Log filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html), such as `info,sous_files=debug` |
@@ -36,6 +43,18 @@ Several nodes on one machine can share the file, for example in containers with 
 A new database is readable only by the user who runs the node. The mode of an existing file stays as it is.
 
 To back the file up while nodes run, use `sqlite3 /data/sous-files.db ".backup /backup/sous-files.db"`. A plain copy can be incomplete. The image does not contain `sqlite3`, so run it on the host or in another container with the same volume, as the same user or as root.
+
+## Roles
+
+| `SOUS_FILES_ROLE` | API | Checks and webhooks | Jobs |
+| --- | --- | --- | --- |
+| `all` | yes | yes | yes |
+| `api` | yes | yes | no |
+| `processing` | only health probes | no | yes |
+
+Separate roles let you limit the processor and memory of the container that runs jobs, so that conversions do not slow down the API. The nodes still share one [database](#database), so they run on one machine. Without a node that runs jobs, all jobs wait.
+
+Give every node the same variables except this one. All required variables are required for every role.
 
 ## Buckets
 
@@ -65,7 +84,7 @@ content_types = ["image/*", "application/pdf"]
 
 [Storage](storage.md) has an example for each kind of provider, and the CORS rule and permissions a bucket needs.
 
-An alias must stay configured while uploads use it: their checks wait until it is back, and a node warns about them when it starts. Two aliases cannot share one bucket. To give clients different rights in it, use API keys with different prefixes.
+An alias must stay configured while uploads use it: their checks and jobs wait until it is back, and a node warns about them when it starts. Two aliases cannot share one bucket. To give clients different rights in it, use API keys with different prefixes.
 
 `image/*` includes SVG, which can contain scripts. If you serve files from the domain of your app, list the types you need instead.
 

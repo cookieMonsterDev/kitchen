@@ -59,20 +59,32 @@ _Avoid_: revision
 ## Processing
 
 **Recipe**:
-A named list of jobs to run on a completed upload, chosen by content type or by the request. The name `none` means no processing.
+A named list of jobs to run on a completed upload. The content type or the request chooses it when the upload is created; the name `none` means no processing.
 _Avoid_: pipeline, preset, profile
 
 **Job**:
-One entry of a recipe applied to one upload: a thumbnail, a conversion or an HLS package.
+One entry of a recipe applied to one upload, such as its thumbnails or a conversion. It is `pending` until it becomes `completed` or `failed`.
 _Avoid_: task, step
 
+**Class**:
+The jobs that share one limit for running ffmpeg, such as those for images.
+_Avoid_: queue, type
+
 **Attempt**:
-One try at running a job, counted before the work starts.
+One try at running a job, counted before the work starts. It is given back when the bucket or the node could not do its part.
 _Avoid_: run, execution
 
 **Output**:
 A file a job stores in the bucket.
 _Avoid_: result, derivative, artifact
+
+**Product**:
+A file ffmpeg made on the temporary disk. It becomes an output when it is stored.
+_Avoid_: output (which is in the bucket)
+
+**Media**:
+What a job learned about a file: its dimensions, duration and codecs.
+_Avoid_: metadata (which the caller sends)
 
 ## Webhooks
 
@@ -99,7 +111,7 @@ One running sous-files process. Nodes on one machine can share a database file.
 _Avoid_: instance, worker, server
 
 **Role**:
-What a node does: answer the API, process jobs, or both.
+What a node does: answer the API, with checks and deliveries, run jobs, or both.
 _Avoid_: mode
 
 **Lease**:

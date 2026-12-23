@@ -66,6 +66,7 @@ async fn completes_an_upload(database: &Database, bucket: &Bucket, create_only: 
         "checksum_sha256": checksum,
         "owner": "Zoë",
         "external_id": "file 7",
+        "recipe": null,
         "metadata": metadata,
         "created_at": created["created_at"],
         "expires_at": created["expires_at"],
@@ -106,9 +107,10 @@ async fn completes_an_upload(database: &Database, bucket: &Bucket, create_only: 
         "content_type": CONTENT_TYPE,
         "checksum_sha256": checksum,
         "version": { "etag": bucket.etag(&key).await, "version_id": null },
+        "media": null,
     });
     for (delivery, event_type) in [(&completed, "upload.completed"), (&ready, "file.ready")] {
-        let expected = json!({
+        let mut expected = json!({
             "type": event_type,
             "timestamp": delivery.event["timestamp"],
             "data": {
@@ -119,12 +121,16 @@ async fn completes_an_upload(database: &Database, bucket: &Bucket, create_only: 
                     "key": key,
                     "owner": "Zoë",
                     "external_id": "file 7",
+                    "recipe": null,
                     "metadata": metadata,
                     "created_at": created["created_at"],
                 },
                 "file": file,
             },
         });
+        if event_type == "file.ready" {
+            expected["data"]["jobs"] = json!([]);
+        }
         assert_eq!(delivery.event, expected);
         let happened_at = time(&delivery.event["timestamp"]);
         assert!(happened_at >= created_at && is_recent(happened_at));
@@ -153,6 +159,7 @@ async fn completes_an_upload(database: &Database, bucket: &Bucket, create_only: 
     expected["status"] = json!("completed");
     expected["finished_at"] = read["finished_at"].clone();
     expected["file"] = file;
+    expected["jobs"] = json!([]);
     expected["events"] = json!([event(0, &completed.event_id), event(1, &ready.event_id)]);
     assert_eq!(read, expected);
     let finished_at = time(&read["finished_at"]);

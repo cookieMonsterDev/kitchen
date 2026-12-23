@@ -75,6 +75,7 @@ pub fn init(log_filter: EnvFilter, config: Option<TelemetryConfig>) -> anyhow::R
 /// Background work that gets a span and a metric.
 pub enum Work {
     Check,
+    Job { kind: String },
     Delivery,
 }
 
@@ -93,6 +94,7 @@ struct Pipeline {
     tracer: Option<SdkTracer>,
     request_duration: Histogram<f64>,
     check_duration: Histogram<f64>,
+    job_duration: Histogram<f64>,
     delivery_duration: Histogram<f64>,
 }
 
@@ -135,6 +137,11 @@ impl Telemetry {
                 "Duration of checks",
                 &WORK_BUCKETS,
             ),
+            job_duration: duration(
+                "sous_files.job.duration",
+                "Duration of single attempts to run a job",
+                &WORK_BUCKETS,
+            ),
             delivery_duration: duration(
                 "sous_files.delivery.try.duration",
                 "Duration of single tries to deliver an event",
@@ -158,8 +165,13 @@ impl Telemetry {
             let _ = work.await;
             return;
         };
+        let mut attributes = Vec::new();
         let (name, span_kind, duration) = match kind {
             Work::Check => ("check", SpanKind::Internal, &pipeline.check_duration),
+            Work::Job { kind } => {
+                attributes.push(KeyValue::new("kind", kind));
+                ("job", SpanKind::Internal, &pipeline.job_duration)
+            }
             Work::Delivery => ("delivery", SpanKind::Client, &pipeline.delivery_duration),
         };
         let carrier: HashMap<_, _> = traceparent
@@ -173,12 +185,9 @@ impl Telemetry {
         let started_at = Instant::now();
         let outcome = work.with_context(context.clone()).await;
         let (Ok(word) | Err(word)) = outcome;
-        let attribute = KeyValue::new("outcome", word);
-        duration.record(
-            started_at.elapsed().as_secs_f64(),
-            std::slice::from_ref(&attribute),
-        );
-        context.span().set_attribute(attribute);
+        attributes.push(KeyValue::new("outcome", word));
+        duration.record(started_at.elapsed().as_secs_f64(), &attributes);
+        context.span().set_attributes(attributes);
         if outcome.is_err() {
             context.span().set_status(Status::error(word));
         }

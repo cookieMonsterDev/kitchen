@@ -3,6 +3,8 @@
 mod api_keys;
 mod buckets;
 mod env;
+mod processing;
+mod recipes;
 mod secret;
 mod telemetry;
 mod webhook;
@@ -18,10 +20,14 @@ use std::{
 
 use tracing_subscriber::EnvFilter;
 
+use crate::recipes::Recipes;
 use env::EnvReader;
 
 pub use api_keys::{ApiKey, SecretHash};
 pub use buckets::{BucketConfig, Provider};
+#[cfg(test)]
+pub use processing::ClassSettings;
+pub use processing::{ProcessingSettings, Role};
 pub use secret::Secret;
 pub use telemetry::TelemetryConfig;
 pub use webhook::WebhookConfig;
@@ -37,6 +43,11 @@ pub struct Config {
     pub api_keys: Vec<ApiKey>,
     pub webhook: WebhookConfig,
     pub uploads: UploadSettings,
+    pub role: Role,
+    pub recipes: Recipes,
+    pub processing: ProcessingSettings,
+    /// For the files of jobs.
+    pub temp_dir: PathBuf,
     pub max_concurrent_requests: u32,
     pub lease_duration: Duration,
     /// Set when telemetry is exported.
@@ -101,6 +112,13 @@ impl Config {
         });
         let webhook = webhook::read(&mut env);
         let uploads = upload_settings(&mut env);
+        let role = env.parsed("ROLE", Role::All);
+        let recipes = env
+            .optional_toml("RECIPES")
+            .and_then(|document| resolved(&mut env, "RECIPES", recipes::resolve(document)))
+            .unwrap_or_default();
+        let processing = processing::settings(&mut env);
+        let temp_dir = processing::temp_dir(&mut env);
         let max_concurrent_requests = env.parsed("MAX_CONCURRENT_REQUESTS", non_zero(1024)).get();
         let lease_duration = seconds(env.parsed("LEASE_SECONDS", non_zero(30)));
         let telemetry = telemetry::read(&mut env);
@@ -121,6 +139,10 @@ impl Config {
             api_keys,
             webhook,
             uploads,
+            role,
+            recipes,
+            processing,
+            temp_dir,
             max_concurrent_requests,
             lease_duration,
             telemetry,
@@ -173,6 +195,7 @@ fn database_path(env: &mut EnvReader) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{media::ImageFormat, recipes::JobSpec};
 
     const BUCKETS: &str = r#"[photos]
         provider = "aws"
@@ -214,16 +237,25 @@ mod tests {
         let config = load(&[]).unwrap();
         assert_eq!(config.listen_addr.port(), 8080);
         assert_eq!(config.shutdown_timeout, Duration::from_secs(30));
+        assert_eq!(config.role, Role::All);
+        assert!(config.recipes.0.is_empty());
     }
 
     #[test]
     fn lists_all_problems_at_once_without_values() {
-        let message = problem(&[
+        let changes = [
             ("DATABASE_PATH", "hunter2.db"),
             ("MAX_CONCURRENT_REQUESTS", "0"),
             ("LOG", "sous_files=loud"),
-        ]);
-        for name in ["DATABASE_PATH", "MAX_CONCURRENT_REQUESTS", "LOG"] {
+            ("ROLE", "hunter2"),
+            ("IMAGE_JOBS", "0"),
+            ("IMAGE_TIMEOUT_SECONDS", "0"),
+            ("IMAGE_MEMORY_BYTES", "1024"),
+            ("MAX_IMAGE_PIXELS", "0"),
+            ("TEMP_DIR", "hunter2"),
+        ];
+        let message = problem(&changes);
+        for (name, _) in changes {
             assert!(
                 message.contains(&format!("SOUS_FILES_{name} ")),
                 "{message}"
@@ -276,6 +308,114 @@ mod tests {
         let message = problem(&[("API_KEYS", &keys)]);
         assert!(
             message.contains("bucket videos is not configured"),
+            "{message}"
+        );
+    }
+
+    /// The example in `docs/processing.md`.
+    fn documented_recipes() -> &'static str {
+        include_str!("../../docs/processing.md")
+            .split("```")
+            .find_map(|block| block.strip_prefix("toml\n"))
+            .unwrap()
+    }
+
+    #[test]
+    fn reads_the_documented_recipes() {
+        let recipes = load(&[("RECIPES", documented_recipes())]).unwrap().recipes;
+        let names: Vec<_> = recipes.0.iter().map(|recipe| &recipe.name).collect();
+        assert_eq!(names, ["photo", "avatar"]);
+
+        let photo = recipes.matching("image/jpeg").unwrap();
+        let jobs: Vec<_> = photo
+            .jobs
+            .iter()
+            .map(|job| (&*job.name, &job.spec))
+            .collect();
+        let thumbnail = JobSpec::Thumbnail {
+            format: ImageFormat::Webp,
+            sizes: vec![320, 1280],
+        };
+        let web = JobSpec::Convert {
+            format: ImageFormat::Avif,
+        };
+        assert_eq!(jobs, [("thumbnail", &thumbnail), ("web", &web)]);
+        assert!(recipes.named("avatar").unwrap().patterns.is_empty());
+    }
+
+    #[test]
+    fn explains_problems_in_recipes() {
+        for (original, replacement, expected) in [
+            (
+                "\"photo\"",
+                "\"none\"",
+                "recipe none: this name means no processing",
+            ),
+            ("\"photo\"", "\"Photo\"", "recipe Photo: a name must have"),
+            ("\"photo\"", "\"avatar\"", "recipe avatar: another recipe"),
+            (
+                "\"image/*\"",
+                "\"image\"",
+                "recipe photo: \"image\" is not a content type",
+            ),
+            (
+                "\"image/*\"",
+                "\"image/*\", \"video/*\"",
+                "recipe photo: match video/*: ",
+            ),
+            (
+                "\"image/*\"",
+                "\"image/svg+xml\"",
+                "recipe photo: match image/svg+xml: ",
+            ),
+            (
+                "\"web\"",
+                "\"a/b\"",
+                "recipe photo: job a/b: a name must have",
+            ),
+            (
+                "\"web\"",
+                "\"thumbnail\"",
+                "recipe photo: job thumbnail: another job",
+            ),
+            (
+                "\"avif\"",
+                "\"mp4\"",
+                "unknown variant `mp4`, expected one of `jpeg`",
+            ),
+            (
+                "[320, 1280]",
+                "[320, 320]",
+                "recipe photo: job thumbnail: sizes must list",
+            ),
+            (
+                "[320, 1280]",
+                "[15]",
+                "recipe photo: job thumbnail: sizes must list",
+            ),
+            (
+                "[320, 1280]",
+                "[]",
+                "recipe photo: job thumbnail: sizes must list",
+            ),
+            (
+                "sizes = [320, 1280]",
+                "",
+                "recipe photo: job thumbnail: sizes must list",
+            ),
+            (
+                "kind = \"convert\"",
+                "kind = \"convert\"\nsizes = [320]",
+                "recipe photo: job web: only",
+            ),
+        ] {
+            let recipes = documented_recipes().replacen(original, replacement, 1);
+            let message = problem(&[("RECIPES", &recipes)]);
+            assert!(message.contains(expected), "{message}");
+        }
+        let message = problem(&[("RECIPES", "[[recipe]]\nname = \"photo\"")]);
+        assert!(
+            message.contains("recipe photo: needs at least one"),
             "{message}"
         );
     }

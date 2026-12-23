@@ -3,6 +3,8 @@
 mod access;
 mod expiry;
 mod nodes;
+mod processing;
+mod sandbox;
 mod shutdown;
 mod support;
 mod telemetry;
@@ -44,6 +46,10 @@ fn refuses_to_start_with_an_invalid_configuration() {
     let output = run_to_exit(&[
         ("DATABASE_PATH", "sous-files.db"),
         ("MAX_CONCURRENT_REQUESTS", "none"),
+        (
+            "RECIPES",
+            "[[recipe]]\nname = \"photo\"\nmatch = [\"text/*\"]",
+        ),
     ]);
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(!output.status.success());
@@ -54,6 +60,7 @@ fn refuses_to_start_with_an_invalid_configuration() {
         "SOUS_FILES_API_KEYS is required",
         "SOUS_FILES_WEBHOOK_URL is required",
         "SOUS_FILES_WEBHOOK_SECRETS is required",
+        "SOUS_FILES_RECIPES recipe photo: needs at least one [[recipe.job]]",
     ] {
         assert!(message.contains(problem), "{message}");
     }

@@ -91,7 +91,17 @@ impl EnvReader {
         if text.is_empty() {
             return None;
         }
-        toml::from_str(&text)
+        self.parse_toml(name, &text)
+    }
+
+    /// Parses `name` as a TOML document when it is set.
+    pub fn optional_toml<T: DeserializeOwned>(&mut self, name: &str) -> Option<T> {
+        let text = self.optional(name)?;
+        self.parse_toml(name, &text)
+    }
+
+    fn parse_toml<T: DeserializeOwned>(&mut self, name: &str, text: &str) -> Option<T> {
+        toml::from_str(text)
             .map_err(|error| {
                 // The error's own text quotes the line, which can hold a secret.
                 let start = error.span().map_or(0, |span| span.start);

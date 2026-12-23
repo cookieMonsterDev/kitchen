@@ -15,7 +15,8 @@ ADD --checksum=sha256:${FFMPEG_SHA256} \
     https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz /ffmpeg.tar.xz
 WORKDIR /build
 # Only what the supported conversions need, so untrusted files reach little parser code.
-# xstack joins the tiles of HEIC and AVIF files; configure does not select it by itself.
+# Configure does not select by itself: xstack, which joins the tiles of HEIC and AVIF files,
+# and lut, which negate needs.
 RUN tar -xJf /ffmpeg.tar.xz --strip-components=1 && ./configure \
         --prefix=/opt/ffmpeg \
         --disable-everything --disable-autodetect --disable-network --disable-doc \
@@ -24,7 +25,7 @@ RUN tar -xJf /ffmpeg.tar.xz --strip-components=1 && ./configure \
         --enable-libaom --enable-libdav1d --enable-libmp3lame --enable-libopus \
         --enable-libvpx --enable-libwebp --enable-libx264 \
         --enable-protocol=file,pipe \
-        --enable-demuxer=image_jpeg_pipe,image_png_pipe,image_webp_pipe,gif \
+        --enable-demuxer=image2,gif \
         --enable-demuxer=mov,matroska,mp3,ogg,flac,wav \
         --enable-muxer=image2,avif,webp,mp4,ipod,webm,hls,mp3,opus,flac,wav,null \
         --enable-decoder=mjpeg,png,webp,gif,h264,hevc,vp8,vp9,libdav1d,mpeg4,prores \
@@ -33,13 +34,14 @@ RUN tar -xJf /ffmpeg.tar.xz --strip-components=1 && ./configure \
         --enable-decoder=pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,pcm_u8,pcm_s8,pcm_alaw,pcm_mulaw \
         --enable-encoder=mjpeg,png,libwebp,libaom_av1,libx264,libvpx_vp9,wrapped_avframe \
         --enable-encoder=aac,libmp3lame,libopus,flac,pcm_s16le,pcm_s24le \
-        --enable-parser=mjpeg,png,webp,gif,h264,hevc,vp8,vp9,av1,mpeg4video \
+        --enable-parser=gif,h264,hevc,vp8,vp9,av1,mpeg4video \
         --enable-parser=aac,mpegaudio,opus,vorbis,flac,ac3 \
         --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,vp9_superframe \
         --enable-bsf=vp9_superframe_split,av1_frame_merge,extract_extradata,null \
         --enable-filter=scale,format,aformat,aresample,null,anull,trim,atrim,setpts,asetpts \
         --enable-filter=fps,setsar,crop,pad,transpose,hflip,vflip,rotate,split,asplit,overlay \
         --enable-filter=color,thumbnail,select,xstack,alphaextract,alphamerge,sidedata \
+        --enable-filter=copy,setparams,premultiply,unpremultiply,lut,negate \
     && make -j"$(nproc)" && make install
 
 # Runs on the build machine and cross-compiles, because emulated Rust builds are slow.

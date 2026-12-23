@@ -54,14 +54,15 @@ To send to several services, or to one that accepts another format, put an [Open
 
 ## What is exported
 
-**Traces.** One span for each API request, each check and each try to deliver an event. Health probes and unknown paths have none.
+**Traces.** One span for each API request, each check, each attempt to run a job and each try to deliver an event. Health probes and unknown paths have none.
 
-**Metrics.** Three histograms, in seconds:
+**Metrics.** Four histograms, in seconds:
 
 | Name | Attributes |
 | --- | --- |
 | `http.server.request.duration` | `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme` |
 | `sous_files.check.duration` | `outcome` |
+| `sous_files.job.duration` | `outcome`, `kind` |
 | `sous_files.delivery.try.duration` | `outcome` |
 
 | Outcome of a check | Meaning |
@@ -70,9 +71,20 @@ To send to several services, or to one that accepts another format, put an [Open
 | `rejected` | The file differs from what the upload promised |
 | `absent` | The bucket has no file yet |
 | `deleted` | A file rejected earlier was deleted |
-| `failed` | The bucket did not answer as expected. The check is repeated |
+| `failed` | The bucket did not answer as expected, or the recipe is no longer configured. The check is repeated |
 | `unrecorded` | The result could not be stored. The check is repeated |
 | `interrupted` | A shutdown or a lost lease ended the check. It is repeated |
+
+| Outcome of a job | Meaning |
+| --- | --- |
+| `completed` | The outputs are in the bucket |
+| `failed` | The job has ended without outputs |
+| `retried` | ffmpeg failed. Another attempt follows |
+| `postponed` | The bucket or the node failed. The job is repeated, and this attempt does not count |
+| `unrecorded` | The result could not be stored. The job is repeated |
+| `interrupted` | A shutdown or a lost lease ended the attempt. It is repeated |
+
+The duration of a job includes the time to transfer files and to wait for other jobs.
 
 | Outcome of a delivery | Meaning |
 | --- | --- |
@@ -83,16 +95,17 @@ To send to several services, or to one that accepts another format, put an [Open
 
 **Logs.** What sous-files itself logs, filtered by `SOUS_FILES_LOG`, with the trace and span it belongs to. Messages of the libraries it uses are only on standard output.
 
-Secrets, presigned URLs, bucket keys, owners, metadata and webhook bodies are never exported.
+Secrets, presigned URLs, bucket keys, owners, metadata, webhook bodies and the messages of ffmpeg, which can quote a file, are never exported.
 
 ## Traces across services
 
-Send a [`traceparent`](https://www.w3.org/TR/trace-context/) header when you create an upload. The checks and the webhooks of that upload then belong to your trace, even hours later:
+Send a [`traceparent`](https://www.w3.org/TR/trace-context/) header when you create an upload. The checks, jobs and webhooks of that upload then belong to your trace, even hours later:
 
 ```
 your request
 └── POST /v1/uploads
     ├── check
+    ├── job
     ├── delivery ── your webhook handler
     └── delivery ── your webhook handler
 ```
@@ -101,6 +114,6 @@ Each webhook request carries a `traceparent` that your handler can continue. Wit
 
 ## When the collector fails
 
-Requests, checks and deliveries do not wait for the collector. What cannot be exported is dropped, and `cannot export telemetry` is logged with the reason, at most every 5 minutes for each kind of telemetry.
+Requests, checks, jobs and deliveries do not wait for the collector. What cannot be exported is dropped, and `cannot export telemetry` is logged with the reason, at most every 5 minutes for each kind of telemetry.
 
 A node exports what is left when it [stops](configuration.md#stopping-a-node).

@@ -46,6 +46,7 @@ async fn completes_an_expired_upload_when_its_file_arrives() {
                 "key": upload["key"],
                 "owner": upload["owner"],
                 "external_id": null,
+                "recipe": null,
                 "metadata": upload["metadata"],
                 "created_at": created["created_at"],
             },

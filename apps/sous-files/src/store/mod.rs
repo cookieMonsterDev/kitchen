@@ -1,6 +1,7 @@
 //! Durable state in one SQLite file, which the nodes of a machine can share.
 
 mod events;
+mod jobs;
 mod lease;
 mod row;
 #[cfg(test)]
@@ -25,8 +26,9 @@ use tokio::{
 
 use writer::Writer;
 
+pub use jobs::{JobWork, RetryOutcome};
 pub use lease::{Lease, Leased, Queue};
-pub use uploads::{CheckReason, CreateOutcome, IdempotencyLookup, WaitingLimits};
+pub use uploads::{CheckReason, CreateOutcome, IdempotencyLookup, UploadDetails, WaitingLimits};
 
 /// Connections for reads, which run next to each other and to a write.
 const READERS: u32 = 16;
@@ -59,6 +61,7 @@ pub struct Store {
     writer: Writer,
     /// Wakes this node's workers without waiting for their next poll.
     pub checks_wanted: Arc<Notify>,
+    pub jobs_wanted: Arc<Notify>,
     pub deliveries_wanted: Arc<Notify>,
 }
 
@@ -75,6 +78,7 @@ impl Store {
             writer: Writer::start(prepare(&options).await?),
             reader: connect(READERS, options).await?,
             checks_wanted: Arc::default(),
+            jobs_wanted: Arc::default(),
             deliveries_wanted: Arc::default(),
         })
     }

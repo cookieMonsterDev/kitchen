@@ -10,6 +10,7 @@ use super::{Store, StoreError};
 #[derive(Clone, Copy, Debug)]
 pub enum Queue {
     Checks,
+    Jobs,
     Deliveries,
 }
 
@@ -17,6 +18,7 @@ impl Queue {
     fn table(self) -> &'static str {
         match self {
             Self::Checks => "uploads",
+            Self::Jobs => "jobs",
             Self::Deliveries => "events",
         }
     }
@@ -39,27 +41,31 @@ pub struct Leased<T> {
 impl Store {
     /// Moves the end of a lease. Returns `false` when the lease was lost.
     pub async fn renew_lease(&self, lease: &Lease, duration: Duration) -> Result<bool, StoreError> {
-        self.set_due(lease, "lease_token", Timestamp::now() + duration)
-            .await
+        self.set_due(lease, Timestamp::now() + duration, "").await
     }
 
-    /// Gives the work back, for any node to take at once.
+    /// Gives the work back, for any node to take at once. The attempt of a job then does not
+    /// count.
     pub async fn release_lease(&self, lease: &Lease) -> Result<bool, StoreError> {
-        self.set_due(lease, "NULL", Timestamp::now()).await
+        let changes = match lease.queue {
+            Queue::Jobs => ", lease_token = NULL, attempts = attempts - 1",
+            Queue::Checks | Queue::Deliveries => ", lease_token = NULL",
+        };
+        self.set_due(lease, Timestamp::now(), changes).await
     }
 
-    async fn set_due(
+    pub(super) async fn set_due(
         &self,
         lease: &Lease,
-        new_token: &'static str,
         due_at: Timestamp,
+        other_changes: &'static str,
     ) -> Result<bool, StoreError> {
         self.writer
             .run(lease.clone(), move |lease, connection| {
                 Box::pin(async move {
                     let table = lease.queue.table();
                     let updated = sqlx::query(AssertSqlSafe(format!(
-                        "UPDATE {table} SET due_at = $1, lease_token = {new_token} \
+                        "UPDATE {table} SET due_at = $1{other_changes} \
                          WHERE id = $2 AND lease_token = $3"
                     )))
                     .bind(due_at.as_millisecond())

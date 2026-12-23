@@ -2,10 +2,17 @@ use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{api::error::ApiError, content_type, model::Metadata, storage::is_sha256};
+use crate::{
+    api::error::ApiError,
+    content_type,
+    model::Metadata,
+    recipes::{NO_RECIPE, Recipes},
+    storage::is_sha256,
+};
 
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
-const MAX_KEY_BYTES: usize = 1024;
+/// S3 allows 1024. The rest is for the names of job outputs, which start with the key.
+const MAX_KEY_BYTES: usize = 900;
 /// Of `owner` and `external_id`.
 const MAX_NAME_BYTES: usize = 255;
 const MAX_METADATA_BYTES: usize = 8 * 1024;
@@ -32,16 +39,19 @@ pub struct CreateRequest {
     pub external_id: Option<String>,
     #[serde(default, skip_serializing_if = "Metadata::is_empty")]
     pub metadata: Metadata,
+    /// The name of a recipe, or [`NO_RECIPE`]. Without it, the content type decides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<String>,
 }
 
 impl CreateRequest {
     /// Checks everything that does not depend on the configuration.
     pub fn validate(&self) -> Result<(), ApiError> {
         if !is_valid_key(&self.key) {
-            return Err(ApiError::invalid_request(
-                "key must have 1 to 1024 bytes, no control characters, and no segment that is \
-                 empty, . or .., or ends in .outputs",
-            ));
+            return Err(ApiError::invalid_request(format!(
+                "key must have 1 to {MAX_KEY_BYTES} bytes, no control characters, and no \
+                 segment that is empty, . or .., or ends in .outputs",
+            )));
         }
         // HTTP clients trim header values, and the presigned URL would then not match.
         let is_trimmed = self.content_type.trim() == self.content_type;
@@ -71,6 +81,27 @@ impl CreateRequest {
             ));
         }
         Ok(())
+    }
+
+    /// Returns the name of the recipe to run, or `None` for no processing.
+    pub fn resolve_recipe(&self, recipes: &Recipes) -> Result<Option<String>, ApiError> {
+        let recipe = match self.recipe.as_deref() {
+            None => recipes.matching(&self.content_type),
+            Some(NO_RECIPE) => None,
+            Some(name) => {
+                let recipe = recipes.named(name).ok_or_else(|| {
+                    ApiError::unprocessable("unknown_recipe", "no recipe has this name")
+                })?;
+                if !recipe.supports(&self.content_type) {
+                    return Err(ApiError::unprocessable(
+                        "recipe_not_applicable",
+                        "the recipe does not support the content_type",
+                    ));
+                }
+                Some(recipe)
+            }
+        };
+        Ok(recipe.map(|recipe| recipe.name.clone()))
     }
 
     /// Identifies the request, whatever the order and spacing of its JSON.
@@ -129,6 +160,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::testing::recipe;
 
     const SHA256: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
 
@@ -150,7 +182,7 @@ mod tests {
         for (field, value) in [
             ("key", json!("a")),
             ("key", json!("Größe/..a/b.outputs.png")),
-            ("key", json!("k".repeat(1024))),
+            ("key", json!("k".repeat(900))),
             ("content_type", json!("text/plain; charset=utf-8")),
             ("size", json!(0)),
             ("checksum_sha256", json!(SHA256)),
@@ -180,7 +212,7 @@ mod tests {
             ("key", json!("a\0b")),
             ("key", json!("a\u{85}b")),
             ("key", json!("cat.png.outputs/thumbnail.webp")),
-            ("key", json!("k".repeat(1025))),
+            ("key", json!("k".repeat(901))),
             ("content_type", json!("png")),
             ("content_type", json!("image/png ")),
             ("content_type", json!("image/png\r\nx: y")),
@@ -201,6 +233,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn resolves_the_recipe() {
+        let recipes = Recipes(vec![
+            recipe("avatar", &[], &["web"]),
+            recipe("photo", &["image/jpeg", "image/png"], &["web"]),
+            recipe("picture", &["image/*"], &["web"]),
+        ]);
+        for (name, content_type, expected) in [
+            (None, "image/png", Ok(Some("photo"))),
+            (None, "Image/JPEG; q=1", Ok(Some("photo"))),
+            (None, "image/heic", Ok(Some("picture"))),
+            (None, "image/svg+xml", Ok(None)),
+            (None, "text/plain", Ok(None)),
+            (Some("none"), "image/png", Ok(None)),
+            (Some("avatar"), "image/png", Ok(Some("avatar"))),
+            (Some("photo"), "image/heic", Ok(Some("photo"))),
+            (Some("photo"), "image/svg+xml", Err("recipe_not_applicable")),
+            (Some("Photo"), "image/png", Err("unknown_recipe")),
+        ] {
+            let mut request = request("recipe", json!(name));
+            request.content_type = content_type.to_owned();
+            match (request.resolve_recipe(&recipes), expected) {
+                (Ok(resolved), Ok(expected)) => assert_eq!(resolved.as_deref(), expected),
+                (Err(error), Err(code)) => assert!(format!("{error:?}").contains(code)),
+                (resolved, _) => panic!("{name:?} for {content_type}: {resolved:?}"),
+            }
+        }
+    }
+
     /// Stored hashes are compared with those of later versions.
     #[test]
     fn keeps_hashes_stable() {
@@ -215,7 +276,9 @@ mod tests {
         );
         assert_eq!(request("metadata", json!({})).hash(), plain.hash());
         assert_eq!(request("external_id", json!(null)).hash(), plain.hash());
+        assert_eq!(request("recipe", json!(null)).hash(), plain.hash());
         assert_ne!(request("external_id", json!("7")).hash(), plain.hash());
+        assert_ne!(request("recipe", json!("none")).hash(), plain.hash());
         assert_ne!(request("size", json!(43)).hash(), plain.hash());
     }
 

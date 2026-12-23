@@ -75,6 +75,16 @@ impl Bucket {
         assert!(response.status().is_success(), "{}", response.status());
     }
 
+    /// The content type and the bytes of a stored file.
+    pub async fn get(&self, key: &str) -> (String, Vec<u8>) {
+        let url = self.signed_url(&Method::GET, key);
+        let response = reqwest::get(url).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "GET {key}");
+        let content_type = response.headers()["content-type"].to_str().unwrap();
+        let content_type = content_type.to_owned();
+        (content_type, response.bytes().await.unwrap().to_vec())
+    }
+
     /// The headers of a stored file, or `None` when the key is free.
     pub async fn head(&self, key: &str) -> Option<HeaderMap> {
         let url = self.signed_url(&Method::HEAD, key);

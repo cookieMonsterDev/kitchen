@@ -17,6 +17,7 @@ pub fn upload() -> Upload {
         checksum_sha256: Some("promised".to_owned()),
         owner: new.owner,
         external_id: new.external_id,
+        recipe: new.recipe,
         metadata: new.metadata,
         traceparent: new.traceparent,
         status: UploadStatus::Pending,

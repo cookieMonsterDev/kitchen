@@ -45,24 +45,26 @@ CREATE INDEX uploads_waiting ON uploads (api_key_id, owner) WHERE status = 'pend
 CREATE TABLE jobs (
     id                  TEXT PRIMARY KEY,
     upload_id           TEXT NOT NULL REFERENCES uploads (id),
+    -- That of the upload, for the queue.
+    bucket              TEXT NOT NULL,
     name                TEXT NOT NULL,
     -- The recipe entry as it was when the job was created.
     spec                TEXT NOT NULL,
-    -- 'image' or 'video': the concurrency limit the job counts against.
+    -- Jobs of a class share the limit for running ffmpeg.
     class               TEXT NOT NULL,
     status              TEXT NOT NULL,
     attempts            INTEGER NOT NULL,
-    max_attempts        INTEGER NOT NULL,
     due_at              INTEGER,
     lease_token         TEXT,
     outputs             TEXT,
     error               TEXT,
-    created_at          INTEGER NOT NULL,
+    -- Since when the bucket or the node has kept the job from running.
+    blocked_since       INTEGER,
     finished_at         INTEGER
 ) STRICT;
 
 CREATE UNIQUE INDEX jobs_upload_name ON jobs (upload_id, name);
-CREATE INDEX jobs_queue ON jobs (class, due_at) WHERE due_at IS NOT NULL;
+CREATE INDEX jobs_queue ON jobs (bucket, class, due_at) WHERE due_at IS NOT NULL;
 
 CREATE TABLE events (
     id                  TEXT PRIMARY KEY,

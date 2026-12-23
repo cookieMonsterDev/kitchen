@@ -90,6 +90,7 @@ async fn rejects_and_deletes(
                 "key": key,
                 "owner": upload["owner"],
                 "external_id": null,
+                "recipe": null,
                 "metadata": upload["metadata"],
                 "created_at": created["created_at"],
             },

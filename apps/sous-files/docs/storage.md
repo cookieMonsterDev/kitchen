@@ -147,6 +147,8 @@ Use credentials that reach only the configured buckets. On AWS:
 ```
 
 - `s3:ListBucket` is required. Without it S3 answers 403 instead of 404 for a missing file, and sous-files cannot tell that the file has not arrived.
+- `s3:PutObject` is for the presigned uploads and for the [outputs](processing.md#outputs) of jobs, which are under `<key>.outputs/`. If you limit it to some keys, include these.
+- A bucket policy that demands `if-none-match` for every `PUT` refuses outputs, because a repeated job replaces them.
 - `s3:GetObjectVersion` is needed only for buckets with versioning.
 - A bucket encrypted with your own KMS key also needs `kms:Decrypt` and `kms:GenerateDataKey` on that key.
 
@@ -154,4 +156,4 @@ On Google Cloud Storage, give the service account the role `roles/storage.object
 
 ## Versioned buckets
 
-Deleting a rejected file hides it, but its bytes remain as an old version, and so do those of a replaced file. Add a lifecycle rule that removes old versions. B2 keeps all versions by default; choose "Keep only the last version of the file" in the bucket's lifecycle settings.
+Deleting a rejected file hides it, but its bytes remain as an old version, and so do those of a replaced file or output. Add a lifecycle rule that removes old versions. B2 keeps all versions by default; choose "Keep only the last version of the file" in the bucket's lifecycle settings.

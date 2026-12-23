@@ -1,6 +1,6 @@
 # Webhooks
 
-sous-files tells your API what happened to uploads by sending events to one endpoint. It follows [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md), so its libraries can verify every request.
+sous-files tells your API what happened to uploads and their jobs by sending events to one endpoint. It follows [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md), so its libraries can verify every request.
 
 Set the endpoint with `SOUS_FILES_WEBHOOK_URL` and the signing secret with `SOUS_FILES_WEBHOOK_SECRETS`. Use `https` outside a private network: the signature protects an event from changes, not from being read. Create a secret with:
 
@@ -15,11 +15,11 @@ echo "whsec_$(openssl rand -base64 32)"
 | `upload.completed` | The file is in the bucket and passed verification |
 | `upload.rejected` | A file arrived but differs from what the upload promised |
 | `upload.expired` | No file arrived before the end of the grace period |
-| `file.ready` | Nothing is left to do for the file. Without processing this comes right after `upload.completed` |
-| `job.completed` | Comes with processing: a job stored its outputs |
-| `job.failed` | Comes with processing: a job failed for good |
+| `job.completed` | A [job](processing.md) stored its outputs |
+| `job.failed` | A job failed and is not tried again by itself |
+| `file.ready` | All jobs of the file have ended, whether they completed or failed. Without jobs this comes right after `upload.completed` |
 
-With processing, `file.ready` will be sent when all jobs have ended, and again after a retried job.
+An API that only needs the finished file can wait for `file.ready` and ignore the job events. After a [retried job](api.md#retry-a-job), its event and `file.ready` are sent again.
 
 An upload can still complete after it expired, when its file is found later. This needs a [request for a check](api.md#ask-for-a-check), because an expired upload is no longer checked by itself. Treat `upload.completed` as final and `upload.expired` as "no file so far".
 
@@ -27,7 +27,7 @@ Answer `2xx` to types you do not know and ignore fields you do not know. Both ma
 
 ## Body
 
-`upload.completed` and `file.ready` have the same shape:
+`upload.completed` describes the upload and its file:
 
 ```json
 {
@@ -41,6 +41,7 @@ Answer `2xx` to types you do not know and ignore fields you do not know. Both ma
       "key": "users/42/cat.png",
       "owner": "user-42",
       "external_id": "7f3a",
+      "recipe": "photo",
       "metadata": { "album": "pets" },
       "created_at": "2026-12-23T09:30:58.12Z"
     },
@@ -48,7 +49,8 @@ Answer `2xx` to types you do not know and ignore fields you do not know. Both ma
       "size": 48213,
       "content_type": "image/png",
       "checksum_sha256": "n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=",
-      "version": { "etag": "\"9f86d081884c7d65\"", "version_id": null }
+      "version": { "etag": "\"9f86d081884c7d65\"", "version_id": null },
+      "media": null
     }
   }
 }
@@ -56,8 +58,10 @@ Answer `2xx` to types you do not know and ignore fields you do not know. Both ma
 
 - `timestamp` is when the event happened.
 - `external_id` is the ID of [your own record](api.md#link-it-to-your-own-record), or `null`. It, `metadata` and `owner` are what the upload was created with.
+- `recipe` is the [recipe](processing.md#recipes) that runs on the file, or `null`.
 - `checksum_sha256` is base64, or `null` when it is not known.
 - `version` identifies the exact bytes that were verified. `version_id` is `null` in a bucket without versioning.
+- `media` has the dimensions of the file once a job has examined it, and is `null` before.
 
 `upload.rejected` has no file and gives the reason. `code` is for programs, `message` for people. The [API](api.md#read-an-upload) lists the codes:
 
@@ -74,6 +78,74 @@ Answer `2xx` to types you do not know and ignore fields you do not know. Both ma
 ```
 
 `upload.expired` has the same `upload` with the status `expired`, and `"file": null`.
+
+### Job events
+
+`job.completed` and `job.failed` add the `job` that ended:
+
+```json
+{
+  "type": "job.completed",
+  "timestamp": "2026-12-23T09:31:14.012345Z",
+  "data": {
+    "upload": { "id": "upl_019b4a0c5d7e7c3a9f10b2d4e6f80123", "status": "completed", "…": "…" },
+    "file": {
+      "size": 48213,
+      "…": "…",
+      "media": { "width": 1600, "height": 1200, "duration_seconds": null, "video_codec": null, "audio_codec": null }
+    },
+    "job": {
+      "id": "job_019b4a0c94a87f10a2b4c6d8e0f21234",
+      "name": "thumbnail",
+      "kind": "thumbnail",
+      "status": "completed",
+      "attempts": 1,
+      "outputs": [
+        {
+          "key": "users/42/cat.png.outputs/thumbnail/320.webp",
+          "content_type": "image/webp",
+          "size": 5120,
+          "width": 320,
+          "height": 240,
+          "duration_seconds": null
+        }
+      ],
+      "error": null,
+      "finished_at": "2026-12-23T09:31:14.01Z"
+    }
+  }
+}
+```
+
+A failed job has no outputs and gives the reason. [Processing](processing.md#failures) lists the codes:
+
+```json
+{
+  "status": "failed",
+  "attempts": 1,
+  "outputs": [],
+  "error": { "code": "limit_exceeded", "message": "…" }
+}
+```
+
+`file.ready` has all jobs of the upload instead, in the order of the recipe. The list is empty when there are none:
+
+```json
+{
+  "type": "file.ready",
+  "timestamp": "2026-12-23T09:31:14.012345Z",
+  "data": {
+    "upload": { "…": "…" },
+    "file": { "…": "…" },
+    "jobs": [
+      { "name": "thumbnail", "status": "completed", "…": "…" },
+      { "name": "web", "status": "failed", "…": "…" }
+    ]
+  }
+}
+```
+
+The upload is `completed` even when jobs failed, so look at the `status` of each job.
 
 ## Headers
 
@@ -123,7 +195,7 @@ Answer with any `2xx` status within 15 seconds. Store the event and do slow work
 Everything else is a failed try: another status, a timeout, a connection error, or a redirect, which is never followed.
 
 - **Expect duplicates.** Every event is delivered at least once. An event is repeated when your answer gets lost, for example. Remember each `webhook-id` you handled, ideally in the same transaction as its effect, and answer `2xx` to one you know.
-- **Expect any order.** Events are sent in parallel and retried separately, so `file.ready` can arrive before `upload.completed`. Decide by `data.upload.status`, not by arrival.
+- **Expect any order.** Events are sent in parallel and retried separately, so `file.ready` can arrive before `upload.completed`. Decide by `data.upload.status`, not by arrival. Of two `file.ready` events for one upload, the one with the later `timestamp` counts.
 
 ## Retries
 

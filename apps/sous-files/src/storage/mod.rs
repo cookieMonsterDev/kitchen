@@ -3,9 +3,11 @@
 mod protocol;
 mod signer;
 #[cfg(test)]
+pub mod testing;
+#[cfg(test)]
 mod tests;
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, io, path::Path, sync::Arc, time::Duration};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
@@ -14,12 +16,19 @@ use futures_util::{
     stream::{self, BoxStream},
 };
 use jiff::Timestamp;
-use reqwest::{Method, Response, StatusCode, header::HeaderMap};
+use reqwest::{Body, Method, RequestBuilder, Response, StatusCode, header::HeaderMap};
 use serde::Serialize;
+use tokio::{
+    fs,
+    io::AsyncWriteExt,
+    sync::Notify,
+    time::{sleep, timeout},
+};
+use tokio_util::io::ReaderStream;
 
 use crate::{
     config::{BucketConfig, Provider},
-    model::FileVersion,
+    model::{File, FileVersion},
 };
 use protocol::Protocol;
 use signer::Signer;
@@ -30,9 +39,17 @@ const SHA256_HEADER: &str = "x-amz-checksum-sha256";
 /// tolerates in requests signed by header.
 const REQUEST_LIFETIME: Duration = Duration::from_mins(15);
 
-/// Covers the whole answer of every request but the one for a whole file. A new upload waits
-/// for such an answer.
+/// Covers the whole answer of every request but those that transfer a whole file. A new
+/// upload waits for such an answer.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Ends the transfer of a whole file when nothing moves for this long. A file that is being
+/// stored counts as moved once its last bytes are in the buffers of the connection. This
+/// leaves a slow connection the time to send those few megabytes, and the provider the time
+/// to answer.
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+const CHUNK_BYTES: usize = 64 * 1024;
 
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 
@@ -47,6 +64,8 @@ pub enum StorageError {
     /// Any other failure. Trying again later can help, also after a configuration fix.
     #[error("the bucket failed: {0}")]
     Unavailable(String),
+    #[error("cannot use a temporary file: {0}")]
+    LocalFile(#[from] io::Error),
 }
 
 /// What a client must send to store one file.
@@ -145,7 +164,7 @@ impl Bucket {
     /// Whether the bucket has a file at the key. This takes one request where
     /// [`Bucket::stat`] can take two, but a missing bucket looks like a free key.
     pub async fn is_taken(&self, key: &str) -> Result<bool, StorageError> {
-        let answer = self.send(Method::HEAD, key, &[], Vec::new(), Some(ANSWER_TIMEOUT));
+        let answer = self.send(Method::HEAD, key, &[], Vec::new());
         let response = answer.await?;
         match response.status() {
             StatusCode::NOT_FOUND => Ok(false),
@@ -160,7 +179,7 @@ impl Bucket {
         if self.protocol.has_sha256 {
             headers.push(("x-amz-checksum-mode", "ENABLED".to_owned()));
         }
-        let answer = self.send(Method::HEAD, key, &[], headers, Some(ANSWER_TIMEOUT));
+        let answer = self.send(Method::HEAD, key, &[], headers);
         let response = answer.await?;
         let status = response.status();
         if status.is_success() {
@@ -173,7 +192,7 @@ impl Bucket {
         // The answer to HEAD has no body, so a missing key looks like a missing bucket, and
         // a wrong secret like a missing permission. The answer to GET names the reason.
         let headers = vec![("range", "bytes=0-0".to_owned())];
-        let answer = self.send(Method::GET, key, &[], headers, Some(ANSWER_TIMEOUT));
+        let answer = self.send(Method::GET, key, &[], headers);
         let response = answer.await?;
         if response.status().is_success() {
             let problem = format!("it answered HEAD with {status}, but GET succeeded");
@@ -204,10 +223,14 @@ impl Bucket {
             headers.push(("range", format!("bytes=0-{}", limit.saturating_sub(1))));
         }
 
-        let timeout = limit.map(|_| ANSWER_TIMEOUT);
-        let response = self
-            .send(Method::GET, key, &query, headers, timeout)
-            .await?;
+        let mut request = self.request(Method::GET, key, &query, headers);
+        if limit.is_some() {
+            request = request.timeout(ANSWER_TIMEOUT);
+        }
+        let response = timeout(STALL_TIMEOUT, request.send())
+            .await
+            .map_err(|_| stalled())?
+            .map_err(connection_error)?;
         match response.status() {
             StatusCode::PRECONDITION_FAILED => return Err(StorageError::Changed),
             // An empty file has no first byte.
@@ -227,12 +250,65 @@ impl Bucket {
         {
             return Err(StorageError::Unavailable("it ignored the range".to_owned()));
         }
-        Ok(response.bytes_stream().map_err(connection_error).boxed())
+        let chunks = response.bytes_stream().map_err(connection_error);
+        Ok(end_when_stalled(chunks.boxed()))
+    }
+
+    /// Saves this exact file at `path`.
+    pub async fn download(&self, key: &str, file: &File, path: &Path) -> Result<(), StorageError> {
+        let mut chunks = self.read(key, &file.version, None).await?;
+        let mut target = fs::File::create(path).await?;
+        let mut received = 0;
+        while let Some(chunk) = chunks.try_next().await? {
+            received += chunk.len() as u64;
+            if received > file.size {
+                break;
+            }
+            target.write_all(&chunk).await?;
+        }
+        target.flush().await?;
+        if received != file.size {
+            let problem = format!("it sent {received} of {} bytes", file.size);
+            return Err(StorageError::Unavailable(problem));
+        }
+        Ok(())
+    }
+
+    /// Stores a file, in place of the current one if there is one, and returns its size.
+    pub async fn store(
+        &self,
+        key: &str,
+        content_type: &str,
+        file: fs::File,
+    ) -> Result<u64, StorageError> {
+        let size = file.metadata().await?.len();
+        let headers = vec![
+            ("content-type", content_type.to_owned()),
+            ("content-length", size.to_string()),
+        ];
+        // The connection asks for a chunk when it has room for it.
+        let progress = Arc::new(Notify::new());
+        let chunks = ReaderStream::with_capacity(file, CHUNK_BYTES).inspect({
+            let progress = Arc::clone(&progress);
+            move |_| progress.notify_one()
+        });
+        let answer = self
+            .request(Method::PUT, key, &[], headers)
+            .body(Body::wrap_stream(chunks))
+            .send();
+        let response = while_moving(answer, &progress)
+            .await?
+            .map_err(connection_error)?;
+        if response.status().is_success() {
+            Ok(size)
+        } else {
+            Err(Refusal::read(response).await.into())
+        }
     }
 
     /// Deletes the current file. Succeeds when there is none.
     pub async fn delete(&self, key: &str) -> Result<(), StorageError> {
-        let answer = self.send(Method::DELETE, key, &[], Vec::new(), Some(ANSWER_TIMEOUT));
+        let answer = self.send(Method::DELETE, key, &[], Vec::new());
         let response = answer.await?;
         if response.status().is_success() {
             return Ok(());
@@ -251,8 +327,19 @@ impl Bucket {
         key: &str,
         query: &[(&str, &str)],
         headers: Vec<(&'static str, String)>,
-        timeout: Option<Duration>,
     ) -> Result<Response, StorageError> {
+        let request = self.request(method, key, query, headers);
+        let answer = request.timeout(ANSWER_TIMEOUT).send().await;
+        answer.map_err(connection_error)
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        key: &str,
+        query: &[(&str, &str)],
+        headers: Vec<(&'static str, String)>,
+    ) -> RequestBuilder {
         // The scheme requires a signature only for the provider's own headers. A proxy, such
         // as Google's, may change others on the way.
         let signed_headers = headers
@@ -272,13 +359,10 @@ impl Bucket {
             REQUEST_LIFETIME,
         );
         let mut request = self.http.request(method, url);
-        if let Some(timeout) = timeout {
-            request = request.timeout(timeout);
-        }
         for (name, value) in headers {
             request = request.header(name, value);
         }
-        request.send().await.map_err(connection_error)
+        request
     }
 
     fn signer(&self) -> Signer<'_> {
@@ -351,11 +435,15 @@ struct Refusal {
 impl Refusal {
     async fn read(mut response: Response) -> Self {
         let mut body = Vec::new();
-        while body.len() < MAX_ERROR_BODY_BYTES
-            && let Ok(Some(chunk)) = response.chunk().await
-        {
-            body.extend_from_slice(&chunk);
-        }
+        let read = async {
+            while body.len() < MAX_ERROR_BODY_BYTES
+                && let Ok(Some(chunk)) = response.chunk().await
+            {
+                body.extend_from_slice(&chunk);
+            }
+        };
+        // The status alone says enough when the rest does not come.
+        let _ = timeout(ANSWER_TIMEOUT, read).await;
         Self {
             status: response.status(),
             code: error_code(&String::from_utf8_lossy(&body)),
@@ -383,6 +471,36 @@ fn error_code(body: &str) -> Option<String> {
     let (code, _) = rest.split_once("</Code>")?;
     let is_plain = code.len() <= 64 && code.bytes().all(|byte| byte.is_ascii_alphanumeric());
     is_plain.then(|| code.to_owned())
+}
+
+/// Waits for the end of a transfer that reports its progress.
+async fn while_moving<T>(
+    transfer: impl Future<Output = T>,
+    progress: &Notify,
+) -> Result<T, StorageError> {
+    tokio::pin!(transfer);
+    loop {
+        tokio::select! {
+            result = &mut transfer => return Ok(result),
+            () = progress.notified() => {}
+            () = sleep(STALL_TIMEOUT) => return Err(stalled()),
+        }
+    }
+}
+
+fn end_when_stalled(
+    chunks: BoxStream<'static, Result<Bytes, StorageError>>,
+) -> BoxStream<'static, Result<Bytes, StorageError>> {
+    stream::try_unfold(chunks, async |mut chunks| {
+        let next = timeout(STALL_TIMEOUT, chunks.try_next()).await;
+        let chunk = next.map_err(|_| stalled())??;
+        Ok(chunk.map(|chunk| (chunk, chunks)))
+    })
+    .boxed()
+}
+
+fn stalled() -> StorageError {
+    StorageError::Unavailable("the transfer stalled".to_owned())
 }
 
 /// Leaves out the URL, which contains a signature.

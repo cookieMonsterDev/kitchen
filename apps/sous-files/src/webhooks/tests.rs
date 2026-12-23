@@ -312,12 +312,13 @@ impl Node {
     }
 
     async fn event(&self) -> Event {
-        let (_, mut events) = self
+        let mut events = self
             .store
             .upload("web", &self.upload_id)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .events;
         assert_eq!(events.len(), 1);
         events.remove(0)
     }
@@ -371,7 +372,7 @@ async fn record_event(store: &Store) -> String {
         payload: PAYLOAD.to_owned(),
     };
     store
-        .complete_upload(&checks.unwrap()[0].lease, &file(), vec![event])
+        .complete_upload(&checks.unwrap()[0].lease, &file(), vec![], vec![event])
         .await
         .unwrap();
     upload_id

@@ -6,13 +6,16 @@ use uuid::Uuid;
 
 use super::{
     Lease, Leased, Queue, Store, StoreError,
-    events::insert_events,
+    events::{events_of, insert_events},
+    jobs::{insert_jobs, jobs_of},
     row::{decode, optional_timestamp, timestamp},
 };
-use crate::model::{Event, File, NewEvent, NewUpload, Rejection, Upload, UploadStatus};
+use crate::model::{
+    Event, File, Job, NewEvent, NewJob, NewUpload, Rejection, Upload, UploadStatus,
+};
 
 const COLUMNS: &str = "id, bucket, object_key, content_type, size, \
-    checksum_sha256, owner, external_id, metadata, traceparent, status, created_at, expires_at, \
+    checksum_sha256, owner, external_id, recipe, metadata, traceparent, status, created_at, expires_at, \
     checks_end_at, tries, file, rejection, finished_at";
 
 /// Most uploads one API key and one of its owners may have waiting for a file.
@@ -41,6 +44,13 @@ pub enum IdempotencyLookup {
     Conflict,
 }
 
+#[derive(Debug)]
+pub struct UploadDetails {
+    pub upload: Upload,
+    pub jobs: Vec<Job>,
+    pub events: Vec<Event>,
+}
+
 /// Which due checks to take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckReason {
@@ -57,6 +67,29 @@ enum NextCheck {
     Only(Option<Timestamp>),
     /// Now, like a check that a signal asks for.
     AtOnce,
+}
+
+/// What to record at the end of a check.
+struct CheckEnd {
+    /// Of the upload. `$5` is `json`.
+    changes: &'static str,
+    next_check: NextCheck,
+    json: Option<String>,
+    jobs: Vec<NewJob>,
+    /// Not empty when the upload finished.
+    events: Vec<NewEvent>,
+}
+
+impl CheckEnd {
+    fn new(changes: &'static str, next_check: NextCheck) -> Self {
+        Self {
+            changes,
+            next_check,
+            json: None,
+            jobs: vec![],
+            events: vec![],
+        }
+    }
 }
 
 impl Store {
@@ -86,22 +119,30 @@ impl Store {
             .await
     }
 
-    /// Returns an upload of this API key with its events, oldest first.
+    /// Returns an upload of this API key with its jobs and events, oldest first.
     pub async fn upload(
         &self,
         api_key_id: &str,
         id: &str,
-    ) -> Result<Option<(Upload, Vec<Event>)>, StoreError> {
-        let mut connection = self.reader.acquire().await?;
-        let Some(upload) = find_upload(&mut connection, api_key_id, id).await? else {
+    ) -> Result<Option<UploadDetails>, StoreError> {
+        // All reads see the same moment, so a completed job comes with its media details.
+        let mut snapshot = self.reader.begin().await?;
+        let Some(upload) = find_upload(&mut snapshot, api_key_id, id).await? else {
             return Ok(None);
         };
-        // A waiting upload has no events, and most reads are of waiting uploads.
-        let events = match upload.status {
-            UploadStatus::Pending => Vec::new(),
-            _ => super::events::events_of(&mut connection, id).await?,
+        // A waiting upload has neither, and most reads are of waiting uploads.
+        let (jobs, events) = match upload.status {
+            UploadStatus::Pending => (Vec::new(), Vec::new()),
+            _ => (
+                jobs_of(&mut snapshot, id).await?,
+                events_of(&mut snapshot, id).await?,
+            ),
         };
-        Ok(Some((upload, events)))
+        Ok(Some(UploadDetails {
+            upload,
+            jobs,
+            events,
+        }))
     }
 
     /// Asks for a check now. An upload that needs none is returned unchanged.
@@ -140,9 +181,12 @@ impl Store {
         Ok(upload)
     }
 
-    /// Counts the uploads of each bucket that still need a check.
+    /// Counts the uploads of each bucket that still need a check or a job.
     pub async fn unfinished_uploads(&self) -> Result<Vec<(String, u32)>, StoreError> {
-        let query = "SELECT bucket, COUNT(*) FROM uploads WHERE due_at IS NOT NULL GROUP BY bucket";
+        let query = "SELECT bucket, COUNT(*) FROM ( \
+                SELECT bucket, id FROM uploads WHERE due_at IS NOT NULL \
+                UNION SELECT bucket, upload_id FROM jobs WHERE due_at IS NOT NULL) \
+            GROUP BY bucket";
         Ok(sqlx::query_as(query).fetch_all(&self.reader).await?)
     }
 
@@ -200,7 +244,7 @@ impl Store {
         next_check_at: Option<Timestamp>,
     ) -> Result<bool, StoreError> {
         let next_check = NextCheck::OrSignal(next_check_at);
-        self.end_check(lease, "tries = 0,", next_check, None, vec![])
+        self.end_check(lease, CheckEnd::new("tries = 0,", next_check))
             .await
     }
 
@@ -212,32 +256,33 @@ impl Store {
         next_check_at: Option<Timestamp>,
     ) -> Result<bool, StoreError> {
         let next_check = NextCheck::OrSignal(next_check_at);
-        self.end_check(lease, "", next_check, None, vec![]).await
+        self.end_check(lease, CheckEnd::new("", next_check)).await
     }
 
     /// Ends the waiting for a file. A later signal still leads to one more check.
     pub async fn expire_upload(&self, lease: &Lease, event: NewEvent) -> Result<bool, StoreError> {
-        let next_check = NextCheck::OrSignal(None);
-        let changes = "status = 'expired', tries = 0,";
-        self.end_check(lease, changes, next_check, None, vec![event])
-            .await
+        let end = CheckEnd {
+            events: vec![event],
+            ..CheckEnd::new("status = 'expired', tries = 0,", NextCheck::OrSignal(None))
+        };
+        self.end_check(lease, end).await
     }
 
+    /// Records a verified file together with the jobs to run on it.
     pub async fn complete_upload(
         &self,
         lease: &Lease,
         file: &File,
+        jobs: Vec<NewJob>,
         events: Vec<NewEvent>,
     ) -> Result<bool, StoreError> {
-        let file = to_json(file);
-        self.end_check(
-            lease,
-            "status = 'completed', file = $5,",
-            NextCheck::Only(None),
-            Some(file),
+        let end = CheckEnd {
+            json: Some(to_json(file)),
+            jobs,
             events,
-        )
-        .await
+            ..CheckEnd::new("status = 'completed', file = $5,", NextCheck::Only(None))
+        };
+        self.end_check(lease, end).await
     }
 
     /// Records a rejection. With `deletes_file` the upload is due again at once, for the
@@ -256,10 +301,12 @@ impl Store {
             let changes = "status = 'rejected', rejection = $5,";
             (changes, NextCheck::Only(None))
         };
-        let rejection = Some(to_json(rejection));
-        let is_recorded = self
-            .end_check(lease, changes, next_check, rejection, vec![event])
-            .await?;
+        let end = CheckEnd {
+            json: Some(to_json(rejection)),
+            events: vec![event],
+            ..CheckEnd::new(changes, next_check)
+        };
+        let is_recorded = self.end_check(lease, end).await?;
         self.checks_wanted.notify_waiters();
         Ok(is_recorded)
     }
@@ -273,30 +320,27 @@ impl Store {
         let next_check = NextCheck::Only(next_deletion_at);
         self.end_check(
             lease,
-            "deletes_file = 0, tries = 0,",
-            next_check,
-            None,
-            vec![],
+            CheckEnd::new("deletes_file = 0, tries = 0,", next_check),
         )
         .await
     }
 
-    /// Applies `changes`, in which `$5` is `json`, records `events` and ends the lease in
-    /// one transaction. Events mean that the upload finished. Returns `false`, having changed
-    /// nothing, when the lease was lost.
-    async fn end_check(
-        &self,
-        lease: &Lease,
-        changes: &'static str,
-        next_check: NextCheck,
-        json: Option<String>,
-        events: Vec<NewEvent>,
-    ) -> Result<bool, StoreError> {
+    /// Records the end of a check and ends the lease in one transaction. Returns `false`,
+    /// having changed nothing, when the lease was lost.
+    async fn end_check(&self, lease: &Lease, end: CheckEnd) -> Result<bool, StoreError> {
+        let CheckEnd {
+            changes,
+            next_check,
+            json,
+            jobs,
+            events,
+        } = end;
+        let has_jobs = !jobs.is_empty();
         let has_events = !events.is_empty();
-        let input = (lease.clone(), json, events);
+        let input = (lease.clone(), json, jobs, events);
         let is_ended = self
             .writer
-            .run(input, move |(lease, json, events), connection| {
+            .run(input, move |(lease, json, jobs, events), connection| {
                 Box::pin(async move {
                     let now = Timestamp::now().as_millisecond();
                     let finished_at = if events.is_empty() {
@@ -327,11 +371,15 @@ impl Store {
                     if updated.rows_affected() == 0 {
                         return Ok(false);
                     }
+                    insert_jobs(connection, &lease.id, jobs).await?;
                     insert_events(connection, &lease.id, events).await?;
                     Ok(true)
                 })
             })
             .await?;
+        if has_jobs {
+            self.jobs_wanted.notify_waiters();
+        }
         if has_events {
             self.deliveries_wanted.notify_waiters();
         }
@@ -390,10 +438,10 @@ async fn insert_upload(
 ) -> sqlx::Result<Option<Upload>> {
     sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO uploads (id, api_key_id, idempotency_key, request_hash, bucket, \
-         object_key, content_type, size, checksum_sha256, owner, external_id, metadata, \
+         object_key, content_type, size, checksum_sha256, owner, external_id, recipe, metadata, \
          traceparent, created_at, expires_at, checks_end_at, due_at, status, holds_key, \
          check_requested, deletes_file) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
          'pending', 1, 0, 0) \
          ON CONFLICT DO NOTHING RETURNING {COLUMNS}"
     )))
@@ -408,6 +456,7 @@ async fn insert_upload(
     .bind(&upload.checksum_sha256)
     .bind(&upload.owner)
     .bind(&upload.external_id)
+    .bind(&upload.recipe)
     .bind(Json(&upload.metadata))
     .bind(&upload.traceparent)
     .bind(upload.created_at.as_millisecond())
@@ -482,6 +531,15 @@ async fn find_upload(
     .transpose()
 }
 
+pub async fn upload_of_job(
+    connection: &mut SqliteConnection,
+    upload_id: &str,
+) -> sqlx::Result<Upload> {
+    let query = AssertSqlSafe(format!("SELECT {COLUMNS} FROM uploads WHERE id = $1"));
+    let row = sqlx::query(query).bind(upload_id).fetch_one(connection);
+    upload_from_row(&row.await?)
+}
+
 fn upload_from_row(row: &SqliteRow) -> sqlx::Result<Upload> {
     Ok(Upload {
         id: row.try_get("id")?,
@@ -492,6 +550,7 @@ fn upload_from_row(row: &SqliteRow) -> sqlx::Result<Upload> {
         checksum_sha256: row.try_get("checksum_sha256")?,
         owner: row.try_get("owner")?,
         external_id: row.try_get("external_id")?,
+        recipe: row.try_get("recipe")?,
         metadata: row.try_get::<Json<_>, _>("metadata")?.0,
         traceparent: row.try_get("traceparent")?,
         status: decode(row, "status")?,

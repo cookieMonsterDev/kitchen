@@ -5,6 +5,7 @@ mod error;
 mod events;
 mod health;
 mod id;
+mod jobs;
 #[cfg(test)]
 mod tests;
 mod uploads;
@@ -20,6 +21,7 @@ use axum::{
 
 use crate::{
     config::{ApiKey, UploadSettings},
+    recipes::Recipes,
     storage::Buckets,
     store::Store,
     telemetry::{Telemetry, record_request},
@@ -32,6 +34,7 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 pub struct ApiConfig {
     pub api_keys: Vec<ApiKey>,
     pub uploads: UploadSettings,
+    pub recipes: Arc<Recipes>,
     pub max_concurrent_requests: u32,
     pub telemetry: Telemetry,
 }
@@ -41,28 +44,45 @@ struct Api {
     store: Store,
     buckets: Arc<Buckets>,
     uploads: UploadSettings,
+    recipes: Arc<Recipes>,
     admission: Admission,
 }
 
 pub fn router(store: Store, buckets: Arc<Buckets>, config: ApiConfig) -> Router {
     let api = Arc::new(Api {
-        store,
+        store: store.clone(),
         buckets,
         uploads: config.uploads,
+        recipes: config.recipes,
         admission: Admission::new(config.api_keys, config.max_concurrent_requests),
     });
-    Router::new()
+    let routes = Router::new()
         .route("/v1/uploads", post(uploads::create))
         .route("/v1/uploads/{id}", get(uploads::read))
         .route("/v1/uploads/{id}/check", post(uploads::check))
+        .route("/v1/jobs/{id}/retry", post(jobs::retry))
         .route("/v1/events/{id}/redeliver", post(events::redeliver))
         .route_layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Covers only the routes above: probes must work without a key and under load.
         .route_layer(from_fn_with_state(Arc::clone(&api), admit))
         .route_layer(from_fn_with_state(config.telemetry, record_request))
+        .with_state(api);
+    add_health(routes, store)
+}
+
+/// All that a node for processing answers.
+pub fn health_router(store: Store) -> Router {
+    add_health(Router::new(), store)
+}
+
+/// Adds the health probes, and the answers to requests that no route handles.
+fn add_health(routes: Router, store: Store) -> Router {
+    let health = Router::new()
         .route("/health/live", get(health::live))
         .route("/health/ready", get(health::ready))
+        .with_state(store);
+    routes
+        .merge(health)
         .fallback(async || ApiError::not_found("no such path"))
         .method_not_allowed_fallback(async || ApiError::method_not_allowed())
-        .with_state(api)
 }

@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
+use crate::recipes::JobSpec;
+
 /// An enum stored and sent as text.
 macro_rules! text_enum {
     ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
@@ -47,6 +49,8 @@ text_enum!(EventType {
     UploadCompleted => "upload.completed",
     UploadRejected => "upload.rejected",
     UploadExpired => "upload.expired",
+    JobCompleted => "job.completed",
+    JobFailed => "job.failed",
     FileReady => "file.ready",
 });
 
@@ -54,6 +58,17 @@ text_enum!(EventStatus {
     Pending => "pending",
     Delivered => "delivered",
     Failed => "failed",
+});
+
+text_enum!(JobStatus {
+    Pending => "pending",
+    Completed => "completed",
+    Failed => "failed",
+});
+
+// The concurrency limit a job counts against.
+text_enum!(JobClass {
+    Image => "image",
 });
 
 pub type Metadata = Map<String, Value>;
@@ -74,6 +89,8 @@ pub struct NewUpload {
     pub checksum_sha256: Option<String>,
     pub owner: String,
     pub external_id: Option<String>,
+    /// `None` means no processing.
+    pub recipe: Option<String>,
     pub metadata: Metadata,
     pub traceparent: Option<String>,
     pub created_at: Timestamp,
@@ -93,6 +110,7 @@ pub struct Upload {
     pub checksum_sha256: Option<String>,
     pub owner: String,
     pub external_id: Option<String>,
+    pub recipe: Option<String>,
     pub metadata: Metadata,
     pub traceparent: Option<String>,
     pub status: UploadStatus,
@@ -113,6 +131,19 @@ pub struct File {
     pub content_type: String,
     pub checksum_sha256: Option<String>,
     pub version: FileVersion,
+    /// `None` until a job has examined the file.
+    pub media: Option<Media>,
+}
+
+/// What a file shows or plays. Sizes are as displayed, after rotation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Media {
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// `None` for a still image, like the codecs.
+    pub duration_seconds: Option<f64>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
 }
 
 /// The provider's identity of the exact bytes that were verified.
@@ -125,6 +156,48 @@ pub struct FileVersion {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rejection {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewJob {
+    pub id: String,
+    pub name: String,
+    pub class: JobClass,
+    pub spec: JobSpec,
+}
+
+/// How often a job is tried before it fails.
+pub const MAX_ATTEMPTS: u32 = 3;
+
+/// A job as the API and the webhooks show it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Job {
+    pub id: String,
+    pub name: String,
+    /// Text, because a newer node may record kinds this version does not know.
+    pub kind: String,
+    pub status: JobStatus,
+    pub attempts: u32,
+    pub outputs: Vec<Output>,
+    pub error: Option<JobError>,
+    pub finished_at: Option<Timestamp>,
+}
+
+/// A file that a job stored in the bucket.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Output {
+    pub key: String,
+    pub content_type: String,
+    pub size: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_seconds: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JobError {
     pub code: String,
     pub message: String,
 }

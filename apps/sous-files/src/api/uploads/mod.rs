@@ -13,9 +13,9 @@ use serde::Serialize;
 use super::{Api, error::ApiError, id::Id};
 use crate::{
     config::{ApiKey, BucketConfig},
-    model::{Event, File, Metadata, NewUpload, Rejection, Upload, UploadStatus, new_id},
+    model::{Event, File, Job, Metadata, NewUpload, Rejection, Upload, UploadStatus, new_id},
     storage::{Bucket, PresignedRequest, PutConditions},
-    store::{CreateOutcome, IdempotencyLookup, WaitingLimits},
+    store::{CreateOutcome, IdempotencyLookup, UploadDetails, WaitingLimits},
     telemetry::current_traceparent,
 };
 use request::{idempotency_key, traceparent};
@@ -36,6 +36,7 @@ pub struct UploadBody {
     checksum_sha256: Option<String>,
     owner: String,
     external_id: Option<String>,
+    recipe: Option<String>,
     metadata: Metadata,
     created_at: Timestamp,
     expires_at: Timestamp,
@@ -44,6 +45,8 @@ pub struct UploadBody {
     rejection: Option<Rejection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     request: Option<PresignedRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jobs: Option<Vec<Job>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     events: Option<Vec<Event>>,
 }
@@ -60,6 +63,7 @@ impl From<Upload> for UploadBody {
             checksum_sha256: upload.checksum_sha256,
             owner: upload.owner,
             external_id: upload.external_id,
+            recipe: upload.recipe,
             metadata: upload.metadata,
             created_at: upload.created_at,
             expires_at: upload.expires_at,
@@ -67,6 +71,7 @@ impl From<Upload> for UploadBody {
             file: upload.file,
             rejection: upload.rejection,
             request: None,
+            jobs: None,
             events: None,
         }
     }
@@ -97,6 +102,7 @@ pub async fn create(
         IdempotencyLookup::Repeated(upload) => return Ok(repeated(*upload, bucket)),
         IdempotencyLookup::Conflict => return Err(idempotency_conflict()),
     }
+    let recipe = request.resolve_recipe(&api.recipes)?;
     if bucket.is_taken(&request.key).await? {
         return Err(key_taken());
     }
@@ -115,6 +121,7 @@ pub async fn create(
         checksum_sha256: request.checksum_sha256,
         owner: request.owner,
         external_id: request.external_id,
+        recipe,
         metadata: request.metadata,
         traceparent: current_traceparent().or_else(|| traceparent(&headers)),
         created_at,
@@ -146,12 +153,17 @@ pub async fn read(
     Extension(api_key): Extension<Arc<ApiKey>>,
     Id(id): Id,
 ) -> Result<Json<UploadBody>, ApiError> {
-    let (upload, events) = api
+    let UploadDetails {
+        upload,
+        jobs,
+        events,
+    } = api
         .store
         .upload(&api_key.id, &id)
         .await?
         .ok_or_else(no_such_upload)?;
     Ok(Json(UploadBody {
+        jobs: Some(jobs),
         events: Some(events),
         ..upload.into()
     }))

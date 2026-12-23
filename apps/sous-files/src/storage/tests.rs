@@ -1,10 +1,19 @@
 use reqwest::header::CONTENT_LENGTH;
 use sha2::{Digest, Sha256};
 
-use tokio::{net::TcpListener, time::Instant};
+use tempfile::tempdir;
+use tokio::{
+    io::{AsyncReadExt, BufReader},
+    net::TcpListener,
+    task::JoinHandle,
+    time::Instant,
+};
 
 use super::*;
-use crate::{config::Secret, testing::bucket_config};
+use crate::{
+    config::Secret,
+    testing::{self, bucket_config},
+};
 
 const HOUR: Duration = Duration::from_hours(1);
 
@@ -109,6 +118,166 @@ async fn reports_an_unreachable_provider_without_the_url() {
     }
 }
 
+/// Accepts one connection, reads `body_bytes` after the head of the request, answers with
+/// `answer` and keeps the connection open. Returns the endpoint and the head.
+async fn serve_once(body_bytes: u64, answer: &'static str) -> (String, JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let head = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        let mut body = (&mut stream).take(body_bytes);
+        tokio::io::copy(&mut body, &mut tokio::io::sink())
+            .await
+            .unwrap();
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        // Waits for the client to leave.
+        let _ = stream.read_to_end(&mut Vec::new()).await;
+        String::from_utf8(head).unwrap()
+    });
+    (endpoint, head)
+}
+
+/// Downloads a file of 5 bytes.
+async fn download(answer: &'static str) -> Result<Vec<u8>, StorageError> {
+    let (endpoint, _) = serve_once(0, answer).await;
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("input");
+    let file = File {
+        size: 5,
+        ..testing::file()
+    };
+    let bucket = bucket(Provider::Garage, &endpoint);
+    bucket.download("a", &file, &path).await?;
+    Ok(std::fs::read(path).unwrap())
+}
+
+#[tokio::test]
+async fn downloads_a_file_only_as_a_whole() {
+    let whole = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello";
+    assert_eq!(download(whole).await.unwrap(), b"hello");
+    for (other, problem) in [
+        ("content-length: 3\r\n\r\nhel", "sent 3 of 5"),
+        ("content-length: 6\r\n\r\nhello!", "sent 6 of 5"),
+        ("content-length: 0\r\n\r\n", "sent 0 of 5"),
+        (
+            "transfer-encoding: chunked\r\n\r\n3\r\nhel\r\n0\r\n\r\n",
+            "sent 3 of 5",
+        ),
+    ] {
+        let answer = format!("HTTP/1.1 200 OK\r\n{other}").leak();
+        let error = download(answer).await.unwrap_err();
+        assert!(matches!(error, StorageError::Unavailable(_)), "{error:?}");
+        assert!(error.to_string().contains(problem), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn reports_a_file_that_cannot_be_saved_locally() {
+    let answer = "HTTP/1.1 200 OK\r\ncontent-length: 42\r\n\r\n";
+    let (endpoint, _) = serve_once(0, answer).await;
+    let path = Path::new("/missing/input");
+    let bucket = bucket(Provider::Garage, &endpoint);
+    let result = bucket.download("a", &testing::file(), path).await;
+    assert!(
+        matches!(result, Err(StorageError::LocalFile(_))),
+        "{result:?}"
+    );
+}
+
+/// More than the buffers of a connection hold.
+const LARGE: u64 = 32 * 1024 * 1024;
+
+async fn store_large_file(endpoint: &str) -> Result<u64, StorageError> {
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(LARGE).unwrap();
+    bucket(Provider::Seaweedfs, endpoint)
+        .store("a.outputs/web/file.webp", "image/webp", file.into())
+        .await
+}
+
+#[tokio::test]
+async fn stores_a_file_with_its_type_and_without_conditions() {
+    let answer = "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+    let (endpoint, head) = serve_once(LARGE, answer).await;
+    assert_eq!(store_large_file(&endpoint).await.unwrap(), LARGE);
+
+    let head = head.await.unwrap().to_lowercase();
+    assert!(head.starts_with("put /files/a.outputs/web/file.webp?"));
+    for header in ["content-type: image/webp", "content-length: 33554432"] {
+        assert!(head.contains(header), "{head}");
+    }
+    assert!(!head.contains("if-none-match"), "{head}");
+}
+
+#[tokio::test]
+async fn stops_sending_a_file_that_nobody_waits_for() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let storing = tokio::spawn(async move { store_large_file(&endpoint).await });
+    let (mut stream, _) = listener.accept().await.unwrap();
+    stream.read_u8().await.unwrap();
+    storing.abort();
+    assert!(storing.await.unwrap_err().is_cancelled());
+
+    let mut received = Vec::new();
+    let _ = stream.read_to_end(&mut received).await;
+    assert!((received.len() as u64) < LARGE);
+}
+
+// The clock of these two can run ahead of the connections, so they do not measure the time.
+
+#[tokio::test(start_paused = true)]
+async fn gives_up_on_a_download_that_stalls() {
+    for answer in ["", "HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhel"] {
+        let error = download(answer).await.unwrap_err();
+        assert!(error.to_string().contains("stalled"), "{error}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn gives_up_on_storing_a_file_when_nothing_moves() {
+    for read_bytes in [0, LARGE] {
+        let (endpoint, _head) = serve_once(read_bytes, "").await;
+        let error = store_large_file(&endpoint).await.unwrap_err();
+        assert!(error.to_string().contains("stalled"), "{error}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ends_a_transfer_only_when_it_stalls() {
+    const STEPS: u32 = 5;
+    let steps = |pause| {
+        stream::iter(0..STEPS).then(move |_| async move {
+            sleep(pause).await;
+            Ok(Bytes::new())
+        })
+    };
+    let receive = async |pause| {
+        let chunks = end_when_stalled(steps(pause).boxed());
+        chunks.try_for_each(async |_| Ok(())).await
+    };
+    let send = async |pause| {
+        let progress = Notify::new();
+        let transfer = steps(pause).for_each(async |_| progress.notify_one());
+        while_moving(transfer, &progress).await
+    };
+    let steady = STALL_TIMEOUT / 2;
+    let started_at = Instant::now();
+    receive(steady).await.unwrap();
+    send(steady).await.unwrap();
+    assert_eq!(started_at.elapsed(), steady * STEPS * 2);
+
+    let started_at = Instant::now();
+    assert!(receive(STALL_TIMEOUT * 2).await.is_err());
+    assert!(send(STALL_TIMEOUT * 2).await.is_err());
+    assert_eq!(started_at.elapsed(), STALL_TIMEOUT * 2);
+}
+
 /// Tests against the servers of `compose.test.yaml`.
 mod live {
     use super::*;
@@ -201,6 +370,39 @@ mod live {
 
     #[tokio::test]
     #[ignore = "needs compose.test.yaml"]
+    async fn stores_files_in_place_of_older_ones_and_downloads_them() {
+        let directory = tempdir().unwrap();
+        let [source, target] = ["source", "target"].map(|name| directory.path().join(name));
+        for bucket in [seaweedfs(), garage()] {
+            let key = new_key("é cat.png.outputs/web/file.webp");
+            let mut older = None;
+            for size in [3, 20_000_000, 0] {
+                let body: Vec<u8> = (0..size).map(|byte: u32| (byte % 251) as u8).collect();
+                std::fs::write(&source, &body).unwrap();
+                let file = fs::File::open(&source).await.unwrap();
+                let stored_bytes = bucket.store(&key, "image/webp", file).await.unwrap();
+                assert_eq!(stored_bytes, body.len() as u64);
+
+                let stored = bucket.stat(&key).await.unwrap().unwrap();
+                assert_eq!(stored.content_type.as_deref(), Some("image/webp"));
+                let file = File {
+                    size: stored.size,
+                    version: stored.version,
+                    ..testing::file()
+                };
+                bucket.download(&key, &file, &target).await.unwrap();
+                assert!(std::fs::read(&target).unwrap() == body);
+                if let Some(older) = older.replace(file) {
+                    let result = bucket.download(&key, &older, &target).await;
+                    assert!(matches!(result, Err(StorageError::Changed)), "{result:?}");
+                }
+            }
+            bucket.delete(&key).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs compose.test.yaml"]
     async fn refuses_a_put_that_breaks_the_promise() {
         for bucket in [seaweedfs(), garage()] {
             let key = new_key("a.txt");
@@ -267,7 +469,7 @@ mod live {
         for version in [&old, &new] {
             let query = [("versionId", version.version_id.as_deref().unwrap())];
             bucket
-                .send(Method::DELETE, "a.txt", &query, Vec::new(), None)
+                .send(Method::DELETE, "a.txt", &query, Vec::new())
                 .await
                 .unwrap();
         }

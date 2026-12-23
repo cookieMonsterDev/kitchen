@@ -36,6 +36,7 @@ pub async fn inspect(bucket: &Bucket, upload: &Upload) -> Result<Finding, Storag
             content_type: upload.content_type.clone(),
             checksum_sha256: stored.checksum_sha256,
             version: stored.version,
+            media: None,
         }),
         Err(rejection) => Finding::Rejected(rejection),
     })

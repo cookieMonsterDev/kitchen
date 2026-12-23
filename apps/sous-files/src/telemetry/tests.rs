@@ -119,11 +119,13 @@ async fn exports_few_metrics_with_few_attributes() {
     let collector = Collector::start().await;
     let telemetry = collector.telemetry();
     Journey::of_one_upload(telemetry.clone()).await;
-    let failure = async { Err("failed") };
-    telemetry
-        .clone()
-        .record_work(Work::Check, None, failure)
-        .await;
+    let job = Work::Job {
+        kind: "thumbnail".to_owned(),
+    };
+    for work in [Work::Check, job] {
+        let failure = async { Err("failed") };
+        telemetry.clone().record_work(work, None, failure).await;
+    }
     telemetry.shutdown().await;
 
     let expected = [
@@ -143,6 +145,10 @@ async fn exports_few_metrics_with_few_attributes() {
         (
             "sous_files.delivery.try.duration",
             vec!["outcome=delivered"],
+        ),
+        (
+            "sous_files.job.duration",
+            vec!["kind=thumbnail outcome=failed"],
         ),
     ];
     let metrics = collector.metrics();
@@ -418,6 +424,7 @@ impl Journey {
         let api = ApiConfig {
             api_keys: vec![api_key("web")],
             uploads: upload_settings(),
+            recipes: Arc::default(),
             max_concurrent_requests: 10,
             telemetry: telemetry.clone(),
         };
@@ -444,6 +451,7 @@ impl Journey {
         let checks = checks::run(
             keeper.clone(),
             buckets,
+            Arc::default(),
             upload_settings(),
             telemetry.clone(),
             shutdown.clone(),
@@ -458,7 +466,7 @@ impl Journey {
         let work = async { tokio::join!(checks, deliveries, stop) };
         timeout(PATIENCE, work).await.expect("both events arrive");
 
-        let (upload, _) = store.upload("web", id).await.unwrap().unwrap();
+        let upload = store.upload("web", id).await.unwrap().unwrap().upload;
         let webhooks = outside.webhooks.lock().unwrap();
         Self {
             url: created["request"]["url"].as_str().unwrap().to_owned(),

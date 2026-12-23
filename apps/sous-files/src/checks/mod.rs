@@ -6,7 +6,7 @@ mod signatures;
 mod testing;
 mod verification;
 
-use std::{sync::Arc, time::Duration};
+use std::{fmt::Display, sync::Arc, time::Duration};
 
 use futures_util::future::join_all;
 use jiff::Timestamp;
@@ -14,11 +14,12 @@ use tracing::{debug, info, warn};
 
 use crate::{
     config::UploadSettings,
-    model::{EventType, File, Rejection, Upload, UploadStatus},
-    storage::{Bucket, Buckets, StorageError},
+    model::{EventType, File, NewJob, Rejection, Upload, UploadStatus},
+    recipes::Recipes,
+    storage::{Bucket, Buckets},
     store::{Lease, Leased, Store, StoreError},
     telemetry::{Outcome, Telemetry, Work},
-    webhooks::upload_event,
+    webhooks::{file_ready, upload_event},
     worker::{self, LeaseKeeper, Shutdown},
 };
 use schedule::{DueChecks, next_check_at, next_deletion_at, retry_at};
@@ -32,11 +33,11 @@ const CONCURRENCY: usize = 64;
 pub async fn run(
     keeper: LeaseKeeper,
     buckets: Arc<Buckets>,
+    recipes: Arc<Recipes>,
     settings: UploadSettings,
     telemetry: Telemetry,
     shutdown: Shutdown,
 ) {
-    report_removed_buckets(&keeper.store, &buckets).await;
     let loops = buckets.iter().map(|(alias, bucket)| {
         let due_checks = DueChecks::new(
             keeper.store.clone(),
@@ -47,6 +48,7 @@ pub async fn run(
         let checker = Checker {
             store: keeper.store.clone(),
             bucket: Arc::clone(bucket),
+            recipes: Arc::clone(&recipes),
             first_check_after: settings.first_check_after,
         };
         let (keeper, telemetry) = (&keeper, &telemetry);
@@ -74,23 +76,6 @@ pub async fn run(
     join_all(loops).await;
 }
 
-/// Nothing checks the uploads of a bucket that is no longer configured.
-async fn report_removed_buckets(store: &Store, buckets: &Buckets) {
-    match store.unfinished_uploads().await {
-        Ok(unfinished) => {
-            for (bucket, uploads) in unfinished {
-                if !buckets.contains_key(&bucket) {
-                    warn!(
-                        bucket,
-                        uploads, "uploads wait for a bucket that is not configured"
-                    );
-                }
-            }
-        }
-        Err(error) => warn!(%error, "cannot look for uploads of removed buckets"),
-    }
-}
-
 /// Carries the taken checks of one bucket to their end. The methods that record a result
 /// return `false` when the lease was lost, in which case they have changed nothing. An
 /// [`Outcome`] is only for telemetry.
@@ -98,6 +83,7 @@ async fn report_removed_buckets(store: &Store, buckets: &Buckets) {
 struct Checker {
     store: Store,
     bucket: Arc<Bucket>,
+    recipes: Arc<Recipes>,
     first_check_after: Duration,
 }
 
@@ -128,9 +114,19 @@ impl Checker {
         // at the end of the grace period.
         let started_at = Timestamp::now();
         match inspect(&self.bucket, &upload).await {
-            Ok(Finding::Verified(file)) => {
-                (Ok("completed"), self.complete(lease, upload, file).await)
-            }
+            Ok(Finding::Verified(file)) => match self.new_jobs(&upload) {
+                Some(jobs) => (
+                    Ok("completed"),
+                    self.complete(lease, upload, file, jobs).await,
+                ),
+                None => {
+                    let problem = "its recipe is not configured for this content type";
+                    (
+                        Err("failed"),
+                        self.retry_later(lease, &upload, &problem).await,
+                    )
+                }
+            },
             Ok(Finding::Rejected(rejection)) => {
                 (Ok("rejected"), self.reject(lease, upload, rejection).await)
             }
@@ -145,19 +141,31 @@ impl Checker {
         }
     }
 
+    /// Returns `None` when the recipe was removed or changed after the upload was created.
+    fn new_jobs(&self, upload: &Upload) -> Option<Vec<NewJob>> {
+        let Some(name) = &upload.recipe else {
+            return Some(Vec::new());
+        };
+        self.recipes.named(name)?.new_jobs(&upload.content_type)
+    }
+
     async fn complete(
         &self,
         lease: &Lease,
         mut upload: Upload,
         file: File,
+        jobs: Vec<NewJob>,
     ) -> Result<bool, StoreError> {
         upload.status = UploadStatus::Completed;
         upload.file = Some(file.clone());
-        let events = [EventType::UploadCompleted, EventType::FileReady]
-            .map(|kind| upload_event(kind, &upload));
+        let mut events = vec![upload_event(EventType::UploadCompleted, &upload)];
+        // Otherwise the last job reports it.
+        if jobs.is_empty() {
+            events.push(file_ready(&upload, &[]));
+        }
         let is_recorded = self
             .store
-            .complete_upload(lease, &file, events.into())
+            .complete_upload(lease, &file, jobs, events)
             .await?;
         if is_recorded {
             info!(upload_id = upload.id, outcome = "completed", "checked");
@@ -239,7 +247,7 @@ impl Checker {
         &self,
         lease: &Lease,
         upload: &Upload,
-        error: &StorageError,
+        error: &impl Display,
     ) -> Result<bool, StoreError> {
         let next = retry_at(upload, Timestamp::now());
         warn!(
@@ -264,9 +272,11 @@ mod tests {
     use crate::{
         config::{BucketConfig, Provider},
         model::{EventStatus, NewUpload},
-        store::{CheckReason, testing::TestDatabase},
+        storage::testing::MemoryBucket,
+        store::{CheckReason, UploadDetails, testing::TestDatabase},
         testing::{
-            LEASE, NO_LIMITS, bucket_config, file, lease_keeper, new_upload, upload_settings,
+            LEASE, NO_LIMITS, bucket_config, file, lease_keeper, new_upload, recipe,
+            upload_settings,
         },
     };
 
@@ -306,15 +316,19 @@ mod tests {
                 checker: Checker {
                     store: database.open().await,
                     bucket: Arc::new(bucket),
+                    recipes: Arc::default(),
                     first_check_after: Duration::ZERO,
                 },
                 _database: database,
             }
         }
 
-        /// It has no age yet, so postponed checks are due at once.
         async fn create(&self) -> String {
-            let mut upload = new_upload("a.png");
+            self.create_with(new_upload("a.png")).await
+        }
+
+        /// It has no age yet, so postponed checks are due at once.
+        async fn create_with(&self, mut upload: NewUpload) -> String {
             upload.created_at += Duration::from_secs(60);
             let id = upload.id.clone();
             let store = &self.checker.store;
@@ -334,7 +348,8 @@ mod tests {
         }
 
         async fn read(&self, id: &str) -> (Upload, Vec<String>) {
-            let (upload, events) = self.checker.store.upload("web", id).await.unwrap().unwrap();
+            let UploadDetails { upload, events, .. } =
+                self.checker.store.upload("web", id).await.unwrap().unwrap();
             assert!(events.iter().all(|e| e.status == EventStatus::Pending));
             (upload, events.into_iter().map(|event| event.kind).collect())
         }
@@ -388,6 +403,7 @@ mod tests {
                 "photos".to_owned(),
                 Arc::clone(&fixture.checker.bucket),
             )])),
+            Arc::default(),
             upload_settings(),
             Telemetry::default(),
             shutdown.clone(),
@@ -426,6 +442,7 @@ mod tests {
         tokio::spawn(run(
             lease_keeper(&store, &shutdown),
             Arc::new(Buckets::from(buckets)),
+            Arc::default(),
             upload_settings(),
             Telemetry::default(),
             shutdown.clone(),
@@ -449,7 +466,7 @@ mod tests {
         let checker = &fixture.checker;
         assert!(
             checker
-                .complete(&lease, upload.clone(), file())
+                .complete(&lease, upload.clone(), file(), vec![])
                 .await
                 .unwrap()
         );
@@ -468,7 +485,64 @@ mod tests {
         let payload = &delivery[0].item.payload;
         assert!(payload.contains("\"status\":\"completed\""), "{payload}");
 
-        assert!(!checker.complete(&lease, upload, file()).await.unwrap());
+        assert!(
+            !checker
+                .complete(&lease, upload, file(), vec![])
+                .await
+                .unwrap()
+        );
+    }
+
+    fn recipes() -> Arc<Recipes> {
+        let recipe = recipe("photo", &[], &["web", "archive"]);
+        Arc::new(Recipes(vec![recipe]))
+    }
+
+    /// The bucket has its file.
+    async fn fixture_with_recipe(content_type: &str) -> (Fixture, String) {
+        let files = MemoryBucket::default();
+        files.put("a.png", content_type, [0; 42].as_slice());
+        let fixture = Fixture::with_bucket(files.start().await).await;
+        let upload = NewUpload {
+            recipe: Some("photo".to_owned()),
+            content_type: content_type.to_owned(),
+            ..new_upload("a.png")
+        };
+        let id = fixture.create_with(upload).await;
+        (fixture, id)
+    }
+
+    #[tokio::test]
+    async fn leaves_the_report_of_a_ready_file_to_its_jobs() {
+        let (mut fixture, id) = fixture_with_recipe("image/avif").await;
+        fixture.checker.recipes = recipes();
+        let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+        assert_eq!(fixture.checker.run(&lease, upload).await, Ok("completed"));
+
+        let details = fixture.checker.store.upload("web", &id).await;
+        let details = details.unwrap().unwrap();
+        let names: Vec<_> = details.jobs.iter().map(|job| job.name.as_str()).collect();
+        assert_eq!(names, ["web", "archive"]);
+        let events: Vec<_> = details.events.into_iter().map(|e| e.kind).collect();
+        assert_eq!(events, [EventType::UploadCompleted.as_str()]);
+    }
+
+    #[tokio::test]
+    async fn waits_for_a_recipe_that_is_not_configured_for_the_file() {
+        for (content_type, recipes) in [
+            ("image/avif", Arc::default()),
+            ("application/pdf", recipes()),
+        ] {
+            let (mut fixture, id) = fixture_with_recipe(content_type).await;
+            fixture.checker.recipes = recipes;
+            let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+            assert_eq!(fixture.checker.run(&lease, upload).await, Err("failed"));
+
+            let (waiting, events) = fixture.read(&id).await;
+            assert_eq!(waiting.status, UploadStatus::Pending);
+            assert!(events.is_empty());
+            fixture.wait_for_retry().await;
+        }
     }
 
     #[tokio::test]
@@ -508,7 +582,12 @@ mod tests {
 
         fixture.signal(&id).await;
         let (lease, upload) = fixture.take(CheckReason::Signal).await.unwrap();
-        assert!(checker.complete(&lease, upload, file()).await.unwrap());
+        assert!(
+            checker
+                .complete(&lease, upload, file(), vec![])
+                .await
+                .unwrap()
+        );
         assert_eq!(fixture.read(&id).await.0.status, UploadStatus::Completed);
     }
 
@@ -580,7 +659,12 @@ mod tests {
         let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
         fixture.signal(&id).await;
         let checker = &fixture.checker;
-        assert!(checker.complete(&lease, upload, file()).await.unwrap());
+        assert!(
+            checker
+                .complete(&lease, upload, file(), vec![])
+                .await
+                .unwrap()
+        );
 
         fixture.assert_nothing_is_due().await;
         let (completed, events) = fixture.read(&id).await;

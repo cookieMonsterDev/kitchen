@@ -19,8 +19,10 @@ use tracing::{info, warn};
 use crate::{
     api::{self, ApiConfig},
     checks,
-    config::Config,
+    config::{Config, Role},
     http,
+    jobs::{self, Workspace},
+    media,
     storage::{Bucket, Buckets},
     store::Store,
     telemetry::Telemetry,
@@ -55,6 +57,9 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
         .with_context(|| format!("cannot listen on {}", config.listen_addr))?;
     info!(address = %listener.local_addr()?, "listening");
 
+    if config.role != Role::Api && !config.recipes.0.is_empty() {
+        media::check_tools().await?;
+    }
     let client = http_client()?;
     let buckets: Arc<Buckets> = Arc::new(
         config
@@ -63,6 +68,8 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
             .map(|(alias, bucket)| (alias, Arc::new(Bucket::new(bucket, client.clone()))))
             .collect(),
     );
+    report_missing_buckets(&store, &buckets).await;
+    let recipes = Arc::new(config.recipes);
     let shutdown = Shutdown::default();
     let keeper = LeaseKeeper {
         store: store.clone(),
@@ -74,28 +81,45 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
         uploads: config.uploads,
         max_concurrent_requests: config.max_concurrent_requests,
         telemetry: telemetry.clone(),
+        recipes: Arc::clone(&recipes),
     };
 
     let mut parts = JoinSet::new();
-    parts.spawn(checks::run(
-        keeper.clone(),
-        Arc::clone(&buckets),
-        config.uploads,
-        telemetry.clone(),
-        shutdown.clone(),
-    ));
-    parts.spawn(webhooks::run(
-        keeper,
-        config.webhook,
-        client,
-        telemetry,
-        shutdown.clone(),
-    ));
-    parts.spawn(http::serve(
-        listener,
-        api::router(store.clone(), buckets, api),
-        shutdown.clone(),
-    ));
+    if config.role != Role::Api {
+        let workspace = Workspace::create(&config.temp_dir).with_context(|| {
+            let directory = config.temp_dir.display();
+            format!("cannot keep temporary files in {directory}")
+        })?;
+        parts.spawn(jobs::run(
+            keeper.clone(),
+            Arc::clone(&buckets),
+            config.processing,
+            workspace,
+            telemetry.clone(),
+            shutdown.clone(),
+        ));
+    }
+    let router = if config.role == Role::Processing {
+        api::health_router(store.clone())
+    } else {
+        parts.spawn(checks::run(
+            keeper.clone(),
+            Arc::clone(&buckets),
+            recipes,
+            config.uploads,
+            telemetry.clone(),
+            shutdown.clone(),
+        ));
+        parts.spawn(webhooks::run(
+            keeper.clone(),
+            config.webhook,
+            client,
+            telemetry.clone(),
+            shutdown.clone(),
+        ));
+        api::router(store.clone(), Arc::clone(&buckets), api)
+    };
+    parts.spawn(http::serve(listener, router, shutdown.clone()));
 
     tokio::select! {
         result = parts.join_next() => {
@@ -120,6 +144,23 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Nothing finishes the uploads of a bucket that is not configured, such as a removed one.
+async fn report_missing_buckets(store: &Store, buckets: &Buckets) {
+    match store.unfinished_uploads().await {
+        Ok(unfinished) => {
+            for (bucket, uploads) in unfinished {
+                if !buckets.contains_key(&bucket) {
+                    warn!(
+                        bucket,
+                        uploads, "uploads wait for a bucket that is not configured"
+                    );
+                }
+            }
+        }
+        Err(error) => warn!(%error, "cannot look for uploads of missing buckets"),
+    }
+}
+
 /// Raises the limit of the process, which on many systems is 1024. Clients could then take
 /// all files, and leave none for the connections to buckets and the webhook endpoint.
 fn allow_open_files() {
@@ -140,13 +181,13 @@ fn allow_open_files() {
     }
 }
 
-/// The client for buckets and the webhook endpoint. It follows no redirects: a signed
-/// request is only meant for the configured host.
+/// The client for buckets and the webhook endpoint, which limit the time of their requests
+/// themselves: a `read_timeout` would also cover all the time it takes to send a large file.
+/// It follows no redirects: a signed request is only meant for the configured host.
 fn http_client() -> anyhow::Result<reqwest::Client> {
     reqwest::Client::builder()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(5))
-        .read_timeout(Duration::from_secs(30))
         .build()
         .context("cannot create the HTTP client")
 }

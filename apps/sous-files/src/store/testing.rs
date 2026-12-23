@@ -3,6 +3,11 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 use super::Store;
+use crate::{
+    media::ImageFormat,
+    model::{JobClass, NewJob, new_id},
+    recipes::JobSpec,
+};
 
 /// An empty database of its own for one test.
 pub struct TestDatabase {
@@ -22,5 +27,17 @@ impl TestDatabase {
     /// Every call gives another node.
     pub async fn open(&self) -> Store {
         Store::open(&self.path).await.unwrap()
+    }
+}
+
+/// A conversion of an image.
+pub fn new_job(name: &str) -> NewJob {
+    NewJob {
+        id: new_id("job"),
+        name: name.to_owned(),
+        class: JobClass::Image,
+        spec: JobSpec::Convert {
+            format: ImageFormat::Webp,
+        },
     }
 }

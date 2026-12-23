@@ -24,7 +24,7 @@ use crate::{
     worker::{self, LeaseKeeper, Shutdown},
 };
 
-pub use payload::upload_event;
+pub use payload::{file_ready, job_events, upload_event};
 
 const MAX_CONCURRENT_DELIVERIES: usize = 32;
 

@@ -14,11 +14,13 @@ use tower::ServiceExt;
 use super::*;
 use crate::{
     config::{BucketConfig, Provider},
-    model::{EventType, NewUpload, Upload},
+    media::ImageFormat,
+    model::{EventType, JobClass, JobError, NewJob, NewUpload, Upload},
+    recipes::JobSpec,
     storage::Bucket,
     store::{CheckReason, CreateOutcome, testing::TestDatabase},
     testing::{LEASE, NO_LIMITS, api_key, bucket_config, file, new_upload, upload_settings},
-    webhooks::upload_event,
+    webhooks::{job_events, upload_event},
 };
 
 struct Node {
@@ -77,6 +79,7 @@ impl Node {
         let config = ApiConfig {
             api_keys,
             uploads: upload_settings(),
+            recipes: Arc::default(),
             max_concurrent_requests,
             telemetry: Telemetry::default(),
         };
@@ -118,7 +121,11 @@ impl Node {
 
     /// Records the upload that [`upload_request`] asks for, created `age` ago.
     async fn record(&self, age: Duration) -> Upload {
-        let request: uploads::CreateRequest = serde_json::from_value(upload_request()).unwrap();
+        self.record_request(upload_request(), age).await
+    }
+
+    async fn record_request(&self, request: Value, age: Duration) -> Upload {
+        let request: uploads::CreateRequest = serde_json::from_value(request).unwrap();
         let created_at = Timestamp::now() - age;
         let upload = NewUpload {
             id: "upl_1".to_owned(),
@@ -126,16 +133,22 @@ impl Node {
             request_hash: request.hash(),
             created_at,
             expires_at: created_at + Duration::from_secs(60),
+            recipe: request.recipe,
             metadata: request.metadata,
             ..new_upload(&request.key)
         };
         let outcome = self.store.create_upload(upload, NO_LIMITS).await.unwrap();
         assert!(matches!(outcome, CreateOutcome::Created(_)));
-        self.store.upload("web", "upl_1").await.unwrap().unwrap().0
+        self.store
+            .upload("web", "upl_1")
+            .await
+            .unwrap()
+            .unwrap()
+            .upload
     }
 
     /// Records the upload of [`Self::record`] with its file. Returns the ID of the event.
-    async fn record_completed(&self) -> String {
+    async fn record_completed(&self, jobs: Vec<NewJob>) -> String {
         let upload = self.record(Duration::ZERO).await;
         let event = upload_event(EventType::UploadCompleted, &upload);
         let event_id = event.id.clone();
@@ -146,7 +159,7 @@ impl Node {
             .unwrap();
         let is_recorded = self
             .store
-            .complete_upload(&checks[0].lease, &file(), vec![event])
+            .complete_upload(&checks[0].lease, &file(), jobs, vec![event])
             .await
             .unwrap();
         assert!(is_recorded);
@@ -294,6 +307,9 @@ async fn answers_every_failure_as_json() {
         node.call("POST", &format!("/v1/uploads/{id}/check"))
             .await
             .assert_error(404, "not_found");
+        node.call("POST", &format!("/v1/jobs/{id}/retry"))
+            .await
+            .assert_error(404, "not_found");
         node.call("POST", &format!("/v1/events/{id}/redeliver"))
             .await
             .assert_error(404, "not_found");
@@ -320,7 +336,8 @@ async fn answers_every_failure_as_json() {
 async fn names_the_problem_of_a_request() {
     let node = Node::start().await;
     for (field, value) in [
-        ("recipe", json!("none")),
+        ("colour", json!("red")),
+        ("recipe", json!(["photo"])),
         ("size", json!(-1)),
         ("size", json!("42")),
         ("key", json!("ann/../cat.png")),
@@ -393,6 +410,20 @@ async fn repeats_a_request_without_an_expired_url() {
 }
 
 #[tokio::test]
+async fn repeats_a_request_whose_recipe_is_gone() {
+    let node = Node::start().await;
+    let mut request = upload_request();
+    request["recipe"] = "photo".into();
+    let answer = node.create(&request).await;
+    answer.assert_error(422, "unknown_recipe");
+
+    node.record_request(request.clone(), Duration::ZERO).await;
+    let answer = node.create(&request).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert_eq!(answer.body["recipe"], "photo");
+}
+
+#[tokio::test]
 async fn refuses_an_idempotency_key_with_a_different_body() {
     let node = Node::start().await;
     node.record(Duration::ZERO).await;
@@ -405,7 +436,7 @@ async fn refuses_an_idempotency_key_with_a_different_body() {
 #[tokio::test]
 async fn shows_an_upload_only_to_its_api_key() {
     let node = Node::start().await;
-    let event_id = node.record_completed().await;
+    let event_id = node.record_completed(vec![]).await;
     for (method, path) in [
         ("GET", "/v1/uploads/upl_1".to_owned()),
         ("POST", "/v1/uploads/upl_1/check".to_owned()),
@@ -419,7 +450,7 @@ async fn shows_an_upload_only_to_its_api_key() {
 #[tokio::test]
 async fn describes_a_completed_upload() {
     let node = Node::start().await;
-    let event_id = node.record_completed().await;
+    let event_id = node.record_completed(vec![]).await;
     let mut answer = node.call("GET", "/v1/uploads/upl_1").await;
     assert_eq!(answer.status, 200);
     for time in ["created_at", "expires_at", "finished_at"] {
@@ -439,6 +470,7 @@ async fn describes_a_completed_upload() {
             "checksum_sha256": null,
             "owner": "ann",
             "external_id": null,
+            "recipe": null,
             "metadata": { "album": "été\0" },
             "created_at": null,
             "expires_at": null,
@@ -448,8 +480,10 @@ async fn describes_a_completed_upload() {
                 "content_type": "image/png",
                 "checksum_sha256": null,
                 "version": { "etag": "\"1\"", "version_id": null },
+                "media": null,
             },
             "rejection": null,
+            "jobs": [],
             "events": [{
                 "id": event_id,
                 "type": "upload.completed",
@@ -470,7 +504,7 @@ async fn describes_a_completed_upload() {
 #[tokio::test]
 async fn accepts_a_check_and_a_redelivery() {
     let node = Node::start().await;
-    let event_id = node.record_completed().await;
+    let event_id = node.record_completed(vec![]).await;
     let answer = node.call("POST", "/v1/uploads/upl_1/check").await;
     assert_eq!(answer.status, 202);
     assert_eq!(answer.body["status"], "completed");
@@ -482,4 +516,53 @@ async fn accepts_a_check_and_a_redelivery() {
     assert_eq!(answer.status, 202);
     assert_eq!(answer.body["id"], event_id.as_str());
     assert_eq!(answer.body["status"], "pending");
+}
+
+#[tokio::test]
+async fn retries_only_a_failed_job_of_the_api_key() {
+    let node = Node::start().await;
+    let job = NewJob {
+        id: "job_1".to_owned(),
+        name: "web".to_owned(),
+        class: JobClass::Image,
+        spec: JobSpec::Convert {
+            format: ImageFormat::Webp,
+        },
+    };
+    node.record_completed(vec![job]).await;
+    let path = "/v1/jobs/job_1/retry";
+    let answer = node.call("POST", path).await;
+    answer.assert_error(409, "job_not_failed");
+
+    let jobs = node.store.take_jobs("photos", JobClass::Image, 1, LEASE);
+    let error = JobError {
+        code: "invalid_file".to_owned(),
+        message: "the file is damaged".to_owned(),
+    };
+    let lease = &jobs.await.unwrap()[0].lease;
+    let is_recorded = node.store.finish_job(lease, Err(error), None, job_events);
+    assert!(is_recorded.await.unwrap());
+    let mut read = node.call("GET", "/v1/uploads/upl_1").await.body;
+    assert!(read["jobs"][0]["finished_at"].take().is_string());
+    assert_eq!(
+        read["jobs"],
+        json!([{
+            "id": "job_1",
+            "name": "web",
+            "kind": "convert",
+            "status": "failed",
+            "attempts": 1,
+            "outputs": [],
+            "error": { "code": "invalid_file", "message": "the file is damaged" },
+            "finished_at": null,
+        }])
+    );
+
+    let answer = node.call_as("limited", "POST", path).await;
+    answer.assert_error(404, "not_found");
+    let answer = node.call("POST", path).await;
+    assert_eq!(answer.status, 202);
+    assert_eq!(answer.body["id"], "job_1");
+    assert_eq!(answer.body["status"], "pending");
+    assert_eq!(answer.body["attempts"], 0);
 }

@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     fmt::Display,
     fs::{self, File},
+    io::Write,
     net::TcpListener,
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::atomic::{AtomicU16, Ordering},
@@ -98,15 +99,22 @@ impl ServerConfig {
         self
     }
 
+    /// Runs the server until it exits, which it is expected to do at once.
+    pub fn run_to_exit(self) -> Output {
+        self.command(free_port()).output().unwrap()
+    }
+
+    fn command(self, port: u16) -> Command {
+        let (buckets, api_keys) = (toml(&self.buckets), toml(&self.api_keys));
+        let config = self.set("BUCKETS", buckets).set("API_KEYS", api_keys);
+        server_command(port, config.volume.as_deref(), &config.variables)
+    }
+
     pub async fn start(self) -> Server {
         let port = free_port();
-        let (buckets, api_keys) = (toml(&self.buckets), toml(&self.api_keys));
-        let Self {
-            volume, variables, ..
-        } = self.set("BUCKETS", buckets).set("API_KEYS", api_keys);
-
         let output = tempfile::tempdir().unwrap();
-        let process = server_command(port, volume.as_deref(), &variables)
+        let process = self
+            .command(port)
             .stdout(File::create(output.path().join("stdout")).unwrap())
             .stderr(File::create(output.path().join("stderr")).unwrap())
             .spawn()
@@ -156,10 +164,7 @@ impl Server {
     /// Runs the health probe of the container against this server.
     pub fn healthcheck(&self) -> ExitStatus {
         if is_image_tested() {
-            return Command::new("docker")
-                .args(["exec", &self.container, "sous-files", "healthcheck"])
-                .status()
-                .unwrap();
+            return self.run_in_container(&["sous-files", "healthcheck"]).status;
         }
         let address_file = self.output.path().join("listen-addr");
         fs::write(&address_file, self.url.trim_start_matches("http://")).unwrap();
@@ -169,6 +174,37 @@ impl Server {
             .env("SOUS_FILES_LISTEN_ADDR_FILE", address_file)
             .status()
             .unwrap()
+    }
+
+    /// Runs a program next to the server, as the same user. Only for a tested image.
+    pub fn run_in_container(&self, command: &[&str]) -> Output {
+        Command::new("docker")
+            .args(["exec", &self.container])
+            .args(command)
+            .output()
+            .unwrap()
+    }
+
+    /// Gives a program next to the server this input, and returns its output.
+    pub fn pipe_through(&self, command: &[&str], input: &[u8]) -> Vec<u8> {
+        let mut process = Command::new("docker")
+            .args(["exec", "--interactive", &self.container])
+            .args(command)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Dropping the pipe ends the input.
+        let sent = process.stdin.take().unwrap().write_all(input);
+        let output = process.wait_with_output().unwrap();
+        assert!(sent.is_ok() && output.status.success(), "{command:?}");
+        output.stdout
+    }
+
+    /// Ends the server at once, like a crash.
+    pub fn kill(mut self) {
+        self.is_stopped = true;
+        self.end();
     }
 
     /// Sends `SIGTERM`, expects a successful exit and returns the time it took.
@@ -185,7 +221,7 @@ impl Server {
                 break status;
             }
             if started_at.elapsed() > STOP_TIMEOUT {
-                self.kill();
+                self.end();
                 panic!("the server ignored SIGTERM:\n{}", self.output());
             }
             thread::sleep(Duration::from_millis(5));
@@ -237,7 +273,7 @@ impl Server {
         }
     }
 
-    fn kill(&mut self) {
+    fn end(&mut self) {
         if is_image_tested() {
             // Killing `docker run` would leave the container behind.
             let _ = Command::new("docker")
@@ -256,7 +292,7 @@ impl Drop for Server {
             return;
         }
         if thread::panicking() {
-            self.kill();
+            self.end();
             eprintln!("output of the server {}:\n{}", self.url, self.output());
         } else {
             self.terminate();

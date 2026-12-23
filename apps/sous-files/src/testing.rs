@@ -7,7 +7,9 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     config::{ApiKey, BucketConfig, Provider, Secret, UploadSettings},
+    media::ImageFormat,
     model::{File, FileVersion, Metadata, NewUpload, new_id},
+    recipes::{JobSpec, Recipe, RecipeJob},
     store::{Store, WaitingLimits},
     worker::{LeaseKeeper, Shutdown},
 };
@@ -34,12 +36,29 @@ pub fn new_upload(key: &str) -> NewUpload {
         checksum_sha256: None,
         owner: "ann".to_owned(),
         external_id: None,
+        recipe: None,
         metadata: Metadata::new(),
         traceparent: None,
         created_at: now,
         expires_at: now + Duration::from_secs(60),
         checks_end_at: now + Duration::from_secs(120),
         first_check_at: now,
+    }
+}
+
+/// With jobs of these names, which convert to WebP.
+pub fn recipe(name: &str, patterns: &[&str], jobs: &[&str]) -> Recipe {
+    let pattern = |pattern: &&str| (*pattern).to_owned().try_into().unwrap();
+    let job = |name: &&str| RecipeJob {
+        name: (*name).to_owned(),
+        spec: JobSpec::Convert {
+            format: ImageFormat::Webp,
+        },
+    };
+    Recipe {
+        name: name.to_owned(),
+        patterns: patterns.iter().map(pattern).collect(),
+        jobs: jobs.iter().map(job).collect(),
     }
 }
 
@@ -52,6 +71,7 @@ pub fn file() -> File {
             etag: "\"1\"".to_owned(),
             version_id: None,
         },
+        media: None,
     }
 }
 

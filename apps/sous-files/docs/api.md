@@ -5,8 +5,9 @@ Requests and answers are JSON. Times are RFC 3339 in UTC, sizes are bytes and ch
 | Endpoint | Purpose |
 | --- | --- |
 | [`POST /v1/uploads`](#create-an-upload) | Create an upload and get its presigned URL |
-| [`GET /v1/uploads/{id}`](#read-an-upload) | Read an upload and its events |
+| [`GET /v1/uploads/{id}`](#read-an-upload) | Read an upload, its jobs and its events |
 | [`POST /v1/uploads/{id}/check`](#ask-for-a-check) | Report that the file was sent |
+| [`POST /v1/jobs/{id}/retry`](#retry-a-job) | Run a failed job again |
 | [`POST /v1/events/{id}/redeliver`](#redeliver-an-event) | Send a webhook event again |
 | `GET /health/live` | `200` while the process runs |
 | `GET /health/ready` | `200` while the node can read its database, otherwise `503` |
@@ -42,13 +43,14 @@ curl -X POST https://files.example.com/v1/uploads \
 | Field | Rule |
 | --- | --- |
 | `bucket` | Alias of a configured bucket |
-| `key` | 1 to 1024 bytes, no control characters. No segment between `/` may be empty, `.` or `..`, or end in `.outputs` |
+| `key` | 1 to 900 bytes, no control characters. No segment between `/` may be empty, `.` or `..`, or end in `.outputs` |
 | `content_type` | The type the file is stored with, such as `image/png`. Parameters are allowed, commas are not |
 | `size` | Exact size of the file |
 | `checksum_sha256` | Optional. SHA-256 of the file, in base64 rather than hexadecimal |
 | `owner` | 1 to 255 bytes, no control characters |
 | `external_id` | Optional. [The ID of your own record](#link-it-to-your-own-record), with 1 to 255 bytes and no control characters |
 | `metadata` | Optional. Any JSON object of at most 8 KiB, returned in answers and webhooks |
+| `recipe` | Optional. Name of the [recipe](processing.md#recipes) to run on the file, or `none`. Without it, the `content_type` decides |
 
 Unknown fields are refused. The answer is `201`:
 
@@ -63,6 +65,7 @@ Unknown fields are refused. The answer is `201`:
   "checksum_sha256": null,
   "owner": "ann",
   "external_id": "7f3a",
+  "recipe": "photo",
   "metadata": { "album": "pets" },
   "created_at": "2026-01-15T10:00:00Z",
   "expires_at": "2026-01-15T11:00:00Z",
@@ -77,7 +80,7 @@ Unknown fields are refused. The answer is `201`:
 }
 ```
 
-`request` appears only in this answer. Anyone who has its URL can store the file until `expires_at`, so keep it out of logs.
+`recipe` is the one that will run, or `null` for none. `request` appears only in this answer. Anyone who has its URL can store the file until `expires_at`, so keep it out of logs.
 
 ### Link it to your own record
 
@@ -119,7 +122,7 @@ curl https://files.example.com/v1/uploads/upl_01a2a3e8f640704cb667567975fb636f \
   -H "Authorization: Bearer $API_KEY"
 ```
 
-The answer is `200` with the upload as above, without `request` and with its `events`, oldest first. For a completed upload these fields are filled in:
+The answer is `200` with the upload as above, without `request`, with its `jobs` in the order of the recipe and its `events`, oldest first. For a completed upload these fields are filled in:
 
 ```json
 {
@@ -129,8 +132,30 @@ The answer is `200` with the upload as above, without `request` and with its `ev
     "size": 48213,
     "content_type": "image/png",
     "checksum_sha256": null,
-    "version": { "etag": "\"9b2cf535f27731c974343645a3985328\"", "version_id": null }
+    "version": { "etag": "\"9b2cf535f27731c974343645a3985328\"", "version_id": null },
+    "media": { "width": 1600, "height": 1200, "duration_seconds": null, "video_codec": null, "audio_codec": null }
   },
+  "jobs": [
+    {
+      "id": "job_01a2a3e91b0c7a30b5d1c2f4e6a71234",
+      "name": "web",
+      "kind": "convert",
+      "status": "completed",
+      "attempts": 1,
+      "outputs": [
+        {
+          "key": "ann/cat.png.outputs/web/file.avif",
+          "content_type": "image/avif",
+          "size": 20817,
+          "width": 1600,
+          "height": 1200,
+          "duration_seconds": null
+        }
+      ],
+      "error": null,
+      "finished_at": "2026-01-15T10:00:11Z"
+    }
+  ],
   "events": [
     {
       "id": "evt_01a2a3e91b0c7a30b5d1c2f4e6a78901",
@@ -160,6 +185,14 @@ A rejection has one of these codes:
 | `content_mismatch` | The first bytes clearly belong to another type, such as HTML sent as `image/png` |
 | `checksum_mismatch` | The file has another SHA-256 checksum |
 
+`file.media` is `null` until a job has examined the file, so it stays `null` without a recipe. `width` and `height` are those of the image as it is displayed. The other fields are `null` for a still image. An animated GIF has a duration and the video codec `gif`.
+
+| `status` of a job | Meaning |
+| --- | --- |
+| `pending` | Waiting, running, or waiting for its next attempt |
+| `completed` | Its `outputs` are in the bucket |
+| `failed` | It is not tried again by itself. `error` has a [`code`](processing.md#failures) and a `message` |
+
 An event is `pending` until your endpoint accepts it (`delivered`) or the retries end (`failed`).
 
 ## Ask for a check
@@ -170,6 +203,15 @@ curl -X POST https://files.example.com/v1/uploads/upl_01a2a3e8f640704cb667567975
 ```
 
 Call this when the client reports that it has sent the file. The answer is `202` with the upload as it is now; the result follows as a webhook. Without this call the file of a `pending` upload is still found, only later. An `expired` upload is checked only by this call, as long as no newer upload has its key. For a completed or rejected upload the call changes nothing.
+
+## Retry a job
+
+```sh
+curl -X POST https://files.example.com/v1/jobs/job_01a2a3e91b0c7a30b5d1c2f4e6a71234/retry \
+  -H "Authorization: Bearer $API_KEY"
+```
+
+Starts a `failed` job again with new attempts. The answer is `202` with the job, in the form shown under `jobs`. When it ends, its event and `file.ready` are sent, as [after the first run](webhooks.md#job-events). The job does what the recipe said when the upload completed, even if the recipe has changed since. For a job that has not failed the answer is `409 job_not_failed`.
 
 ## Redeliver an event
 
@@ -193,15 +235,18 @@ Decide by `code`; the text of `message` may change.
 | `400` | `malformed_json` | The body is not JSON | No |
 | `401` | `unauthorized` | The API key is missing or unknown | No |
 | `403` | `forbidden` | The API key may not use this bucket and key, or the bucket is not configured | No |
-| `404` | `not_found` | No such path, upload or event for this API key | No |
+| `404` | `not_found` | No such path, upload, job or event for this API key | No |
 | `405` | `method_not_allowed` | The path does not support the method | No |
 | `409` | `idempotency_conflict` | The `Idempotency-Key` belongs to a different request | With a new `Idempotency-Key` |
 | `409` | `key_taken` | Another file or upload has the key | With another `key` |
+| `409` | `job_not_failed` | Only a failed job can be retried | No |
 | `413` | `body_too_large` | The request body exceeds 64 KiB | No |
 | `415` | `unsupported_media_type` | `Content-Type` is not `application/json` | No |
 | `422` | `invalid_request` | A field or the `Idempotency-Key` is invalid; `message` names it | No |
 | `422` | `file_too_large` | `size` exceeds the limit of the bucket | No |
 | `422` | `content_type_not_allowed` | The bucket does not accept the `content_type` | No |
+| `422` | `unknown_recipe` | No recipe has the name in `recipe` | No |
+| `422` | `recipe_not_applicable` | The `recipe` has a job that does not support the `content_type` | No |
 | `429` | `rate_limited` | The API key sends too many requests, or has too many open at once | After `Retry-After` |
 | `429` | `too_many_waiting_uploads` | The API key or the owner has too many `pending` uploads | After `Retry-After` |
 | `503` | `unavailable` | The node is at capacity, a request took over 30 seconds, or the database or bucket is unavailable | After `Retry-After` |
