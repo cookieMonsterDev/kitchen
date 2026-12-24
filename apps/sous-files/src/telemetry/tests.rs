@@ -448,6 +448,7 @@ impl Journey {
         let webhook = WebhookConfig {
             url: format!("{outside_url}/hooks").parse().unwrap(),
             keys: vec![vec![1; 32]],
+            max_concurrent_deliveries: 1,
         };
         let checks = checks::run(
             keeper.clone(),

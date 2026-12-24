@@ -75,6 +75,20 @@ fn event(kind: EventType) -> NewEvent {
     }
 }
 
+/// Cargo reads these options only in this workspace, and without them SQLite is much slower.
+#[tokio::test]
+async fn is_built_with_its_options() {
+    let store = TestDatabase::new().open().await;
+    let options: Vec<String> = sqlx::query_scalar("PRAGMA compile_options")
+        .fetch_all(&store.reader)
+        .await
+        .unwrap();
+    for option in ["DEFAULT_MEMSTATUS=0", "ENABLE_QPSG"] {
+        let is_set = options.iter().any(|found| found == option);
+        assert!(is_set, "{option} of .cargo/config.toml is missing");
+    }
+}
+
 #[tokio::test]
 async fn answers_a_ping() {
     let database = TestDatabase::new();
@@ -219,6 +233,30 @@ async fn limits_waiting_uploads_per_key_and_owner() {
     assert!(matches!(
         create(of("1", "ann")).await,
         CreateOutcome::Repeated(_)
+    ));
+
+    // The end of an upload makes room for one, and its late completion for no other.
+    let checks = take(&store, CheckReason::Schedule).await;
+    let check = checks.iter().find(|check| check.item.key == "1").unwrap();
+    let expired = event(EventType::UploadExpired);
+    assert!(store.expire_upload(&check.lease, expired).await.unwrap());
+    assert!(matches!(
+        create(of("5", "ben")).await,
+        CreateOutcome::TooManyWaiting
+    ));
+    assert!(matches!(
+        create(of("5", "ann")).await,
+        CreateOutcome::Created(_)
+    ));
+    store.request_check("web", &check.item.id).await.unwrap();
+    let check = take_one(&store, CheckReason::Signal).await;
+    store
+        .complete_upload(&check.lease, &file(), vec![], vec![])
+        .await
+        .unwrap();
+    assert!(matches!(
+        create(of("6", "cem")).await,
+        CreateOutcome::TooManyWaiting
     ));
 }
 

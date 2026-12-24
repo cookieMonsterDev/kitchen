@@ -12,7 +12,11 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A node writes through one connection.** SQLite allows one writer at a time. Queueing in the process is fair and cheap, while competing connections would wait and fail with `SQLITE_BUSY`.
 
-**A node pauses for a millisecond between transactions.** Nodes that share the file cannot queue: SQLite makes them poll for the lock. Next to a busy node without this pause, another one waited up to 10 seconds for its turn; with it, less than one.
+**A node pauses for a millisecond between transactions, and asks every millisecond for its turn.** Nodes that share the file cannot queue: they poll for the lock. Next to a busy node without this pause, another one waited up to 10 seconds. SQLite itself polls less and less often, up to every 100 ms. With three busy nodes on a disk that takes 4 ms to store something, one write in a hundred then waited 1.5 seconds; with equal chances for all, it is a tenth of that.
+
+**Triggers count the waiting uploads.** Counting the rows for each new upload took a millisecond with 50,000 of them, during which nothing else could be written. A trigger cannot be forgotten by a query, and an older version of sous-files keeps the numbers right too.
+
+**SQLite is built with two options of its own**, in [`.cargo/config.toml`](../../../.cargo/config.toml). By default it counts its memory under a lock for the whole process, for which all connections wait, and it plans a statement again whenever a bound value may change the plan. `SQLITE_DEFAULT_MEMSTATUS=0` and `SQLITE_ENABLE_QPSG` turn both off. One node then answered 30,000 requests per second instead of refusing a third of them. The price is that a query must write out a value from the condition of a partial index, as in `holds_key = 1`, instead of binding it.
 
 **Older versions accept newer migrations.** During a rolling update an old node may restart after a new one has migrated. Startup therefore ignores migrations it does not know, and each migration must keep the previous version working.
 
@@ -40,7 +44,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A failed check is repeated soon, a check without a file ever later.** After an error of the bucket the next check follows after a second, then after two, up to 15 minutes. While the file is just not there, the wait grows with the age of the upload. A check that crashes its node is repeated when its lease ends, without a limit: it reads only the first bytes of a file and its checksum, and decodes nothing.
 
-**Each bucket has its own places for checks.** A bucket that hangs would otherwise fill the places of all others. Half of the places may read files of more than 16 MiB to the end for a checksum. Further checks of such files are repeated after 5 seconds, so that large files do not stop the rest.
+**Each bucket has its own places for checks.** A bucket that hangs would otherwise fill the places of all others. Of its 256 places, 32 may read files of more than 16 MiB to the end for a checksum. Further checks of such files are repeated after 5 seconds, so that large files do not stop the rest.
 
 **A new upload asks the bucket about its key first.** Not every provider refuses to replace a file, and a client should learn about a taken key before it sends gigabytes. The price is one request to the bucket for each new upload.
 

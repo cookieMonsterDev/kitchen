@@ -255,6 +255,7 @@ mod tests {
         let changes = [
             ("DATABASE_PATH", "hunter2.db"),
             ("MAX_CONCURRENT_REQUESTS", "0"),
+            ("MAX_CONCURRENT_DELIVERIES", "0"),
             ("LOG", "sous_files=loud"),
             ("ROLE", "hunter2"),
             ("IMAGE_JOBS", "0"),

@@ -6,3 +6,8 @@ members = ["apps/*"]
 edition = "2024"
 license = "MIT"
 publish = false
+
+# Cargo strips macros in release builds, and macOS then refuses to load those of sqlx. This was
+# needed with Rust 1.96 on macOS 27. Remove it when `cargo bench` works without it.
+[profile.release.build-override]
+strip = "none"

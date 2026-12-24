@@ -52,3 +52,7 @@ tower = { version = "0.5.3", features = ["util"] }
 landlock = "0.4.8"
 libc = "0.2.192"
 seccompiler = "0.5.0"
+
+[[bench]]
+name = "load"
+harness = false

@@ -195,7 +195,9 @@ Answer with any `2xx` status within 15 seconds. Store the event and do slow work
 Everything else is a failed try: another status, a timeout, a connection error, or a redirect, which is never followed.
 
 - **Expect duplicates.** Every event is delivered at least once. An event is repeated when your answer gets lost, for example. Remember each `webhook-id` you handled, ideally in the same transaction as its effect, and answer `2xx` to one you know.
-- **Expect any order.** Events are sent in parallel and retried separately, so `file.ready` can arrive before `upload.completed`. Decide by `data.upload.status`, not by arrival. Of two `file.ready` events for one upload, the one with the later `timestamp` counts.
+- **Expect any order.** Events are sent [in parallel](configuration.md) and retried separately, so `file.ready` can arrive before `upload.completed`. Decide by `data.upload.status`, not by arrival. Of two `file.ready` events for one upload, the one with the later `timestamp` counts.
+
+Each node sends up to [`SOUS_FILES_MAX_CONCURRENT_DELIVERIES`](configuration.md) events at once. An endpoint that cannot answer that many within 15 seconds handles events whose try has already failed, and gets them again. The events then show `timeout` as their last error although you have handled them. Lower the setting in this case, or raise it when many files arrive and [your endpoint is slow but can answer more at once](performance.md#limits).
 
 ## Retries
 

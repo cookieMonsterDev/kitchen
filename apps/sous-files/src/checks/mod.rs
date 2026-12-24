@@ -27,12 +27,13 @@ use schedule::{DueChecks, next_check_at, next_deletion_at, retry_at};
 use verification::{Finding, inspect};
 
 /// Checks a node runs at the same time for one bucket. Every bucket has its own places, so
-/// that one that hangs does not delay the others.
-const CONCURRENCY: usize = 64;
+/// that one that hangs does not delay the others. A check mostly waits for two answers of the
+/// bucket, so with 100 ms for each, this is enough for 1000 files per second.
+pub const CONCURRENCY: usize = 256;
 
 /// How many of them may read a large file to its end. Such files would otherwise take all
 /// places, and everything else that arrives in the bucket would wait for hours.
-const LARGE_FILE_READS: usize = CONCURRENCY / 2;
+const LARGE_FILE_READS: usize = 32;
 
 /// How long a large file waits when that many are read already.
 const LARGE_FILE_DELAY: Duration = Duration::from_secs(5);

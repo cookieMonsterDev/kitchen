@@ -32,15 +32,16 @@ use crate::{
 /// Time to return leases after the configured shutdown time has run out.
 const HAND_BACK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Files a node may have open: a connection of each client, and what it needs itself.
-const OPEN_FILES: u64 = 2 * http::MAX_CONNECTIONS as u64;
+/// Files a node may have open for the database, its jobs and everything else that is not a
+/// connection.
+const OTHER_FILES: usize = 1024;
 
 /// Runs a node until `SIGTERM` or `SIGINT`.
 pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
     // Handled from the start: as the first process of a container, the server would
     // otherwise ignore a signal that arrives while it waits for the database.
     let termination = termination_signal()?;
-    allow_open_files();
+    allow_open_files(open_files(&config));
     // Other users of the machine must not read the database or a temporary file.
     umask(Mode::RWXG | Mode::RWXO);
     tokio::pin!(termination);
@@ -161,22 +162,31 @@ async fn report_missing_buckets(store: &Store, buckets: &Buckets) {
     }
 }
 
+/// Files the node may have open at the same time, when all clients are connected and all buckets
+/// and the webhook endpoint hang.
+fn open_files(config: &Config) -> u64 {
+    let to_buckets =
+        config.max_concurrent_requests as usize + config.buckets.len() * checks::CONCURRENCY;
+    let deliveries = config.webhook.max_concurrent_deliveries as usize;
+    (http::MAX_CONNECTIONS + to_buckets + deliveries + OTHER_FILES) as u64
+}
+
 /// Raises the limit of the process, which on many systems is 1024. Clients could then take
 /// all files, and leave none for the connections to buckets and the webhook endpoint.
-fn allow_open_files() {
+fn allow_open_files(needed: u64) {
     let limit = getrlimit(Resource::Nofile);
-    let is_enough = |current: Option<u64>| current.is_none_or(|current| current >= OPEN_FILES);
+    let is_enough = |current: Option<u64>| current.is_none_or(|current| current >= needed);
     if is_enough(limit.current) {
         return;
     }
     let raised = Rlimit {
-        current: Some(limit.maximum.unwrap_or(OPEN_FILES).min(OPEN_FILES)),
+        current: Some(limit.maximum.unwrap_or(needed).min(needed)),
         maximum: limit.maximum,
     };
     if setrlimit(Resource::Nofile, raised).is_err() || !is_enough(raised.current) {
         warn!(
-            needed = OPEN_FILES,
-            "the limit of open files is too low for many clients"
+            needed,
+            "the limit of open files is too low for many clients and buckets"
         );
     }
 }
@@ -203,16 +213,17 @@ mod tests {
 
     #[test]
     fn raises_a_low_limit_of_open_files() {
+        const NEEDED: u64 = 8192;
         let limit = getrlimit(Resource::Nofile);
         // Still enough for the tests that run at the same time.
         let low = Rlimit {
-            current: Some(OPEN_FILES - 1),
+            current: Some(NEEDED - 1),
             ..limit
         };
         setrlimit(Resource::Nofile, low).unwrap();
-        allow_open_files();
+        allow_open_files(NEEDED);
         let raised = getrlimit(Resource::Nofile).current;
         setrlimit(Resource::Nofile, limit).unwrap();
-        assert_eq!(raised, Some(OPEN_FILES));
+        assert_eq!(raised, Some(NEEDED));
     }
 }

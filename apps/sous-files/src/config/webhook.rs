@@ -1,7 +1,7 @@
 use base64::{Engine, prelude::BASE64_STANDARD};
 use url::Url;
 
-use super::env::EnvReader;
+use super::{env::EnvReader, non_zero};
 
 /// Standard Webhooks asks for keys of 24 to 64 bytes.
 const KEY_BYTES: std::ops::RangeInclusive<usize> = 24..=64;
@@ -12,12 +12,14 @@ pub struct WebhookConfig {
     /// Signing keys. The first is current; the others are still accepted by receivers
     /// that have not switched yet.
     pub keys: Vec<Vec<u8>>,
+    pub max_concurrent_deliveries: u32,
 }
 
 /// Returns `None` after recording a problem.
 pub fn read(env: &mut EnvReader) -> Option<WebhookConfig> {
     let url = env.required("WEBHOOK_URL");
     let secrets = env.required("WEBHOOK_SECRETS");
+    let max_concurrent_deliveries = env.parsed("MAX_CONCURRENT_DELIVERIES", non_zero(128)).get();
     if url.is_empty() || secrets.is_empty() {
         return None;
     }
@@ -37,6 +39,7 @@ pub fn read(env: &mut EnvReader) -> Option<WebhookConfig> {
     Some(WebhookConfig {
         url: url?,
         keys: keys?,
+        max_concurrent_deliveries,
     })
 }
 

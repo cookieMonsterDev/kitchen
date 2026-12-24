@@ -26,8 +26,6 @@ use crate::{
 
 pub use payload::{file_ready, job_events, upload_event};
 
-const MAX_CONCURRENT_DELIVERIES: usize = 32;
-
 /// Covers a whole try, from connecting to the end of the answer.
 const TRY_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -47,10 +45,11 @@ pub async fn run(
 ) {
     let store = keeper.store.clone();
     let lease_duration = keeper.duration;
+    let concurrency = config.max_concurrent_deliveries as usize;
     let endpoint = Arc::new(Endpoint { config, http });
     worker::run(
         "webhooks",
-        MAX_CONCURRENT_DELIVERIES,
+        concurrency,
         Arc::clone(&store.deliveries_wanted),
         shutdown,
         // Borrowing here would make the future of this function not `Send`.

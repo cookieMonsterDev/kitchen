@@ -202,6 +202,7 @@ fn config(url: &Url) -> WebhookConfig {
     WebhookConfig {
         url: url.clone(),
         keys: vec![vec![1; 32], vec![2; 32]],
+        max_concurrent_deliveries: 2,
     }
 }
 

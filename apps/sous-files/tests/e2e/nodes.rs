@@ -44,7 +44,7 @@ async fn share_deliveries_without_repeating_any() {
     const UPLOADS: usize = 50;
     let database = Database::new();
     // Each node has a receiver of its own, which shows what the node delivers. They answer
-    // so slowly that one node alone falls behind.
+    // so slowly, and a node sends so few events at once, that one alone falls behind.
     let receivers = [
         WebhookReceiver::start().await,
         WebhookReceiver::start().await,
@@ -52,7 +52,8 @@ async fn share_deliveries_without_repeating_any() {
     let mut nodes = Vec::new();
     for receiver in &receivers {
         receiver.reply_with(Reply::accept_after(Duration::from_secs(1)));
-        nodes.push(Server::start(&database, receiver).await);
+        let config = ServerConfig::new(&database, receiver).set("MAX_CONCURRENT_DELIVERIES", 32);
+        nodes.push(config.start().await);
     }
 
     let clients = nodes.iter().map(Server::client).collect::<Vec<_>>();

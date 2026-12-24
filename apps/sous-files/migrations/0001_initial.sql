@@ -40,7 +40,31 @@ CREATE UNIQUE INDEX uploads_idempotency ON uploads (api_key_id, idempotency_key)
 CREATE UNIQUE INDEX uploads_held_key ON uploads (bucket, object_key) WHERE holds_key = 1;
 CREATE INDEX uploads_check_queue ON uploads (bucket, check_requested, due_at)
     WHERE due_at IS NOT NULL;
-CREATE INDEX uploads_waiting ON uploads (api_key_id, owner) WHERE status = 'pending';
+
+-- The number of pending uploads. Counting them for each new one would take longer the more
+-- there are.
+CREATE TABLE waiting_uploads (
+    api_key_id          TEXT NOT NULL,
+    -- Empty for all owners together.
+    owner               TEXT NOT NULL,
+    uploads             INTEGER NOT NULL,
+    PRIMARY KEY (api_key_id, owner)
+) STRICT, WITHOUT ROWID;
+
+CREATE TRIGGER upload_waits AFTER INSERT ON uploads WHEN NEW.status = 'pending'
+BEGIN
+    INSERT INTO waiting_uploads VALUES (NEW.api_key_id, '', 1), (NEW.api_key_id, NEW.owner, 1)
+        ON CONFLICT DO UPDATE SET uploads = uploads + 1;
+END;
+
+CREATE TRIGGER upload_ends AFTER UPDATE OF status ON uploads
+    WHEN OLD.status = 'pending' AND NEW.status <> 'pending'
+BEGIN
+    UPDATE waiting_uploads SET uploads = uploads - 1
+        WHERE api_key_id = NEW.api_key_id AND owner IN ('', NEW.owner);
+    DELETE FROM waiting_uploads
+        WHERE api_key_id = NEW.api_key_id AND owner = NEW.owner AND uploads = 0;
+END;
 
 CREATE TABLE jobs (
     id                  TEXT PRIMARY KEY,

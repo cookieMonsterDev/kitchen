@@ -4,21 +4,25 @@
 use std::{sync::Arc, time::Duration};
 
 use futures_util::future::BoxFuture;
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
 use tokio::{
     sync::{mpsc, oneshot},
-    time::sleep,
+    time::{Instant, sleep},
 };
 
-use super::StoreError;
+use super::{StoreError, is_locked};
 
 /// Writes waiting beyond this number are refused, which reaches clients as `503`.
 const QUEUE_CAPACITY: usize = 4096;
 const MAX_BATCH: usize = 256;
 
-/// Pause between two transactions. Nodes that share the file poll for their turn, and would
-/// rarely find one next to a busy node without a pause.
+/// Pause between two transactions, and between two tries to start one while another node
+/// writes. Nodes that share the file cannot queue for their turn. With the same pause for all,
+/// each finds one soon.
 const TURN_GAP: Duration = Duration::from_millis(1);
+
+/// How long a write waits for those of other nodes.
+const TURN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Writer {
@@ -128,16 +132,26 @@ async fn run_batches(pool: SqlitePool, mut queue: mpsc::Receiver<Box<dyn Write>>
     }
 }
 
+/// Waits until no other node writes. A transaction that started as a read could not wait later.
+async fn begin(pool: &SqlitePool) -> sqlx::Result<Transaction<'static, Sqlite>> {
+    let deadline = Instant::now() + TURN_TIMEOUT;
+    loop {
+        match pool.begin_with("BEGIN IMMEDIATE").await {
+            Err(error) if is_locked(&error) && Instant::now() < deadline => {
+                sleep(TURN_GAP).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Commits all writes or none. An error comes with the position of the write that caused it,
 /// unless it concerns the whole transaction.
 async fn commit(
     pool: &SqlitePool,
     batch: &mut [Box<dyn Write>],
 ) -> Result<(), (Option<usize>, sqlx::Error)> {
-    // Waits for the write of another node now, because a transaction that started as a read
-    // could not.
-    let transaction = pool.begin_with("BEGIN IMMEDIATE").await;
-    let mut transaction = transaction.map_err(|error| (None, error))?;
+    let mut transaction = begin(pool).await.map_err(|error| (None, error))?;
     for (position, write) in batch.iter_mut().enumerate() {
         let result = write.apply(&mut transaction).await;
         result.map_err(|error| (Some(position), error))?;

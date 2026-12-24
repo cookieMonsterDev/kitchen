@@ -1,6 +1,8 @@
 *
+!.cargo
 !Cargo.toml
 !Cargo.lock
 !apps/*/Cargo.toml
 !apps/*/src
+!apps/*/benches
 !apps/sous-files/migrations

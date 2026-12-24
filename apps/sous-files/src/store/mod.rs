@@ -33,7 +33,8 @@ pub use uploads::{CheckReason, CreateOutcome, IdempotencyLookup, UploadDetails, 
 /// Connections for reads, which run next to each other and to a write.
 const READERS: u32 = 16;
 
-/// How long a write waits for the one of another node.
+/// How long a read waits for a free connection, and in the rare moments when SQLite locks the
+/// whole file, such as after a crash.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a starting node waits for another one that prepares the file.
@@ -74,8 +75,10 @@ impl Store {
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Full)
             .busy_timeout(BUSY_TIMEOUT);
+        // The writer waits for its turn itself.
+        let for_writer = options.clone().busy_timeout(Duration::ZERO);
         Ok(Self {
-            writer: Writer::start(prepare(&options).await?),
+            writer: Writer::start(prepare(&for_writer).await?),
             reader: connect(READERS, options).await?,
             checks_wanted: Arc::default(),
             jobs_wanted: Arc::default(),
@@ -107,8 +110,8 @@ async fn connect(connections: u32, options: SqliteConnectOptions) -> sqlx::Resul
         .await
 }
 
-/// Prepares the file while other nodes may be doing the same. SQLite does not always wait by
-/// itself, for example not while another node turns on WAL.
+/// Prepares the file while other nodes may be doing the same. The options tell SQLite not to
+/// wait for them, and while another node turns on WAL, it never would.
 async fn prepare(options: &SqliteConnectOptions) -> Result<SqlitePool, StoreError> {
     let deadline = Instant::now() + PREPARE_TIMEOUT;
     loop {

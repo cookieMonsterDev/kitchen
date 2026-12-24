@@ -5,4 +5,5 @@ These add to the root [AGENTS.md](../../AGENTS.md), which also applies here.
 - Read [docs/decisions.md](docs/decisions.md) before changing a design it records, and update it in the same change.
 - Never edit a migration that has been released. A new one must leave the schema usable by the previous version, because both run during a rolling update.
 - Never log secrets, presigned URLs, webhook payloads or what ffmpeg prints, which can quote a file.
+- After a change to the database or the API, compare [the benchmark](docs/performance.md#how-it-was-measured) before and after it.
 - Tests that need Docker are `#[ignore]`d. Run them with [scripts/test-e2e.sh](scripts/test-e2e.sh); add `--image` for changes to the Dockerfile or to processing.

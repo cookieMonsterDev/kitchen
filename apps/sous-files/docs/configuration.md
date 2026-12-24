@@ -19,6 +19,7 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | `SOUS_FILES_FIRST_CHECK_SECONDS` | `30` | Delay of the first scheduled check. Later delays double, up to 15 minutes |
 | `SOUS_FILES_SCHEDULED_CHECKS_PER_SECOND` | `50` | Scheduled checks a node starts per second for each bucket. Requested checks, and the first deletion of a rejected file, are not limited |
 | `SOUS_FILES_MAX_CONCURRENT_REQUESTS` | `1024` | Open API requests per node. More are answered with `503`. One API key can have half of them, and so can the senders of [bucket events](bucket-events.md) together. They get `429` beyond that |
+| `SOUS_FILES_MAX_CONCURRENT_DELIVERIES` | `128` | Open requests per node to the [webhook endpoint](webhooks.md#answer) |
 | `SOUS_FILES_IMAGE_JOBS` | `2` | [Jobs](processing.md#limits) that make images for which a node runs ffmpeg at the same time |
 | `SOUS_FILES_IMAGE_TIMEOUT_SECONDS` | `120` | Time for each of these runs of ffmpeg |
 | `SOUS_FILES_IMAGE_MEMORY_BYTES` | `2684354560` | Memory for each of them, at least 256 MiB |

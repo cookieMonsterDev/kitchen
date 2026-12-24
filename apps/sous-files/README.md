@@ -11,6 +11,7 @@ A self-hosted server that replaces the cloud functions apps use to confirm bucke
 - [Storage providers, CORS and permissions](docs/storage.md)
 - [Bucket events](docs/bucket-events.md)
 - [Telemetry](docs/telemetry.md)
+- [Performance](docs/performance.md)
 - [Design decisions](docs/decisions.md)
 - [Glossary](GLOSSARY.md)
 

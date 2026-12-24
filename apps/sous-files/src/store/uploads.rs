@@ -455,15 +455,17 @@ async fn fits_limits(
     upload: &NewUpload,
     limits: WaitingLimits,
 ) -> sqlx::Result<bool> {
-    let (of_api_key, of_owner): (u32, u32) = sqlx::query_as(
-        "SELECT COUNT(*), COUNT(*) FILTER (WHERE owner = $2) FROM uploads \
-         WHERE api_key_id = $1 AND status = 'pending'",
+    sqlx::query_scalar(
+        "SELECT COALESCE(SUM(uploads) FILTER (WHERE owner = ''), 0) < $3 \
+         AND COALESCE(SUM(uploads) FILTER (WHERE owner = $2), 0) < $4 \
+         FROM waiting_uploads WHERE api_key_id = $1 AND owner IN ('', $2)",
     )
     .bind(&upload.api_key_id)
     .bind(&upload.owner)
+    .bind(limits.per_api_key)
+    .bind(limits.per_owner)
     .fetch_one(connection)
-    .await?;
-    Ok(of_api_key < limits.per_api_key && of_owner < limits.per_owner)
+    .await
 }
 
 /// Returns `None` when another upload holds the bucket key.
