@@ -18,7 +18,7 @@ sous-files is a self-hosted server that replaces the cloud functions apps use to
 ## What it needs
 
 - A bucket at one of the [supported providers](../../guides/storage/#providers), or your own SeaweedFS, Garage or Ceph.
-- One machine with a local disk. The database is a SQLite file, so no database server is needed, and [one node](../../reference/performance/) is enough for most apps.
+- One machine with a local disk. The database is a SQLite file, so no database server is needed, and [one node](../../reference/performance/) is enough for most apps. For nodes on several machines, use [PostgreSQL](../../guides/hosting/#use-several-machines).
 - An endpoint in your backend that receives [webhooks](../../guides/webhooks/).
 
 ## Where to go next

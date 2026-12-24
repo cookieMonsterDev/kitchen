@@ -1,4 +1,4 @@
-//! Several nodes that share one database file.
+//! Several nodes that share one database.
 
 use std::{collections::BTreeSet, time::Duration};
 

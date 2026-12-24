@@ -52,7 +52,7 @@ jobs:
       - run: cargo test --locked
 
   e2e:
-    name: E2E sous-files (${{ matrix.server }}, ${{ matrix.os }})
+    name: E2E sous-files (${{ matrix.server }}, ${{ matrix.database }}, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     # The image is built and tested for both of its architectures.
@@ -60,9 +60,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { server: program, os: ubuntu-latest, arguments: '' }
-          - { server: image, os: ubuntu-latest, arguments: --image }
-          - { server: image, os: ubuntu-24.04-arm, arguments: --image }
+          - { server: program, database: SQLite, os: ubuntu-latest, arguments: '' }
+          - { server: image, database: SQLite, os: ubuntu-latest, arguments: --image }
+          - { server: image, database: SQLite, os: ubuntu-24.04-arm, arguments: --image }
+          - { server: image, database: PostgreSQL, os: ubuntu-latest, arguments: --image --postgres }
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install

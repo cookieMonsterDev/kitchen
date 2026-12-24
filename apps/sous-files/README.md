@@ -13,7 +13,7 @@ A self-hosted server that replaces the cloud functions apps use to confirm bucke
 ## In this folder
 
 - [`src/`](src): the server
-- [`migrations/`](migrations): the schema of its SQLite database
+- [`migrations/`](migrations): the schema of its database, for SQLite and PostgreSQL
 - [`skills/`](skills): [skills for coding agents](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/agent-skills/) that use or host sous-files
 - [`Dockerfile`](Dockerfile): the image, with its own build of ffmpeg
 - [`benches/`](benches): the [benchmark](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/performance/#how-it-was-measured)
@@ -23,12 +23,13 @@ The source of the documentation is in [`sous-docs`](../sous-docs/src/content/doc
 ## Test it
 
 ```sh
-cargo test -p sous-files                    # no services needed
-apps/sous-files/scripts/test-e2e.sh         # also with real buckets
-apps/sous-files/scripts/test-e2e.sh --image # the same against the Docker image
+cargo test -p sous-files                       # no services needed
+apps/sous-files/scripts/test-e2e.sh            # also with real buckets
+apps/sous-files/scripts/test-e2e.sh --image    # the same against the Docker image
+apps/sous-files/scripts/test-e2e.sh --postgres # the same with PostgreSQL instead of SQLite
 ```
 
-Some tests need the image: those of jobs and of the sandbox around ffmpeg, and that of a full disk. Others need the plain program. Each does nothing and passes in the other case, so run both. The script needs Docker. It starts the pinned services of [`compose.test.yaml`](compose.test.yaml) and removes them afterwards.
+Some tests need the image: those of jobs and of the sandbox around ffmpeg, and that of a full disk. Others need the plain program. Each does nothing and passes in the other case, so run both. The two options work together. The script needs Docker. It starts the pinned services of [`compose.test.yaml`](compose.test.yaml) and removes them afterwards.
 
 ## Licenses
 

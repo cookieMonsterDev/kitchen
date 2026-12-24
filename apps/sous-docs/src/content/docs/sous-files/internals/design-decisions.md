@@ -8,15 +8,23 @@ Choices that are not obvious from the code, with the reason for each.
 
 ## Database
 
-**SQLite is the only database.** The service then runs without a database server. The price is that all nodes must be on one machine. PostgreSQL would lift that limit, but every query, test and failure would exist twice.
+**SQLite is the default, and PostgreSQL the choice for several machines.** With SQLite the service runs without a database server, but all nodes must be on one machine.
 
-**Times are Unix milliseconds, flags are 0 or 1, and structured values are JSON.** SQLite has no types of its own for them.
+**Each query exists once.** It uses only what both databases understand, and the driver is chosen at startup. What differs is in [`engine.rs`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-files/src/store/engine.rs): how to connect and how to start a transaction. Only the migrations exist twice. The tests run against both.
+
+**MySQL is not supported.** It has no `RETURNING`, no partial indexes and no `ON CONFLICT`, on which the queues, the held keys and the creation of uploads rely, so it would need its own queries.
+
+**Times are Unix milliseconds, flags are 0 or 1, and structured values are JSON in text columns.** SQLite has no types of its own for them, and PostgreSQL stores the same.
+
+**With PostgreSQL, too, only one transaction writes at a time.** Each one first takes an advisory lock, for which all nodes queue. Everything that a transaction reads then stays true until it ends: the limits for waiting uploads, who holds a key, and which job of a file was the last. Without the lock, each of these would need locks of its own, and transactions that hold several writes would block each other. The price is [throughput](../../reference/performance/#postgresql), because every statement of a write is a round trip. A transaction takes no more writes after a quarter of a second, so that the turn of the next node comes soon.
+
+**Every transaction of a running node has a time limit.** A server that fails, or a network that drops everything, sends no error, and the system would wait for many minutes. A node gives up after 10 seconds and closes the connection. When a node disappears during a write, PostgreSQL ends its transaction after 5 seconds, so that the others can write.
 
 **Work queues are time columns.** Uploads (for checks), jobs and events (for deliveries) each have `due_at`. A row may be taken once that time has passed. Taking a row sets a lease token and moves the time to the end of the lease; renewing moves it again. When a node crashes, the row becomes due by itself.
 
-**A node writes through one connection.** SQLite allows one writer at a time. Queueing in the process is fair and cheap, while competing connections would wait and fail with `SQLITE_BUSY`.
+**A node writes through one connection.** Only one can write at a time. Queueing in the process is fair and cheap, while competing connections would wait and fail with `SQLITE_BUSY`.
 
-**A node pauses for a millisecond between transactions, and asks every millisecond for its turn.** Nodes that share the file cannot queue: they poll for the lock. Next to a busy node without this pause, another one waited up to 10 seconds. SQLite itself polls less and less often, up to every 100 ms. With three busy nodes on a disk that takes 4 ms to store something, one write in a hundred then waited 1.5 seconds; with equal chances for all, it is a tenth of that.
+**A node pauses for a millisecond between transactions, and with SQLite asks every millisecond for its turn.** Nodes that share the file cannot queue: they poll for the lock. Next to a busy node without this pause, another one waited up to 10 seconds. SQLite itself polls less and less often, up to every 100 ms. With three busy nodes on a disk that takes 4 ms to store something, one write in a hundred then waited 1.5 seconds; with equal chances for all, it is a tenth of that.
 
 **Triggers count the waiting uploads.** Counting the rows for each new upload took a millisecond with 50,000 of them, during which nothing else could be written. A trigger cannot be forgotten by a query, and an older version of sous-files keeps the numbers right too.
 

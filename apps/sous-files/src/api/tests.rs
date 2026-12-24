@@ -1,4 +1,4 @@
-//! Requests against the router with a real SQLite store. Requests that reach the bucket are
+//! Requests against the router with a real store. Requests that reach the bucket are
 //! covered by the end-to-end tests.
 
 use std::{num::NonZeroU32, time::Duration};
@@ -692,7 +692,12 @@ async fn a_bucket_event_starts_the_check_of_its_upload() {
         node.store
             .take_checks("photos", CheckReason::Signal, 10, LEASE)
     };
-    for (key, count) in [("ann/dog.png", 0), ("ann/cat.png", 1), ("ann/cat.png", 0)] {
+    for (key, count) in [
+        ("ann/dog.png", 0),
+        ("ann/cat.png\0", 0),
+        ("ann/cat.png", 1),
+        ("ann/cat.png", 0),
+    ] {
         let body = stored([key.to_owned()]);
         let request = bucket_event("photos", "Bearer event-token", body);
         let answer = node.send(request).await;

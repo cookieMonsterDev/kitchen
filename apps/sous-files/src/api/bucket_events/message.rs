@@ -154,6 +154,8 @@ pub fn possible_keys(key: &str) -> impl Iterator<Item = String> {
     ]
     .into_iter()
     .flatten()
+    // No upload has such a key, and PostgreSQL refuses to look for it.
+    .filter(|key| !key.contains('\0'))
 }
 
 /// Only `sns.<region>.amazonaws.com`, or `.com.cn` in China. The event token does not make its
