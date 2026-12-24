@@ -227,6 +227,8 @@ az storage cors add --account-name exampleuploads --services b --methods PUT \
 
 ## Permissions
 
+Keep the bucket private. In a public one, everybody can open a file before it was checked, and the originals with metadata such as GPS positions. Serve files through your backend, or a CDN with signed URLs or cookies, once their upload has completed.
+
 Use credentials that reach only the configured buckets. On AWS:
 
 ```json

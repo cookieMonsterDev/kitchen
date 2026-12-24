@@ -88,7 +88,7 @@ Unknown fields are refused. The answer is `201`:
 
 Most APIs keep a record of each file in their own database. Create that record first and send its ID as `external_id`. Every answer and every [webhook](webhooks.md#body) returns it, so your webhook handler knows which record to update.
 
-The same ID also makes a good `Idempotency-Key`: if your API stops before it has stored the answer, it can repeat the request and gets the same upload. A second upload for the same record, for example after the first one expired, needs another key, such as `7f3a-2`. sous-files does not require `external_id` to be unique.
+The same ID also makes a good `Idempotency-Key`: if your API stops before it has stored the answer, it can repeat the request and gets the same upload. A second upload for the same record, for example after the first one expired, needs another key, such as `7f3a-2`. sous-files does not require `external_id` to be unique, so store the `id` of the upload in your record too, and ignore events about another one.
 
 ### Repeat a request safely
 

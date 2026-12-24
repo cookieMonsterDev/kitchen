@@ -2,11 +2,14 @@
 
 sous-files tells your API what happened to uploads and their jobs by sending events to one endpoint. It follows [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md), so its libraries can verify every request.
 
-Set the endpoint with `SOUS_FILES_WEBHOOK_URL` and the signing secret with `SOUS_FILES_WEBHOOK_SECRETS`. Use `https` outside a private network: the signature protects an event from changes, not from being read. Create a secret with:
+Set the endpoint with `SOUS_FILES_WEBHOOK_URL` and the signing secret with `SOUS_FILES_WEBHOOK_SECRETS`. Use `https` outside a private network: the signature protects an event from changes, not from being read. Create a secret in a file, which `SOUS_FILES_WEBHOOK_SECRETS_FILE` can name:
 
 ```sh
-echo "whsec_$(openssl rand -base64 32)"
+mkdir -p secrets && chmod 700 secrets && echo '*' > secrets/.gitignore
+echo "whsec_$(openssl rand -base64 32)" > secrets/webhook
 ```
+
+The folder keeps other users out. The file itself stays readable, because the Docker image runs as the user `10001`.
 
 ## Events
 
@@ -56,8 +59,8 @@ Answer `2xx` to types you do not know and ignore fields you do not know. Both ma
 }
 ```
 
-- `timestamp` is when the event happened.
-- `external_id` is the ID of [your own record](api.md#link-it-to-your-own-record), or `null`. It, `metadata` and `owner` are what the upload was created with.
+- `timestamp` is when the event happened. The number of digits after the second varies, so compare it as a time, not as text.
+- `external_id` is the ID of [your own record](api.md#link-it-to-your-own-record), or `null`. It, `metadata` and `owner` are what the upload was created with. An earlier try, and uploads of other API keys, can have the same `external_id`, so compare `upload.id` too.
 - `recipe` is the [recipe](processing.md#recipes) that runs on the file, or `null`.
 - `checksum_sha256` is base64, or `null` when it is not known.
 - `version` identifies the exact bytes that were verified. `version_id` is `null` in a bucket without versioning.
@@ -213,7 +216,7 @@ With a `429` or `503` answer you can send `Retry-After`, in seconds or as a date
 
 ## Rotate the secret
 
-1. Create a new secret and put it first: `SOUS_FILES_WEBHOOK_SECRETS="whsec_new whsec_old"`. Restart every node. Each request now carries a signature for both.
+1. Create a new secret in another file and put it first: `SOUS_FILES_WEBHOOK_SECRETS="whsec_new whsec_old"`. Restart every node. Each request now carries a signature for both.
 2. Switch your receiver to the new secret.
 3. Remove the old secret from `SOUS_FILES_WEBHOOK_SECRETS` and restart every node.
 

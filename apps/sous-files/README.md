@@ -62,10 +62,10 @@ For a server, build the image, which includes ffmpeg, and put the same settings 
 
 ```sh
 docker build -f apps/sous-files/Dockerfile -t sous-files .
-docker run -p 8080:8080 -v sous-files-data:/data --env-file sous-files.env sous-files
+docker run -p 127.0.0.1:8080:8080 -v sous-files-data:/data --env-file sous-files.env sous-files
 ```
 
-An environment file cannot hold values of several lines. Mount the buckets, API keys and recipes as files and set `SOUS_FILES_BUCKETS_FILE`, `SOUS_FILES_API_KEYS_FILE` and `SOUS_FILES_RECIPES_FILE`.
+Put a reverse proxy with TLS in front of it, because API keys and presigned URLs are in the requests. An environment file cannot hold values of several lines. Mount the buckets, API keys and recipes as files and set `SOUS_FILES_BUCKETS_FILE`, `SOUS_FILES_API_KEYS_FILE` and `SOUS_FILES_RECIPES_FILE`.
 
 The image runs as the non-root user `10001` and builds for `linux/amd64` and `linux/arm64`.
 

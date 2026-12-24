@@ -8,15 +8,16 @@ An event only starts a check. Everything else in it is ignored, so a forged, rep
 
 ## Turn them on
 
-Create a random token for the bucket:
+Create a random token for the bucket. The provider gets the token, and sous-files its hash:
 
 ```sh
-token=$(openssl rand -hex 32)
-echo "event token for the provider: $token"
-printf %s "$token" | openssl dgst -sha256 -r | cut -d' ' -f1
+mkdir -p secrets && chmod 700 secrets && echo '*' > secrets/.gitignore
+openssl rand -hex 32 | tr -d '\n' > secrets/event-token
+openssl dgst -sha256 -r < secrets/event-token | cut -d' ' -f1
+token=$(cat secrets/event-token)
 ```
 
-Add the hash, which is the last line, to the [bucket](configuration.md#buckets) and restart the node:
+Add the hash, which is all that this prints, to the [bucket](configuration.md#buckets) and restart the node:
 
 ```toml
 [photos]

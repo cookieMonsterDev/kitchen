@@ -49,7 +49,7 @@ Several nodes on one machine can share the file, for example in containers with 
 
 A new database is readable only by the user who runs the node. The mode of an existing file stays as it is.
 
-To back the file up while nodes run, use `sqlite3 /data/sous-files.db ".backup /backup/sous-files.db"`. A plain copy can be incomplete. The image does not contain `sqlite3`, so run it on the host or in another container with the same volume, as the same user or as root.
+To back the file up while nodes run, use `sqlite3 /data/sous-files.db ".backup /backup/sous-files.db"`. A plain copy can be incomplete. The image does not contain `sqlite3`, so run it on the host or in another container with the same volume, as the same user or as root. Set `umask 077` first, so that nobody else can read the copy.
 
 ## Roles
 
@@ -116,15 +116,15 @@ key_prefixes = ["users/"]
 | `max_waiting_uploads` | `10000` | Uploads that may be `pending` at the same time, across all nodes |
 | `max_waiting_uploads_per_owner` | `100` | The same for each `owner` |
 
-Only the hash is configured, so a leaked configuration does not reveal the secret. The hash is fast to compute, so the secret must be random rather than chosen:
+Only the hash is configured, so a leaked configuration does not reveal the secret. The hash is fast to compute, so the secret must be random rather than chosen. This stores one in `secrets/api-key` for your backend, and prints the hash for the configuration:
 
 ```sh
-secret=$(openssl rand -hex 32)
-echo "secret for your backend: $secret"
-printf %s "$secret" | openssl dgst -sha256 -r | cut -d' ' -f1
+mkdir -p secrets && chmod 700 secrets && echo '*' > secrets/.gitignore
+openssl rand -hex 32 | tr -d '\n' > secrets/api-key
+openssl dgst -sha256 -r < secrets/api-key | cut -d' ' -f1
 ```
 
-To replace a secret without an interruption, add a second API key and move your backend to it. Uploads belong to the API key that created them, so keep the old one until its uploads have ended.
+To replace a secret without an interruption, add a second API key, with its secret in another file, and move your backend to it. Uploads belong to the API key that created them, so keep the old one until its uploads have ended. If the secret leaked, replace the hash of the same API key instead, and restart all nodes.
 
 ## Stopping a node
 
