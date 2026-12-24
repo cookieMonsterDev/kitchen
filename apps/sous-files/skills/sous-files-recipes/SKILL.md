@@ -1,0 +1,175 @@
+---
+name: sous-files-recipes
+description: >
+  Use when sous-files should process uploaded files: writing recipes in TOML for thumbnails and
+  video posters, converting images (JPEG, PNG, WebP, AVIF), video (MP4, WebM) or audio (MP3, AAC,
+  Opus, FLAC, WAV), making HLS streams, choosing sizes, formats and limits, using the outputs in an
+  app, or fixing failed jobs such as invalid_file, limit_exceeded, missing_track or
+  conversion_failed.
+metadata:
+  purpose: >-
+    Writes recipes that start, match the intended uploads and make files the app can use, and
+    explains where the outputs are and what to do when a job fails.
+  type: sub-skill
+  library: 'sous-files'
+  library_version: '0.1.0'
+requires:
+  - sous-files
+sources:
+  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/processing.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/configuration.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/webhooks.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/api.md'
+---
+
+# sous-files recipes
+
+This skill builds on `sous-files`. Read it first for the rules every task shares.
+
+## Setup
+
+Write the recipes into a file, name it in `SOUS_FILES_RECIPES_FILE`, and restart every node:
+
+```toml
+[[recipe]]
+name = "photo"
+match = ["image/*"]
+
+[[recipe.job]]
+name = "thumbnail"
+kind = "thumbnail"
+format = "webp"
+sizes = [320, 1280]
+
+[[recipe]]
+name = "video"
+match = ["video/*"]
+
+[[recipe.job]]
+name = "poster"
+kind = "thumbnail"
+format = "jpeg"
+sizes = [640]
+
+[[recipe.job]]
+name = "stream"
+kind = "hls"
+resolutions = [720, 1080, 360]
+
+# Has no match, so it runs only when a request names it.
+[[recipe]]
+name = "avatar"
+
+[[recipe.job]]
+name = "square"
+kind = "thumbnail"
+format = "jpeg"
+sizes = [128]
+```
+
+A node with an invalid recipe does not start, and says which job is wrong.
+
+## Core Patterns
+
+### Choose the job
+
+| Kind        | Fields                 | Makes                                                                     |
+| ----------- | ---------------------- | ------------------------------------------------------------------------- |
+| `thumbnail` | `format`, `sizes`      | One image for each size. The size limits the longer side                  |
+| `convert`   | `format`               | One file in the resolution of the original                                |
+| `hls`       | `resolutions`          | A stream in several resolutions. A resolution limits the shorter side     |
+
+| Input              | `thumbnail` | `convert` to                        | `hls` |
+| ------------------ | ----------- | ----------------------------------- | ----- |
+| Still image        | yes         | `jpeg`, `png`, `webp`, `avif`       | no    |
+| GIF                | yes         | images, `mp4`, `webm`               | no    |
+| Video              | yes         | images, `mp4`, `webm`, all audio    | yes   |
+| Audio              | no          | `mp3`, `aac`, `opus`, `flac`, `wav` | no    |
+
+Nothing is ever enlarged. Quality is fixed, and metadata such as GPS positions is removed from
+outputs. The original keeps it, so do not show that to other users.
+
+### Choose the recipe of an upload
+
+- Without `recipe` in the request, the first recipe whose `match` fits the `content_type` runs.
+- `"recipe": "avatar"` names one. `"recipe": "none"` skips processing.
+- The answer to the create shows the recipe that will run, or `null`.
+
+### Use the outputs
+
+Outputs go to the same bucket, under names you can compute:
+
+| Job         | Key, for `ann/dog.mov`                                               |
+| ----------- | -------------------------------------------------------------------- |
+| `thumbnail` | `ann/dog.mov.outputs/poster/640.jpg`                                 |
+| `convert`   | `ann/dog.mov.outputs/<job>/file.mp4`                                 |
+| `hls`       | `ann/dog.mov.outputs/stream/master.m3u8`, with its files next to it  |
+
+`jobs[].outputs` in `job.completed` and `file.ready` has the keys with size, dimensions and
+duration. `file.media` has those of the original. Use an output only after its job has
+`"status": "completed"`.
+
+For a stream, give the player the URL of `master.m3u8`. Safari plays it directly; elsewhere use
+[hls.js](https://github.com/video-dev/hls.js). The player must be able to read the whole folder, so
+a presigned URL for the playlist alone is not enough. Open only the folder of the outputs to it,
+through your backend or a CDN with signed cookies, and keep the bucket private. Many players start
+with the first resolution of the recipe, so begin with the one that most viewers can load at once.
+
+sous-files does not serve files and never deletes outputs. When you delete the original, delete
+everything under `<key>.outputs/` too.
+
+### Set the limits
+
+| Need                                   | Variable                                                          |
+| -------------------------------------- | ----------------------------------------------------------------- |
+| Larger photos than 50 megapixels       | `SOUS_FILES_MAX_IMAGE_PIXELS` and `SOUS_FILES_IMAGE_MEMORY_BYTES`  |
+| Longer video than one hour             | `SOUS_FILES_MAX_VIDEO_SECONDS` and `SOUS_FILES_VIDEO_TIMEOUT_SECONDS` |
+| More conversions at the same time      | `SOUS_FILES_IMAGE_JOBS`, `SOUS_FILES_VIDEO_JOBS`                  |
+
+The machine needs memory for `IMAGE_JOBS × IMAGE_MEMORY_BYTES + VIDEO_JOBS × VIDEO_MEMORY_BYTES`,
+9 GiB with the defaults.
+[Processing](../../docs/processing.md#what-a-video-needs) has measured times: an hour of 4K at 60
+frames per second takes 1.5 hours and more on 6 fast cores.
+
+### Fix a failed job
+
+`error.code` says what happened:
+
+| Code                | What to do                                                                      |
+| ------------------- | ------------------------------------------------------------------------------- |
+| `invalid_file`      | The file is damaged or has an unsupported codec. Ask the user for another one    |
+| `limit_exceeded`    | Raise the limit that `message` names, then retry. Or accept the refusal          |
+| `missing_track`     | The job needs sound or a picture that the file does not have                     |
+| `file_changed`      | The file was replaced, archived or deleted. Upload it again under a new key      |
+| `conversion_failed` | Too slow, out of memory, or ffmpeg gave up, three times. Look at the limits       |
+| `interrupted`       | The node died during the last attempt. Look at its memory                        |
+| `unavailable`       | The bucket, disk or ffmpeg failed for 24 hours. Fix it, then retry               |
+
+Retry with `POST /v1/jobs/{id}/retry`. The upload stays `completed` when a job fails.
+
+## Common Mistakes
+
+- **CRITICAL — A job that the matched files cannot give, such as `hls` or `mp4` with
+  `match = ["image/*"]`.** The node refuses to start, and with it the whole API. Test new recipes
+  before a deployment: start the image with them and wait for `/health/ready`.
+- **HIGH — Showing outputs before `file.ready` or `job.completed`.** Attempts can leave some files
+  behind before the job has succeeded.
+- **HIGH — Renaming or removing a recipe or a job while uploads wait.** Uploads that need the
+  recipe do not complete until it is back. Job names are part of the output keys.
+- **MEDIUM — Expecting old files to follow a changed recipe.** A job keeps the settings from the
+  moment its upload completed. A retry uses them again.
+- **MEDIUM — `convert` to `mp4` for playback on slow connections.** That is one large file in full
+  resolution. Use `hls`.
+- **MEDIUM — AVIF or HLS on a tiny server without measuring.** They need the most processor time.
+
+## Completion
+
+- The node starts with the recipes, and `/health/ready` answers `200`.
+- An upload of each type you support shows the expected `recipe` in its answer.
+- `file.ready` arrives with every job `completed`, and the output keys exist in the bucket.
+- The app copes with a job that failed: it shows a placeholder.
+
+## References
+
+- [Processing](../../docs/processing.md): every field, codec, format, limit and error code.
+- [Configuration](../../docs/configuration.md): the variables with their defaults.

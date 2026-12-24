@@ -2,7 +2,7 @@
 
 A self-hosted server that replaces the cloud functions apps use to confirm bucket uploads. It issues presigned URLs, detects and verifies the uploaded files, processes them with ffmpeg, and reports to your API through webhooks.
 
-> **Status:** in development. Everything described here is implemented. Most [storage providers](docs/storage.md#providers) are not tested with a real account yet. Benchmarks and more failure tests follow.
+> **Status:** complete, but not yet used in production. Most [storage providers](docs/storage.md#providers) are not tested with a real account.
 
 - [API](docs/api.md)
 - [Webhooks](docs/webhooks.md)
@@ -68,6 +68,15 @@ docker run -p 127.0.0.1:8080:8080 -v sous-files-data:/data --env-file sous-files
 Put a reverse proxy with TLS in front of it, because API keys and presigned URLs are in the requests. An environment file cannot hold values of several lines. Mount the buckets, API keys and recipes as files and set `SOUS_FILES_BUCKETS_FILE`, `SOUS_FILES_API_KEYS_FILE` and `SOUS_FILES_RECIPES_FILE`.
 
 The image runs as the non-root user `10001` and builds for `linux/amd64` and `linux/arm64`.
+
+## Skills for coding agents
+
+[`skills/`](skills) teaches coding agents to use sous-files in your app. Copy the folders into the skills of your agent, such as `.claude/skills/`. Each links to these docs, so an agent also needs access to this repository.
+
+- [`sous-files`](skills/sous-files/SKILL.md): the rules for every task, and which skill to read next
+- [`sous-files-uploads`](skills/sous-files-uploads/SKILL.md): request uploads, and receive and verify webhooks
+- [`sous-files-recipes`](skills/sous-files-recipes/SKILL.md): thumbnails, conversion and HLS
+- [`sous-files-hosting`](skills/sous-files-hosting/SKILL.md): Docker, buckets and several nodes
 
 ## Test it
 

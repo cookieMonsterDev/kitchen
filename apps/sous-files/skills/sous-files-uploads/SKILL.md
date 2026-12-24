@@ -1,0 +1,201 @@
+---
+name: sous-files-uploads
+description: >
+  Use when an app's backend requests uploads from sous-files or receives its webhooks: POST
+  /v1/uploads, Idempotency-Key, external_id, presigned PUT from a browser or app, large files in
+  parts, asking for a check, verifying Standard Webhooks signatures, handling upload.completed,
+  upload.rejected, upload.expired, job.completed, job.failed and file.ready, or debugging an upload
+  that stays pending or was rejected.
+metadata:
+  purpose: >-
+    Writes the backend endpoint that creates uploads, the client code that sends the file, and the
+    webhook handler that updates the app's own record exactly once.
+  type: sub-skill
+  library: 'sous-files'
+  library_version: '0.1.0'
+requires:
+  - sous-files
+sources:
+  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/api.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/webhooks.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/storage.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/bucket-events.md'
+---
+
+# sous-files uploads
+
+This skill builds on `sous-files`. Read it first for the rules every task shares.
+
+## Setup
+
+The backend needs the address of sous-files, the secret of an API key and the webhook secret:
+
+```sh
+SOUS_FILES_URL=https://files.example.com
+SOUS_FILES_API_KEY=...
+SOUS_FILES_WEBHOOK_SECRET=whsec_...
+```
+
+```ts
+// On your backend, after you checked that this user may upload this file.
+export async function createUpload(record: FileRecord) {
+  const response = await fetch(`${process.env.SOUS_FILES_URL}/v1/uploads`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${process.env.SOUS_FILES_API_KEY}`,
+      'content-type': 'application/json',
+      'idempotency-key': record.id,
+    },
+    body: JSON.stringify({
+      bucket: 'photos', // the alias, not the name of the bucket
+      key: `users/${record.userId}/${record.id}.png`,
+      content_type: record.contentType,
+      size: record.size, // exact, in bytes
+      owner: record.userId,
+      external_id: record.id,
+    }),
+  });
+  if (!response.ok) throw new Error(`sous-files: ${response.status} ${await response.text()}`);
+  const upload = await response.json();
+  await database.setUploadId(record.id, upload.id);
+  return { id: upload.id, request: upload.request }; // all that the client needs
+}
+```
+
+## Core Patterns
+
+### Send the file from the client
+
+```ts
+const { method, url, headers } = request;
+const stored = await fetch(url, { method, headers, body: file });
+if (stored.ok) await fetch(`/api/files/${fileId}/uploaded`, { method: 'POST' }); // your backend
+```
+
+- Send exactly the returned headers and exactly `size` bytes.
+- `403` usually means that the URL has expired. `409` or `412` means that the key has a file, which
+  can be the client's own after a repeated `PUT`. Azure answers `403` for that too, and B2, Spaces,
+  Wasabi and Garage replace the file instead.
+- A browser needs a CORS rule on the bucket. `sous-files-hosting` has it.
+
+### Report that the file was sent
+
+`POST /v1/uploads/{id}/check` from the backend, with the ID from your record, starts the
+verification at once. Without it the file is found anyway, by a
+[bucket event](../../docs/bucket-events.md) or a scheduled check, only later. The answer is `202`;
+the result comes as a webhook.
+
+### Send a large file in parts
+
+Add `"multipart": true` from about 100 MB, and always above 5 GiB (4000 MiB at Azure). The answer
+has `multipart.part_size` and `multipart.parts` instead of `request`. Part `i` is the bytes from
+`i * part_size`. Send the parts in any order, a few at a time, repeat those that fail, then report
+the file. sous-files joins them: do not collect ETags or complete the upload at the provider. The
+[API docs](../../docs/api.md#send-a-large-file-in-parts) have the code.
+
+### Receive webhooks
+
+Verify the raw body before parsing it. Libraries for
+[Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks) exist for most
+languages:
+
+```ts
+import { Webhook } from 'standardwebhooks';
+
+const webhook = new Webhook(process.env.SOUS_FILES_WEBHOOK_SECRET!);
+
+export async function POST(request: Request): Promise<Response> {
+  const body = await request.text();
+  let event: any;
+  try {
+    event = webhook.verify(body, Object.fromEntries(request.headers));
+  } catch {
+    return new Response('invalid signature', { status: 400 });
+  }
+  const eventId = request.headers.get('webhook-id')!;
+  await database.transaction(async (tx) => {
+    if (!(await tx.insertHandledEvent(eventId))) return; // a repeated delivery
+    const { upload, file, rejection, jobs } = event.data;
+    // An earlier try, or another API key, can have the same external ID.
+    const record = await tx.findRecord({ id: upload.external_id, uploadId: upload.id });
+    if (!record) return;
+    // Events arrive in any order, so none may move a record back to an earlier step.
+    switch (event.type) {
+      case 'upload.completed':
+        return tx.markStoredUnlessReady(record, file);
+      case 'upload.rejected':
+        return tx.markRejected(record, rejection.code);
+      case 'upload.expired':
+        return tx.markMissingUnlessStored(record);
+      case 'file.ready':
+        return tx.markReady(record, file.media, jobs, event.timestamp);
+    }
+  });
+  return new Response(null, { status: 204 });
+}
+```
+
+| Event                         | What to do                                                             |
+| ----------------------------- | ---------------------------------------------------------------------- |
+| `upload.completed`            | The file is stored and verified. Final                                 |
+| `upload.rejected`             | It differed from the promise and was deleted. Let the user try again   |
+| `upload.expired`              | No file so far. Must not undo `upload.completed`                       |
+| `job.completed`, `job.failed` | One job ended. Can be ignored when you wait for `file.ready`           |
+| `file.ready`                  | All jobs ended. Look at the `status` of each. Sent again after a retry |
+
+Answer `2xx` within 15 seconds, also to types you do not know, and do slow work afterwards. Of two
+`file.ready` events for one upload, the later `timestamp` counts. Compare it as a time, not as text.
+
+### Try again after a rejection or expiry
+
+Create a new upload with a new `Idempotency-Key`, such as `<record id>-2`. A key of the bucket is
+free again when its upload has expired, or was rejected and its file is deleted.
+
+### Find out why an upload is stuck
+
+`GET /v1/uploads/{id}` lists the status, the jobs with their errors, and every event with its tries
+and last error. A failed job can run again with `POST /v1/jobs/{id}/retry`, an event can be sent
+again with `POST /v1/events/{id}/redeliver`.
+
+| Answer                         | Meaning                                                | Send again?                   |
+| ------------------------------ | ------------------------------------------------------ | ----------------------------- |
+| `409 idempotency_conflict`     | The key belongs to a request with another body         | With a new `Idempotency-Key`  |
+| `409 key_taken`                | The bucket key has a file or a waiting upload          | With another `key`            |
+| `422 multipart_required`       | The file is too large for a single `PUT`               | With `"multipart": true`      |
+| Another `422`                  | A field is wrong or over a limit; `message` names it   | No                            |
+| `429`                          | A limit of this API key or owner                       | After `Retry-After`           |
+| `503`                          | The node or the bucket cannot take it now              | After `Retry-After`, same key |
+
+## Common Mistakes
+
+- **CRITICAL — Parsing the body before verifying it.** `JSON.stringify(await request.json())` is
+  not the signed text. Verify the raw body, and refuse the request when it fails.
+- **CRITICAL — Trusting the client's `size`, `content_type` or `key`.** Your backend decides them.
+  Serve files that users sent from another domain than your app, and do not accept `image/svg+xml`
+  or `text/html` unless you need them.
+- **HIGH — Handling an event twice.** Store the `webhook-id` in the transaction that applies the
+  event.
+- **HIGH — Letting `upload.expired` or a late `upload.completed` overwrite a newer state.** Events
+  arrive in any order, and `file.ready` often comes before `upload.completed`. Never move a record
+  back to an earlier step.
+- **HIGH — A new `Idempotency-Key` for each retry of a create.** After a timeout that creates a
+  second upload, which gets `409 key_taken`. Derive the key from your record.
+- **MEDIUM — Sending the checksum in hexadecimal.** `checksum_sha256` is base64 of the 32 bytes.
+- **MEDIUM — Streaming the `PUT` with chunked encoding.** Set `Content-Length` to `size`.
+
+## Completion
+
+- A file sent with the returned request leads to `upload.completed`, and your record is updated
+  once, also when you redeliver the event.
+- An HTML page of the promised size, sent as `image/png`, leads to `upload.rejected`, and the user
+  can try again. Most providers refuse a file of another size themselves, so that leads to no event
+  before `upload.expired`.
+- A request with a wrong signature gets `400` and changes nothing.
+- No API key and no presigned URL appears in the client bundle or in logs.
+
+## References
+
+- [API](../../docs/api.md): every field, answer and error code.
+- [Webhooks](../../docs/webhooks.md): bodies, retries, verifying without a library, rotating the
+  secret.
+- [Storage](../../docs/storage.md): what each provider enforces.
