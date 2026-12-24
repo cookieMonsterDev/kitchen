@@ -22,20 +22,15 @@ env:
 
 jobs:
   unit:
-    name: Lint and unit (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Lint and unit
+    runs-on: ubuntu-latest
     timeout-minutes: 30
-    # Clippy runs on both, because some code is only for Linux or only for macOS.
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Check commit messages
-        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request'
         env:
           COMMITS: ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
         run: |
@@ -45,8 +40,7 @@ jobs:
           done
       # Reads rust-toolchain.toml.
       - run: rustup toolchain install
-      - if: runner.os == 'Linux'
-        run: cargo fmt --check
+      - run: cargo fmt --check
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked

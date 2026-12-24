@@ -137,7 +137,7 @@ A PR should do **one** thing. Do not mix a feature with a repo-wide reformat. Di
 
 ### CI
 
-[`ci.yml`](.github/workflows/ci.yml) runs the checks above on Linux and macOS, the end-to-end tests, the checks of the documentation site, and a scan of the dependencies for known vulnerabilities. Its last job, **Verification gate**, passes only if all others did, and is the only check that a PR needs. A new job must be listed under its `needs`.
+[`ci.yml`](.github/workflows/ci.yml) runs the checks above on Linux, the end-to-end tests, the checks of the documentation site, and a scan of the dependencies for known vulnerabilities. Its last job, **Verification gate**, passes only if all others did, and is the only check that a PR needs. A new job must be listed under its `needs`.
 
 A push to `master` that changes the documentation [publishes](.github/workflows/pages.yml) it.
 
