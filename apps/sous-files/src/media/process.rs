@@ -207,7 +207,10 @@ mod tests {
         playback: None,
     };
 
-    const SLEEP: &str = "echo $$ > pid; exec sleep 60";
+    /// Runs until it is killed. The tests start only the shell, because the sandbox does not
+    /// allow what tools such as `sleep` and `env` need in Ubuntu 26.04, where they are written
+    /// in Rust.
+    const ENDLESS: &str = "echo $$ > pid; while :; do :; done";
 
     async fn run_shell(
         script: &str,
@@ -265,14 +268,12 @@ mod tests {
     #[tokio::test]
     async fn passes_no_variable_of_the_server() {
         let directory = tempfile::tempdir().unwrap();
-        let output = run_program("env", &[], directory.path(), LIMITS)
-            .await
-            .unwrap();
-        let names: Vec<_> = str::from_utf8(&output)
-            .unwrap()
+        // The shell adds the first ones, and macOS the last one.
+        let script = "unset OLDPWD PWD SHLVL __CF_USER_TEXT_ENCODING; export -p";
+        let output = run_shell(script, &directory, LIMITS).await.unwrap();
+        let names: Vec<_> = output
             .lines()
-            .map(|line| line.split('=').next().unwrap())
-            .filter(|name| !name.starts_with("__CF_")) // macOS adds it to every process.
+            .map(|line| line.split([' ', '=']).nth(1).unwrap())
             .collect();
         assert_eq!(names, ["MALLOC_ARENA_MAX", "PATH"]);
     }
@@ -347,7 +348,7 @@ mod tests {
             ..LIMITS
         };
         let directory = tempfile::tempdir().unwrap();
-        let result = run_shell(SLEEP, &directory, limits).await;
+        let result = run_shell(ENDLESS, &directory, limits).await;
         assert_eq!(result.unwrap_err().to_string(), "sh took too long");
         wait_until_gone(process_of_script(&directory).await).await;
     }
@@ -356,7 +357,7 @@ mod tests {
     async fn kills_a_program_when_the_run_is_cancelled() {
         let directory = tempfile::tempdir().unwrap();
         let process = tokio::select! {
-            result = run_shell(SLEEP, &directory, LIMITS) => panic!("{result:?}"),
+            result = run_shell(ENDLESS, &directory, LIMITS) => panic!("{result:?}"),
             process = process_of_script(&directory) => process,
         };
         wait_until_gone(process).await;
