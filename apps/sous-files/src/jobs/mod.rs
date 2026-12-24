@@ -7,7 +7,11 @@ mod workspace;
 
 use std::{path::Path, sync::Arc};
 
-use futures_util::future::{BoxFuture, join_all};
+use futures_util::{
+    StreamExt, TryStreamExt,
+    future::{BoxFuture, join_all, ready},
+    stream,
+};
 use jiff::Timestamp;
 use tokio::{fs, sync::Semaphore, task::spawn_blocking};
 use tracing::{field, info, warn};
@@ -31,6 +35,9 @@ pub use workspace::Workspace;
 /// ffmpeg. The others can transfer files meanwhile. Every bucket has its own places, so that
 /// one that hangs does not delay the others.
 const PLACES_PER_SLOT: usize = 2;
+
+/// Segments that a job stores at the same time.
+const SEGMENTS_AT_ONCE: usize = 8;
 
 /// Runs due jobs until the shutdown.
 pub async fn run(
@@ -60,9 +67,9 @@ type Process = fn(Conversion<'_>) -> BoxFuture<'_, Result<Vec<Product>, MediaErr
 
 fn process(conversion: Conversion<'_>) -> BoxFuture<'_, Result<Vec<Product>, MediaError>> {
     Box::pin(async move {
-        let picture = media::examine(conversion.source).await?;
-        *conversion.media = Some(picture.media());
-        media::produce(conversion.spec, conversion.source, &picture).await
+        let contents = media::examine(conversion.source).await?;
+        *conversion.media = Some(contents.media());
+        media::produce(conversion.spec, conversion.source, &contents).await
     })
 }
 
@@ -77,7 +84,10 @@ async fn run_with(
 ) {
     let workspace = Arc::new(workspace);
     let mut loops = Vec::new();
-    for (class, settings) in [(JobClass::Image, settings.image)] {
+    for (class, settings) in [
+        (JobClass::Image, settings.image),
+        (JobClass::Video, settings.video),
+    ] {
         let concurrency = settings.concurrency.get() as usize;
         let slots = Arc::new(Semaphore::new(concurrency));
         for (alias, bucket) in buckets.iter() {
@@ -191,14 +201,23 @@ impl Runner {
         let products = (self.process)(conversion).await;
         drop(slot);
 
+        // A playlist must not appear before the segments it names.
+        let (segments, products): (Vec<_>, Vec<_>) = products?
+            .into_iter()
+            .partition(|product| product.media.is_none());
+        stream::iter(segments)
+            .map(|segment| self.store_product(job, segment, &output))
+            .buffer_unordered(SEGMENTS_AT_ONCE)
+            .try_for_each(|_| ready(Ok(())))
+            .await?;
         let mut outputs = Vec::new();
-        for product in products? {
-            outputs.push(self.store_output(job, product, &output).await?);
+        for product in products {
+            outputs.push(self.store_product(job, product, &output).await?);
         }
         Ok(outputs)
     }
 
-    async fn store_output(
+    async fn store_product(
         &self,
         job: &JobWork,
         product: Product,
@@ -209,6 +228,7 @@ impl Runner {
             content_type,
             media,
         } = product;
+        let media = media.unwrap_or_default();
         let file = media::open_made_file(&directory.join(&name))?;
         let key = format!("{}.outputs/{}/{name}", job.upload.key, job.name);
         let file = fs::File::from_std(file);

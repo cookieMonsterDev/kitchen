@@ -1,10 +1,19 @@
 use std::{num::NonZeroU32, path::PathBuf, str::FromStr};
 
 use super::{env::EnvReader, non_zero, seconds};
-use crate::media::Limits;
+use crate::{
+    config::buckets::MAX_SINGLE_PUT_BYTES,
+    media::{Limits, PlaybackLimits},
+};
 
 /// Enough for an image with the default number of pixels.
 const DEFAULT_IMAGE_MEMORY_BYTES: u64 = 2560 * 1024 * 1024;
+
+/// Enough for a video with the default number of pixels.
+const DEFAULT_VIDEO_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// 4096x2176, the largest picture of level 5.1 of H.264.
+const DEFAULT_MAX_VIDEO_PIXELS: u32 = 8_912_896;
 
 /// With less, ffmpeg cannot write even the smallest AVIF image.
 const MIN_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
@@ -34,7 +43,10 @@ impl FromStr for Role {
 
 #[derive(Clone, Debug)]
 pub struct ProcessingSettings {
+    /// For jobs that make images.
     pub image: ClassSettings,
+    /// For jobs that make video or sound.
+    pub video: ClassSettings,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -45,28 +57,40 @@ pub struct ClassSettings {
 }
 
 pub fn settings(env: &mut EnvReader) -> ProcessingSettings {
+    let max_image_pixels = env.parsed("MAX_IMAGE_PIXELS", non_zero(50_000_000)).get();
+    let max_video_pixels = env.parsed("MAX_VIDEO_PIXELS", non_zero(DEFAULT_MAX_VIDEO_PIXELS));
     ProcessingSettings {
         image: ClassSettings {
             concurrency: env.parsed("IMAGE_JOBS", non_zero(2)),
             limits: Limits {
                 timeout: seconds(env.parsed("IMAGE_TIMEOUT_SECONDS", non_zero(120))),
-                memory_bytes: image_memory(env),
-                max_pixels: env
-                    .parsed("MAX_IMAGE_PIXELS", non_zero(50_000_000))
-                    .get()
-                    .into(),
+                memory_bytes: memory(env, "IMAGE_MEMORY_BYTES", DEFAULT_IMAGE_MEMORY_BYTES),
+                max_pixels: max_image_pixels.into(),
+                // Twice the largest image without compression, which has 4 channels of 16 bits.
+                max_file_bytes: u64::from(max_image_pixels) * 2 * 8 + (1 << 20),
+                playback: None,
+            },
+        },
+        video: ClassSettings {
+            concurrency: env.parsed("VIDEO_JOBS", non_zero(1)),
+            limits: Limits {
+                timeout: seconds(env.parsed("VIDEO_TIMEOUT_SECONDS", non_zero(2 * 60 * 60))),
+                memory_bytes: memory(env, "VIDEO_MEMORY_BYTES", DEFAULT_VIDEO_MEMORY_BYTES),
+                max_pixels: max_video_pixels.get().into(),
+                max_file_bytes: MAX_SINGLE_PUT_BYTES,
+                playback: Some(PlaybackLimits {
+                    max_duration: seconds(env.parsed("MAX_VIDEO_SECONDS", non_zero(60 * 60))),
+                    max_frame_rate: env.parsed("MAX_VIDEO_FRAME_RATE", non_zero(60)).get(),
+                }),
             },
         },
     }
 }
 
-fn image_memory(env: &mut EnvReader) -> u64 {
-    let bytes = env.parsed("IMAGE_MEMORY_BYTES", DEFAULT_IMAGE_MEMORY_BYTES);
+fn memory(env: &mut EnvReader, name: &str, default: u64) -> u64 {
+    let bytes = env.parsed(name, default);
     if bytes < MIN_MEMORY_BYTES {
-        env.problem(
-            "IMAGE_MEMORY_BYTES",
-            format!("must be at least {MIN_MEMORY_BYTES}"),
-        );
+        env.problem(name, format!("must be at least {MIN_MEMORY_BYTES}"));
     }
     bytes
 }

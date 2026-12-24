@@ -75,7 +75,7 @@ One entry of a recipe applied to one upload, such as its thumbnails or a convers
 _Avoid_: task, step
 
 **Class**:
-The jobs that share one limit for running ffmpeg, such as those for images.
+The jobs that share one limit for running ffmpeg: those that make images, or those that make video or audio.
 _Avoid_: queue, type
 
 **Attempt**:
@@ -89,6 +89,34 @@ _Avoid_: result, derivative, artifact
 **Product**:
 A file ffmpeg made on the temporary disk. It becomes an output when it is stored.
 _Avoid_: output (which is in the bucket)
+
+**Poster**:
+An image of one frame of a video.
+_Avoid_: preview, still
+
+**Resolution**:
+The number of pixels on the shorter side of a video, as in 720p. The size of a thumbnail is that of the longer side.
+_Avoid_: quality, rendition
+
+**Track**:
+The picture or the sound in a file, which can have several of each.
+_Avoid_: stream (which an `hls` job makes)
+
+**Stream**:
+A video in the form of playlists and segments, which a player loads while it plays.
+_Avoid_: track (which is the picture or the sound in a file)
+
+**Variant**:
+A stream in one resolution, with a playlist of its own.
+_Avoid_: rendition, quality level
+
+**Playlist**:
+The text file that names the segments of a variant. The master playlist, which a player reads first, names the playlists of all variants.
+_Avoid_: manifest
+
+**Segment**:
+A few seconds of a variant in a file of their own.
+_Avoid_: chunk, part (which belongs to multipart uploads)
 
 **Media**:
 What a job learned about a file: its dimensions, duration and codecs.

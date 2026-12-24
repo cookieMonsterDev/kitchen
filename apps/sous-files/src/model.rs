@@ -69,6 +69,7 @@ text_enum!(JobStatus {
 // The concurrency limit a job counts against.
 text_enum!(JobClass {
     Image => "image",
+    Video => "video",
 });
 
 pub type Metadata = Map<String, Value>;

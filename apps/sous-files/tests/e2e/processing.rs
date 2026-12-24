@@ -1,5 +1,5 @@
-//! Jobs on images. Most of these tests need the ffmpeg of the Docker image, and do nothing
-//! when the built binary is tested.
+//! Recipes, jobs and their failures. Most of these tests need the ffmpeg of the Docker image,
+//! and do nothing when the built binary is tested.
 
 use std::{
     fs::{self, Permissions},
@@ -7,13 +7,18 @@ use std::{
     os::unix::fs::PermissionsExt,
 };
 
-use futures_util::future::join_all;
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
-use serde_json::{Value, json};
+use serde_json::json;
 
-use crate::support::{
-    COMPLETION_EVENTS, Database, GARAGE, SEAWEEDFS, Server, ServerConfig, WebhookReceiver,
-    eventually, is_image_tested, send_file, text, unique_key, upload_request,
+use crate::{
+    fixtures::{
+        Fixture, M4A_SOUND, PORTRAIT_VIDEO, TILED_HEIC, TRANSPARENT_PNG, TRANSPARENT_WEBP,
+        TURNED_JPEG, VIDEO,
+    },
+    support::{
+        COMPLETION_EVENTS, Database, GARAGE, SEAWEEDFS, ServerConfig, WebhookReceiver, eventually,
+        is_image_tested, send_file, text, unique_key, upload_request,
+    },
 };
 
 /// Makes a small WebP image of every picture.
@@ -28,265 +33,6 @@ const THUMBNAIL: &str = r#"
     format = "webp"
     sizes = [50, 100]
 "#;
-
-/// An image from `fixtures/`, which describes them. All show four quarters of these colors.
-struct Fixture {
-    name: &'static str,
-    file: &'static [u8],
-    content_type: &'static str,
-    size: (u32, u32),
-    has_alpha: bool,
-    has_profile: bool,
-}
-
-/// Top left, top right, bottom left, bottom right.
-const QUARTERS: [[u8; 3]; 4] = [[200, 40, 40], [40, 160, 60], [40, 70, 200], [230, 200, 40]];
-
-/// The bottom right quarter when it is half transparent and shown on white.
-const PALE_QUARTER: [u8; 3] = [242, 227, 147];
-
-const TRANSPARENT_PNG: Fixture = Fixture {
-    name: "transparency.png",
-    file: include_bytes!("fixtures/transparency.png"),
-    content_type: "image/png",
-    size: (320, 240),
-    has_alpha: true,
-    has_profile: false,
-};
-
-const TILED_HEIC: Fixture = Fixture {
-    name: "tiles-orientation-6.heic",
-    file: include_bytes!("fixtures/tiles-orientation-6.heic"),
-    content_type: "image/heic",
-    size: (900, 1300),
-    has_alpha: false,
-    has_profile: true,
-};
-
-const FIXTURES: [Fixture; 7] = [
-    Fixture {
-        name: "orientation-6-gps.jpg",
-        file: include_bytes!("fixtures/orientation-6-gps.jpg"),
-        content_type: "image/jpeg",
-        size: (240, 320),
-        has_alpha: false,
-        has_profile: false,
-    },
-    Fixture {
-        name: "display-p3.jpg",
-        file: include_bytes!("fixtures/display-p3.jpg"),
-        content_type: "image/jpeg",
-        size: (320, 240),
-        has_alpha: false,
-        has_profile: true,
-    },
-    TRANSPARENT_PNG,
-    Fixture {
-        name: "transparency.webp",
-        file: include_bytes!("fixtures/transparency.webp"),
-        content_type: "image/webp",
-        ..TRANSPARENT_PNG
-    },
-    Fixture {
-        name: "opaque.avif",
-        file: include_bytes!("fixtures/opaque.avif"),
-        content_type: "image/avif",
-        size: (320, 240),
-        has_alpha: false,
-        has_profile: false,
-    },
-    TILED_HEIC,
-    Fixture {
-        name: "animation.gif",
-        file: include_bytes!("fixtures/animation.gif"),
-        content_type: "image/gif",
-        size: (160, 120),
-        has_alpha: false,
-        has_profile: false,
-    },
-];
-
-/// The name in a recipe, the extension, and the bytes that announce a color profile.
-const FORMATS: [(&str, &str, &[u8]); 4] = [
-    ("jpeg", "jpg", b"ICC_PROFILE"),
-    ("png", "png", b"iCCP"),
-    ("webp", "webp", b"ICCP"),
-    ("avif", "avif", b"colrprof"),
-];
-
-impl Fixture {
-    fn upload_request(&self) -> Value {
-        let mut request = upload_request(self.file);
-        request["key"] = json!(unique_key(self.name));
-        request["content_type"] = json!(self.content_type);
-        request
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs compose.test.yaml"]
-async fn converts_every_format_to_every_other() {
-    if !is_image_tested() {
-        return;
-    }
-    let mut recipes = "[[recipe]]\nname = \"all\"\nmatch = [\"image/*\"]\n".to_owned();
-    for (format, ..) in FORMATS {
-        recipes += &format!(
-            "[[recipe.job]]\nname = \"{format}\"\nkind = \"convert\"\nformat = \"{format}\"\n\
-             [[recipe.job]]\nname = \"{format}-small\"\nkind = \"thumbnail\"\n\
-             format = \"{format}\"\nsizes = [50, 2000]\n"
-        );
-    }
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = ServerConfig::new(&database, &receiver)
-        .set("RECIPES", recipes)
-        .start()
-        .await;
-    join_all(FIXTURES.iter().map(async |fixture| {
-        let id = server
-            .client()
-            .upload(&fixture.upload_request(), fixture.file)
-            .await;
-        let ready = receiver.first_try(&id, "file.ready").await;
-        check_conversions(&server, fixture, &ready.event["data"]).await;
-    }))
-    .await;
-}
-
-async fn check_conversions(server: &Server, fixture: &Fixture, data: &Value) {
-    let (width, height) = fixture.size;
-    let is_animated = fixture.content_type == "image/gif";
-    let media = json!({
-        "width": width,
-        "height": height,
-        "duration_seconds": is_animated.then_some(2.0),
-        "video_codec": is_animated.then_some("gif"),
-        "audio_codec": null,
-    });
-    assert_eq!(data["file"]["media"], media, "{}", fixture.name);
-
-    let longer = width.max(height);
-    let small = (
-        (f64::from(width) * 50.0 / f64::from(longer)).round() as u32,
-        (f64::from(height) * 50.0 / f64::from(longer)).round() as u32,
-    );
-    let mut jobs = data["jobs"].as_array().unwrap().iter();
-    for (format, extension, profile_marker) in FORMATS {
-        for (job, outputs) in [
-            (format.to_owned(), vec![("file", fixture.size)]),
-            // An image is never enlarged.
-            (
-                format!("{format}-small"),
-                vec![("50", small), ("2000", fixture.size)],
-            ),
-        ] {
-            let ended = jobs.next().unwrap();
-            assert_eq!(ended["name"], job);
-            assert_eq!(ended["status"], "completed", "{}: {ended:#}", fixture.name);
-            let made = ended["outputs"].as_array().unwrap();
-            assert_eq!(made.len(), outputs.len());
-            for (made, (name, size)) in made.iter().zip(outputs) {
-                let key = format!(
-                    "{}.outputs/{job}/{name}.{extension}",
-                    text(&data["upload"]["key"])
-                );
-                let (content_type, file) = SEAWEEDFS.get(&key).await;
-                let expected = json!({
-                    "key": key,
-                    "content_type": format!("image/{format}"),
-                    "size": file.len(),
-                    "width": size.0,
-                    "height": size.1,
-                    "duration_seconds": null,
-                });
-                assert_eq!(*made, expected);
-                assert_eq!(content_type, format!("image/{format}"));
-
-                let has_alpha = fixture.has_alpha && format != "jpeg";
-                let pixels = decode(server, format, &file, has_alpha);
-                assert_eq!(pixels.dimensions(), size, "{key}");
-                check_pixels(&pixels, fixture, has_alpha, &key);
-                assert_eq!(
-                    contains(&file, profile_marker),
-                    fixture.has_profile,
-                    "{key}"
-                );
-                for private in [b"SecretCam".as_slice(), b"Exif", b"EXIF", b"eXIf"] {
-                    assert!(!contains(&file, private), "{key} has metadata");
-                }
-            }
-        }
-    }
-    assert_eq!(jobs.next(), None);
-}
-
-/// Decodes without ffmpeg where that is possible.
-fn decode(server: &Server, format: &str, file: &[u8], has_alpha: bool) -> RgbaImage {
-    let png;
-    let (format, file) = match format {
-        "jpeg" => (ImageFormat::Jpeg, file),
-        "png" => (ImageFormat::Png, file),
-        "webp" => (ImageFormat::WebP, file),
-        _ => {
-            // The transparency of an AVIF file is a stream of its own.
-            let graph = if has_alpha {
-                "[0:0][0:1]alphamerge,format=rgba"
-            } else {
-                "[0:0]format=rgb24"
-            };
-            let command = format!(
-                "ffmpeg -v error -i pipe:0 -filter_complex {graph} -frames:v 1 -update 1 \
-                 -c:v png -f image2 pipe:1"
-            );
-            let command: Vec<_> = command.split_whitespace().collect();
-            png = server.pipe_through(&command, file);
-            (ImageFormat::Png, png.as_slice())
-        }
-    };
-    image::load_from_memory_with_format(file, format)
-        .unwrap()
-        .to_rgba8()
-}
-
-fn check_pixels(pixels: &RgbaImage, fixture: &Fixture, has_alpha: bool, key: &str) {
-    let (width, height) = pixels.dimensions();
-    let mut colors = QUARTERS.map(|[red, green, blue]| [red, green, blue, 255]);
-    let mut center = None;
-    if has_alpha {
-        colors[3][3] = 128;
-        center = Some(0);
-    } else if fixture.has_alpha {
-        let [red, green, blue] = PALE_QUARTER;
-        colors[3] = [red, green, blue, 255];
-    }
-    for (index, expected) in colors.into_iter().enumerate() {
-        let (column, row) = (index as u32 % 2, index as u32 / 2);
-        let pixel = pixels.get_pixel(width * (1 + 3 * column) / 5, height * (1 + 3 * row) / 5);
-        assert!(
-            is_close(*pixel, expected),
-            "{key}: {pixel:?}, not {expected:?}"
-        );
-    }
-    let middle = pixels.get_pixel(width / 2, height / 2);
-    if let Some(alpha) = center {
-        assert_eq!(middle[3], alpha, "{key}");
-    } else if fixture.has_alpha {
-        assert!(is_close(*middle, [255; 4]), "{key}: {middle:?}");
-    }
-}
-
-fn is_close(pixel: Rgba<u8>, expected: [u8; 4]) -> bool {
-    pixel
-        .0
-        .iter()
-        .zip(expected)
-        .all(|(value, expected)| value.abs_diff(expected) <= 6)
-}
-
-fn contains(file: &[u8], text: &[u8]) -> bool {
-    file.windows(text.len()).any(|bytes| bytes == text)
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
@@ -414,8 +160,7 @@ async fn tells_damaged_images_from_untidy_ones() {
         .start()
         .await;
     let upload = async |fixture: &Fixture, file: &[u8]| {
-        let mut request = fixture.upload_request();
-        request["size"] = json!(file.len());
+        let request = fixture.upload_request_for(file);
         server.client().upload(&request, file).await
     };
     for fixture in [&TRANSPARENT_PNG, &TILED_HEIC] {
@@ -426,12 +171,120 @@ async fn tells_damaged_images_from_untidy_ones() {
         assert_eq!(job["attempts"], 1);
     }
     // Some programs and phones write something after the end of an image.
-    for fixture in [&TRANSPARENT_PNG, &FIXTURES[0]] {
+    for fixture in [&TRANSPARENT_PNG, &TURNED_JPEG] {
         for tail in [b"\n".as_slice(), &fixture.file[..fixture.file.len() / 2]] {
             let id = upload(fixture, &[fixture.file, tail].concat()).await;
             receiver.first_try(&id, "job.completed").await;
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn names_the_reason_why_a_video_has_no_thumbnail() {
+    if !is_image_tested() {
+        return;
+    }
+    let database = Database::new();
+    let receiver = WebhookReceiver::start().await;
+    let server = ServerConfig::new(&database, &receiver)
+        .set("RECIPES", THUMBNAIL.replace("image/*", "video/*"))
+        .start()
+        .await;
+    for (file, code, message) in [
+        (
+            with_codec(VIDEO.file, b"cvid"),
+            "invalid_file",
+            "the video codec is cinepak, which is not supported in MP4 files",
+        ),
+        // ffmpeg could decode this one, but must not in an MP4 file.
+        (
+            with_codec(VIDEO.file, b"vp08"),
+            "invalid_file",
+            "the video codec is vp8, which is not supported in MP4 files",
+        ),
+        (
+            M4A_SOUND.file.to_vec(),
+            "missing_track",
+            "the file has no picture",
+        ),
+    ] {
+        let request = VIDEO.upload_request_for(&file);
+        let id = server.client().upload(&request, &file).await;
+        let failed = receiver.first_try(&id, "job.failed").await;
+        let job = &failed.event["data"]["job"];
+        assert_eq!(job["error"], json!({ "code": code, "message": message }));
+        assert_eq!(job["attempts"], 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn converts_no_video_beyond_the_limits() {
+    if !is_image_tested() {
+        return;
+    }
+    let recipes = r#"
+        [[recipe]]
+        name = "film"
+        match = ["video/*"]
+
+        [[recipe.job]]
+        name = "poster"
+        kind = "thumbnail"
+        format = "jpeg"
+        sizes = [100]
+
+        [[recipe.job]]
+        name = "sound"
+        kind = "convert"
+        format = "mp3"
+    "#;
+    for (variable, limit, fixture, message) in [
+        (
+            "MAX_VIDEO_SECONDS",
+            10,
+            PORTRAIT_VIDEO,
+            "the file plays for 13.0 seconds, more than the allowed 10",
+        ),
+        (
+            "MAX_VIDEO_FRAME_RATE",
+            20,
+            VIDEO,
+            "the video has 30.0 frames per second, more than the allowed 20",
+        ),
+        (
+            "MAX_VIDEO_PIXELS",
+            76_799,
+            VIDEO,
+            "the video has 320x240 pixels, more than the allowed 76799",
+        ),
+    ] {
+        let database = Database::new();
+        let receiver = WebhookReceiver::start().await;
+        let server = ServerConfig::new(&database, &receiver)
+            .set("RECIPES", recipes)
+            .set(variable, limit)
+            .start()
+            .await;
+        let request = fixture.upload_request();
+        let id = server.client().upload(&request, fixture.file).await;
+        let ready = receiver.first_try(&id, "file.ready").await;
+        let jobs = &ready.event["data"]["jobs"];
+        assert_eq!(jobs[0]["status"], "completed", "a poster has no such limit");
+        let error = json!({ "code": "limit_exceeded", "message": message });
+        assert_eq!(jobs[1]["error"], error);
+        assert_eq!(jobs[1]["attempts"], 1);
+    }
+}
+
+/// Makes an MP4 file with H.264 claim another codec.
+fn with_codec(file: &[u8], codec: &[u8; 4]) -> Vec<u8> {
+    let mut file = file.to_vec();
+    while let Some(start) = file.windows(4).position(|bytes| bytes == b"avc1") {
+        file[start..start + 4].copy_from_slice(codec);
+    }
+    file
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -496,7 +349,7 @@ async fn separates_processing_from_the_api() {
         assert_eq!(read["jobs"][0]["attempts"], 0);
     }
     // Processing must not use a file that was not verified.
-    let other = FIXTURES[3].file;
+    let other = TRANSPARENT_WEBP.file;
     SEAWEEDFS
         .put(text(&replaced_request["key"]), "image/png", other)
         .await;

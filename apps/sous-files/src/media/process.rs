@@ -26,10 +26,18 @@ const MAX_STDOUT_BYTES: usize = 1 << 20;
 /// Enough to say why a program did not start.
 const MAX_STDERR_BYTES: usize = 1 << 10;
 
-/// How the C library describes `ENOMEM`, `EAGAIN` and `ENOSPC`. ffmpeg prints it.
-const OUT_OF_MEMORY: &str = "Cannot allocate memory";
+/// How the C library, libx264 and libvpx say that they get no memory. ffmpeg prints it.
+const OUT_OF_MEMORY: [&str; 3] = [
+    "Cannot allocate memory",
+    "x264 [error]: malloc of size",
+    "Memory allocation error",
+];
+/// How the C library describes `EAGAIN` and `ENOSPC`.
 const OUT_OF_THREADS: &str = "Resource temporarily unavailable";
 const DISK_FULL: &str = "No space left on device";
+/// How ffmpeg ends then. Complaints about a damaged file can fill all that is read of its
+/// messages.
+const DISK_FULL_STATUS: i32 = 228;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Tool {
@@ -64,6 +72,8 @@ pub async fn check() -> anyhow::Result<()> {
         timeout: Duration::from_secs(30),
         memory_bytes: 1 << 30,
         max_pixels: 0,
+        max_file_bytes: 0,
+        playback: None,
     };
     // With an older ffprobe, every file would seem to be damaged.
     for (tool, options) in [
@@ -79,6 +89,18 @@ pub async fn check() -> anyhow::Result<()> {
             })?;
     }
     Ok(())
+}
+
+/// Splits options that have no spaces in their values.
+pub fn split(options: &str) -> Vec<OsString> {
+    options.split_whitespace().map(OsString::from).collect()
+}
+
+/// The last number that ffmpeg has reported with `-progress`, for a name such as `frame`.
+pub fn last_reported(reports: &str, name: &str) -> Option<f64> {
+    let value = |line: &str| Some(line.strip_prefix(name)?.strip_prefix('=')?.to_owned());
+    let value: f64 = reports.lines().rev().find_map(value)?.trim().parse().ok()?;
+    value.is_finite().then_some(value)
 }
 
 async fn run_program(
@@ -107,10 +129,13 @@ async fn run_program(
         return Err(io::Error::other(messages.trim()).into());
     }
     // What it printed is not part of the error, because it can quote metadata of the file.
-    if messages.contains(DISK_FULL) {
+    if messages.contains(DISK_FULL) || status.code() == Some(DISK_FULL_STATUS) {
         return Err(io::Error::from(io::ErrorKind::StorageFull).into());
     }
-    if messages.contains(OUT_OF_MEMORY) {
+    if OUT_OF_MEMORY
+        .iter()
+        .any(|message| messages.contains(message))
+    {
         return Err(MediaError::Stopped(format!("{program} ran out of memory")));
     }
     if messages.contains(OUT_OF_THREADS) {
@@ -133,15 +158,10 @@ fn allowance(limits: Limits) -> Allowance {
     // Twice what fits in the time limit, so only a program that outlived the server gets here.
     let cpus = thread::available_parallelism().map_or(1, |cpus| cpus.get() as u64);
     let cpu_seconds = (limits.timeout.as_secs() + 1).saturating_mul(2 * cpus);
-    // Twice the largest image without compression, which has 4 channels of 16 bits.
-    let file_bytes = limits
-        .max_pixels
-        .saturating_mul(2 * 8)
-        .saturating_add(1 << 20);
     Allowance {
         memory_bytes: limits.memory_bytes,
         cpu_seconds,
-        file_bytes,
+        file_bytes: limits.max_file_bytes,
     }
 }
 
@@ -183,6 +203,8 @@ mod tests {
         timeout: Duration::from_secs(20),
         memory_bytes: 1 << 30,
         max_pixels: 0,
+        max_file_bytes: 1 << 20,
+        playback: None,
     };
 
     const SLEEP: &str = "echo $$ > pid; exec sleep 60";
@@ -291,6 +313,10 @@ mod tests {
                 "echo 'secret: Resource temporarily unavailable' >&2; exit 1",
                 "sh ran out of threads",
             ),
+            (
+                "echo 'x264 [error]: malloc of size 28110768 failed' >&2; exit 187",
+                "sh ran out of memory",
+            ),
             ("ulimit -t 1; while :; do :; done", "sh ended, signal"),
         ] {
             let error = failure(script).await;
@@ -301,8 +327,13 @@ mod tests {
 
     #[tokio::test]
     async fn does_not_blame_the_file_for_a_full_disk() {
-        let error = failure("echo 'output: No space left on device' >&2; exit 228").await;
-        assert!(matches!(error, MediaError::Environment(_)), "{error:?}");
+        for script in [
+            "echo 'output: No space left on device' >&2; exit 1",
+            "exit 228",
+        ] {
+            let error = failure(script).await;
+            assert!(matches!(error, MediaError::Environment(_)), "{error:?}");
+        }
     }
 
     #[tokio::test]

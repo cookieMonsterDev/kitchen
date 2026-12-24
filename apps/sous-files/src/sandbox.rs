@@ -189,12 +189,9 @@ mod linux {
         libc::SYS_pread64,
         libc::SYS_read,
         libc::SYS_readlinkat,
-        libc::SYS_renameat,
         libc::SYS_statx,
         libc::SYS_write,
         libc::SYS_writev,
-        // Landlock refuses new directories, but HLS needs the answer that one exists.
-        libc::SYS_mkdirat,
         // Reacting to signals, but not sending any.
         libc::SYS_restart_syscall,
         libc::SYS_rt_sigaction,
@@ -216,10 +213,8 @@ mod linux {
         libc::SYS_dup2,
         libc::SYS_gettimeofday,
         libc::SYS_lstat,
-        libc::SYS_mkdir,
         libc::SYS_open,
         libc::SYS_readlink,
-        libc::SYS_rename,
         libc::SYS_stat,
         libc::SYS_time,
     ];

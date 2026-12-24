@@ -28,20 +28,21 @@ RUN tar -xJf /ffmpeg.tar.xz --strip-components=1 && ./configure \
         --enable-demuxer=image2,gif \
         --enable-demuxer=mov,matroska,mp3,ogg,flac,wav \
         --enable-muxer=image2,avif,webp,mp4,ipod,webm,hls,mp3,opus,flac,wav,null \
-        --enable-decoder=mjpeg,png,webp,gif,h264,hevc,vp8,vp9,libdav1d,mpeg4,prores \
-        --enable-decoder=aac,mp3float,opus,vorbis,flac,alac,ac3 \
+        --enable-decoder=mjpeg,png,webp,gif,h264,hevc,vp8,vp9,libdav1d,mpeg4,prores,dnxhd \
+        --enable-decoder=aac,mp3float,opus,vorbis,flac,alac,ac3,eac3 \
         --enable-decoder=pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be \
-        --enable-decoder=pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be,pcm_u8,pcm_s8,pcm_alaw,pcm_mulaw \
+        --enable-decoder=pcm_f32le,pcm_f32be,pcm_f64le,pcm_f64be \
+        --enable-decoder=pcm_u8,pcm_s8,pcm_alaw,pcm_mulaw \
         --enable-encoder=mjpeg,png,libwebp,libaom_av1,libx264,libvpx_vp9,wrapped_avframe \
-        --enable-encoder=aac,libmp3lame,libopus,flac,pcm_s16le,pcm_s24le \
+        --enable-encoder=aac,libmp3lame,libopus,flac,pcm_s16le \
         --enable-parser=gif,h264,hevc,vp8,vp9,av1,mpeg4video \
         --enable-parser=aac,mpegaudio,opus,vorbis,flac,ac3 \
         --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,vp9_superframe \
         --enable-bsf=vp9_superframe_split,av1_frame_merge,extract_extradata,null \
-        --enable-filter=scale,format,aformat,aresample,null,anull,trim,atrim,setpts,asetpts \
-        --enable-filter=fps,setsar,crop,pad,transpose,hflip,vflip,rotate,split,asplit,overlay \
-        --enable-filter=color,thumbnail,select,xstack,alphaextract,alphamerge,sidedata \
-        --enable-filter=copy,setparams,premultiply,unpremultiply,lut,negate \
+        --enable-filter=scale,format,aformat,aresample,null,anull,trim,atrim,fps,setsar \
+        --enable-filter=crop,transpose,hflip,vflip,rotate,split,asplit,xstack,sidedata \
+        --enable-filter=alphaextract,alphamerge,copy,setparams,premultiply,unpremultiply \
+        --enable-filter=lut,negate,apad,tpad \
     && make -j"$(nproc)" && make install
 
 # Runs on the build machine and cross-compiles, because emulated Rust builds are slow.

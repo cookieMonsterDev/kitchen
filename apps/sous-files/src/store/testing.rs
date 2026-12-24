@@ -4,7 +4,7 @@ use tempfile::TempDir;
 
 use super::Store;
 use crate::{
-    media::ImageFormat,
+    media::{ImageFormat, OutputFormat},
     model::{JobClass, NewJob, new_id},
     recipes::JobSpec,
 };
@@ -37,7 +37,7 @@ pub fn new_job(name: &str) -> NewJob {
         name: name.to_owned(),
         class: JobClass::Image,
         spec: JobSpec::Convert {
-            format: ImageFormat::Webp,
+            format: OutputFormat::Image(ImageFormat::Webp),
         },
     }
 }

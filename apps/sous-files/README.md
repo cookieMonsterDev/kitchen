@@ -2,11 +2,11 @@
 
 A self-hosted server that replaces the cloud functions apps use to confirm bucket uploads. It issues presigned URLs, detects and verifies the uploaded files, processes them with ffmpeg, and reports to your API through webhooks.
 
-> **Status:** in development. Uploads, verification, webhooks, thumbnails and image conversion work. Video and audio follow.
+> **Status:** in development. Uploads, verification, webhooks and processing work. Azure Blob Storage and bucket events follow.
 
 - [API](docs/api.md)
 - [Webhooks](docs/webhooks.md)
-- [Processing: recipes, thumbnails and conversion](docs/processing.md)
+- [Processing: recipes, thumbnails, conversion and streaming](docs/processing.md)
 - [Configuration](docs/configuration.md)
 - [Storage providers, CORS and permissions](docs/storage.md)
 - [Telemetry](docs/telemetry.md)
@@ -18,7 +18,7 @@ A self-hosted server that replaces the cloud functions apps use to confirm bucke
 1. Your backend [creates an upload](docs/api.md#create-an-upload), with the ID of its own record of the file, and passes the presigned URL to the browser or app.
 2. The client sends the file directly to your bucket.
 3. sous-files finds the file, verifies it, and tells your API with a [webhook](docs/webhooks.md), which names your record.
-4. If you configured a [recipe](docs/processing.md), sous-files makes thumbnails and converts the image, stores these outputs next to the file in your bucket, and sends another webhook.
+4. If you configured a [recipe](docs/processing.md), sous-files makes thumbnails, converts the file or prepares it for streaming, stores these outputs next to the file in your bucket, and sends another webhook.
 
 ## Run it
 

@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     config::{ApiKey, BucketConfig, Provider, Secret, UploadSettings},
-    media::ImageFormat,
+    media::{ImageFormat, OutputFormat},
     model::{File, FileVersion, Metadata, NewUpload, new_id},
     recipes::{JobSpec, Recipe, RecipeJob},
     store::{Store, WaitingLimits},
@@ -53,7 +53,7 @@ pub fn recipe(name: &str, patterns: &[&str], jobs: &[&str]) -> Recipe {
     let job = |name: &&str| RecipeJob {
         name: (*name).to_owned(),
         spec: JobSpec::Convert {
-            format: ImageFormat::Webp,
+            format: OutputFormat::Image(ImageFormat::Webp),
         },
     };
     Recipe {

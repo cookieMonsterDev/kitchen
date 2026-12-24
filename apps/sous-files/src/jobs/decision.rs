@@ -72,6 +72,7 @@ impl From<MediaError> for Failure {
         match error {
             MediaError::InvalidFile(_) => Self::Final(job_error("invalid_file", error)),
             MediaError::LimitExceeded(_) => Self::Final(job_error("limit_exceeded", error)),
+            MediaError::MissingTrack(_) => Self::Final(job_error("missing_track", error)),
             MediaError::Failed(_) | MediaError::Stopped(_) => Self::Conversion(error.to_string()),
             MediaError::Environment(_) => Self::Environment(error.to_string()),
         }
@@ -150,6 +151,7 @@ mod tests {
         for (failure, expected) in [
             (MediaError::InvalidFile(text()).into(), "invalid_file"),
             (MediaError::LimitExceeded(text()).into(), "limit_exceeded"),
+            (MediaError::MissingTrack(text()).into(), "missing_track"),
             (StorageError::Changed.into(), "file_changed"),
             (Failure::interrupted(), "interrupted"),
         ] {

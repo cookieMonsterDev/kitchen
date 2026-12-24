@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, ops::RangeInclusive};
 
 use serde::Deserialize;
 
 use crate::{
     content_type::ContentTypePattern,
-    media::{ImageFormat, InputFormat},
+    media::InputFormat,
     recipes::{JobSpec, NO_RECIPE, Recipe, RecipeJob, Recipes},
 };
 
@@ -12,6 +12,9 @@ const MAX_NAME_BYTES: usize = 32;
 const MAX_SIZES: usize = 10;
 const MIN_SIZE: u32 = 16;
 const MAX_SIZE: u32 = 8192;
+const MAX_RESOLUTIONS: usize = 6;
+const MIN_RESOLUTION: u32 = 144;
+const MAX_RESOLUTION: u32 = 2160;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,19 +34,11 @@ struct RecipeEntry {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct JobEntry {
     name: String,
-    kind: JobKind,
-    format: ImageFormat,
-    sizes: Option<Vec<u32>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum JobKind {
-    Thumbnail,
-    Convert,
+    /// Refuses unknown fields.
+    #[serde(flatten)]
+    spec: JobSpec,
 }
 
 pub fn resolve(document: RecipesDocument) -> Result<Recipes, String> {
@@ -86,32 +81,43 @@ fn resolve_job(entry: JobEntry, previous: &[RecipeJob]) -> Result<RecipeJob, Str
     if previous.iter().any(|job| job.name == entry.name) {
         return Err("another job of the recipe has the same name".to_owned());
     }
-    let format = entry.format;
-    let spec = match (entry.kind, entry.sizes) {
-        (JobKind::Thumbnail, Some(sizes)) if are_valid(&sizes) => {
-            JobSpec::Thumbnail { format, sizes }
+    match &entry.spec {
+        JobSpec::Thumbnail { sizes, .. } => {
+            check_numbers("sizes", sizes, MAX_SIZES, MIN_SIZE..=MAX_SIZE)?;
         }
-        (JobKind::Thumbnail, _) => {
-            return Err(format!(
-                "sizes must list 1 to {MAX_SIZES} different numbers from {MIN_SIZE} to {MAX_SIZE}"
-            ));
-        }
-        (JobKind::Convert, None) => JobSpec::Convert { format },
-        (JobKind::Convert, Some(_)) => return Err("only a thumbnail has sizes".to_owned()),
-    };
+        JobSpec::Hls { resolutions } => check_numbers(
+            "resolutions",
+            resolutions,
+            MAX_RESOLUTIONS,
+            MIN_RESOLUTION..=MAX_RESOLUTION,
+        )?,
+        JobSpec::Convert { .. } => {}
+    }
     Ok(RecipeJob {
         name: entry.name,
-        spec,
+        spec: entry.spec,
     })
 }
 
-fn are_valid(sizes: &[u32]) -> bool {
-    let different: BTreeSet<_> = sizes.iter().collect();
-    (1..=MAX_SIZES).contains(&sizes.len())
-        && different.len() == sizes.len()
-        && sizes
-            .iter()
-            .all(|size| (MIN_SIZE..=MAX_SIZE).contains(size))
+fn check_numbers(
+    field: &str,
+    numbers: &[u32],
+    max_count: usize,
+    allowed: RangeInclusive<u32>,
+) -> Result<(), String> {
+    let different: BTreeSet<_> = numbers.iter().collect();
+    let is_valid = (1..=max_count).contains(&numbers.len())
+        && different.len() == numbers.len()
+        && numbers.iter().all(|number| allowed.contains(number));
+    if is_valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "{field} must list 1 to {max_count} different numbers from {} to {}",
+            allowed.start(),
+            allowed.end()
+        ))
+    }
 }
 
 /// Job names become folders in the bucket.

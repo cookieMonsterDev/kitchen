@@ -4,15 +4,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     content_type::ContentTypePattern,
-    media::{ImageFormat, InputFormat},
-    model::{NewJob, new_id},
+    media::{ImageFormat, InputFormat, OutputFormat},
+    model::{JobClass, NewJob, new_id},
 };
 
 /// The name that a request uses to skip processing.
 pub const NO_RECIPE: &str = "none";
 
-/// What a job does. It is stored with the job, so existing variants must stay readable. An
-/// unknown field comes from a newer version, which this one must not ignore.
+/// What a job does, as the configuration says it. It is stored with the job, so existing
+/// variants must stay readable. An unknown field comes from a newer version, which this one
+/// must not ignore.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum JobSpec {
@@ -22,8 +23,29 @@ pub enum JobSpec {
         sizes: Vec<u32>,
     },
     Convert {
-        format: ImageFormat,
+        format: OutputFormat,
     },
+    /// Playlists and segments. Each resolution limits the shorter side.
+    Hls {
+        resolutions: Vec<u32>,
+    },
+}
+
+impl JobSpec {
+    /// Depends on what the job makes, so an image of a video does not wait for encoders of
+    /// video.
+    pub fn class(&self) -> JobClass {
+        match self {
+            Self::Thumbnail { .. }
+            | Self::Convert {
+                format: OutputFormat::Image(_),
+            } => JobClass::Image,
+            Self::Convert {
+                format: OutputFormat::Video(_) | OutputFormat::Audio(_),
+            }
+            | Self::Hls { .. } => JobClass::Video,
+        }
+    }
 }
 
 /// The configured recipes, in order.
@@ -64,31 +86,30 @@ impl Recipes {
 impl Recipe {
     /// Whether every job can read this content type.
     pub fn supports(&self, content_type: &str) -> bool {
-        self.input_format(content_type).is_some()
-    }
-
-    fn input_format(&self, content_type: &str) -> Option<InputFormat> {
         InputFormat::of(content_type)
-            .filter(|format| self.jobs.iter().all(|job| format.supports(&job.spec)))
+            .is_some_and(|format| self.jobs.iter().all(|job| format.supports(&job.spec)))
     }
 
     /// The jobs for a file of this content type, in order. `None` when it is not supported.
     pub fn new_jobs(&self, content_type: &str) -> Option<Vec<NewJob>> {
-        let format = self.input_format(content_type)?;
         let new_job = |job: &RecipeJob| NewJob {
             id: new_id("job"),
             name: job.name.clone(),
-            class: format.class(),
+            class: job.spec.class(),
             spec: job.spec.clone(),
         };
-        Some(self.jobs.iter().map(new_job).collect())
+        self.supports(content_type)
+            .then(|| self.jobs.iter().map(new_job).collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing;
+    use crate::{
+        media::{AudioFormat, VideoFormat},
+        testing,
+    };
 
     #[test]
     fn reads_stored_specs() {
@@ -103,12 +124,59 @@ mod tests {
             (
                 r#"{"kind":"convert","format":"jpeg"}"#,
                 JobSpec::Convert {
-                    format: ImageFormat::Jpeg,
+                    format: OutputFormat::Image(ImageFormat::Jpeg),
+                },
+            ),
+            (
+                r#"{"kind":"convert","format":"mp4"}"#,
+                JobSpec::Convert {
+                    format: OutputFormat::Video(VideoFormat::Mp4),
+                },
+            ),
+            (
+                r#"{"kind":"hls","resolutions":[1080,360]}"#,
+                JobSpec::Hls {
+                    resolutions: vec![1080, 360],
                 },
             ),
         ] {
             assert_eq!(serde_json::to_string(&spec).unwrap(), stored);
             assert_eq!(serde_json::from_str::<JobSpec>(stored).unwrap(), spec);
+        }
+    }
+
+    /// The class decides which limits apply.
+    #[test]
+    fn only_images_have_the_limits_of_images() {
+        let convert = |format| JobSpec::Convert { format };
+        for (spec, class) in [
+            (
+                JobSpec::Thumbnail {
+                    format: ImageFormat::Webp,
+                    sizes: vec![320],
+                },
+                JobClass::Image,
+            ),
+            (
+                convert(OutputFormat::Image(ImageFormat::Jpeg)),
+                JobClass::Image,
+            ),
+            (
+                convert(OutputFormat::Video(VideoFormat::Mp4)),
+                JobClass::Video,
+            ),
+            (
+                convert(OutputFormat::Audio(AudioFormat::Mp3)),
+                JobClass::Video,
+            ),
+            (
+                JobSpec::Hls {
+                    resolutions: vec![720],
+                },
+                JobClass::Video,
+            ),
+        ] {
+            assert_eq!(spec.class(), class, "{spec:?}");
         }
     }
 

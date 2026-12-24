@@ -80,7 +80,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A pattern stands only for the supported types.** `image/*` includes SVG, which sous-files does not convert. Refusing the pattern for that reason would make everyone list the types, and accepting such files would create jobs that always fail.
 
-**An attempt is counted before the work starts.** A file that crashes its node would otherwise be tried forever. The attempt is given back when its end says nothing about the file: after a failure of the bucket or the disk, when ffmpeg cannot start, and at a shutdown. A job that keeps failing for such a reason is repeated for a day.
+**An attempt is counted before the work starts.** A file that crashes its node would otherwise be tried forever. The attempt is given back when its end says nothing about the file: after a failure of the bucket or the disk, when ffmpeg cannot start, and at a shutdown. A job that keeps failing for such a reason is repeated for a day. A hijacked ffmpeg can cause a full disk to get these attempts, but whoever sent its file could also just send more files.
 
 **A node that does not know a job leaves it to others.** During a rolling update a newer node may record a kind of job, or an option, that an older one does not know. The older one treats this like a failing bucket.
 
@@ -94,7 +94,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 ## Images
 
-**A damaged picture fails its jobs.** By default ffmpeg turns a photo that ends too early into one with a gray half. With strict error detection it fails instead. What follows the end of a JPEG, PNG, WebP or GIF image is ignored: phones put a video or a second image there. HEIC and AVIF files have a place for such additions.
+**A damaged picture fails its jobs.** By default ffmpeg turns a photo that ends too early into one with a gray half. With strict error detection it fails instead. A video with a few wrong frames is still worth watching, so it is converted as it is. What follows the end of a JPEG, PNG, WebP or GIF image is ignored: phones put a video or a second image there. HEIC and AVIF files have a place for such additions.
 
 **A time limit, a crash and a lack of memory or threads are not blamed on the file.** A busy node can cause them too. A file is `invalid_file` only when it does not start like its format, or when ffmpeg gives up on reading it.
 
@@ -105,6 +105,48 @@ Choices that are not obvious from the code, with the reason for each.
 **One ffmpeg process makes several sizes, up to the allowed number of pixels.** The file is then decoded once. More pixels at once would need more memory than the largest single image.
 
 **Quality is not configurable.** The defaults are those that look like the original at normal size. A setting can follow when somebody needs it.
+
+## Video and audio
+
+**Each format has its own list of decoders.** It holds what devices, browsers and editors write into that format. No other decoder converts it, so a file cannot reach a rare one by naming its codec. The small parsers that split a track into frames run before ffmpeg looks at the list, so they are not limited.
+
+**ffprobe may use the decoders of every format for a video or audio file.** It opens one for each track and gives up when it may not, so one track that no job needs, such as cover art, would make the whole file unreadable. It decodes at most the first frames, and only when the header leaves something out.
+
+**An unsupported codec is `invalid_file`.** A retry makes no sense, and a code of its own would not change what a client does.
+
+**A header is believed only as far as it is safe.** Reading it takes milliseconds in a file of any size. The whole file is read when the header has no duration or frame rate, always for MP3, whose duration ffprobe guesses from the first frames, and before a file is refused for its frame rate: for recordings of a browser, ffprobe can guess 1000 frames per second. Nothing is decoded for it.
+
+**An image of a video falls back to the first frame.** The picture can end before the sound does, or be damaged at that place. In a long video with a single key frame, reaching the frame can take longer than the time limit, because all frames before it must be decoded.
+
+**Pixels become square by growing.** The HTML standard asks the same of browsers, and no detail is lost.
+
+**sous-files sets the color matrix of HD itself.** ffmpeg's decoders for VP8 and Motion JPEG ignore what the file says, and ffmpeg takes a video that says nothing for SD. The colors are then visibly wrong. When the file says nothing, sous-files goes by the size, as players do. The primaries of SD video are treated as sRGB: they are close, and converting them would also change the brightness.
+
+**Video is encoded with constant quality and a limit.** A fixed bit rate would waste space on simple videos and spoil difficult ones. The limit keeps a noisy video from becoming larger than its original, and makes the bandwidth in a playlist true.
+
+**H.264 uses the preset `veryfast`, VP9 the mode `realtime`.** A small server must be able to do it. For VP9, the mode `good` took 2.5 to 5.5 times as much CPU for a picture that measured the same, and saved 6 percent of the size.
+
+**Every encoder, decoder and filter graph gets four threads.** With one for each core, the memory of a run would depend on the machine, and a limit that works on a laptop would fail on a server.
+
+**The frame rate becomes constant.** The control of the bit rate and the segments of a stream need that. With changing times between frames, ffmpeg also gave a recording with a pause near its end a wrong duration. ffmpeg guesses the rate from the first seconds. When those are slower than the rest, or the times of the frames say nothing about the rate, sous-files chooses it instead: a video with a slow start lost up to 70% of its pictures, and a recording that is mostly still up to 80% of its motion. To recognize the latter, it reads the times of the frames, without decoding them. If no second has far more frames than the average one, as in the video of a phone, the average is right. Otherwise the video gets 60 frames per second, or the highest allowed rate if that is lower.
+
+**Sound that loses quality anyway becomes stereo.** Not every player can handle surround sound in AAC or Opus, and MP3 has no more than two channels.
+
+### Streams
+
+**One run of ffmpeg makes all resolutions.** It decodes the video once, and the key frames are at the same times everywhere, so a player can change between any segments.
+
+**The sound goes through one filter graph.** With one for each resolution, ffmpeg 9.1 often stopped forever in a video of 40 seconds: if a decoder feeds several graphs, its scheduler wakes only the first one. For the same reason no other job may feed one track into several graphs.
+
+**Picture and sound of a stream both last as long as the file.** Every segment needs both. A browser plays only where it has them, and where the picture had ended, ffmpeg put all of the remaining sound into the last segment, with a wrong duration in the playlist. So silence and a repeated picture fill what is missing. For that, ffmpeg opens the file twice, once for each. With one input, it kept everything it had made of the picture in memory while it looked for the rest of a sound that had ended: 2 MB for each second of video.
+
+**A stream has at least 10 frames per second.** ffmpeg cuts the sound where it writes the first frame of a segment, which is up to two frames too early. In a recording of slides with a frame every five seconds, that is more than a segment.
+
+**Sound is encoded once for each resolution.** ffmpeg cannot put one encoded track into several of them. A playlist only for the sound would avoid it, but more players have trouble with that, and encoding sound is cheap.
+
+**sous-files writes the playlists itself.** In the master playlist, ffmpeg leaves out the frame rate, and lists nothing at all for a video of less than half a second. The other playlists are written again from the durations in those of ffmpeg, so that a hijacked ffmpeg cannot send players to another address.
+
+**A stream is checked before it is stored.** ffmpeg ignores errors when it writes segments, and ends successfully on a full disk, so sous-files looks for the end of every segment. A stream that is not complete counts as an attempt, unless the disk is full. It may also not have more segments than its duration allows, play longer, or have more than twice the bytes: a hijacked ffmpeg could otherwise fill the bucket with files that take no space on the disk.
 
 ## Limits
 

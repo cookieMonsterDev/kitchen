@@ -23,6 +23,8 @@ const LIMITS: Limits = Limits {
     timeout: Duration::from_secs(5),
     memory_bytes: 1 << 30,
     max_pixels: 1_000_000,
+    max_file_bytes: 1 << 20,
+    playback: None,
 };
 
 /// Does what the contents of the file say instead of running ffmpeg.
@@ -36,7 +38,8 @@ fn follow_instructions(
             return Err(MediaError::InvalidFile("not an image".to_owned()));
         }
         let media = conversion.media.insert(media(4, 3)).clone();
-        let path = |name| conversion.source.directory.join(media::OUTPUT).join(name);
+        let output = conversion.source.directory.join(media::OUTPUT);
+        let path = |name| output.join(name);
         std::fs::write(path(STARTED), "").unwrap();
         match instruction.as_str() {
             "succeed" => {}
@@ -48,6 +51,9 @@ fn follow_instructions(
                 }
             }
             "link to a secret" => symlink("/etc/passwd", path("small.webp")).unwrap(),
+            "stream" | "stream without its end" => {
+                return Ok(stream(&output, instruction == "stream"));
+            }
             other => panic!("{other}"),
         }
         let mut products = Vec::new();
@@ -58,11 +64,27 @@ fn follow_instructions(
             products.push(Product {
                 name: name.to_owned(),
                 content_type: "image/webp",
-                media: media.clone(),
+                media: Some(media.clone()),
             });
         }
         Ok(products)
     })
+}
+
+/// A playlist after the segments it names.
+fn stream(output: &Path, is_complete: bool) -> Vec<Product> {
+    let names = ["1.m4s", "2.m4s", "playlist.m3u8"];
+    let product = |name: &str| {
+        if is_complete || name != "2.m4s" {
+            std::fs::write(output.join(name), name).unwrap();
+        }
+        Product {
+            name: name.to_owned(),
+            content_type: "video/mp4",
+            media: name.ends_with("m3u8").then(|| media(4, 3)),
+        }
+    };
+    names.map(product).into()
 }
 
 /// Files in the output directory of a job that waits.
@@ -150,11 +172,13 @@ impl Fixture {
     }
 
     fn start(&self, buckets: Buckets, concurrency: u32) -> JoinHandle<()> {
+        let class = ClassSettings {
+            concurrency: concurrency.try_into().unwrap(),
+            limits: LIMITS,
+        };
         let settings = ProcessingSettings {
-            image: ClassSettings {
-                concurrency: concurrency.try_into().unwrap(),
-                limits: LIMITS,
-            },
+            image: class,
+            video: class,
         };
         tokio::spawn(run_with(
             follow_instructions,
@@ -242,6 +266,22 @@ async fn stores_the_outputs_and_records_them() {
     assert_eq!(job.outputs, outputs);
     assert_eq!(event_types(&details), ["job.completed", "file.ready"]);
     assert_eq!(details.upload.file.unwrap().media, Some(media(4, 3)));
+}
+
+#[tokio::test]
+async fn stores_segments_before_their_playlist_and_does_not_list_them() {
+    let fixture = Fixture::new().await;
+    let (_, details) = fixture.run_one("stream").await;
+    let keys = |outputs: &[Output]| -> Vec<_> { outputs.iter().map(|o| o.key.clone()).collect() };
+    let playlist = "cat.png.outputs/web/playlist.m3u8";
+    assert_eq!(keys(&details.jobs[0].outputs), [playlist]);
+    // With the file of the upload.
+    assert_eq!(fixture.files.files().len(), 4);
+
+    let fixture = Fixture::new().await;
+    let (outcome, _) = fixture.run_one("stream without its end").await;
+    assert_eq!(outcome, Err("retried"));
+    assert!(!fixture.files.files().contains_key(playlist));
 }
 
 #[tokio::test]

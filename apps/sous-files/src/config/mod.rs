@@ -195,7 +195,10 @@ fn database_path(env: &mut EnvReader) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{media::ImageFormat, recipes::JobSpec};
+    use crate::{
+        media::{ImageFormat, OutputFormat},
+        recipes::JobSpec,
+    };
 
     const BUCKETS: &str = r#"[photos]
         provider = "aws"
@@ -252,6 +255,12 @@ mod tests {
             ("IMAGE_TIMEOUT_SECONDS", "0"),
             ("IMAGE_MEMORY_BYTES", "1024"),
             ("MAX_IMAGE_PIXELS", "0"),
+            ("VIDEO_JOBS", "0"),
+            ("VIDEO_TIMEOUT_SECONDS", "0"),
+            ("VIDEO_MEMORY_BYTES", "1024"),
+            ("MAX_VIDEO_PIXELS", "0"),
+            ("MAX_VIDEO_SECONDS", "0"),
+            ("MAX_VIDEO_FRAME_RATE", "0"),
             ("TEMP_DIR", "hunter2"),
         ];
         let message = problem(&changes);
@@ -329,7 +338,7 @@ mod tests {
     fn reads_the_documented_recipes() {
         let recipes = load(&[("RECIPES", documented_recipes())]).unwrap().recipes;
         let names: Vec<_> = recipes.0.iter().map(|recipe| &recipe.name).collect();
-        assert_eq!(names, ["photo", "avatar"]);
+        assert_eq!(names, ["photo", "film", "avatar"]);
 
         let photo = recipes.matching("image/jpeg").unwrap();
         let jobs: Vec<_> = photo
@@ -342,9 +351,13 @@ mod tests {
             sizes: vec![320, 1280],
         };
         let web = JobSpec::Convert {
-            format: ImageFormat::Avif,
+            format: OutputFormat::Image(ImageFormat::Avif),
         };
         assert_eq!(jobs, [("thumbnail", &thumbnail), ("web", &web)]);
+        let stream = JobSpec::Hls {
+            resolutions: vec![1080, 720, 360],
+        };
+        assert_eq!(recipes.matching("video/mp4").unwrap().jobs[1].spec, stream);
         assert!(recipes.named("avatar").unwrap().patterns.is_empty());
     }
 
@@ -365,8 +378,13 @@ mod tests {
             ),
             (
                 "\"image/*\"",
-                "\"image/*\", \"video/*\"",
-                "recipe photo: match video/*: ",
+                "\"image/*\", \"text/*\"",
+                "recipe photo: match text/*: ",
+            ),
+            (
+                "\"image/*\"",
+                "\"image/*\", \"audio/*\"",
+                "recipe photo: job thumbnail: does not support audio/mpeg",
             ),
             (
                 "\"image/*\"",
@@ -386,8 +404,9 @@ mod tests {
             (
                 "\"avif\"",
                 "\"mp4\"",
-                "unknown variant `mp4`, expected one of `jpeg`",
+                "recipe photo: job web: does not support image/jpeg",
             ),
+            ("\"avif\"", "\"mpeg\"", "format must be jpeg, png"),
             (
                 "[320, 1280]",
                 "[320, 320]",
@@ -404,14 +423,15 @@ mod tests {
                 "recipe photo: job thumbnail: sizes must list",
             ),
             (
-                "sizes = [320, 1280]",
-                "",
-                "recipe photo: job thumbnail: sizes must list",
+                "kind = \"convert\"\nformat = \"avif\"",
+                "kind = \"hls\"\nresolutions = [4320]",
+                "recipe photo: job web: resolutions must list",
             ),
+            ("sizes = [320, 1280]", "", "missing field `sizes`"),
             (
                 "kind = \"convert\"",
                 "kind = \"convert\"\nsizes = [320]",
-                "recipe photo: job web: only",
+                "unknown field `sizes`",
             ),
         ] {
             let recipes = documented_recipes().replacen(original, replacement, 1);

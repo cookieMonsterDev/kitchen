@@ -8,8 +8,8 @@ use super::InputFormat;
 /// chain of tiny parts, which would keep a thread busy.
 const MAX_JPEG_HEADER_BYTES: u64 = 64 << 20;
 
-/// Returns `None` when the file is not of this format, or is of the HEIF family, whose size
-/// only ffprobe can tell.
+/// Returns `None` when the file is not of this format, or is of one whose size only ffprobe
+/// can tell.
 pub fn declared_size(
     file: &mut (impl BufRead + Seek),
     format: InputFormat,
@@ -19,7 +19,7 @@ pub fn declared_size(
         InputFormat::Png => png(file),
         InputFormat::Webp => webp(file),
         InputFormat::Gif => gif(file),
-        InputFormat::Avif | InputFormat::Heic => Ok(None),
+        _ => Ok(None),
     };
     match size {
         // The second one means that the size is beyond the limit above.
