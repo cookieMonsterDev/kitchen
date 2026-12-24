@@ -46,7 +46,7 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
     umask(Mode::RWXG | Mode::RWXO);
     tokio::pin!(termination);
     let store = tokio::select! {
-        store = Store::open(&config.database_path) => store.context("cannot open the database")?,
+        store = Store::open(&config.database) => store.context("cannot open the database")?,
         () = &mut termination => {
             info!("stopped during startup");
             return Ok(());

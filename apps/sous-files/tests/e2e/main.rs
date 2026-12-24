@@ -20,7 +20,7 @@ mod webhooks;
 
 use std::{fs, os::unix::fs::PermissionsExt};
 
-use support::{is_image_tested, run_to_exit, start_server};
+use support::{Database, run_to_exit, start_server};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answers_health_checks_and_stops_on_sigterm() {
@@ -33,13 +33,13 @@ async fn answers_health_checks_and_stops_on_sigterm() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keeps_the_database_from_other_users() {
-    if is_image_tested() {
-        return; // Its files are out of reach, and the program is the same.
-    }
     let (database, _receiver, _server) = start_server().await;
-    for suffix in ["", "-wal", "-shm"] {
-        let file = fs::metadata(database.path() + suffix).unwrap();
-        assert_eq!(file.permissions().mode() & 0o777, 0o600, "{suffix}");
+    let Database::Directory(directory) = &database else {
+        return; // The database has no files here.
+    };
+    for name in ["sous-files.db", "sous-files.db-wal", "sous-files.db-shm"] {
+        let file = fs::metadata(directory.path().join(name)).unwrap();
+        assert_eq!(file.permissions().mode() & 0o777, 0o600, "{name}");
     }
 }
 

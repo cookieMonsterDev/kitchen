@@ -1,12 +1,12 @@
 use std::time::Duration;
 
 use jiff::Timestamp;
-use sqlx::{AssertSqlSafe, Row, SqliteConnection, sqlite::SqliteRow};
+use sqlx::{AnyConnection, AssertSqlSafe, Row, any::AnyRow};
 use uuid::Uuid;
 
 use super::{
     Lease, Leased, Queue, Store, StoreError,
-    row::{decode, timestamp},
+    row::{decode, number, timestamp},
 };
 use crate::model::{Delivery, Event, EventStatus, NewEvent};
 
@@ -31,7 +31,7 @@ impl Store {
                          RETURNING id, payload, traceparent, tries",
                     )
                     .bind(now.as_millisecond())
-                    .bind(limit)
+                    .bind(i64::from(limit))
                     .bind(&token)
                     .bind((now + lease_duration).as_millisecond())
                     .fetch_all(connection)
@@ -60,7 +60,7 @@ impl Store {
                     // fulfils it.
                     let updated = sqlx::query(
                         "UPDATE events SET status = 'delivered', last_error = NULL, \
-                         tries = MAX(tries, 1), due_at = NULL, lease_token = NULL \
+                         tries = CASE WHEN tries = 0 THEN 1 ELSE tries END, due_at = NULL, lease_token = NULL \
                          WHERE id = $1 AND lease_token = $2",
                     )
                     .bind(&lease.id)
@@ -147,7 +147,7 @@ impl Store {
 
 /// The events inherit the trace of their upload.
 pub async fn insert_events(
-    connection: &mut SqliteConnection,
+    connection: &mut AnyConnection,
     upload_id: &str,
     events: &[NewEvent],
 ) -> sqlx::Result<()> {
@@ -171,7 +171,7 @@ pub async fn insert_events(
 }
 
 pub async fn events_of(
-    connection: &mut SqliteConnection,
+    connection: &mut AnyConnection,
     upload_id: &str,
 ) -> sqlx::Result<Vec<Event>> {
     sqlx::query(AssertSqlSafe(format!(
@@ -185,22 +185,22 @@ pub async fn events_of(
     .collect()
 }
 
-fn event_from_row(row: &SqliteRow) -> sqlx::Result<Event> {
+fn event_from_row(row: &AnyRow) -> sqlx::Result<Event> {
     Ok(Event {
         id: row.try_get("id")?,
         kind: row.try_get("type")?,
         status: decode(row, "status")?,
-        tries: row.try_get("tries")?,
+        tries: number(row, "tries")?,
         last_error: row.try_get("last_error")?,
         created_at: timestamp(row, "created_at")?,
     })
 }
 
-fn delivery_from_row(row: &SqliteRow) -> sqlx::Result<Delivery> {
+fn delivery_from_row(row: &AnyRow) -> sqlx::Result<Delivery> {
     Ok(Delivery {
         event_id: row.try_get("id")?,
         payload: row.try_get("payload")?,
         traceparent: row.try_get("traceparent")?,
-        tries: row.try_get("tries")?,
+        tries: number(row, "tries")?,
     })
 }

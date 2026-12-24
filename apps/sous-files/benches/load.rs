@@ -6,7 +6,8 @@
 //! ```
 //!
 //! With `--unreported 1000` it measures instead how long that many files wait when nobody asks
-//! for their checks.
+//! for their checks. With `SOUS_FILES_DATABASE_URL`, which must name an empty database, the nodes
+//! use PostgreSQL instead of SQLite.
 //!
 //! The bucket and the receiver of the webhooks are stubs in this process, so the results are
 //! about sous-files and its database. Requests start at a fixed rate, also when earlier ones
@@ -426,6 +427,7 @@ fn start_node(database: &std::path::Path, stubs_url: &str, options: &Options) ->
     let process = Command::new(env!("CARGO_BIN_EXE_sous-files"))
         .env_clear()
         .env("SOUS_FILES_DATABASE_PATH", database)
+        .envs(std::env::vars().filter(|(name, _)| name == "SOUS_FILES_DATABASE_URL"))
         .env("SOUS_FILES_LISTEN_ADDR", address.to_string())
         .env("SOUS_FILES_BUCKETS", buckets.collect::<String>())
         .env("SOUS_FILES_API_KEYS", api_keys.collect::<String>())

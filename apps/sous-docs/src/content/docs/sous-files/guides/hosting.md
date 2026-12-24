@@ -4,7 +4,7 @@ description: Run sous-files on a server with Docker, keep its secrets in files, 
 order: 5
 ---
 
-sous-files is one program with a SQLite database, and runs best from its Docker image, which includes ffmpeg.
+sous-files is one program with a SQLite file or a [PostgreSQL database](#use-several-machines), and runs best from its Docker image, which includes ffmpeg.
 
 ## Get the image
 
@@ -89,7 +89,7 @@ volumes:
 
 ## Run several nodes
 
-Nodes share the database file, so all of them run on one machine, with the same volume and the same variables. They share the work and take over from each other after a crash. They do not write faster, but one node is enough for [10,000 requests per second](../../reference/performance/).
+Nodes that share a database share the work, and take over from each other after a crash. With SQLite they all run on one machine, with the same volume and the same variables. They do not write faster, but one node is enough for [10,000 requests per second](../../reference/performance/).
 
 The usual reason for a second node is to keep conversions from slowing down the API. Give the two different [roles](../../reference/configuration/#roles):
 
@@ -113,9 +113,39 @@ services:
 
 Without a node of the role `processing` or `all`, jobs wait forever.
 
+## Use several machines
+
+Nodes on several machines need a PostgreSQL database instead of the SQLite file. The tests use PostgreSQL 18.
+
+1. **Create an empty database** and a user that may create tables in it:
+
+   ```sql
+   CREATE USER sous_files PASSWORD '...';
+   CREATE DATABASE sous_files OWNER sous_files;
+   ```
+
+2. **Put its URL into a file,** `secrets/database-url`. Encode special characters of the password, such as `%23` for `#`:
+
+   ```text
+   postgres://sous_files:<password>@db.example.com/sous_files?sslmode=verify-full
+   ```
+
+   With `verify-full` the connection is encrypted, and the server has to prove its name. If a private authority signed its certificate, mount that of the authority and add `&sslrootcert=/run/secrets/database-ca`. Without `sslmode`, a connection may be unencrypted.
+
+3. **Give every node the same configuration,** with `SOUS_FILES_DATABASE_URL_FILE: /run/secrets/database-url` and the secret of that name. The volume for `/data` is no longer needed.
+
+Then put a load balancer in front of the nodes that answer the API, with `/health/ready` as its health check. Also:
+
+- **Keep the clocks in sync,** for example with NTP. A lease ends by the clock of the node that looks at it, so nodes repeat each other's work when their clocks differ by many seconds.
+- **Keep the database close.** Each write needs several round trips, and only one node writes at a time. See [Performance](../../reference/performance/#postgresql).
+- **Allow 17 connections for each node.** A pooler such as PgBouncer has to run in session mode.
+- **Limits per node add up.** Those for [requests of an API key](../../reference/configuration/#api-keys) and for webhooks apply to each node.
+
+A node does not move data from a SQLite file to PostgreSQL. To switch, stop creating uploads, wait until all of them are finished and their webhooks delivered, and start the nodes with the new database. Your files and the records in your backend are not affected, but sous-files no longer knows the old uploads.
+
 ## Back up the database
 
-While nodes run, this writes a copy to `backup/`. With several nodes, name one of their services, such as `api`:
+Back up PostgreSQL like your other databases, for example with `pg_dump`. For SQLite, this writes a copy to `backup/` while nodes run. With several nodes, name one of their services, such as `api`:
 
 ```sh
 docker run --rm --volumes-from "$(docker compose ps --quiet sous-files)" \

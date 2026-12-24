@@ -6,14 +6,16 @@ use std::{
     time::Duration,
 };
 
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use jiff::Timestamp;
-use sqlx::Executor;
+use sqlx::{Executor, Row};
 
 use super::{
-    CheckReason, CreateOutcome, JobWork, Leased, RetryOutcome, Store, WaitingLimits,
+    CheckReason, CreateOutcome, Engine, JobWork, Leased, RetryOutcome, Store, WaitingLimits,
     jobs::TAKE_JOBS,
+    run_on,
     testing::{TestDatabase, new_job},
-    uploads::{OF_KEYS, REQUEST_CHECK},
+    uploads::{REQUEST_CHECK, of_keys},
 };
 use crate::{
     model::{
@@ -78,6 +80,9 @@ fn event(kind: EventType) -> NewEvent {
 #[tokio::test]
 async fn is_built_with_its_options() {
     let store = TestDatabase::new().open().await;
+    if store.engine != Engine::Sqlite {
+        return;
+    }
     let options: Vec<String> = sqlx::query_scalar("PRAGMA compile_options")
         .fetch_all(&store.reader)
         .await
@@ -92,6 +97,62 @@ async fn is_built_with_its_options() {
 async fn answers_a_ping() {
     let database = TestDatabase::new();
     database.open().await.ping().await.unwrap();
+}
+
+#[tokio::test]
+async fn gives_up_a_connection_that_gets_no_answer() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let result: sqlx::Result<()> = run_on(&store.reader, async |_| {
+        tokio::time::pause();
+        std::future::pending().await
+    })
+    .await;
+    tokio::time::resume();
+    assert!(matches!(result, Err(sqlx::Error::Io(_))), "{result:?}");
+    // Its closing runs in the background.
+    while store.reader.size() > 0 {
+        tokio::task::yield_now().await;
+    }
+    store.ping().await.unwrap();
+}
+
+#[tokio::test]
+async fn commits_slow_writes_in_parts() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let started = Arc::new(AtomicUsize::new(0));
+    let mut writes: FuturesUnordered<_> = (0..12)
+        .map(|_| {
+            store.writer.run(Arc::clone(&started), |started, _| {
+                Box::pin(async {
+                    started.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok(())
+                })
+            })
+        })
+        .collect();
+    writes.next().await.unwrap().unwrap();
+    assert!(started.load(Ordering::Relaxed) < 12);
+    while let Some(result) = writes.next().await {
+        result.unwrap();
+    }
+    assert_eq!(started.load(Ordering::Relaxed), 12);
+}
+
+#[tokio::test]
+async fn takes_no_other_error_for_a_lock() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let refused = match store.engine {
+        Engine::Sqlite => "SELECT * FROM missing",
+        // The lowest byte of its code, 42501, is that of SQLite for a lock.
+        Engine::Postgres => "SET ROLE pg_monitor; SELECT * FROM uploads",
+    };
+    let mut connection = database.connect().await;
+    let error = connection.execute(refused).await.unwrap_err();
+    assert!(!store.engine.is_locked(&error), "{error}");
 }
 
 #[tokio::test]
@@ -118,7 +179,7 @@ async fn opens_after_a_newer_version_migrated() {
         .execute(
             "INSERT INTO _sqlx_migrations \
              (version, description, success, checksum, execution_time) \
-             VALUES (9999, 'from a newer version', TRUE, 'x', 0)",
+             VALUES (9999, 'from a newer version', TRUE, '', 0)",
         )
         .await
         .unwrap();
@@ -541,24 +602,34 @@ async fn wakes_the_checks_only_for_keys_that_need_one() {
     }
 }
 
-/// The steps in which SQLite runs a query, which needs no values for that.
+/// The steps in which the database runs a query, which needs no values for that.
 async fn query_plan(store: &Store, query: &str) -> String {
-    let query = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}"));
-    let steps: Vec<(i64, i64, i64, String)> = sqlx::query_as(query)
-        .fetch_all(&store.reader)
-        .await
-        .unwrap();
-    let steps: Vec<_> = steps.into_iter().map(|step| step.3).collect();
-    steps.join("\n")
+    let mut connection = store.reader.acquire().await.unwrap();
+    let explain = match store.engine {
+        Engine::Sqlite => "EXPLAIN QUERY PLAN",
+        Engine::Postgres => {
+            // An empty table needs no index.
+            let changed = connection.execute("SET enable_seqscan = off");
+            changed.await.unwrap();
+            "EXPLAIN (GENERIC_PLAN)"
+        }
+    };
+    let query = sqlx::AssertSqlSafe(format!("{explain} {query}"));
+    let steps = connection.fetch_all(query).await.unwrap();
+    let steps = steps.iter().map(|step| step.get(step.len() - 1));
+    steps.collect::<Vec<&str>>().join("\n")
 }
 
 #[tokio::test]
 async fn finds_the_uploads_of_keys_through_the_index() {
     let database = TestDatabase::new();
     let store = database.open().await;
-    let plan = query_plan(&store, &format!("{REQUEST_CHECK} {OF_KEYS}")).await;
-    let expected = "INDEX uploads_held_key (bucket=? AND key=?)";
-    assert!(plan.contains(expected), "{plan}");
+    let plan = query_plan(&store, &format!("{REQUEST_CHECK} {}", of_keys(2))).await;
+    let expected: &[_] = match store.engine {
+        Engine::Sqlite => &["INDEX uploads_held_key (bucket=? AND key=?)"],
+        Engine::Postgres => &["uploads_held_key", "((bucket = $2) AND (key = ANY ("],
+    };
+    assert!(expected.iter().all(|part| plan.contains(part)), "{plan}");
     assert!(!plan.contains("SCAN uploads"), "{plan}");
 }
 
@@ -783,7 +854,7 @@ async fn splits_checks_between_concurrent_takers() {
     ids.dedup();
     assert_eq!(ids.len(), 40);
 
-    let count: u32 =
+    let count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM uploads WHERE lease_token IS NOT NULL")
             .fetch_one(&store.reader)
             .await
@@ -984,7 +1055,7 @@ async fn records_a_result_with_the_media_details_and_events() {
     // A newer version may keep more about a file.
     store
         .reader
-        .execute("UPDATE uploads SET file = json_set(file, '$.colors', 3)")
+        .execute(r#"UPDATE uploads SET file = REPLACE(file, '{"', '{"colors":3,"')"#)
         .await
         .unwrap();
     let mut taken = take_jobs(&store, LEASE).await;
@@ -1029,11 +1100,11 @@ async fn records_a_result_with_the_media_details_and_events() {
     assert_eq!(data["file"]["media"]["width"], 4);
     assert_eq!(data["jobs"][0]["status"], "completed");
     assert_eq!(data["jobs"][1]["attempts"], 1);
-    let colors: u32 = sqlx::query_scalar("SELECT file ->> 'colors' FROM uploads")
+    let file: String = sqlx::query_scalar("SELECT file FROM uploads")
         .fetch_one(&store.reader)
         .await
         .unwrap();
-    assert_eq!(colors, 3);
+    assert!(file.contains(r#""colors":3"#), "{file}");
 }
 
 #[tokio::test]
@@ -1181,9 +1252,14 @@ async fn finds_due_jobs_through_the_index() {
     let database = TestDatabase::new();
     let store = database.open().await;
     let plan = query_plan(&store, TAKE_JOBS).await;
-    assert!(
-        plan.contains("INDEX jobs_queue (bucket=? AND class=? AND due_at<?)"),
-        "{plan}"
-    );
-    assert!(!plan.contains("SCAN") && !plan.contains("TEMP"), "{plan}");
+    let expected: &[_] = match store.engine {
+        Engine::Sqlite => &["INDEX jobs_queue (bucket=? AND class=? AND due_at<?)"],
+        Engine::Postgres => &[
+            "jobs_queue",
+            "((bucket = $3) AND (class = $4) AND (due_at <= $5))",
+        ],
+    };
+    assert!(expected.iter().all(|part| plan.contains(part)), "{plan}");
+    let others = ["SCAN", "TEMP", "Seq Scan", "Sort"];
+    assert!(!others.iter().any(|part| plan.contains(part)), "{plan}");
 }

@@ -20,13 +20,25 @@ Of all requests, 10% create an upload, 10% report a file for a [check](../api/#a
 
 The bucket and the webhook endpoint answer after 20 ms here. sous-files asks the bucket to create an upload and to check a file, so those times contain the 20 ms.
 
+## PostgreSQL
+
+The results above are those of SQLite. [PostgreSQL](../../guides/hosting/#use-several-machines) lets nodes run on several machines, but is slower: each statement is a round trip, and only one node writes at a time.
+
+| Round trip to PostgreSQL | Nodes | Requests per second | Read | Create | Report a file | From the report to `upload.completed` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0.03 ms, on the same machine | 1 | 1,000 | 2.5 / 4.1 | 27 / 37 | 6 / 15 | 59 / 74 |
+| 0.03 ms, on the same machine | 1 | 5,000 | 1.9 / 7.8 | 30 / 114 | 8 / 97 | 68 / 317 |
+| 0.5 ms, as in one data center | 3 | 1,000 | 4.2 / 7.4 | 61 / 113 | 37 / 83 | 155 / 274 |
+
+With 10% of the requests creating uploads, the last row is 100 uploads per second, or 8 million a day. At twice that rate the nodes fell behind, and on the same machine at 10,000 requests per second. More nodes answer more reads, but do not write more.
+
 ## Files that nobody reports
 
 Without a report or a [bucket event](../../guides/bucket-events/), a scheduled check finds the file. The first one runs 30 seconds after the upload was created, and later ones less and less often. Each node starts 50 of them per second for each bucket, so when many files wait, the last one waits longer: of 1,000 files at once, half were found within 39 seconds, and all within 50. The [configuration](../configuration/) has both numbers: `SOUS_FILES_FIRST_CHECK_SECONDS` and `SOUS_FILES_SCHEDULED_CHECKS_PER_SECOND`.
 
 ## Limits
 
-- **More nodes are not needed for speed.** They share one file, into which only one can write at a time. Use them to keep [conversions](../../guides/processing/#what-a-video-needs) away from the API, or to go on when a process crashes.
+- **More nodes are not needed for speed.** Only one can write at a time. Use them to keep [conversions](../../guides/processing/#what-a-video-needs) away from the API, or to go on when a process crashes.
 - **Above the target, the confirmation of files falls behind first.** One node still answered 20,000 requests per second, but reported only 1,300 of the 2,000 files that arrived in each. The others wait until the load drops.
 - **The webhooks set this limit.** Each file has two of them, and a node sends 128 at the same time. With `SOUS_FILES_MAX_CONCURRENT_DELIVERIES=256`, one node reported all 2,000 files, within 113 / 250 ms.
 - **A slow webhook endpoint needs that setting at the target already.** At 10,000 requests per second, files completed within 242 / 425 ms when the bucket and the endpoint took 50 ms, and began to fall behind. When both took 100 ms, 256 webhooks were enough: 223 / 239 ms.
@@ -39,7 +51,8 @@ Conversions are not part of this. [Processing](../../guides/processing/#what-a-v
 ## How it was measured
 
 - **Machine:** MacBook Pro with an Apple M5 and 32 GB of memory. The nodes and the load generator ran together on Linux 7.0, in the virtual machine of Docker Desktop with 6 cores and 10 GB. The numbers for the slow disk are from macOS itself, with the pragmas `fullfsync` and `checkpoint_fullfsync` of SQLite, which make it wait for the disk.
-- **Load:** requests start at a fixed rate, also when earlier ones have no answer yet, for 20 seconds after a warm-up of 5, or for 8 to 10 seconds after 2 for 15,000 requests per second and the numbers under *Limits*. The time counts from the moment when a request should have started. The database has 20,000 waiting uploads at the start, and the API keys have no limits. Scheduled checks are off, except for the files that nobody reports.
+- **Load:** requests start at a fixed rate, also when earlier ones have no answer yet, for 20 seconds after a warm-up of 5, or for 8 to 10 seconds after 2 for 15,000 requests per second, PostgreSQL, and the numbers under *Limits*. The time counts from the moment when a request should have started. The database has 20,000 waiting uploads at the start, or 5,000 for the last row of [PostgreSQL](#postgresql), and the API keys have no limits. Scheduled checks are off, except for the files that nobody reports.
+- **PostgreSQL:** version 18 with its default settings, in a container of the same virtual machine. The round trip of 0.5 ms was added with `tc netem`.
 - **Stand-ins:** the bucket and the webhook endpoint are part of the load generator. The network, a real provider and your backend add their own times.
 
 Run it on your own machine, with nothing else running:
@@ -49,4 +62,4 @@ cargo bench -p sous-files --bench load -- --nodes 3 --rates 1000,10000 --seconds
 cargo bench -p sous-files --bench load -- --unreported 1000
 ```
 
-The other options are in [`benches/load.rs`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-files/benches/load.rs).
+With `SOUS_FILES_DATABASE_URL` it uses an empty PostgreSQL database. The other options are in [`benches/load.rs`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-files/benches/load.rs).

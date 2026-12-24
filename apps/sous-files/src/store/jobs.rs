@@ -1,14 +1,15 @@
 use std::time::Duration;
 
 use jiff::Timestamp;
-use sqlx::{AssertSqlSafe, Row, SqliteConnection, sqlite::SqliteRow, types::Json};
+use serde::Deserialize;
+use sqlx::{AnyConnection, AssertSqlSafe, Row, any::AnyRow};
 use uuid::Uuid;
 
 use super::{
     Lease, Leased, Queue, Store, StoreError,
     events::insert_events,
-    row::{decode, optional_timestamp},
-    uploads::upload_of_job,
+    row::{decode, json, number, optional_json, optional_timestamp, to_json},
+    uploads::{record_media, upload_of_job},
 };
 use crate::{
     model::{
@@ -17,14 +18,13 @@ use crate::{
     recipes::JobSpec,
 };
 
-const COLUMNS: &str =
-    "id, name, spec ->> 'kind' AS kind, status, attempts, outputs, error, finished_at";
+const COLUMNS: &str = "id, name, spec, status, attempts, outputs, error, finished_at";
 
 pub const TAKE_JOBS: &str = "UPDATE jobs \
     SET lease_token = $1, due_at = $2, attempts = attempts + 1 \
     WHERE id IN (SELECT id FROM jobs WHERE bucket = $3 AND class = $4 AND due_at <= $5 \
         ORDER BY due_at LIMIT $6) \
-    RETURNING id, upload_id, name, spec, spec ->> 'kind' AS kind, attempts, blocked_since";
+    RETURNING id, upload_id, name, spec, attempts, blocked_since";
 
 /// A taken job with what it needs to run.
 #[derive(Clone, Debug)]
@@ -73,7 +73,7 @@ impl Store {
                         .bind(bucket)
                         .bind(class.as_str())
                         .bind(now.as_millisecond())
-                        .bind(limit)
+                        .bind(i64::from(limit))
                         .fetch_all(&mut *connection)
                         .await?;
                     let mut taken = Vec::with_capacity(rows.len());
@@ -127,13 +127,26 @@ impl Store {
         next_attempt_at: Timestamp,
         counts_attempt: bool,
     ) -> Result<bool, StoreError> {
-        let changes = if counts_attempt {
-            ", lease_token = NULL, blocked_since = NULL"
-        } else {
-            ", lease_token = NULL, attempts = attempts - 1, blocked_since = \
-             coalesce(blocked_since, CAST(unixepoch('subsec') * 1000 AS INTEGER))"
-        };
-        self.set_due(lease, next_attempt_at, changes).await
+        self.writer
+            .run(lease.clone(), move |lease, connection| {
+                Box::pin(async move {
+                    let updated = sqlx::query(
+                        "UPDATE jobs SET due_at = $1, lease_token = NULL, \
+                         attempts = attempts - $2, \
+                         blocked_since = CASE WHEN $2 = 1 THEN COALESCE(blocked_since, $3) END \
+                         WHERE id = $4 AND lease_token = $5",
+                    )
+                    .bind(next_attempt_at.as_millisecond())
+                    .bind(i64::from(!counts_attempt))
+                    .bind(Timestamp::now().as_millisecond())
+                    .bind(&lease.id)
+                    .bind(&lease.token)
+                    .execute(connection)
+                    .await?;
+                    Ok(updated.rows_affected() == 1)
+                })
+            })
+            .await
     }
 
     /// Starts a failed job of this API key again.
@@ -155,7 +168,7 @@ impl Store {
 }
 
 async fn finish_job(
-    connection: &mut SqliteConnection,
+    connection: &mut AnyConnection,
     lease: &Lease,
     result: &Result<Vec<Output>, JobError>,
     media: Option<&Media>,
@@ -168,14 +181,14 @@ async fn finish_job(
     // A job that was only taken to end it has one attempt too many.
     let upload_id: Option<String> = sqlx::query_scalar(
         "UPDATE jobs SET status = $1, outputs = $2, error = $3, finished_at = $4, \
-         due_at = NULL, lease_token = NULL, attempts = min(attempts, $5) \
+         due_at = NULL, lease_token = NULL, attempts = CASE WHEN attempts > $5 THEN $5 ELSE attempts END \
          WHERE id = $6 AND lease_token = $7 RETURNING upload_id",
     )
     .bind(status.as_str())
-    .bind(result.as_ref().ok().map(Json))
-    .bind(result.as_ref().err().map(Json))
+    .bind(result.as_ref().ok().map(to_json))
+    .bind(result.as_ref().err().map(to_json))
     .bind(Timestamp::now().as_millisecond())
-    .bind(MAX_ATTEMPTS)
+    .bind(i64::from(MAX_ATTEMPTS))
     .bind(&lease.id)
     .bind(&lease.token)
     .fetch_optional(&mut *connection)
@@ -183,15 +196,10 @@ async fn finish_job(
     let Some(upload_id) = upload_id else {
         return Ok(false);
     };
-    if let Some(media) = media {
-        // Leaves alone what a newer version may have added to the file.
-        sqlx::query("UPDATE uploads SET file = json_set(file, '$.media', json($1)) WHERE id = $2")
-            .bind(Json(media))
-            .bind(&upload_id)
-            .execute(&mut *connection)
-            .await?;
-    }
-    let upload = upload_of_job(connection, &upload_id).await?;
+    let upload = match media {
+        Some(media) => record_media(connection, &upload_id, media).await?,
+        None => upload_of_job(connection, &upload_id).await?,
+    };
     let jobs = jobs_of(connection, &upload_id).await?;
     let ended = jobs.iter().find(|job| job.id == lease.id);
     let ended = ended.ok_or(sqlx::Error::RowNotFound)?;
@@ -200,7 +208,7 @@ async fn finish_job(
 }
 
 async fn retry_job(
-    connection: &mut SqliteConnection,
+    connection: &mut AnyConnection,
     api_key_id: &str,
     job_id: &str,
 ) -> sqlx::Result<RetryOutcome> {
@@ -218,15 +226,15 @@ async fn retry_job(
     if let Some(row) = retried {
         return Ok(RetryOutcome::Retried(Box::new(job_from_row(&row)?)));
     }
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM jobs JOIN uploads ON uploads.id = jobs.upload_id \
-         WHERE jobs.id = $1 AND uploads.api_key_id = $2)",
+    let found = sqlx::query(
+        "SELECT jobs.id FROM jobs JOIN uploads ON uploads.id = jobs.upload_id \
+         WHERE jobs.id = $1 AND uploads.api_key_id = $2",
     )
     .bind(job_id)
     .bind(api_key_id)
-    .fetch_one(connection)
+    .fetch_optional(connection)
     .await?;
-    Ok(if exists {
+    Ok(if found.is_some() {
         RetryOutcome::NotFailed
     } else {
         RetryOutcome::NotFound
@@ -234,7 +242,7 @@ async fn retry_job(
 }
 
 pub async fn insert_jobs(
-    connection: &mut SqliteConnection,
+    connection: &mut AnyConnection,
     upload_id: &str,
     jobs: &[NewJob],
 ) -> sqlx::Result<()> {
@@ -246,7 +254,7 @@ pub async fn insert_jobs(
         )
         .bind(&job.id)
         .bind(&job.name)
-        .bind(Json(&job.spec))
+        .bind(to_json(&job.spec))
         .bind(job.class.as_str())
         .bind(now)
         .bind(upload_id)
@@ -257,7 +265,7 @@ pub async fn insert_jobs(
 }
 
 /// In the order of the recipe, in which they were created.
-pub async fn jobs_of(connection: &mut SqliteConnection, upload_id: &str) -> sqlx::Result<Vec<Job>> {
+pub async fn jobs_of(connection: &mut AnyConnection, upload_id: &str) -> sqlx::Result<Vec<Job>> {
     sqlx::query(AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM jobs WHERE upload_id = $1 ORDER BY id"
     )))
@@ -269,32 +277,36 @@ pub async fn jobs_of(connection: &mut SqliteConnection, upload_id: &str) -> sqlx
     .collect()
 }
 
-fn job_from_row(row: &SqliteRow) -> sqlx::Result<Job> {
+fn job_from_row(row: &AnyRow) -> sqlx::Result<Job> {
     Ok(Job {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
-        kind: row.try_get("kind")?,
+        kind: kind(row)?,
         status: decode(row, "status")?,
-        attempts: row.try_get("attempts")?,
-        outputs: row
-            .try_get::<Option<Json<_>>, _>("outputs")?
-            .map(|json| json.0)
-            .unwrap_or_default(),
-        error: row
-            .try_get::<Option<Json<_>>, _>("error")?
-            .map(|json| json.0),
+        attempts: number(row, "attempts")?,
+        outputs: optional_json(row, "outputs")?.unwrap_or_default(),
+        error: optional_json(row, "error")?,
         finished_at: optional_timestamp(row, "finished_at")?,
     })
 }
 
-fn work_from_row(row: &SqliteRow, upload: Upload) -> sqlx::Result<JobWork> {
+fn work_from_row(row: &AnyRow, upload: Upload) -> sqlx::Result<JobWork> {
     Ok(JobWork {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
-        kind: row.try_get("kind")?,
+        kind: kind(row)?,
         spec: serde_json::from_str(row.try_get("spec")?).ok(),
-        attempts: row.try_get("attempts")?,
+        attempts: number(row, "attempts")?,
         blocked_since: optional_timestamp(row, "blocked_since")?,
         upload,
     })
+}
+
+/// Every version has the kind in the spec, also one whose specs this version cannot read.
+fn kind(row: &AnyRow) -> sqlx::Result<String> {
+    #[derive(Deserialize)]
+    struct Spec {
+        kind: String,
+    }
+    json(row, "spec").map(|spec: Spec| spec.kind)
 }
