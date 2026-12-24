@@ -236,7 +236,7 @@ mod linux {
             .is_ok()
     }
 
-    /// Leaves the program only its standard streams, whatever the server was started with.
+    /// Leaves the program only its standard streams, whatever the node was started with.
     fn close_inherited_files() -> anyhow::Result<()> {
         let mut numbers = Vec::new();
         for file in fs::read_dir("/proc/self/fd")? {
@@ -252,7 +252,7 @@ mod linux {
 
     /// Does what the kernel supports, which can be nothing.
     fn confine_files() -> Result<(), RulesetError> {
-        // Regular files only: the server opens what it finds in the directory, and a link
+        // Regular files only: the node opens what it finds in the directory, and a link
         // could lead it to its own files.
         let in_working_directory = make_bitflags!(AccessFs::{
             ReadFile | ReadDir | WriteFile | Truncate | MakeReg | RemoveFile

@@ -19,7 +19,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 pub async fn run() -> anyhow::Result<()> {
     timeout(PROBE_TIMEOUT, probe(reachable(listen_addr_from_env()?)))
         .await
-        .context("the server did not answer in time")?
+        .context("the node did not answer in time")?
 }
 
 fn reachable(mut address: SocketAddr) -> SocketAddr {
@@ -37,6 +37,6 @@ async fn probe(address: SocketAddr) -> anyhow::Result<()> {
     let mut response = String::new();
     stream.read_to_string(&mut response).await?;
     let status = response.split_whitespace().nth(1);
-    ensure!(status == Some("200"), "the server answered {status:?}");
+    ensure!(status == Some("200"), "the node answered {status:?}");
     Ok(())
 }

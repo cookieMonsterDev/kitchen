@@ -66,7 +66,7 @@ pub async fn run(
 
 pub async fn check() -> anyhow::Result<()> {
     if !sandbox::can_confine_files() {
-        warn!("without Landlock in the kernel, ffmpeg can use every file that the server can");
+        warn!("without Landlock in the kernel, ffmpeg can use every file that the node can");
     }
     let limits = Limits {
         timeout: Duration::from_secs(30),
@@ -155,7 +155,7 @@ async fn run_program(
 }
 
 fn allowance(limits: Limits) -> Allowance {
-    // Twice what fits in the time limit, so only a program that outlived the server gets here.
+    // Twice what fits in the time limit, so only a program that outlived its node gets here.
     let cpus = thread::available_parallelism().map_or(1, |cpus| cpus.get() as u64);
     let cpu_seconds = (limits.timeout.as_secs() + 1).saturating_mul(2 * cpus);
     Allowance {

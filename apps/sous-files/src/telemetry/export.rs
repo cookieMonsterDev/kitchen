@@ -20,10 +20,10 @@ use crate::{config::TelemetryConfig, http_client};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How often a failing collector is reported, for each signal.
+/// How often a failing collector is reported, for each kind of telemetry.
 const WARNING_INTERVAL: Duration = Duration::from_mins(5);
 
-/// `None` for a signal that is not exported.
+/// `None` for a kind of telemetry that is not exported.
 pub struct Exporters {
     pub traces: Option<SpanExporter>,
     pub metrics: Option<MetricExporter>,
@@ -31,15 +31,15 @@ pub struct Exporters {
 }
 
 impl Exporters {
-    /// Reads the signals to export from `OTEL_*_EXPORTER`, and the endpoints and more headers
-    /// from `OTEL_EXPORTER_OTLP_*`.
+    /// Reads what to export from `OTEL_*_EXPORTER`, and the endpoints and more headers from
+    /// `OTEL_EXPORTER_OTLP_*`.
     pub fn from_env(config: &TelemetryConfig) -> anyhow::Result<Self> {
         let connection = Connection::new(config)?;
         // The SDK's own error quotes the endpoint, which can contain a password.
         let hidden = |_| {
             anyhow!(
                 "invalid configuration: OTEL_EXPORTER_OTLP_ENDPOINT, or its variant for one \
-                 signal, is not a URL"
+                 kind of telemetry, is not a URL"
             )
         };
         Ok(Self {
@@ -86,7 +86,7 @@ fn parse_exporter(name: Option<&OsStr>) -> Option<bool> {
     }
 }
 
-/// What the exporters of all signals share.
+/// What all exporters share.
 pub struct Connection {
     http: reqwest::Client,
     headers: HashMap<String, String>,
@@ -108,19 +108,15 @@ impl Connection {
         Ok(Self { http, headers })
     }
 
-    pub fn apply<Builder: WithHttpConfig>(
-        &self,
-        signal: &'static str,
-        exporter: Builder,
-    ) -> Builder {
+    pub fn apply<Builder: WithHttpConfig>(&self, kind: &'static str, exporter: Builder) -> Builder {
         exporter
             .with_headers(self.headers.clone())
-            .with_http_client(self.client(signal))
+            .with_http_client(self.client(kind))
     }
 
-    fn client(&self, signal: &'static str) -> ExportClient {
+    fn client(&self, kind: &'static str) -> ExportClient {
         ExportClient {
-            signal,
+            kind,
             http: self.http.clone(),
             runtime: Handle::current(),
             warned_at: Mutex::default(),
@@ -128,13 +124,13 @@ impl Connection {
     }
 }
 
-/// Sends the exports of one signal.
+/// Sends one kind of telemetry.
 ///
 /// The SDK's batch processors call it from threads of their own, where reqwest has no runtime
-/// to work with. It therefore sends on the runtime of the server.
+/// to work with. It therefore sends on the runtime of the node.
 #[derive(Debug)]
 struct ExportClient {
-    signal: &'static str,
+    kind: &'static str,
     http: reqwest::Client,
     runtime: Handle,
     warned_at: Mutex<Option<Instant>>,
@@ -175,7 +171,7 @@ impl ExportClient {
             .unwrap_or_else(PoisonError::into_inner);
         if warned_at.is_none_or(|time| time.elapsed() >= WARNING_INTERVAL) {
             *warned_at = Some(Instant::now());
-            warn!(signal = self.signal, reason, "cannot export telemetry");
+            warn!(kind = self.kind, reason, "cannot export telemetry");
         }
     }
 }
@@ -230,13 +226,13 @@ mod tests {
             headers: vec![("x-token".to_owned(), Secret::new("hunter2"))],
         });
         let connection = connection.unwrap();
-        for (signal, address) in [
+        for (kind, address) in [
             ("traces", address),
             ("logs", "127.0.0.1:1".parse().unwrap()),
         ] {
-            let client = connection.client(signal);
+            let client = connection.client(kind);
             for _ in 0..3 {
-                let request = Request::post(format!("http://user:hunter2@{address}/v1/{signal}"));
+                let request = Request::post(format!("http://user:hunter2@{address}/v1/{kind}"));
                 let _ = client.send_bytes(request.body(Bytes::new()).unwrap()).await;
             }
         }

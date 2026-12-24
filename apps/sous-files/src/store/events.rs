@@ -60,11 +60,9 @@ impl Store {
                     // fulfils it.
                     let updated = sqlx::query(
                         "UPDATE events SET status = 'delivered', last_error = NULL, \
-                         tries = MAX(tries, 1), \
-                         due_at = NULL, delivered_at = $1, lease_token = NULL \
-                         WHERE id = $2 AND lease_token = $3",
+                         tries = MAX(tries, 1), due_at = NULL, lease_token = NULL \
+                         WHERE id = $1 AND lease_token = $2",
                     )
-                    .bind(Timestamp::now().as_millisecond())
                     .bind(&lease.id)
                     .bind(&lease.token)
                     .execute(connection)

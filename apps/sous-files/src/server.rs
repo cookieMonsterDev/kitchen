@@ -38,7 +38,7 @@ const OTHER_FILES: usize = 1024;
 
 /// Runs a node until `SIGTERM` or `SIGINT`.
 pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
-    // Handled from the start: as the first process of a container, the server would
+    // Handled from the start: as the first process of a container, the node would
     // otherwise ignore a signal that arrives while it waits for the database.
     let termination = termination_signal()?;
     allow_open_files(open_files(&config));
@@ -125,7 +125,7 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
     tokio::select! {
         result = parts.join_next() => {
             result.transpose()?;
-            bail!("a part of the server stopped unexpectedly");
+            bail!("a part of the node stopped unexpectedly");
         }
         () = &mut termination => {}
     }

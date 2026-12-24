@@ -41,7 +41,7 @@ use s3::S3;
 
 const SHA256_HEADER: &str = "x-amz-checksum-sha256";
 
-/// How long the server's own signed requests are valid: as much clock difference as S3
+/// How long the node's own signed requests are valid: as much clock difference as S3
 /// tolerates in requests signed by header.
 const REQUEST_LIFETIME: Duration = Duration::from_mins(15);
 

@@ -260,13 +260,13 @@ impl Collector {
         let requests = Requests::default();
         let router = Router::new()
             .route(
-                "/v1/{signal}",
+                "/v1/{kind}",
                 post(
                     async |State(requests): State<Requests>,
-                           Path(signal): Path<String>,
+                           Path(kind): Path<String>,
                            headers: HeaderMap,
                            body: Bytes| {
-                        requests.lock().unwrap().push((signal, headers, body));
+                        requests.lock().unwrap().push((kind, headers, body));
                     },
                 ),
             )
@@ -281,11 +281,11 @@ impl Collector {
         Telemetry::new(exporters_to(&self.url))
     }
 
-    fn exported<T: Message + Default>(&self, signal: &str) -> Vec<T> {
+    fn exported<T: Message + Default>(&self, kind: &str) -> Vec<T> {
         let requests = self.requests.lock().unwrap();
         requests
             .iter()
-            .filter(|(path, ..)| path == signal)
+            .filter(|(path, ..)| path == kind)
             .map(|(_, _, body)| T::decode(body.clone()).unwrap())
             .collect()
     }

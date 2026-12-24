@@ -30,13 +30,13 @@ Choices that are not obvious from the code, with the reason for each.
 
 **ffmpeg runs in a sandbox that sous-files sets up itself.** A new sous-files process limits itself and then becomes ffmpeg. This needs no extra rights, so it works in a default Docker container, and it costs less than a millisecond. Landlock decides about files. A filter of system calls (seccomp) decides about everything else: ffmpeg has no network and cannot reach other processes or start new ones, so killing it leaves nothing behind.
 
-**The filter lists what is allowed.** A list of what is forbidden is never complete. With one, a hijacked ffmpeg could still slow down the server, open the database to other users and leave shared memory behind. The price is that a new version of ffmpeg, a codec or the C library can need a call that is not on the list. It then gets the answer of a kernel that does not know the call. Most programs can handle that, and otherwise the conversion fails, so run the end-to-end tests after such an update.
+**The filter lists what is allowed.** A list of what is forbidden is never complete. With one, a hijacked ffmpeg could still slow down the node, open the database to other users and leave shared memory behind. The price is that a new version of ffmpeg, a codec or the C library can need a call that is not on the list. It then gets the answer of a kernel that does not know the call. Most programs can handle that, and otherwise the conversion fails, so run the end-to-end tests after such an update.
 
 **The memory limit counts reserved memory.** Linux can also limit only the memory that a program uses. But that limit forgets memory that is made read-only, so a hijacked ffmpeg could take all of the machine. The price is that ffmpeg needs a higher limit than the memory it uses, and that its threads share one heap, which makes images of very many tiles slower.
 
 **Landlock is optional, seccomp is not.** Not every kernel has Landlock. Without it, a hijacked ffmpeg could copy the database and mounted secrets into its output, or destroy them, so a node logs a warning when it starts. Without seccomp a node refuses to process files. This happens when Docker on an ARM Mac emulates the `amd64` image.
 
-**The server hides its environment.** It can hold secrets, and ffmpeg runs as the same user. An init process in front of the server, as from `docker run --init`, has a readable copy, which only Landlock protects.
+**A node hides its environment.** It can hold secrets, and ffmpeg runs as the same user. An init process in front of the node, as from `docker run --init`, has a readable copy, which only Landlock protects.
 
 ## Uploads
 
@@ -116,7 +116,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A time limit, a crash and a lack of memory or threads are not blamed on the file.** A busy node can cause them too. A file is `invalid_file` only when it does not start like its format, or when ffmpeg gives up on reading it.
 
-**Nothing is decoded outside the sandbox.** The server itself reads only the size that an image declares, before a decoder needs memory for all pixels, and the structure of the files that ffmpeg made, to add a color profile. Both have limits.
+**Nothing is decoded outside the sandbox.** sous-files itself reads only the size that an image declares, before a decoder needs memory for all pixels, and the structure of the files that ffmpeg made, to add a color profile. Both have limits.
 
 **A color profile is kept, other colors become sRGB.** Phones and cameras describe wide colors with an ICC profile, which every browser understands. Few programs understand the code points that some HEIC and AVIF files have instead. ffmpeg writes no profile into WebP and AVIF, so sous-files adds it itself. A profile of more than 2 MiB is dropped: compressed, it fits into a tiny file, and every thumbnail would carry it. Only a JPEG or PNG made from HEIC or AVIF keeps it, because ffprobe does not tell its size for those.
 
@@ -182,11 +182,11 @@ Choices that are not obvious from the code, with the reason for each.
 
 **sous-files signs requests itself.** Google's create-only header needs Google's variant of Signature V4, which the AWS SDK does not have. The two differ only in names, so one small signer covers every provider. The published examples of both are part of the tests.
 
-**The server uses presigned URLs too.** Its own requests then share the one code path that clients depend on. The exceptions are the two requests that start and join a multipart upload at Google, which accepts a presigned `POST` only for its own resumable uploads. These carry their signature in the `Authorization` header.
+**sous-files uses presigned URLs too.** Its own requests then share the one code path that clients depend on. The exceptions are the two requests that start and join a multipart upload at Google, which accepts a presigned `POST` only for its own resumable uploads. These carry their signature in the `Authorization` header.
 
 **The transfer of a whole file has no time limit, but ends when nothing moves for a minute.** Any limit for the whole transfer would be too short for a large file on a slow connection, or too long for a dead one.
 
-**S3 and Azure are two adapters behind one `Bucket`.** S3 and its relatives differ in names and small habits, which one table covers. Azure has another signature, other headers and no multipart uploads. The rest of the server does not know which of the two a bucket uses. Reading, storing and the time limits are shared, because they are plain HTTP.
+**S3 and Azure are two adapters behind one `Bucket`.** S3 and its relatives differ in names and small habits, which one table covers. Azure has another signature, other headers and no multipart uploads. The rest of sous-files does not know which of the two a bucket uses. Reading, storing and the time limits are shared, because they are plain HTTP.
 
 **Azure is used with an account key.** It is one secret, like at S3, and Azurite accepts it. A key from Microsoft Entra ID could be limited, and could sign the headers of an upload, but it expires after at most a week, so sous-files would have to request new ones all the time. The check finds what the URL does not enforce.
 
@@ -194,7 +194,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Azure's URLs may create a file but not write one.** The right to write would also replace a verified file. Azure accepts the right to create for the parts of a file only since version 2026-04-06 of its API, so sous-files signs with that version. Azurite 3.38.0 does not know this yet and refuses the parts. A URL that works there would let a client replace its file after the check, so the tests sign the parts themselves instead.
 
-**The server signs its own requests to Azure like those of clients.** Each gets a signature for one file and one right, valid for 15 minutes. The other way, a signature in the `Authorization` header, would be a second signer to maintain.
+**sous-files signs its own requests to Azure like those of clients.** Each gets a signature for one file and one right, valid for 15 minutes. The other way, a signature in the `Authorization` header, would be a second signer to maintain.
 
 **The parts of an upload to Azure have a random name.** Azure keeps parts with the key of the file, not with an upload, so parts of an expired upload are still there when the next one takes the key. The random name keeps them apart. sous-files makes it up itself, and stores it with the content type in place of the ID that S3 gives a multipart upload. The check does not list the parts before it joins them: a client can send so many of its own that the list has megabytes. It asks Azure to join them, which fails while one is missing.
 

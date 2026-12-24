@@ -1,6 +1,6 @@
 //! Looks at the stored file of an upload and compares it with what the upload promised.
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{Engine, prelude::BASE64_STANDARD};
 use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError};
@@ -169,7 +169,7 @@ async fn compute_checksum(
             stored.size
         )));
     }
-    Ok(STANDARD.encode(hasher.finalize()))
+    Ok(BASE64_STANDARD.encode(hasher.finalize()))
 }
 
 #[cfg(test)]

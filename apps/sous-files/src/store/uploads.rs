@@ -14,7 +14,7 @@ use crate::model::{
     Event, File, Job, NewEvent, NewJob, NewUpload, Rejection, Upload, UploadStatus,
 };
 
-const COLUMNS: &str = "id, bucket, object_key, content_type, size, \
+const COLUMNS: &str = "id, bucket, key, content_type, size, \
     checksum_sha256, owner, external_id, recipe, metadata, multipart, traceparent, status, \
     created_at, expires_at, checks_end_at, tries, file, rejection, finished_at";
 
@@ -25,8 +25,7 @@ pub(super) const REQUEST_CHECK: &str = "UPDATE uploads SET check_requested = 1, 
     WHERE holds_key = 1 AND status IN ('pending', 'expired')";
 
 /// `$2` is the bucket, `$3` a JSON array of keys.
-pub(super) const OF_KEYS: &str =
-    "AND bucket = $2 AND object_key IN (SELECT value FROM json_each($3))";
+pub(super) const OF_KEYS: &str = "AND bucket = $2 AND key IN (SELECT value FROM json_each($3))";
 
 /// Most uploads one API key and one of its owners may have waiting for a file.
 #[derive(Clone, Copy, Debug)]
@@ -271,7 +270,7 @@ impl Store {
             .await
     }
 
-    /// Ends a check that found no file. The next one runs at `next_check_at`, or at once
+    /// Ends a check that has to be repeated. The next one runs at `next_check_at`, or at once
     /// when a signal arrived meanwhile. `None` waits for a signal.
     pub async fn postpone_check(
         &self,
@@ -283,7 +282,7 @@ impl Store {
             .await
     }
 
-    /// Ends a check that got no answer, like [`Store::postpone_check`], but keeps the count
+    /// Ends a check that failed, like [`Store::postpone_check`], but keeps the count
     /// of its tries.
     pub async fn retry_check(
         &self,
@@ -437,7 +436,7 @@ async fn create_upload(
     }
     sqlx::query(
         "UPDATE uploads SET holds_key = 0, due_at = NULL, lease_token = NULL \
-         WHERE bucket = $1 AND object_key = $2 AND holds_key = 1 AND (status = 'expired' \
+         WHERE bucket = $1 AND key = $2 AND holds_key = 1 AND (status = 'expired' \
          OR (status = 'rejected' AND deletes_file = 0 AND lease_token IS NULL))",
     )
     .bind(&upload.bucket)
@@ -475,7 +474,7 @@ async fn insert_upload(
 ) -> sqlx::Result<Option<Upload>> {
     sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO uploads (id, api_key_id, idempotency_key, request_hash, bucket, \
-         object_key, content_type, size, checksum_sha256, owner, external_id, recipe, metadata, \
+         key, content_type, size, checksum_sha256, owner, external_id, recipe, metadata, \
          multipart, traceparent, created_at, expires_at, checks_end_at, due_at, status, holds_key, \
          check_requested, deletes_file) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
@@ -582,7 +581,7 @@ fn upload_from_row(row: &SqliteRow) -> sqlx::Result<Upload> {
     Ok(Upload {
         id: row.try_get("id")?,
         bucket: row.try_get("bucket")?,
-        key: row.try_get("object_key")?,
+        key: row.try_get("key")?,
         content_type: row.try_get("content_type")?,
         size: row.try_get("size")?,
         checksum_sha256: row.try_get("checksum_sha256")?,

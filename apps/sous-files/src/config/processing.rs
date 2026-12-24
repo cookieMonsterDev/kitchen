@@ -9,7 +9,7 @@ const DEFAULT_IMAGE_MEMORY_BYTES: u64 = 2560 * 1024 * 1024;
 /// Enough for a video with the default number of pixels.
 const DEFAULT_VIDEO_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// 4096x2176, the largest picture of level 5.1 of H.264.
+/// 4096x2176, the largest picture of level 5 of H.265, which devices need for 4K.
 const DEFAULT_MAX_VIDEO_PIXELS: u32 = 8_912_896;
 
 /// The largest file that Azure can store with one `PUT`. S3 allows a little more.

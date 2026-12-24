@@ -193,7 +193,7 @@ impl Telemetry {
         }
     }
 
-    /// Exports what is left. The SDK gives each signal 5 seconds, all at the same time.
+    /// Exports what is left. The SDK gives each kind 5 seconds, all at the same time.
     pub async fn shutdown(self) {
         let Some(pipeline) = self.0 else {
             return;
@@ -215,7 +215,7 @@ impl Telemetry {
         }
     }
 
-    /// Exports what the server itself logs. Messages of libraries may hold anything, and
+    /// Exports what sous-files itself logs. Messages of libraries may hold anything, and
     /// those about an export would cause the next one.
     fn log_layer<S>(&self) -> Option<impl Layer<S> + use<S>>
     where

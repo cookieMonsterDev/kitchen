@@ -114,7 +114,7 @@ is processed.
 
 [Storage](../../docs/storage.md) has the commands for each provider and says what was never tested
 with a real account. [Bucket events](../../docs/bucket-events.md) has the setup of each sender. When
-clients reach the bucket under another address than the server, set `public_endpoint`.
+clients reach the bucket under another address than sous-files, set `public_endpoint`.
 
 ### Run several nodes
 

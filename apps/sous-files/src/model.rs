@@ -120,7 +120,7 @@ pub struct Upload {
     pub created_at: Timestamp,
     pub expires_at: Timestamp,
     pub checks_end_at: Timestamp,
-    /// Checks started since the bucket last gave an answer.
+    /// Checks started since the last one that did not fail.
     pub tries: u32,
     pub file: Option<File>,
     pub rejection: Option<Rejection>,

@@ -1,5 +1,5 @@
-//! Exporting to services such as Sentry, which take only some signals, below a path of their
-//! own.
+//! Exporting to services such as Sentry, which take only some kinds of telemetry, below a path
+//! of their own.
 
 use std::{
     collections::BTreeSet,
@@ -31,7 +31,7 @@ async fn record(State(requests): State<Requests>, uri: Uri, headers: HeaderMap) 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
-async fn exports_the_chosen_signals_with_a_token() {
+async fn exports_the_chosen_telemetry_with_a_token() {
     let database = Database::new();
     let receiver = WebhookReceiver::start().await;
     let requests = Requests::default();
@@ -57,9 +57,9 @@ async fn exports_the_chosen_signals_with_a_token() {
     // Stopping exports what is left.
     server.stop();
 
-    let expected = ["logs", "traces"].map(|signal| {
+    let expected = ["logs", "traces"].map(|kind| {
         (
-            format!("/api/7/integration/otlp/v1/{signal}"),
+            format!("/api/7/integration/otlp/v1/{kind}"),
             "sentry sentry_key=abc".to_owned(),
         )
     });

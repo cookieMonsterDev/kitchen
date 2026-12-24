@@ -7,7 +7,7 @@ CREATE TABLE uploads (
     idempotency_key     TEXT NOT NULL,
     request_hash        TEXT NOT NULL,
     bucket              TEXT NOT NULL,
-    object_key          TEXT NOT NULL,
+    key                 TEXT NOT NULL,
     -- 1 while no other upload may use the same bucket and key.
     holds_key           INTEGER NOT NULL,
     content_type        TEXT NOT NULL,
@@ -27,7 +27,7 @@ CREATE TABLE uploads (
     -- 1 when a signal arrived during a running check, which may have looked too early.
     check_requested     INTEGER NOT NULL,
     lease_token         TEXT,
-    -- Checks started since the bucket last gave an answer.
+    -- Checks started since the last one that did not fail.
     tries               INTEGER NOT NULL DEFAULT 0,
     -- 1 while a rejected file still has to be deleted from the bucket.
     deletes_file        INTEGER NOT NULL,
@@ -37,7 +37,7 @@ CREATE TABLE uploads (
 ) STRICT;
 
 CREATE UNIQUE INDEX uploads_idempotency ON uploads (api_key_id, idempotency_key);
-CREATE UNIQUE INDEX uploads_held_key ON uploads (bucket, object_key) WHERE holds_key = 1;
+CREATE UNIQUE INDEX uploads_held_key ON uploads (bucket, key) WHERE holds_key = 1;
 CREATE INDEX uploads_check_queue ON uploads (bucket, check_requested, due_at)
     WHERE due_at IS NOT NULL;
 
@@ -101,8 +101,7 @@ CREATE TABLE events (
     due_at              INTEGER,
     lease_token         TEXT,
     last_error          TEXT,
-    created_at          INTEGER NOT NULL,
-    delivered_at        INTEGER
+    created_at          INTEGER NOT NULL
 ) STRICT;
 
 CREATE INDEX events_upload ON events (upload_id);

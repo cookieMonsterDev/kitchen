@@ -116,7 +116,7 @@ pub fn decide(
                 return Decision::Postpone { at, reason };
             }
             // The reason is only for the logs: it can name the parts of this installation.
-            job_error("unavailable", "the bucket or the server failed for a day")
+            job_error("unavailable", "the bucket or the node failed for a day")
         }
     };
     Decision::Finish(Err(error))

@@ -352,7 +352,8 @@ fn incomplete(name: &str, problem: impl Display) -> MediaError {
 }
 
 impl MadeVariant {
-    /// Refuses more segments, seconds and bytes than ffmpeg makes of a video of this duration. A hijacked one could leave files that take days to read, and fill the bucket.
+    /// Refuses more segments, seconds and bytes than ffmpeg makes of a video of this duration.
+    /// A hijacked one could leave files that take days to read, and fill the bucket.
     fn read(directory: &Path, variant: &Variant, duration: f64) -> Result<Self, MediaError> {
         let open = |name: &str| {
             let file = open_made_file(&directory.join(name));

@@ -558,7 +558,7 @@ async fn finds_the_uploads_of_keys_through_the_index() {
     let database = TestDatabase::new();
     let store = database.open().await;
     let plan = query_plan(&store, &format!("{REQUEST_CHECK} {OF_KEYS}")).await;
-    let expected = "INDEX uploads_held_key (bucket=? AND object_key=?)";
+    let expected = "INDEX uploads_held_key (bucket=? AND key=?)";
     assert!(plan.contains(expected), "{plan}");
     assert!(!plan.contains("SCAN uploads"), "{plan}");
 }
@@ -1150,9 +1150,9 @@ async fn takes_the_jobs_of_one_bucket_the_longest_waiting_first() {
     }
     for change in [
         "UPDATE jobs SET due_at = due_at - 1000 WHERE upload_id = \
-         (SELECT id FROM uploads WHERE object_key = 'b.png')",
+         (SELECT id FROM uploads WHERE key = 'b.png')",
         "UPDATE jobs SET bucket = 'videos' WHERE upload_id = \
-         (SELECT id FROM uploads WHERE object_key = 'c.png')",
+         (SELECT id FROM uploads WHERE key = 'c.png')",
     ] {
         store.reader.execute(change).await.unwrap();
     }
