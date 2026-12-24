@@ -1,6 +1,6 @@
 //! Deliveries from a real store to a local receiver.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -20,7 +20,7 @@ use tokio::{
 };
 use url::Url;
 
-use super::{Endpoint, retry::MAX_TRIES, run, signature, transport_reason};
+use super::{Endpoint, deliver, retry::MAX_TRIES, run, signature, transport_reason};
 use crate::{
     config::WebhookConfig,
     model::{Delivery, Event, EventStatus, EventType, NewEvent, NewUpload, new_id},
@@ -135,6 +135,26 @@ async fn treats_a_redirect_as_a_failed_try() {
     assert_eq!(event.status, EventStatus::Pending);
     assert_eq!(event.last_error.as_deref(), Some("status 307"));
     assert!(receiver.requests.try_recv().is_err(), "no second request");
+}
+
+#[tokio::test]
+async fn reports_a_result_only_when_it_is_recorded() {
+    let mut receiver = Receiver::start().await;
+    let node = Node::with_event().await;
+    let mut taken = node.store.take_deliveries(1, LEASE).await.unwrap();
+    let endpoint = Endpoint {
+        config: config(&receiver.url),
+        http: http_client(),
+    };
+    let keeper = lease_keeper(&node.store, &Shutdown::default());
+    let delivery = tokio::spawn(deliver(keeper, Arc::new(endpoint), taken.remove(0)));
+
+    let request = receiver.next_request().await;
+    node.execute("UPDATE events SET lease_token = 'that of another node'")
+        .await;
+    request.answer(StatusCode::OK);
+    assert_eq!(delivery.await.unwrap(), Err("unrecorded"));
+    assert_eq!(node.event().await.status, EventStatus::Pending);
 }
 
 #[tokio::test]

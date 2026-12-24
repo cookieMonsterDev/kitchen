@@ -141,10 +141,7 @@ impl Checker {
             Ok(Finding::Rejected(rejection)) => {
                 (Ok("rejected"), self.reject(lease, upload, rejection).await)
             }
-            Ok(Finding::Absent) => (
-                Ok("absent"),
-                self.report_absent(lease, upload, started_at).await,
-            ),
+            Ok(Finding::Absent) => self.report_absent(lease, upload, started_at).await,
             Ok(Finding::Postponed) => {
                 debug!(upload_id = upload.id, outcome = "postponed", "checked");
                 let next = Timestamp::now() + LARGE_FILE_DELAY;
@@ -247,23 +244,20 @@ impl Checker {
         lease: &Lease,
         mut upload: Upload,
         now: Timestamp,
-    ) -> Result<bool, StoreError> {
-        if upload.status == UploadStatus::Expired {
-            debug!(upload_id = upload.id, outcome = "still expired", "checked");
-            return self.store.postpone_check(lease, None).await;
-        }
-        if now < upload.checks_end_at {
+    ) -> (Outcome, Result<bool, StoreError>) {
+        let is_pending = upload.status == UploadStatus::Pending;
+        if !is_pending || now < upload.checks_end_at {
             debug!(upload_id = upload.id, outcome = "absent", "checked");
-            let next = next_check_at(&upload, self.first_check_after, now);
-            return self.store.postpone_check(lease, Some(next)).await;
+            let next = is_pending.then(|| next_check_at(&upload, self.first_check_after, now));
+            return (Ok("absent"), self.store.postpone_check(lease, next).await);
         }
         upload.status = UploadStatus::Expired;
         let event = upload_event(EventType::UploadExpired, &upload);
-        let is_recorded = self.store.expire_upload(lease, event).await?;
-        if is_recorded {
+        let recorded = self.store.expire_upload(lease, event).await;
+        if let Ok(true) = recorded {
             info!(upload_id = upload.id, outcome = "expired", "checked");
         }
-        Ok(is_recorded)
+        (Ok("expired"), recorded)
     }
 
     async fn delete_file(
@@ -307,7 +301,7 @@ impl Checker {
 
 #[cfg(test)]
 mod tests {
-    use base64::{Engine, engine::general_purpose::STANDARD};
+    use base64::{Engine, prelude::BASE64_STANDARD};
     use sha2::{Digest, Sha256};
     use tokio::{
         net::TcpListener,
@@ -422,12 +416,8 @@ mod tests {
             let (lease, upload) = self.take(CheckReason::Schedule).await.unwrap();
             assert_eq!(upload.id, id);
             let end = upload.checks_end_at;
-            assert!(
-                self.checker
-                    .report_absent(&lease, upload, end)
-                    .await
-                    .unwrap()
-            );
+            let result = self.checker.report_absent(&lease, upload, end).await;
+            assert!(matches!(result, (Ok("expired"), Ok(true))));
         }
     }
 
@@ -599,12 +589,14 @@ mod tests {
         let checker = &fixture.checker;
         let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
         let now = Timestamp::now();
-        assert!(checker.report_absent(&lease, upload, now).await.unwrap());
+        let result = checker.report_absent(&lease, upload, now).await;
+        assert!(matches!(result, (Ok("absent"), Ok(true))));
         assert_eq!(fixture.read(&id).await.0.status, UploadStatus::Pending);
 
         let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
         let end = upload.checks_end_at;
-        assert!(checker.report_absent(&lease, upload, end).await.unwrap());
+        let result = checker.report_absent(&lease, upload, end).await;
+        assert!(matches!(result, (Ok("expired"), Ok(true))));
         let (expired, events) = fixture.read(&id).await;
         assert_eq!(expired.status, UploadStatus::Expired);
         assert_eq!(events, [EventType::UploadExpired.as_str()]);
@@ -621,7 +613,8 @@ mod tests {
         let (lease, upload) = fixture.take(CheckReason::Signal).await.unwrap();
         let now = Timestamp::now();
         let checker = &fixture.checker;
-        assert!(checker.report_absent(&lease, upload, now).await.unwrap());
+        let result = checker.report_absent(&lease, upload, now).await;
+        assert!(matches!(result, (Ok("absent"), Ok(true))));
         let (expired, events) = fixture.read(&id).await;
         assert_eq!(expired.status, UploadStatus::Expired);
         assert_eq!(events, [EventType::UploadExpired.as_str()]);
@@ -661,7 +654,7 @@ mod tests {
         let upload = NewUpload {
             content_type: "application/x-test".to_owned(),
             size: bytes.len() as u64,
-            checksum_sha256: Some(STANDARD.encode(Sha256::digest(&bytes))),
+            checksum_sha256: Some(BASE64_STANDARD.encode(Sha256::digest(&bytes))),
             ..new_upload("a.bin")
         };
         let id = fixture.create_with(upload).await;
@@ -713,7 +706,7 @@ mod tests {
 
             let (lease, mut upload) = fixture.take(CheckReason::Schedule).await.unwrap();
             upload.checks_end_at = upload.created_at - Duration::from_secs(60);
-            assert_eq!(fixture.checker.run(&lease, upload).await, Ok("absent"));
+            assert_eq!(fixture.checker.run(&lease, upload).await, Ok("expired"));
             let operations = requests.take_operations();
             assert_eq!(operations, [&look[..], &["DELETE uploadId"]].concat());
             assert_eq!(fixture.read(&id).await.0.status, UploadStatus::Expired);

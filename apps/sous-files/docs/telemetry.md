@@ -70,6 +70,7 @@ To send to several services, or to one that accepts another format, put an [Open
 | `completed` | The file passed verification |
 | `rejected` | The file differs from what the upload promised |
 | `absent` | The bucket has no file yet |
+| `expired` | The bucket still had no file at the end of the grace period |
 | `deleted` | A file rejected earlier was deleted |
 | `postponed` | Too many large files of the bucket are being read. The check is repeated after 5 seconds |
 | `failed` | The bucket did not answer as expected, or the recipe is no longer configured. The check is repeated |
@@ -92,6 +93,7 @@ The duration of a job includes the time to transfer files and to wait for other 
 | `delivered` | The endpoint accepted the event |
 | `undelivered` | This try failed. The event is sent again later |
 | `failed` | The last try failed. The event waits for a redelivery |
+| `unrecorded` | The result could not be stored. The event is sent again |
 | `interrupted` | A shutdown or a lost lease ended the try. It is repeated |
 
 **Logs.** What sous-files itself logs, filtered by `SOUS_FILES_LOG`, with the trace and span it belongs to. Messages of the libraries it uses are only on standard output.

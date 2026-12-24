@@ -76,42 +76,50 @@ async fn deliver(
     let Some(answer) = keeper.hold(&lease, endpoint.send(item)).await else {
         return Err("interrupted");
     };
-    let (outcome, recorded) = match answer {
-        Ok(status) => {
+    let next_try_at = answer.as_ref().err().and_then(|failure| {
+        let delay = retry::delay_after(tries, failure.retry_after)?;
+        Some(Timestamp::now() + delay)
+    });
+    let recorded = match &answer {
+        Ok(_) => keeper.store.record_delivered(&lease).await,
+        Err(Failure { reason, .. }) => {
+            keeper
+                .store
+                .record_undelivered(&lease, reason.clone(), next_try_at)
+                .await
+        }
+    };
+    match recorded {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!(event_id = lease.id, "dropped the result of a lost delivery");
+            return Err("unrecorded");
+        }
+        // The event becomes due again when the lease ends.
+        Err(error) => {
+            warn!(event_id = lease.id, %error, "cannot record the result of a delivery");
+            return Err("unrecorded");
+        }
+    }
+    match (answer, next_try_at) {
+        (Ok(status), _) => {
             info!(
                 event_id = lease.id,
                 tries,
                 status = status.as_u16(),
                 "delivered an event"
             );
-            (Ok("delivered"), keeper.store.record_delivered(&lease).await)
+            Ok("delivered")
         }
-        Err(Failure {
-            reason,
-            retry_after,
-        }) => {
-            let next_try_at =
-                retry::delay_after(tries, retry_after).map(|delay| Timestamp::now() + delay);
-            let outcome = if let Some(next_try_at) = next_try_at {
-                warn!(event_id = lease.id, tries, reason, %next_try_at, "could not deliver an event");
-                "undelivered"
-            } else {
-                error!(event_id = lease.id, tries, reason, "gave up on an event");
-                "failed"
-            };
-            let recorded = keeper
-                .store
-                .record_undelivered(&lease, reason, next_try_at)
-                .await;
-            (Err(outcome), recorded)
+        (Err(Failure { reason, .. }), Some(next_try_at)) => {
+            warn!(event_id = lease.id, tries, reason, %next_try_at, "could not deliver an event");
+            Err("undelivered")
         }
-    };
-    match recorded {
-        Ok(true) => {}
-        Ok(false) => warn!(event_id = lease.id, "lost the lease on a delivery"),
-        Err(error) => warn!(event_id = lease.id, %error, "cannot record a delivery"),
+        (Err(Failure { reason, .. }), None) => {
+            error!(event_id = lease.id, tries, reason, "gave up on an event");
+            Err("failed")
+        }
     }
-    outcome
 }
 
 struct Endpoint {
