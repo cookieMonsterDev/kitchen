@@ -101,7 +101,6 @@ pub async fn create(
         Some(bucket) if is_allowed(&api_key, &request) => bucket,
         _ => return Err(ApiError::forbidden()),
     };
-    check_bucket_limits(&bucket.config, &request)?;
 
     let request_hash = request.hash();
     let lookup = api
@@ -113,6 +112,8 @@ pub async fn create(
         IdempotencyLookup::Repeated(upload) => return Ok(repeated(*upload, bucket)),
         IdempotencyLookup::Conflict => return Err(idempotency_conflict()),
     }
+    // Only now, so that a repeated request succeeds even if the configuration has changed.
+    check_bucket_limits(&bucket.config, &request)?;
     let recipe = request.resolve_recipe(&api.recipes)?;
     if bucket.is_taken(&request.key).await? {
         return Err(key_taken());

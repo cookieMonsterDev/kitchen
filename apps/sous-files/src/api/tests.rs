@@ -481,17 +481,21 @@ async fn aborts_the_multipart_upload_of_a_refused_request() {
 }
 
 #[tokio::test]
-async fn repeats_a_request_whose_recipe_is_gone() {
-    let node = Node::start().await;
-    let mut request = upload_request();
-    request["recipe"] = "photo".into();
-    let answer = node.create(&request).await;
-    answer.assert_error(422, "unknown_recipe");
+async fn repeats_a_request_that_the_configuration_no_longer_allows() {
+    for (field, value, code) in [
+        ("recipe", json!("photo"), "unknown_recipe"),
+        ("size", json!(1001), "file_too_large"),
+    ] {
+        let node = Node::start().await;
+        let mut request = upload_request();
+        request[field] = value;
+        node.create(&request).await.assert_error(422, code);
 
-    node.record_request(request.clone(), Duration::ZERO).await;
-    let answer = node.create(&request).await;
-    assert_eq!(answer.status, 200, "{}", answer.body);
-    assert_eq!(answer.body["recipe"], "photo");
+        node.record_request(request.clone(), Duration::ZERO).await;
+        let answer = node.create(&request).await;
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        assert_eq!(answer.body["id"], "upl_1");
+    }
 }
 
 #[tokio::test]
