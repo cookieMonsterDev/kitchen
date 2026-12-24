@@ -23,6 +23,7 @@ Buckets are configured by alias in `SOUS_FILES_BUCKETS`.
 
 - **Endpoint and region:** the table shows the defaults. Set `endpoint` or `region` to override them. The bucket name is always part of the URL path, not of the host name.
 - **SHA-256:** when the provider does not report it for a stored file, sous-files downloads the file once to verify a promised checksum. B2 does not list the header for `PutObject`, and a provider that rejects it would refuse every upload, so it is not sent. Google Cloud Storage and Azure have no SHA-256.
+- **Other headers:** a client can add headers such as `Content-Disposition`, `Cache-Control` and `Content-Encoding` to its `PUT`. No URL forbids them, and sous-files does not look at them. Set the ones you need yourself when you serve the files.
 - **File version:** later reads name this version, so they never return other bytes. With an ETag, or in a bucket without versioning, a replaced file can no longer be read and counts as changed.
 
 ### Without create-only uploads

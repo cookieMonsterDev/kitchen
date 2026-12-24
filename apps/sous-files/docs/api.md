@@ -119,7 +119,7 @@ An upload keeps its key until it is `expired`, or `rejected` and its file is del
 
 ### Send a large file in parts
 
-A single `PUT` can store at most 5 GiB (4000 MiB at Azure), and starts again from zero when the connection breaks. With `"multipart": true` the client sends the file in parts and repeats only those that fail. This is worthwhile from about 100 MB, and required above that size. The largest file has 1000 parts of it, if the [bucket](configuration.md#buckets) allows it.
+A single `PUT` can store at most 5 GiB (4000 MiB at Azure), and starts again from zero when the connection breaks. With `"multipart": true` the client sends the file in parts and repeats only those that fail. This is worthwhile from about 100 MB, and required above 5 GiB (4000 MiB). The largest file has 1000 parts of that size, if the [bucket](configuration.md#buckets) allows it.
 
 The answer then has `multipart` instead of `request`:
 

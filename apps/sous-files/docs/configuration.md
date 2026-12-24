@@ -124,7 +124,7 @@ openssl rand -hex 32 | tr -d '\n' > secrets/api-key
 openssl dgst -sha256 -r < secrets/api-key | cut -d' ' -f1
 ```
 
-To replace a secret without an interruption, add a second API key, with its secret in another file, and move your backend to it. Uploads belong to the API key that created them, so keep the old one until its uploads have ended. If the secret leaked, replace the hash of the same API key instead, and restart all nodes.
+To replace a secret without an interruption, add a second API key, with its secret in another file, and move your backend to it. Uploads belong to the API key that created them, so keep the old one until its uploads have ended. If the secret leaked, replace the hash of the same API key instead, and restart all nodes. An API key that loses a bucket or a prefix can create no more uploads there, but can still read, check, retry and redeliver its old ones.
 
 ## Stopping a node
 

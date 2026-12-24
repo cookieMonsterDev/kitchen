@@ -33,7 +33,7 @@ A credential of the user's backend. It limits which buckets and key prefixes its
 _Avoid_: client, account, token
 
 **Owner**:
-The person or tenant in the user's own product on whose behalf an upload is requested. Limits apply per owner.
+The person or tenant in the user's own product on whose behalf an upload is requested. The uploads of one owner that wait for a file are limited.
 _Avoid_: user, customer
 
 **External ID**:
@@ -141,7 +141,7 @@ Sending one event to the webhook endpoint, repeated until the endpoint accepts i
 _Avoid_: dispatch, push
 
 **Try**:
-One request to the webhook endpoint for a delivery, or one check since the bucket last gave an answer. Counting tries spaces out the next ones.
+One request to the webhook endpoint for a delivery, or one check since the last one that did not fail. Counting tries spaces out the next ones.
 _Avoid_: attempt (used for jobs)
 
 **Redelivery**:
