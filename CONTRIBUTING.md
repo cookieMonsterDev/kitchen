@@ -2,9 +2,11 @@
 
 This repo is a Cargo workspace. Every folder under `apps/` is a separate binary crate with its own docs:
 
-- `README.md`: what the app is and how to run it
+- `README.md`: what the app is, and how to work on it
 - `AGENTS.md`: agent instructions specific to the app
 - `GLOSSARY.md`: the app's domain terms
+
+The exception is [`apps/sous-docs`](apps/sous-docs), the [documentation site](https://cookiemonsterdev.github.io/kitchen/). It is not a crate and has no glossary. The documentation for the users of every app is there, not in the folder of the app.
 
 Rules shared by all apps stay in the root files.
 
@@ -12,7 +14,9 @@ Coding agents use [AGENTS.md](AGENTS.md) as their operating contract. That file 
 
 ## Prerequisites
 
-[rustup](https://rustup.rs). [`rust-toolchain.toml`](rust-toolchain.toml) selects the toolchain and components.
+- [rustup](https://rustup.rs). [`rust-toolchain.toml`](rust-toolchain.toml) selects the toolchain and components.
+- Docker, for the end-to-end tests of `sous-files`.
+- Node.js 24 or later and pnpm 12, only for the [documentation site](apps/sous-docs/README.md).
 
 ## Local development
 
@@ -36,6 +40,21 @@ cargo add -p <app> <crate>
 
 All apps share one `Cargo.lock` and one `target/` at the root. Commit `Cargo.lock`.
 
+The commands of the documentation site are in [its README](apps/sous-docs/README.md#local-development), and the end-to-end tests of an app in that of the app.
+
+### Git hooks
+
+Turn them on once for each clone:
+
+```sh
+ln -s ../../.githooks/pre-commit ../../.githooks/commit-msg .git/hooks/
+```
+
+- `pre-commit` runs the format check, Clippy and the tests when Rust files are staged, and the format and type checks of the documentation site when its files are.
+- `commit-msg` checks the subject of the [commit message](#commits).
+
+These are links instead of `core.hooksPath`, so that a branch you check out cannot add hooks of its own.
+
 ## Adding an app
 
 ```sh
@@ -43,9 +62,24 @@ cargo new apps/<name>
 cp apps/<existing-app>/*.md apps/<name>/
 ```
 
-The `apps/*` glob in the root `Cargo.toml` picks it up, and the new crate inherits the fields in `[workspace.package]`. Use a kebab-case name, replace the old app's name and content in the copied docs, then add the app to the table in [README.md](README.md).
+The `apps/*` glob in the root `Cargo.toml` picks it up, and the new crate inherits the fields in `[workspace.package]`. Use a kebab-case name, and replace the old app's name and content in the copied docs. Then add the app to:
+
+- the table in [README.md](README.md)
+- the documentation site, as in [Adding an app](apps/sous-docs/README.md#adding-an-app) there
+- [`labels.yml`](.github/labels.yml), [`pr-labeler.yml`](.github/pr-labeler.yml) and the [issue templates](.github/ISSUE_TEMPLATE)
 
 When two apps need the same dependency, declare it once under `[workspace.dependencies]` in the root `Cargo.toml` and reference it from each app with `<crate>.workspace = true`.
+
+## Releasing
+
+1. Merge a PR that sets the new version in the `Cargo.toml` of the app, and as `library_version` in its `skills/*/SKILL.md`.
+2. Run the release workflow of the app on `master`, under **Actions**. It refuses a version that already has a release.
+
+| App | Workflow | What it publishes |
+| --- | --- | --- |
+| `sous-files` | [`release-sous-files.yml`](.github/workflows/release-sous-files.yml) | The Docker image `ghcr.io/cookiemonsterdev/sous-files` for `amd64` and `arm64`, and a GitHub release with the tag `sous-files-v<version>` and the [sources that the GPL asks for](apps/sous-files/README.md#licenses) |
+
+Fix a bad release with a new version. Release tags cannot be moved or deleted.
 
 ## Glossaries
 
@@ -99,7 +133,13 @@ chore: update dependencies
 3. Run the format check, Clippy, and tests.
 4. Open a PR against **`master`**.
 
-A PR should do **one** thing. Do not mix a feature with a repo-wide reformat.
+A PR should do **one** thing. Do not mix a feature with a repo-wide reformat. Discuss a large or breaking change in an issue first.
+
+### CI
+
+[`ci.yml`](.github/workflows/ci.yml) runs the checks above on Linux and macOS, the end-to-end tests, the checks of the documentation site, and a scan of the dependencies for known vulnerabilities. Its last job, **Verification gate**, passes only if all others did, and is the only check that a PR needs. A new job must be listed under its `needs`.
+
+A push to `master` that changes the documentation [publishes](.github/workflows/pages.yml) it.
 
 ## Code style
 
@@ -107,7 +147,11 @@ rustfmt and Clippy defaults decide formatting and lints. App folders and crate n
 
 Unit tests live beside the code in a `#[cfg(test)]` module. Integration tests live in `apps/<name>/tests/`.
 
-Do not commit `target/`, `.env`, or secrets.
+Do not commit `target/`, `node_modules/`, `.env`, or secrets.
+
+## Security
+
+Report a vulnerability privately, as described in [SECURITY.md](SECURITY.md).
 
 ## License
 

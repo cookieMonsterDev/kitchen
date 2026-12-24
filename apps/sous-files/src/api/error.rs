@@ -13,7 +13,7 @@ use crate::{storage::StorageError, store::StoreError};
 
 const UNAVAILABLE_RETRY_AFTER: Duration = Duration::from_secs(1);
 
-/// Every answer that is not a success. `docs/api.md` lists the codes.
+/// Every answer that is not a success. The API reference in sous-docs lists the codes.
 #[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,

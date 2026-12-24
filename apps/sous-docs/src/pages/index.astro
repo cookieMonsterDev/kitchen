@@ -1,0 +1,57 @@
+---
+import BaseLayout from '@/layouts/base-layout.astro';
+import { APPS, DEFAULT_APP } from '@/lib/apps';
+import { introductionHref } from '@/lib/docs';
+import { logoHref, withBase } from '@/lib/site';
+---
+
+<BaseLayout
+  title="Kitchen | Small Rust apps to host yourself"
+  description="Small Rust apps to host yourself, and their documentation."
+>
+  <main
+    id="main-content"
+    tabindex="-1"
+    class="landing-hero flex min-h-[calc(100dvh-var(--header-height))] flex-col items-center justify-center px-4 py-20 text-center sm:px-6"
+  >
+    <h1 class="max-w-3xl text-4xl font-semibold tracking-tight text-balance sm:text-6xl">
+      Small Rust apps to host yourself
+    </h1>
+    <p class="text-muted-foreground mt-6 max-w-xl text-lg text-pretty">
+      Each one does a single job in the back of the house, as one binary that runs on one machine.
+    </p>
+    <div class="mt-8 flex flex-wrap items-center justify-center gap-3">
+      <a href={withBase(`/docs/${DEFAULT_APP.id}/start/getting-started/`)} class="button button-primary">
+        Get started
+      </a>
+      <a href={introductionHref(DEFAULT_APP)} class="button button-outline">
+        Introduction
+      </a>
+    </div>
+    <section class="mt-16 w-full max-w-4xl text-left" aria-labelledby="choose-app">
+      <h2 id="choose-app" class="mb-4 text-xl font-semibold">
+        Choose an app
+      </h2>
+      <ul class="grid grid-cols-[repeat(auto-fit,minmax(min(22rem,100%),1fr))] gap-3">
+        {APPS.map((app) => (
+          <li class="border-border flex items-start gap-4 rounded-lg border p-5">
+            <img src={logoHref(app)} alt="" width="40" height="40" />
+            <div>
+              <h3 class="font-semibold">
+                <a href={introductionHref(app)} class="underline underline-offset-4">
+                  <span translate="no">{app.id}</span> — {app.blurb}
+                </a>
+              </h3>
+              <p class="text-muted-foreground mt-2 text-sm text-pretty">{app.description}</p>
+            </div>
+          </li>
+        ))}
+      </ul>
+      <p class="text-muted-foreground mt-5 text-sm">
+        <a href={withBase('/llms.txt')} class="underline">
+          Documentation for tools and agents
+        </a>
+      </p>
+    </section>
+  </main>
+</BaseLayout>

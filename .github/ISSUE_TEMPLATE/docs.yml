@@ -1,0 +1,19 @@
+name: Documentation
+description: Something is wrong, missing or unclear in the documentation
+labels: [documentation]
+body:
+  - type: input
+    id: location
+    attributes:
+      label: Where
+      description: The address of the page, or the path of the file.
+      placeholder: https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/introduction/
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What needs to change
+      description: What is wrong, missing or confusing. A suggested wording is welcome.
+    validations:
+      required: true

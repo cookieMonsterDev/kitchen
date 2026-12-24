@@ -1,4 +1,4 @@
-//! Leases on the rows of a work queue. See "Database" in `docs/decisions.md`.
+//! Leases on the rows of a work queue. See "Database" in the design decisions.
 
 use std::time::Duration;
 

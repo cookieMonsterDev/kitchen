@@ -1,0 +1,65 @@
+---
+import { ChevronDown } from 'lucide-react';
+import { APPS, type App } from '@/lib/apps';
+import { introductionHref } from '@/lib/docs';
+
+interface Props {
+  app: App;
+}
+
+const current = Astro.props.app;
+---
+
+<div class="mb-6 shrink-0">
+  <p class="text-muted-foreground mb-2 px-1 text-xs font-medium tracking-wide uppercase" aria-hidden="true">
+    App
+  </p>
+  <details class="app-switcher relative">
+    <summary class="border-border hover:bg-sidebar-accent flex cursor-pointer list-none items-center gap-3 rounded-lg border px-3.5 py-3 transition-colors [&::-webkit-details-marker]:hidden">
+      <span class="min-w-0 flex-1">
+        <span class="sr-only">App:</span>
+        <span class="block text-sm font-medium" translate="no">
+          {current.id}
+        </span>
+        <span class="text-muted-foreground block text-xs">{current.blurb}</span>
+      </span>
+      <ChevronDown className="chevron text-muted-foreground" aria-hidden="true" />
+    </summary>
+    <nav
+      aria-label="Apps"
+      class="border-border bg-popover absolute inset-x-0 top-full z-10 mt-1 rounded-lg border p-1 shadow-xl shadow-black/40"
+    >
+      <ul>
+        {APPS.map((app) => (
+          <li>
+            <a
+              href={introductionHref(app)}
+              aria-current={app.id === current.id ? 'true' : undefined}
+              class="hover:bg-accent aria-[current=true]:bg-sidebar-accent block rounded-md px-2.5 py-2"
+            >
+              <span class="block text-sm font-medium" translate="no">
+                {app.id}
+              </span>
+              <span class="text-muted-foreground block text-xs">{app.blurb}</span>
+            </a>
+          </li>
+        ))}
+      </ul>
+    </nav>
+  </details>
+</div>
+
+<script>
+  document.querySelectorAll<HTMLDetailsElement>('.app-switcher').forEach((switcher) => {
+    document.addEventListener('click', (event) => {
+      if (event.target instanceof Node && !switcher.contains(event.target)) switcher.open = false;
+    });
+    switcher.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || !switcher.open) return;
+      // Escape would otherwise close the menu around it on small screens, too.
+      event.preventDefault();
+      switcher.open = false;
+      switcher.querySelector('summary')?.focus();
+    });
+  });
+</script>

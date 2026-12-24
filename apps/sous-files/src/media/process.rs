@@ -227,13 +227,16 @@ mod tests {
 
     /// Waits for a script to write its process ID.
     async fn process_of_script(directory: &TempDir) -> Pid {
-        loop {
-            let id = fs::read_to_string(directory.path().join("pid")).unwrap_or_default();
-            if id.ends_with('\n') {
-                return Pid::from_raw(id.trim().parse().unwrap()).unwrap();
+        let read = async {
+            loop {
+                let id = fs::read_to_string(directory.path().join("pid")).unwrap_or_default();
+                if id.ends_with('\n') {
+                    return Pid::from_raw(id.trim().parse().unwrap()).unwrap();
+                }
+                sleep(Duration::from_millis(5)).await;
             }
-            sleep(Duration::from_millis(5)).await;
-        }
+        };
+        timeout(Duration::from_secs(10), read).await.unwrap()
     }
 
     /// Waits until a process is gone. One that has ended still exists until it is waited for.
@@ -338,8 +341,9 @@ mod tests {
 
     #[tokio::test]
     async fn kills_a_program_that_takes_too_long() {
+        // Long enough for a busy computer to start the script.
         let limits = Limits {
-            timeout: Duration::from_secs(1),
+            timeout: Duration::from_secs(5),
             ..LIMITS
         };
         let directory = tempfile::tempdir().unwrap();

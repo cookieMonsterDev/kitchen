@@ -1,4 +1,4 @@
-//! Events in which a provider says that it stored files. `docs/bucket-events.md` describes
+//! Events in which a provider says that it stored files. The provider pages in sous-docs describe
 //! the setup of each sender.
 //!
 //! An event is only a signal: it leads to a check, and nothing in it is believed. Forged,

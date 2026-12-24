@@ -1,0 +1,25 @@
+#!/bin/sh
+# Checks the subject of a commit against "Commits" in CONTRIBUTING.md. CI runs it on every pull
+# request.
+set -eu
+
+types='feat|fix|docs|style|refactor|perf|test|build|chore|ci|revert'
+subject=$(grep -v '^#' "$1" | sed -n '/./{p;q;}')
+
+case $subject in
+    'Merge '* | 'Revert "'* | 'fixup! '* | 'squash! '*) exit 0 ;;
+esac
+
+fail() {
+    echo "commit message: $1" >&2
+    echo "  $subject" >&2
+    exit 1
+}
+
+echo "$subject" | grep -qE "^($types)(\([a-z0-9-]+\))?!?: [^ ]" ||
+    fail "must look like \"<type>(<scope>): <summary>\", with one of the types $types"
+case $subject in
+    *.) fail "must not end with a period" ;;
+    'build(deps'*) ;; # Dependabot writes longer ones
+    *) [ "${#subject}" -le 64 ] || fail "has ${#subject} characters, but at most 64 are allowed" ;;
+esac

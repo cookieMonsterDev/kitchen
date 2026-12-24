@@ -1,3 +1,0 @@
-# test-2 agent instructions
-
-These add to the root [AGENTS.md](../../AGENTS.md), which also applies here.

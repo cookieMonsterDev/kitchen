@@ -16,10 +16,11 @@ metadata:
 requires:
   - sous-files
 sources:
-  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/api.md'
-  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/webhooks.md'
-  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/storage.md'
-  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/bucket-events.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/reference/api.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/guides/webhooks.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/guides/storage.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/providers/azure-blob-storage.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/guides/bucket-events.md'
 ---
 
 # sous-files uploads
@@ -82,7 +83,7 @@ if (stored.ok) await fetch(`/api/files/${fileId}/uploaded`, { method: 'POST' });
 
 `POST /v1/uploads/{id}/check` from the backend, with the ID from your record, starts the
 verification at once. Without it the file is found anyway, by a
-[bucket event](../../docs/bucket-events.md) or a scheduled check, only later. The answer is `202`;
+[bucket event](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/bucket-events/) or a scheduled check, only later. The answer is `202`;
 the result comes as a webhook.
 
 ### Send a large file in parts
@@ -91,7 +92,7 @@ Add `"multipart": true` from about 100 MB, and always above 5 GiB (4000 MiB at A
 has `multipart.part_size` and `multipart.parts` instead of `request`. Part `i` is the bytes from
 `i * part_size`. Send the parts in any order, a few at a time, repeat those that fail, then report
 the file. sous-files joins them: do not collect ETags or complete the upload at the provider. The
-[API docs](../../docs/api.md#send-a-large-file-in-parts) have the code.
+[API docs](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/api/#send-a-large-file-in-parts) have the code.
 
 ### Receive webhooks
 
@@ -195,7 +196,7 @@ again with `POST /v1/events/{id}/redeliver`.
 
 ## References
 
-- [API](../../docs/api.md): every field, answer and error code.
-- [Webhooks](../../docs/webhooks.md): bodies, retries, verifying without a library, rotating the
+- [API](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/api/): every field, answer and error code.
+- [Webhooks](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/webhooks/): bodies, retries, verifying without a library, rotating the
   secret.
-- [Storage](../../docs/storage.md): what each provider enforces.
+- [Storage](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/): what each provider enforces.

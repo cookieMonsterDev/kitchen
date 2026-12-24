@@ -1,5 +1,5 @@
-//! Delivers recorded events to the configured endpoint. `docs/webhooks.md` describes the
-//! contract with the receiver.
+//! Delivers recorded events to the configured endpoint. The webhooks guide in sous-docs
+//! describes the contract with the receiver.
 
 mod payload;
 mod retry;

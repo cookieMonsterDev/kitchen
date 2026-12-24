@@ -1,4 +1,4 @@
-//! The HTTP API. `docs/api.md` describes it for callers.
+//! The HTTP API. The API reference in sous-docs describes it for callers.
 
 mod admission;
 mod bucket_events;

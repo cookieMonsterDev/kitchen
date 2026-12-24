@@ -1,0 +1,225 @@
+import AxeBuilder from '@axe-core/playwright';
+import { expect, test, type Page } from '@playwright/test';
+
+const DESKTOP = { width: 1440, height: 900 };
+const MOBILE = { width: 390, height: 844 };
+const PAGE = 'docs/sous-files/guides/processing/';
+
+async function expectAccessible(page: Page) {
+  const { violations } = await new AxeBuilder({ page }).analyze();
+  expect(violations).toEqual([]);
+}
+
+for (const [device, viewport] of Object.entries({ desktop: DESKTOP, mobile: MOBILE })) {
+  for (const path of ['', PAGE, 'docs/sous-files/providers/amazon-s3/', 'missing/']) {
+    test(`/${path} is accessible on ${device}`, async ({ page }) => {
+      await page.setViewportSize(viewport);
+      await page.goto(path);
+      await expectAccessible(page);
+    });
+  }
+}
+
+test('search opens with the keyboard, finds a page of an app, and goes there', async ({ page }) => {
+  await page.goto('');
+  const button = page.getByRole('button', { name: 'Search documentation' });
+  await button.click();
+  await page.getByRole('combobox', { name: 'Search terms' }).fill('SOUS_FILES_LEASE_SECONDS');
+  const results = page.getByRole('listbox', { name: 'Search results' }).getByRole('option');
+  await expect(results.first()).toContainText('sous-files · Reference');
+  await expectAccessible(page);
+
+  await page.keyboard.press('Control+k');
+  await expect(button).toBeFocused();
+  await page.keyboard.press('Control+k');
+  await expect(page.getByRole('combobox', { name: 'Search terms' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page).toHaveURL(/\/docs\/sous-files\/reference\/configuration\//);
+});
+
+test('search ranks titles before headings, and opens the heading that matches', async ({ page }) => {
+  await page.goto('');
+  await page.getByRole('button', { name: 'Search documentation' }).click();
+  const terms = page.getByRole('combobox', { name: 'Search terms' });
+  const first = page.getByRole('listbox', { name: 'Search results' }).getByRole('option').first();
+  await terms.fill('webhooks');
+  await expect(first).toHaveAttribute('href', /\/guides\/webhooks\//);
+  await terms.fill('rotate the secret');
+  await expect(first).toHaveAttribute('href', /\/guides\/webhooks\/#rotate-the-secret$/);
+});
+
+test('the arrow keys choose a search result', async ({ page }) => {
+  await page.goto('');
+  await page.getByRole('button', { name: 'Search documentation' }).click();
+  await page.getByRole('combobox', { name: 'Search terms' }).fill('bucket');
+  const results = page.getByRole('listbox', { name: 'Search results' }).getByRole('option');
+  await expect(results.first()).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('ArrowDown');
+  await expect(results.nth(1)).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('ArrowUp');
+  await expect(results.last()).toHaveAttribute('aria-selected', 'true');
+});
+
+test('search can be retried after its index did not load', async ({ page }) => {
+  await page.route('**/search-index.json', (route) => route.fulfill({ status: 503 }));
+  await page.goto('');
+  await page.getByRole('button', { name: 'Search documentation' }).click();
+  const retry = page.getByRole('button', { name: 'Retry search' });
+  await expect(retry).toBeVisible();
+  await page.unroute('**/search-index.json');
+  await retry.click();
+  await page.getByRole('combobox', { name: 'Search terms' }).fill('webhook');
+  await expect(page.getByRole('listbox', { name: 'Search results' }).getByRole('option').first()).toBeVisible();
+});
+
+test('the app switcher leads to the introduction of an app', async ({ page }) => {
+  await page.setViewportSize(DESKTOP);
+  await page.goto(PAGE);
+  const switcher = page.locator('.docs-column .app-switcher');
+  const app = switcher.getByRole('navigation', { name: 'Apps' }).getByRole('link', { name: /^sous-files/ });
+
+  await switcher.locator('summary').click();
+  await expect(app).toHaveAttribute('aria-current', 'true');
+  await expectAccessible(page);
+  await page.keyboard.press('Escape');
+  await expect(app).toBeHidden();
+  await expect(switcher.locator('summary')).toBeFocused();
+
+  await switcher.locator('summary').click();
+  await page.getByRole('heading', { level: 1 }).click();
+  await expect(app).toBeHidden();
+
+  await switcher.locator('summary').click();
+  await app.click();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Introduction');
+});
+
+test('the mobile menu keeps the focus, and Escape closes the switcher before the menu', async ({ page }) => {
+  await page.setViewportSize(MOBILE);
+  await page.goto(PAGE);
+  const opener = page.getByRole('button', { name: 'Open documentation menu' });
+  await opener.click();
+  const menu = page.getByRole('dialog', { name: 'Documentation menu' });
+  await expect(menu.getByRole('link', { name: 'Processing' })).toHaveAttribute('aria-current', 'page');
+  await expectAccessible(page);
+
+  await menu.locator('.app-switcher summary').click();
+  await page.keyboard.press('Escape');
+  await expect(menu.getByRole('navigation', { name: 'Apps' })).toBeHidden();
+  await expect(menu).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(menu).toBeHidden();
+  await expect(opener).toBeFocused();
+});
+
+test('the open mobile menu has the search and the link of the header at the same places', async ({ page }) => {
+  await page.setViewportSize(MOBILE);
+  await page.goto(PAGE);
+  const banner = page.getByRole('banner');
+  await expect(banner.getByRole('link', { name: 'Kitchen' })).toBeHidden();
+  const search = await banner.getByRole('button', { name: 'Search documentation' }).boundingBox();
+  const link = await banner.getByRole('link', { name: 'GitHub repository' }).boundingBox();
+
+  await page.getByRole('button', { name: 'Open documentation menu' }).click();
+  const menu = page.getByRole('dialog', { name: 'Documentation menu' });
+  const menuSearch = menu.getByRole('button', { name: 'Search documentation' });
+  expect(await menuSearch.boundingBox()).toEqual(search);
+  expect(await menu.getByRole('link', { name: 'GitHub repository' }).boundingBox()).toEqual(link);
+
+  await menuSearch.click();
+  await page.getByRole('combobox', { name: 'Search terms' }).fill('hosting');
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Hosting');
+});
+
+test('the sidebar shows the current page, and stays where it was on the page before', async ({ page }) => {
+  await page.setViewportSize(DESKTOP);
+  await page.goto('docs/sous-files/internals/design-decisions/');
+  const sidebar = page.locator('#sidebar');
+  await expect(sidebar.getByRole('link', { name: 'Design decisions' })).toBeInViewport({ ratio: 1 });
+  await expect(sidebar.locator('.app-switcher')).toBeInViewport({ ratio: 1 });
+
+  const link = sidebar.getByRole('link', { name: 'Configuration' });
+  const before = await link.boundingBox();
+  await link.click();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Configuration');
+  expect(await link.boundingBox()).toEqual(before);
+});
+
+test('the contents of a page close after a choice on mobile', async ({ page }) => {
+  await page.setViewportSize(MOBILE);
+  await page.goto(PAGE);
+  await page.getByText('On this page').filter({ visible: true }).click();
+  const heading = page.getByRole('navigation', { name: 'On this page' }).getByRole('link', { name: 'Recipes' });
+  await heading.click();
+  await expect(heading).toBeHidden();
+  await expect(page.getByRole('heading', { name: 'Recipes' })).toBeInViewport();
+});
+
+test('code can be copied', async ({ page, context }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.goto('docs/sous-files/guides/hosting/');
+  await page.getByRole('button', { name: 'Copy code' }).first().click();
+  await expect(page.getByRole('status').filter({ hasText: 'Copied' })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+    'docker build -f apps/sous-files/Dockerfile -t sous-files .',
+  );
+
+  await page.getByRole('button', { name: 'Copy page' }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Page copied' })).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toContain('# Hosting');
+});
+
+test('pages fit a width of 320 pixels, and what overflows scrolls with the keyboard', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  for (const path of ['', PAGE, 'docs/sous-files/reference/configuration/']) {
+    await page.goto(path);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  }
+  const table = page.locator('.prose table').first();
+  await expect(table).toHaveAttribute('tabindex', '0');
+});
+
+test('controls that need JavaScript do not move the page while it loads', async ({ page }) => {
+  await page.addInitScript(() => {
+    const shifts: number[] = [];
+    Object.assign(window, { shifts });
+    new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) shifts.push((entry as PerformanceEntry & { value: number }).value);
+    }).observe({ type: 'layout-shift', buffered: true });
+  });
+  for (const viewport of [DESKTOP, MOBILE]) {
+    await page.setViewportSize(viewport);
+    await page.goto(PAGE);
+    await expect(page.getByRole('button', { name: 'Copy code' }).first()).toBeVisible();
+    await page.waitForLoadState('networkidle');
+    const shifts = await page.evaluate(() => (window as unknown as { shifts: number[] }).shifts);
+    expect(shifts.reduce((sum, value) => sum + value, 0)).toBeLessThan(0.01);
+  }
+});
+
+test.describe('without JavaScript', () => {
+  test.use({ javaScriptEnabled: false });
+
+  for (const [device, viewport] of Object.entries({ desktop: DESKTOP, mobile: MOBILE })) {
+    test(`the pages and apps are linked on ${device}`, async ({ page }) => {
+      await page.setViewportSize(viewport);
+      await page.goto(PAGE);
+      await expect(page.getByRole('button', { name: 'Search documentation' })).toBeHidden();
+      await page.locator('.app-switcher summary').filter({ visible: true }).click();
+      await expect(page.getByRole('navigation', { name: 'Apps' }).getByRole('link').first()).toBeVisible();
+      await page.locator('.app-switcher summary').filter({ visible: true }).click();
+      await page.getByRole('link', { name: 'Storage', exact: true }).filter({ visible: true }).first().click();
+      await expect(page.getByRole('heading', { level: 1 })).toHaveText('Storage');
+    });
+  }
+
+  test('a page has a Markdown version', async ({ page }) => {
+    await page.goto(PAGE);
+    const href = await page.getByRole('link', { name: 'View Markdown' }).getAttribute('href');
+    const markdown = await (await page.request.get(href ?? '')).text();
+    expect(markdown).toContain('# Processing');
+    expect(markdown).toContain('https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/processing/');
+  });
+});

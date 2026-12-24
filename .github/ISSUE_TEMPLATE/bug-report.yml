@@ -1,0 +1,50 @@
+name: Bug report
+description: Something is broken or behaves unexpectedly
+labels: [bug]
+body:
+  - type: dropdown
+    id: app
+    attributes:
+      label: App
+      options:
+        - sous-files
+        - sous-docs
+        - workspace / tooling
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: The requests and the configuration that show it, as few as possible. Remove secrets and presigned URLs.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: The version or commit, how you run it (Docker image or `cargo run`), the operating system, and the storage provider.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Remove what is private first. They can contain keys of files and IDs of users.
+      render: text
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched the [existing issues](https://github.com/cookieMonsterDev/kitchen/issues) and this is not a duplicate.
+          required: true
+        - label: This is not a security problem. Those are [reported privately](https://github.com/cookieMonsterDev/kitchen/security/advisories/new).
+          required: true

@@ -1,3 +1,4 @@
-# For the SQLite inside sous-files. Its docs/decisions.md has the reasons, under "Database".
+# For the SQLite inside sous-files. The design decisions in sous-docs have the reasons, under
+# "Database".
 [env]
 LIBSQLITE3_FLAGS = "-DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_ENABLE_QPSG"

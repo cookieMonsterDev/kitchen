@@ -1,0 +1,123 @@
+---
+import '@/styles/global.css';
+import latinFont from '@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url';
+import { Beer, Hamburger } from 'lucide-react';
+import AppSwitcher from '@/components/app-switcher.astro';
+import { DocsSearch, SearchButton } from '@/components/docs-search';
+import DocsSidebar from '@/components/docs-sidebar.astro';
+import GithubLink from '@/components/github-link.astro';
+import { DEFAULT_APP, type App } from '@/lib/apps';
+import { absoluteUrl, withBase } from '@/lib/site';
+
+interface Props {
+  title: string;
+  description: string;
+  /** The app whose pages the menu shows. */
+  app?: App;
+  markdownUrl?: string;
+}
+
+const { title, description, app = DEFAULT_APP, markdownUrl } = Astro.props;
+// The page for missing addresses has no address of its own.
+const canonicalUrl = Astro.routePattern === '/404' ? null : absoluteUrl(Astro.url.pathname);
+const previewImage = absoluteUrl(withBase('/og-image.png'));
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    {canonicalUrl && <link rel="canonical" href={canonicalUrl} />}
+    <link rel="sitemap" href={withBase('/sitemap.xml')} />
+    {markdownUrl && <link rel="alternate" type="text/markdown" href={markdownUrl} />}
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    {canonicalUrl && <meta property="og:url" content={canonicalUrl} />}
+    <meta property="og:type" content="website" />
+    <meta property="og:image" content={previewImage} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Kitchen: small Rust apps to host yourself" />
+    <meta name="twitter:card" content="summary_large_image" />
+    {/* Without it the text is first drawn in another font, and moves when this one arrives. */}
+    <link rel="preload" href={latinFont} as="font" type="font/woff2" crossorigin />
+    <link rel="icon" href={withBase('/logos/kitchen.svg')} type="image/svg+xml" />
+    <link rel="apple-touch-icon" href={withBase('/apple-touch-icon.png')} />
+    {/* Shows the controls that need JavaScript before the first paint, so that nothing moves. */}
+    <script is:inline>
+      document.documentElement.classList.add('js');
+    </script>
+  </head>
+  <body class="min-h-screen antialiased">
+    <a href="#main-content" class="skip-link">
+      Skip to content
+    </a>
+    <header
+      id="site-header"
+      class="border-border bg-background sticky top-0 z-30 flex h-(--header-height) items-center gap-2 border-b px-4 lg:px-6"
+    >
+      <button
+        type="button"
+        id="menu-open"
+        class="hover:bg-muted flex size-11 shrink-0 items-center justify-center rounded-lg lg:hidden"
+        aria-label="Open documentation menu"
+        aria-haspopup="dialog"
+        data-requires-js
+      >
+        <Hamburger className="size-6" aria-hidden="true" />
+      </button>
+      <a
+        href={withBase('/')}
+        class="flex shrink-0 items-center gap-2 rounded-md text-lg font-semibold in-[.js]:max-lg:hidden"
+        translate="no"
+      >
+        <img src={withBase('/logos/kitchen.svg')} alt="" width="28" height="28" />
+        Kitchen
+      </a>
+      <div id="search" role="search" class="min-w-0 flex-1 lg:ml-auto lg:flex-none" data-requires-js>
+        <DocsSearch client:load indexUrl={withBase('/search-index.json')} currentApp={Astro.props.app?.id} />
+      </div>
+      <GithubLink />
+    </header>
+    <dialog id="menu" class="docs-menu" aria-label="Documentation menu">
+      {/* The same controls in the same places as in the header, which it covers. */}
+      <div class="border-border flex h-(--header-height) shrink-0 items-center gap-2 border-b px-4">
+        <button
+          type="button"
+          id="menu-close"
+          class="hover:bg-muted flex size-11 shrink-0 items-center justify-center rounded-lg"
+          aria-label="Close documentation menu"
+        >
+          <Beer className="size-6" aria-hidden="true" />
+        </button>
+        <SearchButton id="menu-search" />
+        <GithubLink />
+      </div>
+      <div class="docs-menu-panel bg-sidebar min-h-0 flex-1 overflow-y-auto px-4 py-6">
+        <AppSwitcher app={app} />
+        <DocsSidebar app={app} />
+      </div>
+    </dialog>
+    {/* After the menu: Astro puts the script of a component at its first use, and in here it would not run. */}
+    <noscript>
+      <div class="border-border border-b p-4 lg:hidden">
+        <AppSwitcher app={app} />
+        <DocsSidebar app={app} />
+      </div>
+    </noscript>
+    <slot />
+    <script>
+      const menu = document.querySelector<HTMLDialogElement>('#menu');
+      document.querySelector('#menu-open')?.addEventListener('click', () => menu?.showModal());
+      document.querySelector('#menu-close')?.addEventListener('click', () => menu?.close());
+      const search = document.querySelector<HTMLButtonElement>('#search button');
+      document.querySelector('#menu-search')?.addEventListener('click', () => search?.click());
+      // The sidebar replaces the menu on wide screens.
+      matchMedia('(min-width: 64rem)').addEventListener('change', () => menu?.close());
+    </script>
+  </body>
+</html>

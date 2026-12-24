@@ -137,8 +137,10 @@ impl Kitchen {
         let wave = self.run(command, file);
         let start = wave.windows(4).position(|bytes| bytes == b"data").unwrap() + 8;
         let samples: Vec<_> = wave[start..]
-            .chunks_exact(2)
-            .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|bytes| i16::from_le_bytes(*bytes))
             .collect();
         let seconds = samples.len() as f64 / RATE;
         fixture.check_duration(&json!(seconds));

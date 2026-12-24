@@ -1,0 +1,120 @@
+---
+import { getCollection } from 'astro:content';
+import type { MarkdownHeading } from 'astro';
+import { ChevronDown } from 'lucide-react';
+import AppSwitcher from '@/components/app-switcher.astro';
+import { CopyCode } from '@/components/copy-code';
+import DocsSidebar from '@/components/docs-sidebar.astro';
+import PrevNext from '@/components/prev-next.astro';
+import TableOfContents from '@/components/table-of-contents.astro';
+import BaseLayout from '@/layouts/base-layout.astro';
+import { appOf, markdownHref, neighbors, type DocsEntry } from '@/lib/docs';
+
+interface Props {
+  entry: DocsEntry;
+  headings: MarkdownHeading[];
+}
+
+const { entry } = Astro.props;
+const app = appOf(entry);
+const { prev, next } = neighbors(await getCollection('docs'), entry);
+const headings = Astro.props.headings.filter((heading) => heading.depth === 2 || heading.depth === 3);
+---
+
+<BaseLayout
+  title={`${entry.data.title} | ${app.id}`}
+  description={entry.data.description}
+  app={app}
+  markdownUrl={markdownHref(entry)}
+>
+  <div class="flex">
+    <div id="sidebar" class="docs-column bg-sidebar flex w-60 flex-col px-2 max-lg:hidden">
+      <div class="px-1">
+        <AppSwitcher app={app} />
+      </div>
+      <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-1" data-app={app.id}>
+        <DocsSidebar app={app} />
+      </div>
+      {/* Runs before the first paint, so that the list stays where it was on the page before. */}
+      <script is:inline>
+        (() => {
+          const list = document.currentScript.previousElementSibling;
+          const key = `sidebar-scroll:${list.dataset.app}`;
+          list.scrollTop = Number(sessionStorage.getItem(key));
+          const box = list.getBoundingClientRect();
+          const current = list.querySelector('[aria-current="page"]').getBoundingClientRect();
+          if (current.top < box.top || current.bottom > box.bottom) {
+            list.scrollTop += current.top - box.top - box.height / 2;
+          }
+          addEventListener('pagehide', () => sessionStorage.setItem(key, list.scrollTop));
+        })();
+      </script>
+    </div>
+    <main
+      id="main-content"
+      tabindex="-1"
+      class="mx-auto w-full max-w-4xl min-w-0 px-4 pt-8 pb-16 sm:px-6 2xl:max-w-5xl"
+    >
+      <details class="docs-disclosure border-border mb-8 rounded-lg border px-4 py-2 xl:hidden">
+        <summary class="cursor-pointer text-sm font-medium">
+          On this page
+          <ChevronDown className="chevron" aria-hidden="true" />
+        </summary>
+        <nav class="pt-3 pb-2" aria-label="On this page">
+          <TableOfContents headings={headings} />
+        </nav>
+      </details>
+      <slot />
+      <PrevNext prev={prev} next={next} />
+    </main>
+    <div class="docs-column w-60 overflow-y-auto overscroll-contain px-3 max-xl:hidden">
+      <nav aria-labelledby="page-contents">
+        <h2 id="page-contents" class="text-muted-foreground mb-2 text-xs font-medium tracking-wide uppercase">
+          On this page
+        </h2>
+        <TableOfContents headings={headings} />
+      </nav>
+    </div>
+  </div>
+  <CopyCode client:load />
+  <script>
+    /** How far below the top of the window a heading becomes the current one. */
+    const OFFSET = 120;
+
+    const headings = [...document.querySelectorAll<HTMLElement>('.prose :is(h2, h3)[id]')];
+    const links = document.querySelectorAll<HTMLAnchorElement>('.docs-column a[href^="#"]');
+
+    /** Marks the link of the last heading that has passed the top of the window. */
+    function markCurrentHeading() {
+      const passed = headings.filter((heading) => heading.getBoundingClientRect().top <= OFFSET);
+      const current = passed.at(-1) ?? headings[0];
+      links.forEach((link) => {
+        if (decodeURIComponent(link.hash.slice(1)) === current?.id) link.setAttribute('aria-current', 'location');
+        else link.removeAttribute('aria-current');
+      });
+    }
+
+    const observer = new IntersectionObserver(markCurrentHeading, { rootMargin: `-${OFFSET}px 0px 0px` });
+    headings.forEach((heading) => observer.observe(heading));
+
+    /** What scrolls sideways needs focus, so that the arrow keys can scroll it. */
+    function makeOverflowScrollable(): void {
+      const elements = document.querySelectorAll<HTMLElement>('pre.astro-code, .prose table');
+      const update = () => {
+        elements.forEach((element) => {
+          if (element.scrollWidth > element.clientWidth + 1) element.tabIndex = 0;
+          else element.removeAttribute('tabindex');
+        });
+      };
+      const observer = new ResizeObserver(update);
+      elements.forEach((element) => observer.observe(element));
+    }
+    makeOverflowScrollable();
+
+    document.querySelectorAll('.docs-disclosure').forEach((disclosure) => {
+      disclosure.addEventListener('click', (event) => {
+        if (event.target instanceof HTMLAnchorElement) disclosure.removeAttribute('open');
+      });
+    });
+  </script>
+</BaseLayout>

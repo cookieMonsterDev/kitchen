@@ -411,9 +411,9 @@ mod tests {
         );
     }
 
-    /// The example in `docs/processing.md`.
+    /// The example in the processing guide of sous-docs.
     fn documented_recipes() -> &'static str {
-        include_str!("../../docs/processing.md")
+        include_str!("../../../sous-docs/src/content/docs/sous-files/guides/processing.md")
             .split("```")
             .find_map(|block| block.strip_prefix("toml\n"))
             .unwrap()

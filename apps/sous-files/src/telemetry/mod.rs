@@ -1,5 +1,5 @@
 //! JSON logs on standard output, and the optional export of traces, metrics and logs with
-//! OpenTelemetry. `docs/telemetry.md` lists what is exported.
+//! OpenTelemetry. The telemetry guide in sous-docs lists what is exported.
 //!
 //! Spans use the OpenTelemetry API directly, because spans of `tracing` would also appear in
 //! the JSON logs.
@@ -79,7 +79,7 @@ pub enum Work {
     Delivery,
 }
 
-/// How work ended, as one of the words in `docs/telemetry.md`. `Err` marks the span as failed.
+/// How work ended, as one of the words in the telemetry guide. `Err` marks the span as failed.
 pub type Outcome = Result<&'static str, &'static str>;
 
 /// Records spans and metrics. The default one does nothing.
