@@ -6,6 +6,7 @@
 mod api;
 mod bucket;
 mod database;
+mod gate;
 mod server;
 mod webhook_receiver;
 
@@ -21,6 +22,7 @@ use uuid::Uuid;
 pub use api::{Answer, Client, send_file};
 pub use bucket::{AZURITE, Bucket, GARAGE, SEAWEEDFS};
 pub use database::Database;
+pub use gate::Gate;
 pub use server::{EVENT_TOKEN, Server, ServerConfig, is_image_tested, run_to_exit};
 pub use webhook_receiver::{Reply, WEBHOOK_SECRET, WebhookReceiver, serve};
 
@@ -29,6 +31,9 @@ pub const PATIENCE: Duration = Duration::from_secs(20);
 
 /// What a completed upload without processing reports.
 pub const COMPLETION_EVENTS: [&str; 2] = ["upload.completed", "file.ready"];
+
+/// The same with one job.
+pub const JOB_EVENTS: [&str; 3] = ["upload.completed", "job.completed", "file.ready"];
 
 /// Part of the metadata of every upload, so that a logged webhook body is noticed.
 pub const METADATA_MARKER: &str = "metadata-marker";

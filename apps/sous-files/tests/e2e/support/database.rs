@@ -22,6 +22,19 @@ impl Database {
         }
     }
 
+    /// One on a disk of this size in memory. Only for a tested image.
+    pub fn on_small_disk(megabytes: u32) -> Self {
+        let name = format!("e2e_{}", Uuid::now_v7().simple());
+        let options = format!("o=size={megabytes}m,uid=10001,mode=0700");
+        let status = Command::new("docker")
+            .args(["volume", "create", "--opt", "type=tmpfs"])
+            .args(["--opt", "device=tmpfs", "--opt", &options, &name])
+            .stdout(Stdio::null())
+            .status();
+        assert!(status.unwrap().success());
+        Self::Volume(name)
+    }
+
     /// The path for the server under test.
     pub fn path(&self) -> String {
         match self {

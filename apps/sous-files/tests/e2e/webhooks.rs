@@ -21,14 +21,7 @@ async fn repeats_a_failed_delivery_unchanged() {
     let id = client.upload(&upload_request(FILE), FILE).await;
     receiver.first_try(&id, "upload.completed").await;
     receiver.first_try(&id, "file.ready").await;
-    let failing = client
-        .wait_until(&id, |upload| {
-            let events = upload["events"].as_array().unwrap();
-            events
-                .iter()
-                .all(|event| event["last_error"] != json!(null))
-        })
-        .await;
+    let failing = client.wait_until_refused(&id).await;
     for event in failing["events"].as_array().unwrap() {
         assert_eq!(
             (&event["status"], &event["tries"]),
@@ -64,15 +57,7 @@ async fn does_not_follow_a_redirect() {
     let client = server.client();
     receiver.reply_with(Reply::redirect(&format!("{}/elsewhere", receiver.url)));
     let id = client.upload(&upload_request(FILE), FILE).await;
-    let read = client
-        .wait_until(&id, |upload| {
-            let events = upload["events"].as_array().unwrap();
-            events.len() == 2
-                && events
-                    .iter()
-                    .all(|event| event["last_error"] != json!(null))
-        })
-        .await;
+    let read = client.wait_until_refused(&id).await;
     for event in read["events"].as_array().unwrap() {
         assert_eq!(event["status"], "pending");
     }

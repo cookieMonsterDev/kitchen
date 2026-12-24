@@ -12,7 +12,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{PATIENCE, text};
+use super::{COMPLETION_EVENTS, PATIENCE, text};
 
 /// Calls the API with one API key.
 #[derive(Clone)]
@@ -101,12 +101,27 @@ impl Client {
 
     /// Creates an upload, sends its file and reports that. Returns the ID.
     pub async fn upload(&self, upload: &Value, file: &[u8]) -> String {
+        let id = self.upload_unreported(upload, file).await;
+        self.check(&id).await.expect(202);
+        id
+    }
+
+    /// Creates an upload and sends its file, but does not report that. Returns the ID.
+    pub async fn upload_unreported(&self, upload: &Value, file: &[u8]) -> String {
         let created = self.create_new(upload).await;
         let status = send_file(&created["request"], file).await;
         assert!(status.is_success(), "the bucket answered {status}");
-        let id = text(&created["id"]).to_owned();
-        self.check(&id).await.expect(202);
-        id
+        text(&created["id"]).to_owned()
+    }
+
+    /// Reads the upload until a delivery of each event of a completion has failed.
+    pub async fn wait_until_refused(&self, upload_id: &str) -> Value {
+        self.wait_until(upload_id, |upload| {
+            let events = upload["events"].as_array().unwrap();
+            events.len() == COMPLETION_EVENTS.len()
+                && events.iter().all(|event| !event["last_error"].is_null())
+        })
+        .await
     }
 
     /// Reads the upload until its events are exactly these and all are delivered.

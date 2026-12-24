@@ -3,11 +3,9 @@
 
 use std::{
     fs::{self, Permissions},
-    io::Cursor,
     os::unix::fs::PermissionsExt,
 };
 
-use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use serde_json::json;
 
 use crate::{
@@ -16,8 +14,8 @@ use crate::{
         TURNED_JPEG, VIDEO,
     },
     support::{
-        COMPLETION_EVENTS, Database, GARAGE, SEAWEEDFS, ServerConfig, WebhookReceiver, eventually,
-        is_image_tested, send_file, text, unique_key, upload_request,
+        COMPLETION_EVENTS, Database, GARAGE, JOB_EVENTS, SEAWEEDFS, ServerConfig, WebhookReceiver,
+        is_image_tested, send_file, text, upload_request,
     },
 };
 
@@ -56,8 +54,7 @@ async fn reports_jobs_in_events_and_answers() {
     assert!(status.is_success());
     client.check(id).await.expect(202);
 
-    let types = ["upload.completed", "job.completed", "file.ready"];
-    let read = client.wait_until_delivered(id, &types).await;
+    let read = client.wait_until_delivered(id, &JOB_EVENTS).await;
     let job = &read["jobs"][0];
     let mut outputs = Vec::new();
     for (size, width, height) in [(50, 50, 38), (100, 100, 75)] {
@@ -92,7 +89,7 @@ async fn reports_jobs_in_events_and_answers() {
     });
     assert_eq!(read["file"]["media"], media);
 
-    let [completed, ended, ready] = types.map(async |kind| receiver.first_try(id, kind).await);
+    let [completed, ended, ready] = JOB_EVENTS.map(async |kind| receiver.first_try(id, kind).await);
     let completed = &completed.await.event["data"];
     assert_eq!(completed["file"]["media"], json!(null));
     let (upload, file) = (&completed["upload"], &read["file"]);
@@ -362,58 +359,6 @@ async fn separates_processing_from_the_api() {
     assert_eq!(ready.event["data"]["jobs"][0]["status"], "completed");
     let failed = receiver.first_try(&replaced_id, "job.failed").await;
     assert_eq!(failed.event["data"]["job"]["error"]["code"], "file_changed");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs compose.test.yaml"]
-async fn finishes_the_job_of_a_node_that_was_killed() {
-    if !is_image_tested() {
-        return;
-    }
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let config = ServerConfig::new(&database, &receiver)
-        .set(
-            "RECIPES",
-            THUMBNAIL.replace("webp", "avif").replace("50, 100", "8192"),
-        )
-        .set("LEASE_SECONDS", 2);
-    let killed = config.clone().start().await;
-    let file = noise(3000, 2000);
-    let mut request = upload_request(&file);
-    request["key"] = json!(unique_key("noise.png"));
-    request["content_type"] = json!("image/png");
-    let id = killed.client().upload(&request, &file).await;
-    eventually("ffmpeg", async || {
-        let search = "grep -qx ffmpeg /proc/[0-9]*/comm";
-        let found = killed.run_in_container(&["sh", "-c", search]);
-        found.status.success().then_some(())
-    })
-    .await;
-    killed.kill();
-
-    let server = config.start().await;
-    let types = ["upload.completed", "job.completed", "file.ready"];
-    let read = server.client().wait_until_delivered(&id, &types).await;
-    assert_eq!(
-        read["jobs"][0]["attempts"], 2,
-        "the first one was interrupted"
-    );
-}
-
-/// A PNG file that is slow to convert.
-fn noise(width: u32, height: u32) -> Vec<u8> {
-    let mut state = 1_u32;
-    let pixels = RgbaImage::from_fn(width, height, |_, _| {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        let [red, green, blue, _] = state.to_be_bytes();
-        Rgba([red, green, blue, 255])
-    });
-    let mut file = Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(pixels)
-        .write_to(&mut file, ImageFormat::Png)
-        .unwrap();
-    file.into_inner()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

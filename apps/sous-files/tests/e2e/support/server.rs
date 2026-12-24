@@ -16,7 +16,7 @@ use tempfile::TempDir;
 use tokio::time::sleep;
 
 use super::{
-    AZURITE, Bucket, Client, Database, GARAGE, METADATA_MARKER, PATIENCE, SEAWEEDFS,
+    AZURITE, Bucket, Client, Database, GARAGE, Gate, METADATA_MARKER, PATIENCE, SEAWEEDFS,
     WEBHOOK_SECRET, WebhookReceiver,
 };
 
@@ -91,6 +91,13 @@ impl ServerConfig {
     pub fn bucket(mut self, alias: &str, bucket: &Bucket, options: &str) -> Self {
         self.buckets
             .insert(alias.to_owned(), bucket.config(options));
+        self
+    }
+
+    /// Lets the server reach this bucket only through the gate. Clients still go straight to it.
+    pub fn bucket_behind(mut self, gate: &Gate, bucket: &Bucket) -> Self {
+        self.buckets
+            .insert(bucket.alias.to_owned(), bucket.config_at(&gate.url, ""));
         self
     }
 

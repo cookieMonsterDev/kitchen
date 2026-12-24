@@ -77,7 +77,7 @@ apps/sous-files/scripts/test-e2e.sh         # also with real buckets
 apps/sous-files/scripts/test-e2e.sh --image # the same against the Docker image
 ```
 
-Jobs and the sandbox around ffmpeg are tested only with `--image`, because they need the ffmpeg of the image and Linux. Without it, their tests do nothing and pass. Two others need the plain program, so run both. The script needs Docker. It starts the pinned services of [`compose.test.yaml`](compose.test.yaml) and removes them afterwards.
+Some tests need the image: those of jobs and of the sandbox around ffmpeg, and that of a full disk. Others need the plain program. Each does nothing and passes in the other case, so run both. The script needs Docker. It starts the pinned services of [`compose.test.yaml`](compose.test.yaml) and removes them afterwards.
 
 ## Licenses
 

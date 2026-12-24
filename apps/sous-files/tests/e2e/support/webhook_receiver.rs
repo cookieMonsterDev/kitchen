@@ -191,6 +191,13 @@ impl Try {
 
 /// Serves `router` where the server under test can reach it, and returns the URL.
 pub async fn serve(router: Router) -> String {
+    let (listener, url) = listen().await;
+    tokio::spawn(async { axum::serve(listener, router).await });
+    url
+}
+
+/// Listens where the server under test can connect, and returns the URL too.
+pub async fn listen() -> (TcpListener, String) {
     // A container cannot reach the loopback interface of a Linux host.
     let (address, host) = if is_image_tested() {
         (Ipv4Addr::UNSPECIFIED, "host.docker.internal")
@@ -199,8 +206,7 @@ pub async fn serve(router: Router) -> String {
     };
     let listener = TcpListener::bind((address, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async { axum::serve(listener, router).await });
-    format!("http://{host}:{port}")
+    (listener, format!("http://{host}:{port}"))
 }
 
 async fn receive(

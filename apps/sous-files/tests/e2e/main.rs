@@ -8,6 +8,7 @@ mod expiry;
 mod fixtures;
 mod multipart;
 mod nodes;
+mod outages;
 mod processing;
 mod sandbox;
 mod shutdown;

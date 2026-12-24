@@ -71,6 +71,11 @@ impl Bucket {
         } else {
             self.public_endpoint
         };
+        self.config_at(endpoint, options)
+    }
+
+    /// The same for a server that reaches the bucket at another endpoint.
+    pub fn config_at(&self, endpoint: &str, options: &str) -> String {
         format!(
             "provider = \"{}\"\nbucket = \"{NAME}\"\nendpoint = \"{endpoint}\"\n\
              public_endpoint = \"{}\"\naccess_key_id = \"{}\"\nsecret_access_key = \"{}\"\n\
