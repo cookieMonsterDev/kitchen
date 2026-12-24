@@ -1,0 +1,6 @@
+dist
+.astro
+test-results
+pnpm-lock.yaml
+# Prose keeps its compact tables, like the other Markdown in this repository.
+*.md

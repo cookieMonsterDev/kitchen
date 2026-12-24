@@ -1,0 +1,33 @@
+---
+import { hrefFor, type DocsEntry } from '@/lib/docs';
+
+interface Props {
+  prev?: DocsEntry | undefined;
+  next?: DocsEntry | undefined;
+}
+
+const { prev, next } = Astro.props;
+---
+
+<nav class="border-border mt-12 grid grid-cols-2 gap-2 border-t pt-6 sm:gap-4" aria-label="Page">
+  {prev && (
+    <a
+      href={hrefFor(prev)}
+      rel="prev"
+      class="hover:border-ring hover:bg-muted/40 rounded-lg border border-transparent px-3 py-2 transition-colors"
+    >
+      <span class="text-muted-foreground block text-xs">Previous</span>
+      <span class="block font-medium wrap-break-word">← {prev.data.title}</span>
+    </a>
+  )}
+  {next && (
+    <a
+      href={hrefFor(next)}
+      rel="next"
+      class="hover:border-ring hover:bg-muted/40 col-start-2 rounded-lg border border-transparent px-3 py-2 text-right transition-colors"
+    >
+      <span class="text-muted-foreground block text-xs">Next</span>
+      <span class="block font-medium wrap-break-word">{next.data.title} →</span>
+    </a>
+  )}
+</nav>

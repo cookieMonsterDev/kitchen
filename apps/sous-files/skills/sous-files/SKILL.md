@@ -15,10 +15,10 @@ metadata:
   library: 'sous-files'
   library_version: '0.1.0'
 sources:
-  - 'cookieMonsterDev/kitchen:apps/sous-files/README.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/start/introduction.md'
   - 'cookieMonsterDev/kitchen:apps/sous-files/GLOSSARY.md'
-  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/api.md'
-  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/webhooks.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/reference/api.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/guides/webhooks.md'
 ---
 
 # sous-files
@@ -56,7 +56,7 @@ It has no client library: every call is plain HTTP with JSON.
   fields and event types you do not know.
 - **`upload.completed` is final, `upload.expired` is not.** An expired upload can still complete
   when its file is found later. At some providers, the client can still
-  [replace a completed file](../../docs/storage.md#without-create-only-uploads) until its URL
+  [replace a completed file](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/#without-create-only-uploads) until its URL
   expires.
 - **Webhooks arrive at least once and in any order.** Handle each `webhook-id` once.
 - **Aliases and names are part of stored data.** Do not rename a bucket alias, an API key or a
@@ -77,6 +77,6 @@ It has no client library: every call is plain HTTP with JSON.
 
 ## References
 
-- [README](../../README.md): what it does and how to try it locally.
-- [Glossary](../../GLOSSARY.md): what upload, check, signal, recipe, job and output mean.
-- [API](../../docs/api.md) and [webhooks](../../docs/webhooks.md): every field, status and code.
+- [Getting started](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/getting-started/): how to try it locally.
+- [Glossary](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-files/GLOSSARY.md): what upload, check, signal, recipe, job and output mean.
+- [API](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/api/) and [webhooks](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/webhooks/): every field, status and code.

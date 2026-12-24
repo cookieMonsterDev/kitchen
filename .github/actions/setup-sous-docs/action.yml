@@ -1,0 +1,15 @@
+name: Set up sous-docs
+description: Installs Node.js, pnpm and the dependencies of the documentation site
+
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/setup@v3
+      with:
+        working-directory: apps/sous-docs
+        runtime: node@26
+        cache: true
+        install: false
+    - run: pnpm install --frozen-lockfile
+      shell: bash
+      working-directory: apps/sous-docs

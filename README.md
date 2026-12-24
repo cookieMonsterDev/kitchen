@@ -1,22 +1,42 @@
-# kitchen
+<p align="center">
+  <img src="apps/sous-docs/public/logos/kitchen.svg" alt="" width="96" height="96">
+</p>
 
-A Cargo workspace for small Rust apps. Each app lives in its own folder under [`apps/`](apps) and builds to its own binary.
+<h1 align="center">kitchen</h1>
 
-| App                             | What it is                                              |
-| ------------------------------- | ------------------------------------------------------- |
-| [`sous-files`](apps/sous-files) | Confirms, verifies and processes uploads to your bucket |
-| [`test-2`](apps/test-2)         | Placeholder                                             |
-| [`test-3`](apps/test-3)         | Placeholder                                             |
+<p align="center">
+  Small Rust apps to host yourself.<br>
+  Each one does a single job, as one binary that runs on one machine.
+</p>
+
+<p align="center">
+  <a href="https://github.com/cookieMonsterDev/kitchen/actions/workflows/ci.yml"><img src="https://github.com/cookieMonsterDev/kitchen/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
+  <a href="https://cookiemonsterdev.github.io/kitchen/"><img src="https://img.shields.io/badge/docs-kitchen-c4532b.svg" alt="Documentation"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+</p>
+
+## Apps
+
+| App | What it is | Status |
+| --- | --- | --- |
+| [`sous-files`](apps/sous-files) | Confirms, verifies and processes uploads to your bucket | Complete, not yet used in production |
+| [`sous-docs`](apps/sous-docs) | The [documentation site](https://cookiemonsterdev.github.io/kitchen/) of the apps | Published from `master` |
 
 ## Quick start
 
 Install [rustup](https://rustup.rs). It picks up the toolchain and components from [`rust-toolchain.toml`](rust-toolchain.toml).
 
 ```sh
-cargo run -p test-2
+git clone https://github.com/cookieMonsterDev/kitchen.git
+cd kitchen
+cargo test
 ```
 
-Commands, branch names, commits, and how to add an app are in [CONTRIBUTING.md](CONTRIBUTING.md).
+To run an app, follow its documentation, such as [Getting started with sous-files](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/getting-started/).
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the commands, the rules for branches and commits, and how to add an app. Report security problems [privately](SECURITY.md).
 
 ## License
 

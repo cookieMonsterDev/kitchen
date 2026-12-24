@@ -1,5 +1,5 @@
-//! What sous-files relies on from each provider that speaks S3. `docs/storage.md` explains it
-//! to users.
+//! What sous-files relies on from each provider that speaks S3. The storage guide in sous-docs
+//! explains it to users.
 
 use super::signer::{AWS4, Dialect, GOOG4};
 use crate::config::Provider;

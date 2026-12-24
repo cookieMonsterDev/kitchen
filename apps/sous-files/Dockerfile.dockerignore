@@ -6,3 +6,5 @@
 !apps/*/src
 !apps/*/benches
 !apps/sous-files/migrations
+# Not a crate
+apps/sous-docs

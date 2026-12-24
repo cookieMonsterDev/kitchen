@@ -1,0 +1,84 @@
+# Publishes the version in apps/sous-files/Cargo.toml: the Docker image, and a GitHub release with
+# the sources that the GPL asks for. "Releasing" in CONTRIBUTING.md has the steps.
+name: Release sous-files
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: release-sous-files
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/cookiemonsterdev/sous-files
+
+jobs:
+  version:
+    name: Version
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' apps/sous-files/Cargo.toml)
+          tag=$(git ls-remote --tags origin "sous-files-v${version}")
+          if [ -n "${tag}" ]; then
+            echo "::error::sous-files ${version} is already released. Set a new version in apps/sous-files/Cargo.toml."
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+  # Each on its own architecture, because ffmpeg takes very long to build under emulation.
+  image:
+    name: Image (${{ matrix.arch }})
+    needs: [version]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, os: ubuntu-latest }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    env:
+      TAG: ${{ needs.version.outputs.version }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -f apps/sous-files/Dockerfile -t "${IMAGE}:${TAG}" .
+      - env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "${TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          docker push "${IMAGE}:${TAG}"
+
+  release:
+    name: Release
+    needs: [version, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -f apps/sous-files/Dockerfile --target gpl-sources --output sources .
+      - run: |
+          echo "${GH_TOKEN}" | docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          docker buildx imagetools create --tag "${IMAGE}:${VERSION}" --tag "${IMAGE}:latest" \
+            "${IMAGE}:${VERSION}-amd64" "${IMAGE}:${VERSION}-arm64"
+      - run: |
+          gh release create "sous-files-v${VERSION}" sources/* --target "${GITHUB_SHA}" \
+            --title "sous-files ${VERSION}" --generate-notes \
+            --notes "Docker image: \`${IMAGE}:${VERSION}\`. The attached files are the sources of ffmpeg and x264 in it."

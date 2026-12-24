@@ -1,0 +1,11 @@
+# Settings for pnpm, which reads them only from this file.
+
+# Enforce the `engines` field in package.json instead of only warning.
+engineStrict: true
+# Skip versions published less than a day ago (minutes).
+minimumReleaseAge: 1440
+# These ask for versions with known vulnerabilities. Drop an override once its package no longer does.
+overrides:
+  css-select@<7.0.0: ^7.0.0 # astro > svgo, and through it domutils
+  css-what@<8.1.0: ^8.1.0 # astro > svgo
+  postcss-selector-parser@<6.1.6: ^6.1.6 # @tailwindcss/typography

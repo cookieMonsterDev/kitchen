@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Kitchen">
+  <rect width="32" height="32" rx="8" fill="#1a1210"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M9 13a7 5.5 0 0 1 14 0" stroke="#f4ebe4" stroke-width="2"/>
+    <path d="M16 7.2V6" stroke="#f4ebe4" stroke-width="2.5"/>
+    <path d="M5 17.5h2M25 17.5h2" stroke="#ed6b3a" stroke-width="2.5"/>
+  </g>
+  <path d="M7 14.5h18V22a4 4 0 0 1-4 4H11a4 4 0 0 1-4-4z" fill="#ed6b3a"/>
+</svg>

@@ -1,0 +1,66 @@
+# Canonical label set for this repo, kept in sync by
+# .github/workflows/label-sync.yml (crazy-max/ghaction-github-labeler).
+# Edit here, not in the GitHub UI — UI edits are overwritten on the next sync.
+
+# Type — what kind of change or report this is
+- name: bug
+  color: 'd73a4a'
+  description: Something is broken or behaves unexpectedly
+- name: enhancement
+  color: 'a2eeef'
+  description: A new feature or improvement
+- name: documentation
+  color: '0075ca'
+  description: Docs-only change or request
+- name: question
+  color: 'd876e3'
+  description: Further information is requested
+- name: chore
+  color: 'fef2c0'
+  description: Maintenance work with no user-facing behavior change
+
+# Scope — which app a PR or issue touches
+- name: 'app: sous-files'
+  color: 'c4532b'
+  description: The server for bucket uploads
+- name: 'app: sous-docs'
+  color: '8a4b2d'
+  description: The documentation site
+
+# Status — where something stands in the review/triage flow
+- name: needs-triage
+  color: 'ededed'
+  description: Not yet reviewed by a maintainer
+- name: needs-repro
+  color: 'ededed'
+  description: Waiting on a minimal reproduction from the reporter
+- name: blocked
+  color: 'b60205'
+  description: Blocked on another issue, PR, or external dependency
+- name: breaking-change
+  color: 'b60205'
+  description: Breaks the API, configuration or webhooks of an app
+
+# Community — signals for external contributors
+- name: good-first-issue
+  color: '7057ff'
+  description: Small, well-scoped, good for a first contribution
+- name: help-wanted
+  color: '008672'
+  description: A maintainer would welcome a PR for this
+
+# Resolution — how an issue or PR was closed
+- name: duplicate
+  color: 'cfd3d7'
+  description: This already exists elsewhere
+- name: wontfix
+  color: 'ffffff'
+  description: This will not be worked on
+- name: invalid
+  color: 'e4e669'
+  description: "This doesn't seem right"
+
+# Automation
+- name: dependencies
+  color: '0366d6'
+  description: Dependency updates (applied by Dependabot)

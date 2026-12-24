@@ -1,0 +1,14 @@
+# Path-based rules for .github/workflows/pr-labeler.yml (actions/labeler).
+# A PR gets every label whose rule matches at least one changed file.
+
+'app: sous-files':
+  - changed-files:
+      - any-glob-to-any-file: 'apps/sous-files/**'
+
+'app: sous-docs':
+  - changed-files:
+      - any-glob-to-any-file: 'apps/sous-docs/**'
+
+documentation:
+  - changed-files:
+      - any-glob-to-any-file: '**/*.md'

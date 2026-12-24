@@ -1,0 +1,36 @@
+---
+import { getCollection } from 'astro:content';
+import { ChevronDown } from 'lucide-react';
+import type { App } from '@/lib/apps';
+import { groupDocs, hrefFor } from '@/lib/docs';
+
+interface Props {
+  app: App;
+}
+
+const groups = groupDocs(await getCollection('docs'), Astro.props.app);
+---
+
+<nav class="docs-navigation min-w-0 text-sm" aria-label="Documentation">
+  {groups.map((group) => (
+    <details open class="mb-2 min-w-0">
+      <summary class="text-muted-foreground min-h-9 cursor-pointer px-3 py-2 text-xs font-medium tracking-wide uppercase">
+        {group.label}
+        <ChevronDown className="chevron" aria-hidden="true" />
+      </summary>
+      <ul class="flex flex-col gap-0.5 pb-3">
+        {group.entries.map((entry) => (
+          <li>
+            <a
+              href={hrefFor(entry)}
+              aria-current={hrefFor(entry) === Astro.url.pathname ? 'page' : undefined}
+              class="text-muted-foreground hover:bg-sidebar-accent hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-foreground block min-h-9 rounded-md px-3 py-1.5 wrap-break-word transition-colors aria-[current=page]:border-l-2 aria-[current=page]:font-medium"
+            >
+              {entry.data.title}
+            </a>
+          </li>
+        ))}
+      </ul>
+    </details>
+  ))}
+</nav>

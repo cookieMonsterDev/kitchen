@@ -1,0 +1,24 @@
+#!/bin/sh
+# Checks the Rust workspace and the documentation site, each only if it has staged changes.
+# `git commit --no-verify` skips it.
+set -eu
+
+has_staged() {
+    ! git diff --cached --quiet -- "$@"
+}
+
+if has_staged '*.rs' '*.sql' '*.toml' Cargo.lock; then
+    cargo fmt --check
+    cargo clippy --all-targets -- -D warnings
+    cargo test
+fi
+
+if has_staged apps/sous-docs; then
+    if [ -d apps/sous-docs/node_modules ]; then
+        cd apps/sous-docs
+        pnpm format:check
+        pnpm typecheck
+    else
+        echo "sous-docs is not installed, so only CI will check it." >&2
+    fi
+fi

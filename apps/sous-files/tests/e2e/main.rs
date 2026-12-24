@@ -1,4 +1,4 @@
-//! Black-box tests of the running server. They rely only on what `docs/` promises.
+//! Black-box tests of the running server. They rely only on what sous-docs promises.
 
 mod access;
 mod azure;

@@ -16,10 +16,10 @@ metadata:
 requires:
   - sous-files
 sources:
-  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/processing.md'
-  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/configuration.md'
-  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/webhooks.md'
-  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/api.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/guides/processing.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/reference/configuration.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/guides/webhooks.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/reference/api.md'
 ---
 
 # sous-files recipes
@@ -128,7 +128,7 @@ everything under `<key>.outputs/` too.
 
 The machine needs memory for `IMAGE_JOBS × IMAGE_MEMORY_BYTES + VIDEO_JOBS × VIDEO_MEMORY_BYTES`,
 9 GiB with the defaults.
-[Processing](../../docs/processing.md#what-a-video-needs) has measured times: an hour of 4K at 60
+[Processing](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/processing/#what-a-video-needs) has measured times: an hour of 4K at 60
 frames per second takes 1.5 hours and more on 6 fast cores.
 
 ### Fix a failed job
@@ -171,5 +171,5 @@ Retry with `POST /v1/jobs/{id}/retry`. The upload stays `completed` when a job f
 
 ## References
 
-- [Processing](../../docs/processing.md): every field, codec, format, limit and error code.
-- [Configuration](../../docs/configuration.md): the variables with their defaults.
+- [Processing](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/processing/): every field, codec, format, limit and error code.
+- [Configuration](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/configuration/): the variables with their defaults.

@@ -2,10 +2,9 @@
 # Build from the repository root:
 #   docker build -f apps/sous-files/Dockerfile -t sous-files .
 
-ARG DEBIAN=debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
-ARG RUST=rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819
+FROM debian:trixie-20261218-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS debian
 
-FROM ${DEBIAN} AS ffmpeg
+FROM debian AS ffmpeg-source
 ARG FFMPEG_VERSION=9.1
 ARG FFMPEG_SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -13,6 +12,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libaom-dev libdav1d-dev libmp3lame-dev libopus-dev libvpx-dev libwebp-dev libx264-dev
 ADD --checksum=sha256:${FFMPEG_SHA256} \
     https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz /ffmpeg.tar.xz
+
+FROM ffmpeg-source AS ffmpeg
 WORKDIR /build
 # Only what the supported conversions need, so untrusted files reach little parser code.
 # Configure does not select by itself: xstack, which joins the tiles of HEIC and AVIF files,
@@ -45,8 +46,19 @@ RUN tar -xJf /ffmpeg.tar.xz --strip-components=1 && ./configure \
         --enable-filter=lut,negate,apad,tpad \
     && make -j"$(nproc)" && make install
 
+# The sources of the GPL programs in the image. A release publishes them next to it.
+FROM ffmpeg-source AS gpl-download
+WORKDIR /sources
+RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get source --download-only \
+        "x264=$(dpkg-query --show --showformat='${source:Version}' libx264-dev)" \
+    && cp /ffmpeg.tar.xz "ffmpeg-${FFMPEG_VERSION}.tar.xz"
+FROM scratch AS gpl-sources
+COPY --from=gpl-download /sources /
+
 # Runs on the build machine and cross-compiles, because emulated Rust builds are slow.
-FROM --platform=${BUILDPLATFORM} ${RUST} AS server
+FROM --platform=${BUILDPLATFORM} rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS server
 ARG TARGETARCH
 RUN case "${TARGETARCH}" in \
         amd64) gcc=x86-64-linux-gnu target=x86_64-unknown-linux-gnu ;; \
@@ -66,8 +78,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p sous-files --target "$(cat /rust-target)" \
     && cp "target/$(cat /rust-target)/release/sous-files" /sous-files
 
-FROM ${DEBIAN}
+FROM debian
 LABEL org.opencontainers.image.title="sous-files" \
+      org.opencontainers.image.source="https://github.com/cookieMonsterDev/kitchen" \
       org.opencontainers.image.licenses="MIT AND GPL-2.0-or-later"
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates libaom3 libdav1d7 libmp3lame0 libopus0 libsharpyuv0 libvpx9 \

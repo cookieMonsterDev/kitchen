@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  # Finds advisories and new Clippy lints that were published since the last change.
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+# The event is part of the key, so a scheduled or manual run does not cancel that of a push.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  unit:
+    name: Lint and unit (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    # Clippy runs on both, because some code is only for Linux or only for macOS.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check commit messages
+        if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        env:
+          COMMITS: ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
+        run: |
+          for commit in $(git rev-list --no-merges "${COMMITS}"); do
+            git log -1 --format=%B "${commit}" > "${RUNNER_TEMP}/message"
+            .githooks/commit-msg "${RUNNER_TEMP}/message"
+          done
+      # Reads rust-toolchain.toml.
+      - run: rustup toolchain install
+      - if: runner.os == 'Linux'
+        run: cargo fmt --check
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  e2e:
+    name: E2E sous-files (${{ matrix.server }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    # The image is built and tested for both of its architectures.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { server: program, os: ubuntu-latest, arguments: '' }
+          - { server: image, os: ubuntu-latest, arguments: --image }
+          - { server: image, os: ubuntu-24.04-arm, arguments: --image }
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: apps/sous-files/scripts/test-e2e.sh ${{ matrix.arguments }}
+
+  docs:
+    name: Documentation site
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/sous-docs
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-sous-docs
+      - run: pnpm format:check
+      - run: pnpm typecheck
+      - run: pnpm build
+      - run: pnpm check:links
+      - run: pnpm exec playwright install --with-deps --only-shell chromium
+      - run: pnpm test:browser
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: docs-browser-results
+          path: apps/sous-docs/test-results/
+
+  security:
+    name: Dependency scan (OSV)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      # Pinned by digest, because the scanner can read the repository.
+      - run: |
+          docker run --rm -v "${GITHUB_WORKSPACE}:/src:ro" -w /src \
+            ghcr.io/google/osv-scanner:v2.7.1@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde \
+            scan source --lockfile=Cargo.lock --lockfile=apps/sous-docs/pnpm-lock.yaml
+
+  # The only check that the ruleset of `master` requires. A new job needs no change in the
+  # settings: list it under `needs`. Without `always()` this job would be skipped when another
+  # fails, and a skipped check counts as passed.
+  verification-gate:
+    name: Verification gate
+    if: always()
+    needs: [unit, e2e, docs, security]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "${NEEDS}" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "${NEEDS}" | jq -e 'all(.[]; .result == "success")' > /dev/null

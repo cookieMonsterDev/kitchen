@@ -18,11 +18,14 @@ requires:
 sources:
   - 'cookieMonsterDev/kitchen:apps/sous-files/README.md'
   - 'cookieMonsterDev/kitchen:apps/sous-files/Dockerfile'
-  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/configuration.md'
-  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/storage.md'
-  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/bucket-events.md'
-  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/telemetry.md'
-  - 'cookieMonsterDev/kitchen:apps/sous-files/docs/performance.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/guides/hosting.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/reference/configuration.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/guides/storage.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/providers/amazon-s3.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/providers/azure-blob-storage.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/guides/bucket-events.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/guides/telemetry.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/reference/performance.md'
 ---
 
 # sous-files hosting
@@ -31,70 +34,17 @@ This skill builds on `sous-files`. Read it first for the rules every task shares
 
 ## Setup
 
-Build the image from the root of the repository, create the secrets, and start it with Docker
-Compose:
+Follow the [hosting guide](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/): take the image of a release or build it,
+create the files with the secrets, and start it with Docker Compose. The
+[page of the provider](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/#providers) has the table for `buckets.toml`. Keep to this:
 
-```sh
-docker build -f apps/sous-files/Dockerfile -t sous-files .
-
-mkdir -p secrets && chmod 700 secrets && echo '*' > secrets/.gitignore
-echo "whsec_$(openssl rand -base64 32)" > secrets/webhook
-openssl rand -hex 32 | tr -d '\n' > secrets/api-key
-openssl dgst -sha256 -r < secrets/api-key | cut -d' ' -f1
-```
-
-`secrets/api-key` is for your backend. The last command prints its hash for `api-keys.toml`.
-
-```toml
-# secrets/buckets.toml. The name of the table is the alias that requests use.
-[photos]
-provider = "r2"
-bucket = "example-photos"
-endpoint = "https://<account-id>.r2.cloudflarestorage.com"
-access_key_id = "..."
-secret_access_key = "..."
-max_file_bytes = 20_000_000
-content_types = ["image/jpeg", "image/png", "image/webp"]
-```
-
-```toml
-# secrets/api-keys.toml. Only the hash of the secret is configured.
-[web]
-secret_sha256 = "<64 hexadecimal digits>"
-buckets = ["photos"]
-key_prefixes = ["users/"]
-```
-
-```yaml
-# compose.yaml
-services:
-  sous-files:
-    image: sous-files
-    restart: unless-stopped
-    ports: ["127.0.0.1:8080:8080"] # behind a reverse proxy with TLS
-    volumes: ["sous-files-data:/data"]
-    stop_grace_period: 45s
-    environment:
-      SOUS_FILES_WEBHOOK_URL: https://api.example.com/webhooks/files
-      SOUS_FILES_WEBHOOK_SECRETS_FILE: /run/secrets/webhook
-      SOUS_FILES_BUCKETS_FILE: /run/secrets/buckets
-      SOUS_FILES_API_KEYS_FILE: /run/secrets/api-keys
-      SOUS_FILES_RECIPES_FILE: /etc/sous-files/recipes.toml
-    configs: [{ source: recipes, target: /etc/sous-files/recipes.toml }]
-    secrets: [webhook, buckets, api-keys]
-configs:
-  recipes: { file: recipes.toml }
-secrets:
-  webhook: { file: secrets/webhook }
-  buckets: { file: secrets/buckets.toml }
-  api-keys: { file: secrets/api-keys.toml }
-volumes:
-  sous-files-data:
-```
-
-Compose mounts secrets with the permissions of the files, and the image runs as user `10001`. So
-leave the files readable, and let the folder keep other users out. Remove the recipes when nothing
-is processed.
+- Each secret is in a file that is not committed, named in a `_FILE` variable.
+- `api-keys.toml` has only the hash of an API key. The key itself goes to your backend.
+- `/data` is a volume on a local disk.
+- The port is bound to `127.0.0.1`, behind a reverse proxy with TLS.
+- `stop_grace_period` is `45s`.
+- The secret files stay readable, and their folder keeps other users out, because the image runs as
+  user `10001`.
 
 ## Core Patterns
 
@@ -112,73 +62,39 @@ is processed.
 5. **Bucket events**, optional. They start the check even when the client disappears after the
    upload.
 
-[Storage](../../docs/storage.md) has the commands for each provider and says what was never tested
-with a real account. [Bucket events](../../docs/bucket-events.md) has the setup of each sender. When
-clients reach the bucket under another address than sous-files, set `public_endpoint`.
+The [page of each provider](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/#providers) has the settings and commands for all of
+this, and says what was never tested with a real account. When clients reach the bucket under
+another address than sous-files, set `public_endpoint`.
 
 ### Run several nodes
 
 Nodes share one SQLite file, so all run on one machine, with the same volume and the same variables.
 They share the work and take over from each other after a crash, but do not write faster: one node
-is enough for [10,000 requests per second](../../docs/performance.md). Two containers with separate
-roles keep conversions from slowing down the API:
-
-```yaml
-x-node: &node
-  image: sous-files
-  # … and the rest of the service from above, but not `ports`
-  environment: &variables
-    SOUS_FILES_WEBHOOK_URL: https://api.example.com/webhooks/files
-    # … and the other variables from above
-services:
-  api:
-    <<: *node
-    ports: ["127.0.0.1:8080:8080"]
-    environment: { <<: *variables, SOUS_FILES_ROLE: api }
-  processing:
-    <<: *node
-    mem_limit: 10g
-    environment: { <<: *variables, SOUS_FILES_ROLE: processing }
-```
-
-Without a node of the role `processing` or `all`, jobs wait forever.
+is [enough for most apps](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/performance/). Use a second one to keep conversions from
+slowing down the API: one container with `SOUS_FILES_ROLE=api` and one with `processing`, as in the
+[guide](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/#run-several-nodes). Without a node of the role `processing` or `all`,
+jobs wait forever.
 
 ### Watch it
 
 - `GET /health/live` answers while the process runs, `GET /health/ready` while it can read its
   database. The image has a health check.
 - JSON logs go to standard output. With `SOUS_FILES_OTEL_ENABLED=true`, traces, metrics and logs
-  also go to a service that accepts OTLP over HTTP. [Telemetry](../../docs/telemetry.md) has the
+  also go to a service that accepts OTLP over HTTP. [Telemetry](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/telemetry/) has the
   settings for a collector and for Sentry.
 - When events show `timeout` although your backend has handled them, it gets too many at once. Lower
   `SOUS_FILES_MAX_CONCURRENT_DELIVERIES`.
 - Alert on webhooks that fail for hours, on jobs that end with `unavailable`, and on a full disk.
 
-### Back up and restore
+### Back up, upgrade and rotate secrets
 
-```sh
-umask 077 # the database has webhook bodies and metadata of users
-sqlite3 /data/sous-files.db ".backup /backup/sous-files.db"
-```
+The guide has the steps to [back up](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/#back-up-the-database),
+[upgrade](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/#upgrade) and [rotate secrets](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/#rotate-secrets).
 
-A plain copy of the file can be incomplete. The image has no `sqlite3`: run it on the host or in
-another container with the same volume.
-
-### Upgrade
-
-Replace one node after the other: a new version works with the database next to the previous one.
-Give each `SIGTERM` 45 seconds. A variable that an older version does not know is only logged, so a
-rollback starts too.
-
-### Rotate secrets
-
-- **Webhook:** put the new secret first, `whsec_new whsec_old`, restart, switch your backend, then
-  remove the old one.
-- **API key:** add a second key, move your backend to it, and keep the old one until its uploads
-  have ended. If the secret leaked, replace `secret_sha256` under the same name instead, and
-  restart.
-- **Bucket:** configure the new credentials and restart. URLs signed with the old ones work until
-  you delete those credentials.
+- Never copy the database file of a running node: the copy can be incomplete.
+- Replace one node after the other. A new version works with the database next to the previous one.
+- Keep an old secret until nothing uses it. If an API key leaked, replace its hash under the same
+  name at once.
 
 ## Common Mistakes
 
@@ -192,7 +108,7 @@ rollback starts too.
   expires, its client can store something else under the same key. For files of people you do not
   trust, use another provider, or limit the damage: a new, unpredictable `key` for each upload, a
   short `SOUS_FILES_UPLOAD_URL_LIFETIME_SECONDS`, and a promised checksum where the
-  [provider enforces it](../../docs/storage.md#providers).
+  [provider enforces it](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/#providers).
 - **HIGH — Serving port 8080 to the internet without TLS.** API keys and presigned URLs cross it in
   plain text.
 - **HIGH — Docker's default of 10 seconds to stop.** Work is cut off and repeated. Set
@@ -217,7 +133,7 @@ rollback starts too.
 
 ## References
 
-- [Configuration](../../docs/configuration.md): every variable, bucket field and API key field.
-- [Storage](../../docs/storage.md), [bucket events](../../docs/bucket-events.md) and
-  [telemetry](../../docs/telemetry.md).
-- [README](../../README.md#licenses): the licenses, and what the GPL asks for.
+- [Configuration](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/configuration/): every variable, bucket field and API key field.
+- [Storage](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/), [bucket events](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/bucket-events/) and
+  [telemetry](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/telemetry/).
+- [README](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-files/README.md#licenses): the licenses, and what the GPL asks for.

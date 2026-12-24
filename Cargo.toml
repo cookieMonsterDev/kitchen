@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["apps/*"]
+exclude = ["apps/sous-docs"] # the documentation site, which is not a crate
 
 [workspace.package]
 edition = "2024"
