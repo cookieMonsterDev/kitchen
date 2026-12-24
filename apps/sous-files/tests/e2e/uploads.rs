@@ -10,8 +10,8 @@ use tokio::time::sleep;
 
 use crate::support::{
     AZURITE, Answer, Bucket, COMPLETION_EVENTS, Database, GARAGE, METADATA_MARKER, SEAWEEDFS,
-    Server, ServerConfig, WebhookReceiver, send_file, sha256_base64, text, time, unique_key,
-    upload_request,
+    Server, ServerConfig, WebhookReceiver, send_file, sha256_base64, start_server, text, time,
+    unique_key, upload_request,
 };
 
 const FILE: &[u8] = b"hello";
@@ -176,9 +176,7 @@ async fn completes_an_upload(database: &Database, bucket: &Bucket, create_only: 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn completes_an_upload_of_an_unknown_type() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, _receiver, server) = start_server().await;
     let client = server.client();
     for bucket in [&SEAWEEDFS, &GARAGE, &AZURITE] {
         let mut upload = upload_request(FILE);
@@ -269,10 +267,8 @@ async fn returns_the_same_upload_for_a_repeated_request() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn creates_one_upload_for_simultaneous_requests() {
-    let database = Database::new();
     const REQUESTS: usize = 10;
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, _receiver, server) = start_server().await;
     let client = server.client();
 
     let request = upload_request(FILE);
@@ -314,9 +310,7 @@ async fn creates_one_upload_for_simultaneous_requests() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn refuses_a_taken_key() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, _receiver, server) = start_server().await;
     let client = server.client();
 
     let held_by_an_upload = upload_request(FILE);

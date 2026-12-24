@@ -16,7 +16,7 @@ use crate::{
     config::{ApiKey, BucketConfig},
     model::{Event, File, Job, Metadata, NewUpload, Rejection, Upload, UploadStatus, new_id},
     storage::{Bucket, PresignedRequest, PutConditions},
-    store::{CreateOutcome, IdempotencyLookup, UploadDetails, WaitingLimits},
+    store::{CreateOutcome, UploadDetails, WaitingLimits},
     telemetry::current_traceparent,
 };
 use request::{idempotency_key, traceparent};
@@ -103,16 +103,14 @@ pub async fn create(
     };
 
     let request_hash = request.hash();
-    let lookup = api
+    let repeated = api
         .store
         .find_repeated_request(&api_key.id, &idempotency_key, &request_hash)
         .await?;
-    match lookup {
-        IdempotencyLookup::Unused => {}
-        IdempotencyLookup::Repeated(upload) => return Ok(repeated(*upload, bucket)),
-        IdempotencyLookup::Conflict => return Err(idempotency_conflict()),
+    if let Some(outcome) = repeated {
+        return answer(outcome, bucket);
     }
-    // Only now, so that a repeated request succeeds even if the configuration has changed.
+    // Only now, so that a repeated request succeeds even if a limit or recipe has changed.
     check_bucket_limits(&bucket.config, &request)?;
     let recipe = request.resolve_recipe(&api.recipes)?;
     if bucket.is_taken(&request.key).await? {
@@ -163,12 +161,24 @@ pub async fn create(
             warn!(%error, "cannot abort the multipart upload of a refused request");
         }
     }
-    match outcome? {
+    answer(outcome?, bucket)
+}
+
+fn answer(
+    outcome: CreateOutcome,
+    bucket: &Bucket,
+) -> Result<(StatusCode, Json<UploadBody>), ApiError> {
+    match outcome {
         CreateOutcome::Created(upload) => {
             Ok((StatusCode::CREATED, Json(with_request(*upload, bucket))))
         }
-        CreateOutcome::Repeated(upload) => Ok(repeated(*upload, bucket)),
-        CreateOutcome::IdempotencyConflict => Err(idempotency_conflict()),
+        CreateOutcome::Repeated(upload) => {
+            Ok((StatusCode::OK, Json(with_request(*upload, bucket))))
+        }
+        CreateOutcome::IdempotencyConflict => Err(ApiError::conflict(
+            "idempotency_conflict",
+            "the Idempotency-Key was used for a different request",
+        )),
         CreateOutcome::KeyTaken => Err(key_taken()),
         CreateOutcome::TooManyWaiting => Err(ApiError::too_many(
             "too_many_waiting_uploads",
@@ -255,10 +265,6 @@ fn current_second() -> Timestamp {
     Timestamp::from_second(Timestamp::now().as_second()).expect("the current time is in range")
 }
 
-fn repeated(upload: Upload, bucket: &Bucket) -> (StatusCode, Json<UploadBody>) {
-    (StatusCode::OK, Json(with_request(upload, bucket)))
-}
-
 /// Adds what the client must send, while it can still do so. It is signed with the times of
 /// the record, so a repeated request gets the same URLs.
 fn with_request(upload: Upload, bucket: &Bucket) -> UploadBody {
@@ -288,13 +294,6 @@ fn with_request(upload: Upload, bucket: &Bucket) -> UploadBody {
         multipart,
         ..upload.into()
     }
-}
-
-fn idempotency_conflict() -> ApiError {
-    ApiError::conflict(
-        "idempotency_conflict",
-        "the Idempotency-Key was used for a different request",
-    )
 }
 
 fn key_taken() -> ApiError {

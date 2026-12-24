@@ -47,13 +47,6 @@ pub enum CreateOutcome {
 }
 
 #[derive(Debug)]
-pub enum IdempotencyLookup {
-    Unused,
-    Repeated(Box<Upload>),
-    Conflict,
-}
-
-#[derive(Debug)]
 pub struct UploadDetails {
     pub upload: Upload,
     pub jobs: Vec<Job>,
@@ -102,12 +95,13 @@ impl CheckEnd {
 }
 
 impl Store {
+    /// The outcome when the idempotency key was used before.
     pub async fn find_repeated_request(
         &self,
         api_key_id: &str,
         idempotency_key: &str,
         request_hash: &str,
-    ) -> Result<IdempotencyLookup, StoreError> {
+    ) -> Result<Option<CreateOutcome>, StoreError> {
         let mut connection = self.reader.acquire().await?;
         let lookup =
             find_repeated_request(&mut connection, api_key_id, idempotency_key, request_hash);
@@ -427,7 +421,13 @@ async fn create_upload(
     limits: WaitingLimits,
 ) -> sqlx::Result<CreateOutcome> {
     // The caller looked this up before, but the same request may have come in since.
-    if let Some(outcome) = repeated_request(connection, upload).await? {
+    let repeated = find_repeated_request(
+        connection,
+        &upload.api_key_id,
+        &upload.idempotency_key,
+        &upload.request_hash,
+    );
+    if let Some(outcome) = repeated.await? {
         return Ok(outcome);
     }
     // Before the key changes hands, so that a refused upload leaves the other one as it is.
@@ -507,31 +507,12 @@ async fn insert_upload(
     .transpose()
 }
 
-/// The outcome when the idempotency key was used before.
-async fn repeated_request(
-    connection: &mut SqliteConnection,
-    upload: &NewUpload,
-) -> sqlx::Result<Option<CreateOutcome>> {
-    let lookup = find_repeated_request(
-        connection,
-        &upload.api_key_id,
-        &upload.idempotency_key,
-        &upload.request_hash,
-    )
-    .await?;
-    Ok(match lookup {
-        IdempotencyLookup::Repeated(upload) => Some(CreateOutcome::Repeated(upload)),
-        IdempotencyLookup::Conflict => Some(CreateOutcome::IdempotencyConflict),
-        IdempotencyLookup::Unused => None,
-    })
-}
-
 async fn find_repeated_request(
     connection: &mut SqliteConnection,
     api_key_id: &str,
     idempotency_key: &str,
     request_hash: &str,
-) -> sqlx::Result<IdempotencyLookup> {
+) -> sqlx::Result<Option<CreateOutcome>> {
     let row = sqlx::query(AssertSqlSafe(format!(
         "SELECT {COLUMNS}, request_hash FROM uploads \
          WHERE api_key_id = $1 AND idempotency_key = $2"
@@ -541,14 +522,13 @@ async fn find_repeated_request(
     .fetch_optional(connection)
     .await?;
     let Some(row) = row else {
-        return Ok(IdempotencyLookup::Unused);
+        return Ok(None);
     };
     if row.try_get::<String, _>("request_hash")? != request_hash {
-        return Ok(IdempotencyLookup::Conflict);
+        return Ok(Some(CreateOutcome::IdempotencyConflict));
     }
-    Ok(IdempotencyLookup::Repeated(Box::new(upload_from_row(
-        &row,
-    )?)))
+    let upload = upload_from_row(&row)?;
+    Ok(Some(CreateOutcome::Repeated(Box::new(upload))))
 }
 
 async fn find_upload(

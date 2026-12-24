@@ -76,17 +76,16 @@ async fn deliver(
     let Some(answer) = keeper.hold(&lease, endpoint.send(item)).await else {
         return Err("interrupted");
     };
-    let next_try_at = answer.as_ref().err().and_then(|failure| {
-        let delay = retry::delay_after(tries, failure.retry_after)?;
-        Some(Timestamp::now() + delay)
+    let answer = answer.map_err(|failure| {
+        let delay = retry::delay_after(tries, failure.retry_after);
+        (failure.reason, delay.map(|delay| Timestamp::now() + delay))
     });
+    let store = &keeper.store;
     let recorded = match &answer {
-        Ok(_) => keeper.store.record_delivered(&lease).await,
-        Err(Failure { reason, .. }) => {
-            keeper
-                .store
-                .record_undelivered(&lease, reason.clone(), next_try_at)
-                .await
+        Ok(_) => store.record_delivered(&lease).await,
+        Err((reason, next_try_at)) => {
+            let reason = reason.clone();
+            store.record_undelivered(&lease, reason, *next_try_at).await
         }
     };
     match recorded {
@@ -101,8 +100,8 @@ async fn deliver(
             return Err("unrecorded");
         }
     }
-    match (answer, next_try_at) {
-        (Ok(status), _) => {
+    match answer {
+        Ok(status) => {
             info!(
                 event_id = lease.id,
                 tries,
@@ -111,11 +110,11 @@ async fn deliver(
             );
             Ok("delivered")
         }
-        (Err(Failure { reason, .. }), Some(next_try_at)) => {
+        Err((reason, Some(next_try_at))) => {
             warn!(event_id = lease.id, tries, reason, %next_try_at, "could not deliver an event");
             Err("undelivered")
         }
-        (Err(Failure { reason, .. }), None) => {
+        Err((reason, None)) => {
             error!(event_id = lease.id, tries, reason, "gave up on an event");
             Err("failed")
         }

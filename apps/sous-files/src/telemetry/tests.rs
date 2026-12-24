@@ -43,7 +43,7 @@ use crate::{
     config::{BucketConfig, Provider, Secret, TelemetryConfig, WebhookConfig},
     storage::{Bucket, Buckets},
     store::testing::TestDatabase,
-    testing::{api_key, bucket_config, collect_logs, lease_keeper, upload_settings},
+    testing::{api_key, bucket_config, collect_logs, lease_keeper, serve, upload_settings, url_of},
     webhooks,
     worker::Shutdown,
 };
@@ -195,7 +195,7 @@ async fn exports_nothing_private() {
 #[tokio::test]
 async fn stops_in_time_without_a_working_collector() {
     let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let silent_url = format!("http://{}", silent.local_addr().unwrap());
+    let silent_url = url_of(&silent);
     let stop = async |url: &str| {
         let telemetry = Telemetry::new(exporters_to(url));
         let work = async { Ok("completed") };
@@ -357,13 +357,6 @@ fn text(value: Option<Value>) -> String {
         Some(Value::IntValue(number)) => number.to_string(),
         other => panic!("unexpected value {other:?}"),
     }
-}
-
-async fn serve(router: Router) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router).await });
-    url
 }
 
 /// The bucket and the webhook endpoint of a [`Journey`].

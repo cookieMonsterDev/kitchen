@@ -4,8 +4,8 @@ use reqwest::{Method, StatusCode};
 use serde_json::json;
 
 use crate::support::{
-    Answer, COMPLETION_EVENTS, Database, Reply, Server, ServerConfig, WEBHOOK_SECRET,
-    WebhookReceiver, send_file, text, upload_request,
+    Answer, COMPLETION_EVENTS, Database, Reply, ServerConfig, WEBHOOK_SECRET, WebhookReceiver,
+    send_file, start_server, text, upload_request,
 };
 
 const FILE: &[u8] = b"hello";
@@ -13,9 +13,7 @@ const FILE: &[u8] = b"hello";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn repeats_a_failed_delivery_unchanged() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, receiver, server) = start_server().await;
     let client = server.client();
     receiver.reply_with(Reply::status(StatusCode::INTERNAL_SERVER_ERROR));
     let id = client.upload(&upload_request(FILE), FILE).await;
@@ -51,9 +49,7 @@ async fn repeats_a_failed_delivery_unchanged() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn does_not_follow_a_redirect() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, receiver, server) = start_server().await;
     let client = server.client();
     receiver.reply_with(Reply::redirect(&format!("{}/elsewhere", receiver.url)));
     let id = client.upload(&upload_request(FILE), FILE).await;
@@ -85,9 +81,7 @@ async fn signs_with_every_secret() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn redelivers_a_delivered_event() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, receiver, server) = start_server().await;
     let client = server.client();
     let id = client.upload(&upload_request(FILE), FILE).await;
     let before = client.wait_until_delivered(&id, &COMPLETION_EVENTS).await;
@@ -111,10 +105,8 @@ async fn redelivers_a_delivered_event() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn continues_the_trace_of_the_caller() {
-    let database = Database::new();
     const TRACE_ID: &str = "0af7651916cd43dd8448eb211c80319c";
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, receiver, server) = start_server().await;
     let client = server.client();
     let request = client
         .request(Method::POST, "/v1/uploads")

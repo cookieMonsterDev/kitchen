@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use crate::support::{
-    COMPLETION_EVENTS, Database, Reply, Server, ServerConfig, WebhookReceiver, upload_request,
+    COMPLETION_EVENTS, Database, Reply, Server, ServerConfig, WebhookReceiver, start_server,
+    upload_request,
 };
 
 const FILE: &[u8] = b"hello";
@@ -11,9 +12,7 @@ const FILE: &[u8] = b"hello";
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn finishes_a_delivery_before_it_stops() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (database, receiver, server) = start_server().await;
     receiver.reply_with(Reply::accept_after(Duration::from_secs(1)));
     let id = server.client().upload(&upload_request(FILE), FILE).await;
     for event_type in COMPLETION_EVENTS {

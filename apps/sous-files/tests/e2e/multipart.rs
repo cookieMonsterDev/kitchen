@@ -3,8 +3,8 @@
 use serde_json::{Value, json};
 
 use crate::support::{
-    AZURITE, Bucket, COMPLETION_EVENTS, Database, GARAGE, SEAWEEDFS, Server, ServerConfig,
-    WebhookReceiver, eventually, send_file, sha256_base64, text, upload_request,
+    AZURITE, Bucket, COMPLETION_EVENTS, Database, GARAGE, SEAWEEDFS, ServerConfig, WebhookReceiver,
+    eventually, send_file, sha256_base64, start_server, text, upload_request,
 };
 
 const FILE: &[u8] = b"hello";
@@ -53,9 +53,7 @@ async fn completes_a_file_of_three_parts_at_azure() {
 
 /// The only test that sends whole parts.
 async fn completes_a_file_of_three_parts(bucket: &Bucket) {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, _receiver, server) = start_server().await;
     let client = server.client();
     let mut file = vec![b'a'; PART_BYTES];
     file.resize(2 * PART_BYTES, b'b');
@@ -115,9 +113,7 @@ async fn completes_a_file_of_three_parts(bucket: &Bucket) {
 #[ignore = "needs compose.test.yaml"]
 async fn compares_the_file_with_a_promised_checksum() {
     const SAME_SIZE: &[u8] = b"hullo";
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, _receiver, server) = start_server().await;
     let client = server.client();
     for bucket in [&SEAWEEDFS, &GARAGE, &AZURITE] {
         for file in [FILE, SAME_SIZE] {
@@ -207,9 +203,7 @@ async fn never_joins_the_parts_of_an_expired_upload_at_azure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn finds_a_file_whose_parts_are_joined_already() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, _receiver, server) = start_server().await;
     let client = server.client();
     for bucket in [&SEAWEEDFS, &GARAGE] {
         let upload = multipart_request(bucket, FILE.len() as u64);
@@ -227,9 +221,7 @@ async fn finds_a_file_whose_parts_are_joined_already() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn verifies_a_file_that_replaces_the_parts() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, _receiver, server) = start_server().await;
     let client = server.client();
     for bucket in [&SEAWEEDFS, &GARAGE] {
         let upload = multipart_request(bucket, FILE.len() as u64);
@@ -246,9 +238,7 @@ async fn verifies_a_file_that_replaces_the_parts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn repeats_the_urls_of_the_parts() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, _receiver, server) = start_server().await;
     let client = server.client();
     let upload = multipart_request(&SEAWEEDFS, 2 * PART_BYTES as u64 + 1);
     let created = client.create("request-1", &upload).await.expect(201);

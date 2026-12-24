@@ -114,32 +114,19 @@ mod tests {
     use super::*;
     use crate::{
         model::{Media, Output},
-        testing::file,
+        testing::{self, file},
     };
 
     fn upload(status: UploadStatus) -> Upload {
-        let created_at = "2026-12-23T09:30:00Z".parse().unwrap();
         Upload {
             id: "upl_1".to_owned(),
-            bucket: "photos".to_owned(),
             key: "ann/cat.png".to_owned(),
-            content_type: "image/png".to_owned(),
-            size: 42,
-            checksum_sha256: None,
-            owner: "ann".to_owned(),
             external_id: Some("7".to_owned()),
             recipe: Some("photo".to_owned()),
             metadata: Metadata::from_iter([("album".to_owned(), json!({"id": 7}))]),
-            multipart: None,
-            traceparent: None,
             status,
-            created_at,
-            expires_at: created_at,
-            checks_end_at: created_at,
-            tries: 1,
-            file: None,
-            rejection: None,
-            finished_at: None,
+            created_at: "2026-12-23T09:30:00Z".parse().unwrap(),
+            ..testing::upload()
         }
     }
 

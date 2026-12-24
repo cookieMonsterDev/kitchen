@@ -4,8 +4,8 @@
 use serde_json::{Value, json};
 
 use crate::support::{
-    AZURITE, COMPLETION_EVENTS, Database, Server, WebhookReceiver, eventually, send_file,
-    sha256_base64, text, unique_key, upload_request,
+    AZURITE, COMPLETION_EVENTS, eventually, send_file, sha256_base64, start_server, text,
+    unique_key, upload_request,
 };
 
 const FILE: &[u8] = b"hello";
@@ -20,9 +20,7 @@ fn azure_request(size: usize) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn completes_an_upload_with_a_checksum() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, receiver, server) = start_server().await;
     let client = server.client();
     let mut upload = azure_request(FILE.len());
     upload["key"] = json!(unique_key("Größe 1+2 猫.txt"));
@@ -62,9 +60,7 @@ async fn completes_an_upload_with_a_checksum() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn rejects_and_deletes_what_the_url_does_not_refuse() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, _receiver, server) = start_server().await;
     let client = server.client();
     let (text_type, unknown_type) = ("text/plain", "application/octet-stream");
     for (promised_type, file, sent_type, code) in [
@@ -98,9 +94,7 @@ async fn rejects_and_deletes_what_the_url_does_not_refuse() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn rejects_a_file_without_a_type() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, _receiver, server) = start_server().await;
     let client = server.client();
     for promised_type in ["text/plain", "application/octet-stream"] {
         let mut upload = azure_request(FILE.len());
@@ -119,9 +113,7 @@ async fn rejects_a_file_without_a_type() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn rejects_and_deletes_an_archived_file() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, _receiver, server) = start_server().await;
     let client = server.client();
     let created = client.create_new(&azure_request(FILE.len())).await;
     let mut request = created["request"].clone();
@@ -142,9 +134,7 @@ async fn rejects_and_deletes_an_archived_file() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn refuses_a_taken_key() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, _receiver, server) = start_server().await;
     let client = server.client();
     for multipart in [false, true] {
         let mut upload = azure_request(5);

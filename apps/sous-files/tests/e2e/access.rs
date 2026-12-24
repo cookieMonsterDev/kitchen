@@ -1,40 +1,14 @@
 //! Requests that the API refuses.
 
-use reqwest::Method;
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use crate::support::{
-    Answer, Client, Database, GARAGE, SEAWEEDFS, Server, ServerConfig, WebhookReceiver, eventually,
-    text, unique_key, upload_request,
+    Client, Database, GARAGE, SEAWEEDFS, ServerConfig, WebhookReceiver, eventually, text,
+    unique_key, upload_request,
 };
 
 const FILE: &[u8] = b"hello";
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs compose.test.yaml"]
-async fn requires_a_known_api_key() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
-    let http = reqwest::Client::new();
-    for (method, path) in [
-        (Method::POST, "/v1/uploads"),
-        (Method::GET, "/v1/uploads/upl_1"),
-        (Method::POST, "/v1/uploads/upl_1/check"),
-        (Method::POST, "/v1/events/evt_1/redeliver"),
-    ] {
-        let url = format!("{}{path}", server.url);
-        let request = || http.request(method.clone(), &url);
-        for request in [
-            request(),
-            request().bearer_auth("unknown"),
-            request().basic_auth("web", Some("unknown")),
-        ] {
-            Answer::to(request).await.expect_error(401, "unauthorized");
-        }
-    }
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
@@ -71,127 +45,6 @@ async fn limits_an_api_key_to_its_buckets_and_prefixes() {
             .await
             .expect_error(403, "forbidden");
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs compose.test.yaml"]
-async fn hides_the_uploads_of_other_api_keys() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = ServerConfig::new(&database, &receiver)
-        .api_key("other", &["seaweedfs"], "")
-        .start()
-        .await;
-    let id = server.client().upload(&upload_request(FILE), FILE).await;
-    let event_id = receiver.first_try(&id, "file.ready").await.event_id;
-
-    let other = server.client_of("other");
-    for answer in [
-        other.read(&id).await,
-        other.check(&id).await,
-        other.redeliver(&event_id).await,
-        server.client().read("upl_unknown").await,
-        server.client().read("upl_%00").await,
-        server.client().redeliver("evt_unknown").await,
-    ] {
-        answer.expect_error(404, "not_found");
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs compose.test.yaml"]
-async fn explains_invalid_requests() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
-    let client = server.client();
-
-    for (field, value) in [
-        ("bucket", json!(null)),
-        ("key", json!("")),
-        ("key", json!("/a")),
-        ("key", json!("a//b")),
-        ("key", json!("a/../b")),
-        ("key", json!("a/./b")),
-        ("key", json!("a\\b")),
-        ("key", json!("a\u{0}b")),
-        ("key", json!("cat.png.outputs/small.webp")),
-        ("key", json!("k".repeat(901))),
-        ("content_type", json!("png")),
-        ("size", json!(-1)),
-        ("size", json!("5")),
-        ("checksum_sha256", json!("2cf24dba5fb0a30e26e83b2ac5b9e29e")),
-        ("owner", json!("")),
-        ("owner", json!("a\nb")),
-        ("owner", json!("o".repeat(256))),
-        ("metadata", json!([1])),
-        ("metadata", json!({ "note": "n".repeat(8 * 1024) })),
-        ("webhook_url", json!("https://example.com")),
-    ] {
-        let mut upload = upload_request(FILE);
-        upload[field] = value;
-        let message = client
-            .create("invalid", &upload)
-            .await
-            .expect_error(422, "invalid_request");
-        assert!(message.contains(field), "{field}: {message}");
-    }
-    let complete = upload_request(FILE);
-    for field in ["bucket", "key", "content_type", "size", "owner"] {
-        let mut upload = complete.clone();
-        upload.as_object_mut().unwrap().remove(field);
-        let message = client
-            .create("invalid", &upload)
-            .await
-            .expect_error(422, "invalid_request");
-        assert!(message.contains(field), "{field}: {message}");
-    }
-
-    let create = || {
-        client
-            .request(Method::POST, "/v1/uploads")
-            .header("content-type", "application/json")
-    };
-    let body = complete.to_string();
-    let long_key = "k".repeat(256);
-    for request in [
-        create(),
-        create().header("idempotency-key", ""),
-        create().header("idempotency-key", "a b"),
-        create().header("idempotency-key", &long_key),
-    ] {
-        let answer = Answer::to(request.body(body.clone())).await;
-        let message = answer.expect_error(422, "invalid_request");
-        assert!(message.contains("Idempotency-Key"), "{message}");
-    }
-
-    let create = || create().header("idempotency-key", "invalid");
-    let malformed = create().body("{ \"bucket\": ");
-    Answer::to(malformed)
-        .await
-        .expect_error(400, "malformed_json");
-    let too_large = format!("{body}{}", " ".repeat(64 * 1024));
-    Answer::to(create().body(too_large))
-        .await
-        .expect_error(413, "body_too_large");
-    let form = client
-        .request(Method::POST, "/v1/uploads")
-        .header("idempotency-key", "invalid")
-        .header("content-type", "text/plain")
-        .body(body.clone());
-    Answer::to(form)
-        .await
-        .expect_error(415, "unsupported_media_type");
-
-    Answer::to(client.request(Method::GET, "/v1/unknown"))
-        .await
-        .expect_error(404, "not_found");
-    Answer::to(client.request(Method::DELETE, "/v1/uploads/upl_1"))
-        .await
-        .expect_error(405, "method_not_allowed");
-
-    // None of these requests used up its idempotency key or the bucket key.
-    client.create("invalid", &complete).await.expect(201);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

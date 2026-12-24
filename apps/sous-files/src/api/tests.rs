@@ -225,6 +225,18 @@ async fn requires_a_known_api_key() {
         answer.assert_error(401, "unauthorized");
         assert_eq!(answer.headers["www-authenticate"], "Bearer");
     }
+    let request = Request::get("/v1/uploads/upl_1").body(Body::empty());
+    let answer = node.send(request.unwrap()).await;
+    answer.assert_error(401, "unauthorized");
+    for (method, path) in [
+        ("POST", "/v1/uploads"),
+        ("POST", "/v1/uploads/upl_1/check"),
+        ("POST", "/v1/jobs/job_1/retry"),
+        ("POST", "/v1/events/evt_1/redeliver"),
+    ] {
+        let answer = node.call_as("other", method, path).await;
+        answer.assert_error(401, "unauthorized");
+    }
     let request = Request::get("/v1/uploads/upl_1").header("authorization", "bearer web-secret");
     let answer = node.send(request.body(Body::empty()).unwrap()).await;
     answer.assert_error(404, "not_found");
@@ -481,7 +493,7 @@ async fn aborts_the_multipart_upload_of_a_refused_request() {
 }
 
 #[tokio::test]
-async fn repeats_a_request_that_the_configuration_no_longer_allows() {
+async fn repeats_a_request_after_a_change_of_limits_and_recipes() {
     for (field, value, code) in [
         ("recipe", json!("photo"), "unknown_recipe"),
         ("size", json!(1001), "file_too_large"),
@@ -506,6 +518,16 @@ async fn refuses_an_idempotency_key_with_a_different_body() {
     request["size"] = 43.into();
     let answer = node.create(&request).await;
     answer.assert_error(409, "idempotency_conflict");
+}
+
+#[tokio::test]
+async fn checks_a_waiting_upload_only_for_its_api_key() {
+    let node = Node::start().await;
+    node.record(Duration::ZERO).await;
+    let path = "/v1/uploads/upl_1/check";
+    let answer = node.call_as("limited", "POST", path).await;
+    answer.assert_error(404, "not_found");
+    assert_eq!(node.call("POST", path).await.status, 202);
 }
 
 #[tokio::test]

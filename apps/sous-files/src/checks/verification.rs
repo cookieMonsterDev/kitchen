@@ -47,16 +47,18 @@ async fn compare(
     let Some(mut stored) = bucket.stat(&upload.key).await? else {
         return Ok(Finding::Absent);
     };
+    if !is_type_reliable(bucket.config.provider, &upload.content_type) {
+        stored.content_type = None;
+    }
     let head = read_head(bucket, upload, &stored).await?;
-    let provider = bucket.config.provider;
-    let mut verdict = verify(provider, upload, &stored, &head);
+    let mut verdict = verify(upload, &stored, &head);
     let needs_checksum = upload.checksum_sha256.is_some() && stored.checksum_sha256.is_none();
     if verdict.is_ok() && needs_checksum {
         let Ok(_permit) = admit_read(stored.size, large_file_reads) else {
             return Ok(Finding::Postponed);
         };
         stored.checksum_sha256 = Some(compute_checksum(bucket, upload, &stored).await?);
-        verdict = verify(provider, upload, &stored, &head);
+        verdict = verify(upload, &stored, &head);
     }
     Ok(match verdict {
         Ok(()) => Finding::Verified(File {
@@ -84,18 +86,16 @@ fn admit_read(
     large_file_reads.try_acquire().map(Some)
 }
 
-/// Means only "unknown". SeaweedFS then reports a type it guesses from the key. Everywhere but
-/// at Azure the URL has enforced the type, so the reported one need not be compared.
-const UNKNOWN_TYPE: &str = "application/octet-stream";
+/// `application/octet-stream` means only "unknown". SeaweedFS then reports a type it guesses from
+/// the key. That is no loss where the URL has enforced the type already.
+fn is_type_reliable(provider: Provider, promised_type: &str) -> bool {
+    !provider.enforces_content_type()
+        || essence(promised_type).as_deref() != Some("application/octet-stream")
+}
 
 /// Reports the first difference between a file and its promise. A property the provider
 /// does not report is not compared.
-fn verify(
-    provider: Provider,
-    upload: &Upload,
-    stored: &StoredFile,
-    head: &[u8],
-) -> Result<(), Rejection> {
+fn verify(upload: &Upload, stored: &StoredFile, head: &[u8]) -> Result<(), Rejection> {
     if stored.size != upload.size {
         return Err(rejection(
             "size_mismatch",
@@ -106,10 +106,7 @@ fn verify(
         ));
     }
     let promised_type = &upload.content_type;
-    let is_compared =
-        provider == Provider::Azure || essence(promised_type).as_deref() != Some(UNKNOWN_TYPE);
-    if is_compared
-        && let Some(stored_type) = &stored.content_type
+    if let Some(stored_type) = &stored.content_type
         && essence(stored_type) != essence(promised_type)
     {
         return Err(rejection(
@@ -185,7 +182,7 @@ async fn compute_checksum(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{checks::testing::upload, model::FileVersion};
+    use crate::{model::FileVersion, testing::upload};
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -199,14 +196,6 @@ mod tests {
                 version_id: None,
             },
         }
-    }
-
-    fn verify_at_garage(
-        upload: &Upload,
-        stored: &StoredFile,
-        head: &[u8],
-    ) -> Result<(), Rejection> {
-        verify(Provider::Garage, upload, stored, head)
     }
 
     #[test]
@@ -225,18 +214,18 @@ mod tests {
     #[test]
     fn accepts_a_file_as_promised() {
         let upload = upload();
-        assert_eq!(verify_at_garage(&upload, &stored(&upload), PNG), Ok(()));
+        assert_eq!(verify(&upload, &stored(&upload), PNG), Ok(()));
         let sparse = StoredFile {
             content_type: Some("Image/PNG; charset=binary".to_owned()),
             checksum_sha256: None,
             ..stored(&upload)
         };
-        assert_eq!(verify_at_garage(&upload, &sparse, b""), Ok(()));
+        assert_eq!(verify(&upload, &sparse, b""), Ok(()));
         let unreported = StoredFile {
             content_type: None,
             ..sparse
         };
-        assert_eq!(verify_at_garage(&upload, &unreported, PNG), Ok(()));
+        assert_eq!(verify(&upload, &unreported, PNG), Ok(()));
     }
 
     #[test]
@@ -244,21 +233,18 @@ mod tests {
         let mut upload = upload();
         let stored = stored(&upload);
         upload.checksum_sha256 = None;
-        assert_eq!(verify_at_garage(&upload, &stored, PNG), Ok(()));
+        assert_eq!(verify(&upload, &stored, PNG), Ok(()));
     }
 
     #[test]
-    fn accepts_a_guessed_type_for_an_unknown_one_except_at_azure() {
-        let mut upload = upload();
-        upload.content_type = "application/octet-stream".to_owned();
-        let guessed = StoredFile {
-            content_type: Some("text/plain".to_owned()),
-            ..stored(&upload)
-        };
-        let verify_at = |provider| verify(provider, &upload, &guessed, b"hello");
-        assert_eq!(verify_at(Provider::Seaweedfs), Ok(()));
-        let rejection = verify_at(Provider::Azure).unwrap_err();
-        assert_eq!(rejection.code, "content_type_mismatch");
+    fn a_type_reported_for_an_unknown_one_counts_only_at_azure() {
+        for (provider, promised_type, is_reliable) in [
+            (Provider::Seaweedfs, "application/octet-stream", false),
+            (Provider::Seaweedfs, "image/png", true),
+            (Provider::Azure, "application/octet-stream", true),
+        ] {
+            assert_eq!(is_type_reliable(provider, promised_type), is_reliable);
+        }
     }
 
     #[test]
@@ -270,10 +256,7 @@ mod tests {
             checksum_sha256: Some("other".to_owned()),
             ..stored(&upload)
         };
-        let code = |stored: &StoredFile, head| {
-            let rejection = verify_at_garage(&upload, stored, head).unwrap_err();
-            rejection.code
-        };
+        let code = |stored: &StoredFile, head| verify(&upload, stored, head).unwrap_err().code;
         assert_eq!(code(&stored, b"%PDF-"), "size_mismatch");
         stored.size = upload.size;
         assert_eq!(code(&stored, b"%PDF-"), "content_type_mismatch");

@@ -3,7 +3,7 @@
 
 use std::process::Output;
 
-use crate::support::{Database, Server, WebhookReceiver, is_image_tested};
+use crate::support::{Database, Server, WebhookReceiver, is_image_tested, start_server};
 
 /// The directory of the job.
 const DIRECTORY: &str = "/tmp/job";
@@ -24,15 +24,13 @@ struct Container {
 impl Container {
     /// Starts a server in a container without any special options.
     async fn start() -> Self {
-        let database = Database::new();
-        let receiver = WebhookReceiver::start().await;
-        let server = Server::start(&database, &receiver).await;
+        let (_database, receiver, server) = start_server().await;
         let created = server.run_in_container(&["mkdir", DIRECTORY]);
         assert!(created.status.success(), "{created:?}");
         Self {
             server,
             receiver,
-            _database: database,
+            _database,
         }
     }
 

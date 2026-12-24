@@ -20,13 +20,11 @@ mod webhooks;
 
 use std::{fs, os::unix::fs::PermissionsExt};
 
-use support::{Database, Server, WebhookReceiver, is_image_tested, run_to_exit};
+use support::{is_image_tested, run_to_exit, start_server};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answers_health_checks_and_stops_on_sigterm() {
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let server = Server::start(&database, &receiver).await;
+    let (_database, _receiver, server) = start_server().await;
     assert_eq!(server.status("/health/live").await, Some(200));
     assert_eq!(server.status("/health/ready").await, Some(200));
     assert!(server.healthcheck().success());
@@ -38,9 +36,7 @@ async fn keeps_the_database_from_other_users() {
     if is_image_tested() {
         return; // Its files are out of reach, and the program is the same.
     }
-    let database = Database::new();
-    let receiver = WebhookReceiver::start().await;
-    let _server = Server::start(&database, &receiver).await;
+    let (database, _receiver, _server) = start_server().await;
     for suffix in ["", "-wal", "-shm"] {
         let file = fs::metadata(database.path() + suffix).unwrap();
         assert_eq!(file.permissions().mode() & 0o777, 0o600, "{suffix}");

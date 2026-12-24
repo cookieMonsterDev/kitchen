@@ -1,8 +1,7 @@
 //! The events are the examples in the documentation of the senders, with other names and
-//! without most of the fields that this server ignores.
+//! without most of the fields that sous-files ignores.
 
 use axum::{Router, http::StatusCode, response::Redirect, routing::get};
-use tokio::net::TcpListener;
 
 use super::*;
 
@@ -261,13 +260,10 @@ async fn confirms_a_subscription_without_following_redirects() {
         .route("/confirm", get(async || "<ConfirmSubscriptionResponse/>"))
         .route("/refuse", get(async || StatusCode::FORBIDDEN))
         .route("/redirect", get(async || Redirect::temporary("/confirm")));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async { axum::serve(listener, routes).await });
-
+    let server = crate::testing::serve(routes).await;
     let client = crate::http_client::new().unwrap();
     for (path, is_confirmed) in [("confirm", true), ("refuse", false), ("redirect", false)] {
-        let url = format!("http://{address}/{path}").parse().unwrap();
+        let url = format!("{server}/{path}").parse().unwrap();
         assert_eq!(confirm(&client, url).await.is_ok(), is_confirmed, "{path}");
     }
 }

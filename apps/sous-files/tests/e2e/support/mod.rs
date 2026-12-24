@@ -50,6 +50,15 @@ pub fn upload_request(file: &[u8]) -> Value {
     })
 }
 
+/// A server with the usual configuration. It ends before what it needs, like all variables of
+/// one `let`.
+pub async fn start_server() -> (Database, WebhookReceiver, Server) {
+    let database = Database::new();
+    let receiver = WebhookReceiver::start().await;
+    let server = Server::start(&database, &receiver).await;
+    (database, receiver, server)
+}
+
 /// The tests share the buckets, so each file has a key of its own.
 pub fn unique_key(name: &str) -> String {
     format!("e2e/{}/{name}", Uuid::now_v7().simple())

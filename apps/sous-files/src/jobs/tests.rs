@@ -14,7 +14,7 @@ use crate::{
         CheckReason, UploadDetails,
         testing::{TestDatabase, new_job},
     },
-    testing::{LEASE, NO_LIMITS, bucket_config, file, lease_keeper, new_upload},
+    testing::{LEASE, NO_LIMITS, bucket_config, file, lease_keeper, new_upload, url_of},
 };
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -466,7 +466,7 @@ async fn shares_the_slots_between_buckets() {
 #[tokio::test]
 async fn a_bucket_that_hangs_does_not_delay_another() {
     let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", silent.local_addr().unwrap());
+    let endpoint = url_of(&silent);
     let config = bucket_config(Provider::Garage, &endpoint);
     let hanging = Bucket::new(config, reqwest::Client::new());
     let fixture = Fixture::new().await;

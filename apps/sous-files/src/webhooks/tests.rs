@@ -26,7 +26,7 @@ use crate::{
     model::{Delivery, Event, EventStatus, EventType, NewEvent, NewUpload, new_id},
     store::{CheckReason, Store, testing::TestDatabase},
     telemetry::Telemetry,
-    testing::{LEASE, NO_LIMITS, file, lease_keeper, new_upload},
+    testing::{LEASE, NO_LIMITS, file, lease_keeper, new_upload, serve, url_of},
     worker::Shutdown,
 };
 
@@ -186,7 +186,7 @@ async fn hands_an_unfinished_try_back_when_the_shutdown_takes_too_long() {
 #[tokio::test]
 async fn names_transport_failures_without_the_url() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_url = url_of(&listener);
+    let closed_url = url_of(&listener).parse().unwrap();
     drop(listener);
     assert_eq!(failure_reason(&closed_url).await, "cannot connect");
 
@@ -249,10 +249,9 @@ struct Request {
 impl Receiver {
     async fn start() -> Self {
         let (sender, requests) = mpsc::unbounded_channel();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = url_of(&listener);
         let router = Router::new().fallback(receive).with_state(sender);
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        let url = serve(router).await + "/hooks/secret";
+        let url = url.parse().unwrap();
         Self { url, requests }
     }
 
@@ -279,11 +278,6 @@ async fn receive(
     };
     requests.send(request).unwrap();
     answered.await.expect("the test answers")
-}
-
-fn url_of(listener: &TcpListener) -> Url {
-    let address = listener.local_addr().unwrap();
-    format!("http://{address}/hooks/secret").parse().unwrap()
 }
 
 impl Request {

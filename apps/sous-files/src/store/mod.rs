@@ -28,7 +28,7 @@ use writer::Writer;
 
 pub use jobs::{JobWork, RetryOutcome};
 pub use lease::{Lease, Leased, Queue};
-pub use uploads::{CheckReason, CreateOutcome, IdempotencyLookup, UploadDetails, WaitingLimits};
+pub use uploads::{CheckReason, CreateOutcome, UploadDetails, WaitingLimits};
 
 /// Connections for reads, which run next to each other and to a write.
 const READERS: u32 = 16;

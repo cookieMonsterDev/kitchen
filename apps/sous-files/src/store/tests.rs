@@ -10,8 +10,7 @@ use jiff::Timestamp;
 use sqlx::Executor;
 
 use super::{
-    CheckReason, CreateOutcome, IdempotencyLookup, JobWork, Leased, RetryOutcome, Store,
-    WaitingLimits,
+    CheckReason, CreateOutcome, JobWork, Leased, RetryOutcome, Store, WaitingLimits,
     jobs::TAKE_JOBS,
     testing::{TestDatabase, new_job},
     uploads::{OF_KEYS, REQUEST_CHECK},
@@ -197,7 +196,7 @@ async fn repeats_a_request_and_detects_a_different_one() {
         .find_repeated_request("web", "unused", "hash")
         .await
         .unwrap();
-    assert!(matches!(lookup, IdempotencyLookup::Unused));
+    assert!(lookup.is_none());
 }
 
 #[tokio::test]

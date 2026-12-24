@@ -14,10 +14,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use tokio::net::TcpListener;
 
 use super::Bucket;
-use crate::{config::Provider, testing::bucket_config};
+use crate::{
+    config::Provider,
+    testing::{bucket_config, serve},
+};
 
 /// A bucket in memory. Every file has the version of [`crate::testing::file`].
 #[derive(Clone, Default)]
@@ -38,7 +40,7 @@ impl MemoryBucket {
         let router = Router::new()
             .route("/files/{*key}", get(Self::read).put(Self::write))
             .with_state(self.clone());
-        serve(Provider::Garage, router).await
+        bucket_at(Provider::Garage, router).await
     }
 
     pub fn put(&self, key: &str, content_type: &str, bytes: impl Into<Bytes>) {
@@ -92,10 +94,8 @@ impl MemoryBucket {
     }
 }
 
-async fn serve(provider: Provider, router: Router) -> Bucket {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router).await });
+async fn bucket_at(provider: Provider, router: Router) -> Bucket {
+    let endpoint = serve(router).await;
     Bucket::new(bucket_config(provider, &endpoint), reqwest::Client::new())
 }
 
@@ -150,6 +150,6 @@ pub async fn scripted_bucket(
         let status = StatusCode::from_u16(status).unwrap();
         (status, [("etag", etag)], answer)
     };
-    let bucket = serve(provider, Router::new().fallback(answer)).await;
+    let bucket = bucket_at(provider, Router::new().fallback(answer)).await;
     (bucket, requests)
 }

@@ -44,6 +44,11 @@ impl Provider {
             _ => MAX_SINGLE_PUT_BYTES,
         }
     }
+
+    /// Whether a presigned URL is valid only for the promised content type.
+    pub fn enforces_content_type(self) -> bool {
+        self != Self::Azure
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -54,7 +59,7 @@ pub struct BucketConfig {
     pub name: String,
     /// Empty for Azure, where requests name none.
     pub region: String,
-    /// Where this server reaches the provider.
+    /// Where a node reaches the provider.
     pub endpoint: Url,
     /// Where clients reach it, used in presigned URLs.
     pub public_endpoint: Url,

@@ -157,7 +157,7 @@ pub fn possible_keys(key: &str) -> impl Iterator<Item = String> {
 }
 
 /// Only `sns.<region>.amazonaws.com`, or `.com.cn` in China. The event token does not make its
-/// owner trusted enough to choose where this server sends requests.
+/// owner trusted enough to choose where a node sends requests.
 fn is_subscribe_url(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
     let region = host

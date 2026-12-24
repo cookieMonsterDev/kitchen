@@ -2,8 +2,6 @@
 
 mod schedule;
 mod signatures;
-#[cfg(test)]
-mod testing;
 mod verification;
 
 use std::{fmt::Display, sync::Arc, time::Duration};
@@ -316,7 +314,7 @@ mod tests {
         store::{CheckReason, UploadDetails, testing::TestDatabase},
         testing::{
             LEASE, NO_LIMITS, bucket_config, file, lease_keeper, new_upload, recipe,
-            upload_settings,
+            upload_settings, url_of,
         },
     };
 
@@ -333,10 +331,6 @@ mod tests {
             ..bucket_config(Provider::Garage, UNREACHABLE)
         };
         Bucket::new(config, reqwest::Client::new())
-    }
-
-    fn url(listener: &TcpListener) -> String {
-        format!("http://{}", listener.local_addr().unwrap())
     }
 
     struct Fixture {
@@ -431,7 +425,7 @@ mod tests {
     #[tokio::test]
     async fn runs_due_checks_until_the_shutdown() {
         let bucket = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let fixture = Fixture::with_bucket(bucket_at(&url(&bucket))).await;
+        let fixture = Fixture::with_bucket(bucket_at(&url_of(&bucket))).await;
         let id = fixture.create().await;
         let shutdown = Shutdown::default();
         let running = tokio::spawn(run(
@@ -460,7 +454,7 @@ mod tests {
         let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let buckets = [("photos", &silent), ("videos", &other)]
-            .map(|(alias, listener)| (alias.to_owned(), Arc::new(bucket_at(&url(listener)))));
+            .map(|(alias, listener)| (alias.to_owned(), Arc::new(bucket_at(&url_of(listener)))));
         let database = TestDatabase::new();
         let store = database.open().await;
         let create = async |bucket: &str, key: String| {

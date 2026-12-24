@@ -181,10 +181,12 @@ mod tests {
     use std::io;
 
     use axum::{Router, http::StatusCode};
-    use tokio::net::TcpListener;
 
     use super::*;
-    use crate::{config::Secret, testing::collect_logs};
+    use crate::{
+        config::Secret,
+        testing::{collect_logs, serve},
+    };
 
     #[derive(Clone, Default)]
     struct Logs(std::sync::Arc<Mutex<Vec<u8>>>);
@@ -211,10 +213,8 @@ mod tests {
 
     #[tokio::test]
     async fn reports_a_failing_collector_once_and_without_secrets() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
         let router = Router::new().fallback(async || (StatusCode::UNAUTHORIZED, "hunter2"));
-        tokio::spawn(async move { axum::serve(listener, router).await });
+        let url = serve(router).await;
         let logs = Logs::default();
         let writer = logs.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -226,13 +226,11 @@ mod tests {
             headers: vec![("x-token".to_owned(), Secret::new("hunter2"))],
         });
         let connection = connection.unwrap();
-        for (kind, address) in [
-            ("traces", address),
-            ("logs", "127.0.0.1:1".parse().unwrap()),
-        ] {
+        for (kind, url) in [("traces", &*url), ("logs", "http://127.0.0.1:1")] {
+            let url = url.replace("//", "//user:hunter2@");
             let client = connection.client(kind);
             for _ in 0..3 {
-                let request = Request::post(format!("http://user:hunter2@{address}/v1/{kind}"));
+                let request = Request::post(format!("{url}/v1/{kind}"));
                 let _ = client.send_bytes(request.body(Bytes::new()).unwrap()).await;
             }
         }

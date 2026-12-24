@@ -29,7 +29,7 @@ pub fn next_check_at(upload: &Upload, first_check_after: Duration, now: Timestam
     (now + delay).min(upload.checks_end_at)
 }
 
-/// When to try again after the bucket failed. `None` gives up, which happens only to an
+/// When to try again after a check failed. `None` gives up, which happens only to an
 /// expired upload: another signal can still revive it.
 pub fn retry_at(upload: &Upload, now: Timestamp) -> Option<Timestamp> {
     let expired_at = match upload.status {
@@ -110,12 +110,19 @@ impl DueChecks {
 mod tests {
     use super::*;
     use crate::{
-        checks::testing::{create, upload},
         store::testing::TestDatabase,
-        testing::LEASE,
+        testing::{LEASE, NO_LIMITS, new_upload, upload},
     };
 
     const FIRST: Duration = Duration::from_secs(30);
+
+    /// Records an upload whose first scheduled check is due, and returns its ID.
+    async fn create(store: &Store, key: &str) -> String {
+        let upload = new_upload(key);
+        let id = upload.id.clone();
+        store.create_upload(upload, NO_LIMITS).await.unwrap();
+        id
+    }
 
     #[test]
     fn checks_slow_down_until_the_end_of_the_grace_period() {

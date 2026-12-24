@@ -11,7 +11,7 @@ use tokio::{
 use super::*;
 use crate::{
     config::{Provider, Secret},
-    testing::{self, bucket_config},
+    testing::{self, bucket_config, url_of},
 };
 
 pub const HOUR: Duration = Duration::from_hours(1);
@@ -53,7 +53,7 @@ fn tells_an_unreadable_file_from_a_failure() {
 #[tokio::test(start_paused = true)]
 async fn gives_up_on_a_provider_that_does_not_answer() {
     let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", silent.local_addr().unwrap());
+    let endpoint = url_of(&silent);
     let bucket = bucket(Provider::Seaweedfs, &endpoint);
     let version = FileVersion {
         etag: "\"1\"".to_owned(),
@@ -82,7 +82,7 @@ async fn reports_an_unreachable_provider_without_the_url() {
 /// `answer` and keeps the connection open. Returns the endpoint and the head.
 async fn serve_once(body_bytes: u64, answer: &'static str) -> (String, JoinHandle<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let endpoint = url_of(&listener);
     let head = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut stream = BufReader::new(stream);
@@ -177,7 +177,7 @@ async fn stores_a_file_with_its_type_and_without_conditions() {
 #[tokio::test]
 async fn stops_sending_a_file_that_nobody_waits_for() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let endpoint = url_of(&listener);
     let storing = tokio::spawn(async move { store_large_file(&endpoint).await });
     let (mut stream, _) = listener.accept().await.unwrap();
     stream.read_u8().await.unwrap();

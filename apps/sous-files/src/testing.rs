@@ -2,8 +2,10 @@
 
 use std::{collections::BTreeSet, time::Duration};
 
+use axum::Router;
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
+use tokio::net::TcpListener;
 use tracing::{
     Dispatch,
     subscriber::{DefaultGuard, NoSubscriber},
@@ -13,7 +15,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use crate::{
     config::{ApiKey, BucketConfig, Provider, Secret, UploadSettings},
     media::{ImageFormat, OutputFormat},
-    model::{File, FileVersion, Metadata, NewUpload, new_id},
+    model::{File, FileVersion, Metadata, NewUpload, Upload, UploadStatus, new_id},
     recipes::{JobSpec, Recipe, RecipeJob},
     store::{Store, WaitingLimits},
     worker::{LeaseKeeper, Shutdown},
@@ -29,6 +31,19 @@ pub const LEASE: Duration = Duration::from_secs(30);
 pub fn collect_logs(subscriber: impl SubscriberInitExt) -> (DefaultGuard, Dispatch) {
     let second = Dispatch::new(NoSubscriber::default());
     (subscriber.set_default(), second)
+}
+
+/// The URL of a server on this machine.
+pub fn url_of(listener: &TcpListener) -> String {
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+/// Serves `router` on this machine, and returns its URL.
+pub async fn serve(router: Router) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = url_of(&listener);
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    url
 }
 
 pub const NO_LIMITS: WaitingLimits = WaitingLimits {
@@ -59,6 +74,33 @@ pub fn new_upload(key: &str) -> NewUpload {
         expires_at: now + Duration::from_secs(60),
         checks_end_at: now + Duration::from_secs(120),
         first_check_at: now,
+    }
+}
+
+/// Like [`new_upload`], when its first check is running.
+pub fn upload() -> Upload {
+    let new = new_upload("a.png");
+    Upload {
+        id: new.id,
+        bucket: new.bucket,
+        key: new.key,
+        content_type: new.content_type,
+        size: new.size,
+        checksum_sha256: Some("promised".to_owned()),
+        owner: new.owner,
+        external_id: new.external_id,
+        recipe: new.recipe,
+        metadata: new.metadata,
+        multipart: new.multipart,
+        traceparent: new.traceparent,
+        status: UploadStatus::Pending,
+        created_at: new.created_at,
+        expires_at: new.expires_at,
+        checks_end_at: new.checks_end_at,
+        tries: 1,
+        file: None,
+        rejection: None,
+        finished_at: None,
     }
 }
 
