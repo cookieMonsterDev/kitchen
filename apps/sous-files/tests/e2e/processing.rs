@@ -14,8 +14,8 @@ use crate::{
         TURNED_JPEG, VIDEO,
     },
     support::{
-        COMPLETION_EVENTS, Database, GARAGE, JOB_EVENTS, SEAWEEDFS, ServerConfig, WebhookReceiver,
-        is_image_tested, send_file, text, upload_request,
+        AZURITE, COMPLETION_EVENTS, Database, GARAGE, JOB_EVENTS, SEAWEEDFS, ServerConfig,
+        WebhookReceiver, is_image_tested, send_file, text, upload_request,
     },
 };
 
@@ -101,6 +101,66 @@ async fn reports_jobs_in_events_and_answers() {
 
     let retry = client.retry_job(text(&job["id"])).await;
     retry.expect_error(409, "job_not_failed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn processes_a_file_sent_to_azure_in_parts() {
+    if !is_image_tested() {
+        return;
+    }
+    let database = Database::new();
+    let receiver = WebhookReceiver::start().await;
+    let server = ServerConfig::new(&database, &receiver)
+        .set("RECIPES", THUMBNAIL)
+        .start()
+        .await;
+    let client = server.client();
+    let mut request = TRANSPARENT_PNG.upload_request();
+    request["bucket"] = json!(AZURITE.alias);
+    request["multipart"] = json!(true);
+    let created = client.create_new(&request).await;
+    let (id, key) = (text(&created["id"]), text(&created["key"]));
+    let part = &created["multipart"]["parts"][0];
+    AZURITE.send_part(key, part, TRANSPARENT_PNG.file).await;
+    client.check(id).await.expect(202);
+
+    let read = client.wait_until_delivered(id, &JOB_EVENTS).await;
+    let outputs = read["jobs"][0]["outputs"].as_array().unwrap();
+    assert_eq!(outputs.len(), 2);
+    for output in outputs {
+        let (content_type, file) = AZURITE.get(text(&output["key"])).await;
+        assert_eq!(content_type, "image/webp");
+        assert_eq!(output["size"], file.len());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn processes_a_file_that_arrives_after_its_upload_has_expired() {
+    if !is_image_tested() {
+        return;
+    }
+    let database = Database::new();
+    let receiver = WebhookReceiver::start().await;
+    let server = ServerConfig::new(&database, &receiver)
+        .set("RECIPES", THUMBNAIL)
+        .set("UPLOAD_URL_LIFETIME_SECONDS", 1)
+        .set("UPLOAD_GRACE_SECONDS", 1)
+        .set("FIRST_CHECK_SECONDS", 1)
+        .start()
+        .await;
+    let client = server.client();
+    let created = client.create_new(&TRANSPARENT_PNG.upload_request()).await;
+    let (id, key) = (text(&created["id"]), text(&created["key"]));
+    receiver.first_try(id, "upload.expired").await;
+
+    SEAWEEDFS.put(key, "image/png", TRANSPARENT_PNG.file).await;
+    client.check(id).await.expect(202);
+    let [completed, ended, ready] = JOB_EVENTS;
+    let types = ["upload.expired", completed, ended, ready];
+    let read = client.wait_until_delivered(id, &types).await;
+    assert_eq!(read["status"], "completed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
