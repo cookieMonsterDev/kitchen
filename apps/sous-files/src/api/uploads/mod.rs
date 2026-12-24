@@ -1,0 +1,305 @@
+mod request;
+
+use std::{sync::Arc, time::Duration};
+
+use axum::{
+    Extension, Json,
+    extract::{State, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode},
+};
+use jiff::Timestamp;
+use serde::Serialize;
+use tracing::warn;
+
+use super::{Api, error::ApiError, id::Id};
+use crate::{
+    config::{ApiKey, BucketConfig},
+    model::{Event, File, Job, Metadata, NewUpload, Rejection, Upload, UploadStatus, new_id},
+    storage::{Bucket, PresignedRequest, PutConditions},
+    store::{CreateOutcome, UploadDetails, WaitingLimits},
+    telemetry::current_traceparent,
+};
+use request::{idempotency_key, traceparent};
+
+pub use request::CreateRequest;
+
+/// Waiting uploads end when their files arrive or the grace period ends, which takes a while.
+const WAITING_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+#[derive(Serialize)]
+pub struct UploadBody {
+    id: String,
+    status: UploadStatus,
+    bucket: String,
+    key: String,
+    content_type: String,
+    size: u64,
+    checksum_sha256: Option<String>,
+    owner: String,
+    external_id: Option<String>,
+    recipe: Option<String>,
+    metadata: Metadata,
+    created_at: Timestamp,
+    expires_at: Timestamp,
+    finished_at: Option<Timestamp>,
+    file: Option<File>,
+    rejection: Option<Rejection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request: Option<PresignedRequest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    multipart: Option<PresignedParts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    jobs: Option<Vec<Job>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    events: Option<Vec<Event>>,
+}
+
+/// What a client must send to store a file in parts.
+#[derive(Serialize)]
+struct PresignedParts {
+    part_size: u64,
+    parts: Vec<PresignedRequest>,
+}
+
+impl From<Upload> for UploadBody {
+    fn from(upload: Upload) -> Self {
+        Self {
+            id: upload.id,
+            status: upload.status,
+            bucket: upload.bucket,
+            key: upload.key,
+            content_type: upload.content_type,
+            size: upload.size,
+            checksum_sha256: upload.checksum_sha256,
+            owner: upload.owner,
+            external_id: upload.external_id,
+            recipe: upload.recipe,
+            metadata: upload.metadata,
+            created_at: upload.created_at,
+            expires_at: upload.expires_at,
+            finished_at: upload.finished_at,
+            file: upload.file,
+            rejection: upload.rejection,
+            request: None,
+            multipart: None,
+            jobs: None,
+            events: None,
+        }
+    }
+}
+
+pub async fn create(
+    State(api): State<Arc<Api>>,
+    Extension(api_key): Extension<Arc<ApiKey>>,
+    headers: HeaderMap,
+    body: Result<Json<CreateRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<UploadBody>), ApiError> {
+    let idempotency_key = idempotency_key(&headers)?;
+    let Json(request) = body?;
+    request.validate()?;
+    let bucket = match api.buckets.get(&request.bucket) {
+        Some(bucket) if is_allowed(&api_key, &request) => bucket,
+        _ => return Err(ApiError::forbidden()),
+    };
+
+    let request_hash = request.hash();
+    let repeated = api
+        .store
+        .find_repeated_request(&api_key.id, &idempotency_key, &request_hash)
+        .await?;
+    if let Some(outcome) = repeated {
+        return answer(outcome, bucket);
+    }
+    // Only now, so that a repeated request succeeds even if a limit or recipe has changed.
+    check_bucket_limits(&bucket.config, &request)?;
+    let recipe = request.resolve_recipe(&api.recipes)?;
+    if bucket.is_taken(&request.key).await? {
+        return Err(key_taken());
+    }
+    let multipart = if request.multipart {
+        let start = bucket.start_multipart(&request.key, &request.content_type, request.size);
+        Some(start.await?)
+    } else {
+        None
+    };
+
+    let created_at = current_second();
+    let expires_at = created_at + api.uploads.url_lifetime;
+    let upload = NewUpload {
+        id: new_id("upl"),
+        api_key_id: api_key.id.clone(),
+        idempotency_key,
+        request_hash,
+        bucket: request.bucket,
+        key: request.key,
+        content_type: request.content_type,
+        size: request.size,
+        checksum_sha256: request.checksum_sha256,
+        owner: request.owner,
+        external_id: request.external_id,
+        recipe,
+        metadata: request.metadata,
+        multipart,
+        traceparent: current_traceparent().or_else(|| traceparent(&headers)),
+        created_at,
+        expires_at,
+        checks_end_at: expires_at + api.uploads.grace_period,
+        first_check_at: created_at + api.uploads.first_check_after,
+    };
+    let limits = WaitingLimits {
+        per_api_key: api_key.max_waiting_uploads,
+        per_owner: api_key.max_waiting_uploads_per_owner,
+    };
+    let key = upload.key.clone();
+    let multipart = upload.multipart.clone();
+    let outcome = api.store.create_upload(upload, limits).await;
+    if let Some(multipart) = multipart
+        && !matches!(outcome, Ok(CreateOutcome::Created(_)))
+    {
+        let aborted = bucket.abort_multipart(&key, &multipart).await;
+        if let Err(error) = aborted {
+            warn!(%error, "cannot abort the multipart upload of a refused request");
+        }
+    }
+    answer(outcome?, bucket)
+}
+
+fn answer(
+    outcome: CreateOutcome,
+    bucket: &Bucket,
+) -> Result<(StatusCode, Json<UploadBody>), ApiError> {
+    match outcome {
+        CreateOutcome::Created(upload) => {
+            Ok((StatusCode::CREATED, Json(with_request(*upload, bucket))))
+        }
+        CreateOutcome::Repeated(upload) => {
+            Ok((StatusCode::OK, Json(with_request(*upload, bucket))))
+        }
+        CreateOutcome::IdempotencyConflict => Err(ApiError::conflict(
+            "idempotency_conflict",
+            "the Idempotency-Key was used for a different request",
+        )),
+        CreateOutcome::KeyTaken => Err(key_taken()),
+        CreateOutcome::TooManyWaiting => Err(ApiError::too_many(
+            "too_many_waiting_uploads",
+            "this API key or owner has too many uploads waiting for a file",
+            WAITING_RETRY_AFTER,
+        )),
+    }
+}
+
+pub async fn read(
+    State(api): State<Arc<Api>>,
+    Extension(api_key): Extension<Arc<ApiKey>>,
+    Id(id): Id,
+) -> Result<Json<UploadBody>, ApiError> {
+    let UploadDetails {
+        upload,
+        jobs,
+        events,
+    } = api
+        .store
+        .upload(&api_key.id, &id)
+        .await?
+        .ok_or_else(no_such_upload)?;
+    Ok(Json(UploadBody {
+        jobs: Some(jobs),
+        events: Some(events),
+        ..upload.into()
+    }))
+}
+
+pub async fn check(
+    State(api): State<Arc<Api>>,
+    Extension(api_key): Extension<Arc<ApiKey>>,
+    Id(id): Id,
+) -> Result<(StatusCode, Json<UploadBody>), ApiError> {
+    let upload = api
+        .store
+        .request_check(&api_key.id, &id)
+        .await?
+        .ok_or_else(no_such_upload)?;
+    Ok((StatusCode::ACCEPTED, Json(upload.into())))
+}
+
+fn is_allowed(api_key: &ApiKey, request: &CreateRequest) -> bool {
+    let prefixes = &api_key.key_prefixes;
+    api_key.buckets.contains(&request.bucket)
+        && (prefixes.is_empty()
+            || prefixes
+                .iter()
+                .any(|prefix| request.key.starts_with(prefix)))
+}
+
+fn check_bucket_limits(bucket: &BucketConfig, request: &CreateRequest) -> Result<(), ApiError> {
+    if request.size > bucket.max_file_bytes {
+        let limit = bucket.max_file_bytes;
+        return Err(ApiError::unprocessable(
+            "file_too_large",
+            format!("size must be at most {limit} for this bucket"),
+        ));
+    }
+    let max_put_bytes = bucket.provider.max_put_bytes();
+    if request.size > max_put_bytes && !request.multipart {
+        return Err(ApiError::unprocessable(
+            "multipart_required",
+            format!("a file of more than {max_put_bytes} bytes needs \"multipart\": true"),
+        ));
+    }
+    let is_accepted = bucket.content_types.is_empty()
+        || bucket
+            .content_types
+            .iter()
+            .any(|pattern| pattern.matches(&request.content_type));
+    if !is_accepted {
+        return Err(ApiError::unprocessable(
+            "content_type_not_allowed",
+            "this bucket does not accept the content_type",
+        ));
+    }
+    Ok(())
+}
+
+/// Presigned URLs count their lifetime in seconds from a time in whole seconds.
+fn current_second() -> Timestamp {
+    Timestamp::from_second(Timestamp::now().as_second()).expect("the current time is in range")
+}
+
+/// Adds what the client must send, while it can still do so. It is signed with the times of
+/// the record, so a repeated request gets the same URLs.
+fn with_request(upload: Upload, bucket: &Bucket) -> UploadBody {
+    let is_usable = upload.status == UploadStatus::Pending && Timestamp::now() < upload.expires_at;
+    if !is_usable {
+        return upload.into();
+    }
+    let (key, size, signed_at) = (&upload.key, upload.size, upload.created_at);
+    let lifetime = upload.expires_at.duration_since(signed_at).unsigned_abs();
+    let (request, multipart) = if let Some(multipart) = &upload.multipart {
+        let parts = PresignedParts {
+            part_size: multipart.part_size,
+            parts: bucket.presign_parts(key, multipart, size, signed_at, lifetime),
+        };
+        (None, Some(parts))
+    } else {
+        let conditions = PutConditions {
+            content_type: &upload.content_type,
+            size,
+            checksum_sha256: upload.checksum_sha256.as_deref(),
+        };
+        let request = bucket.presign_put(key, conditions, signed_at, lifetime);
+        (Some(request), None)
+    };
+    UploadBody {
+        request,
+        multipart,
+        ..upload.into()
+    }
+}
+
+fn key_taken() -> ApiError {
+    ApiError::conflict("key_taken", "another file or upload has this key")
+}
+
+fn no_such_upload() -> ApiError {
+    ApiError::not_found("no such upload")
+}

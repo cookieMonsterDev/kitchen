@@ -1,0 +1,72 @@
+# Services for the ignored tests. scripts/test-e2e.sh starts and stops them.
+name: sous-files-test
+
+services:
+  # Enforces create-only uploads and stores checksums.
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.59@sha256:99e4fa17c0e5e449e75faa67957a6216b4c342f9c5ab868474c25d5f028c3aef
+    command: mini -dir=/data
+    environment:
+      AWS_ACCESS_KEY_ID: test-access
+      AWS_SECRET_ACCESS_KEY: test-secret
+      S3_BUCKET: files
+    ports:
+      - "127.0.0.1:58333:8333"
+    tmpfs:
+      - /data
+    healthcheck:
+      # It creates the bucket some seconds after it has started.
+      test: wget -q --spider http://127.0.0.1:8888/buckets/files/
+      interval: 1s
+      retries: 30
+
+  # Has no create-only uploads.
+  garage:
+    image: dxflrs/garage:v2.6.0@sha256:4b5a318fc9fe2fbec5d3af590eeafe05d83492e6411266fa0b9e215c20264013
+    command: /garage server --single-node --default-bucket
+    environment:
+      GARAGE_DEFAULT_ACCESS_KEY: GK000000000000000000000000
+      GARAGE_DEFAULT_SECRET_KEY: "1111111111111111111111111111111111111111111111111111111111111111"
+      GARAGE_DEFAULT_BUCKET: files
+    configs:
+      - source: garage
+        target: /etc/garage.toml
+    ports:
+      - "127.0.0.1:53900:3900"
+
+  # Azure Blob Storage. The account and its key are the ones that Azurite documents.
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:3.38.0@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec
+    command: >-
+      azurite-blob --blobHost 0.0.0.0 --inMemoryPersistence --extentMemoryLimit 512
+      --disableTelemetry --silent
+    healthcheck:
+      # Azurite has no setting for a first container, so this creates it. Later runs are told
+      # that it exists.
+      test:
+        - CMD
+        - node
+        - --eval
+        - >-
+          fetch('http://127.0.0.1:10000/devstoreaccount1/files?restype=container&sv=2026-04-06&ss=b&srt=c&sp=c&se=2100-01-01&sig=eiMMu%2FP9bk6ewiDjKZq%2B3pFIb627bbEo1%2FkZRyMubMI%3D',
+          { method: 'PUT' }).then(({ status }) => process.exit([201, 409].includes(status) ? 0 : 1))
+      interval: 60s
+      start_period: 30s
+      start_interval: 500ms
+    ports:
+      - "127.0.0.1:50000:10000"
+    tmpfs:
+      - /data
+
+configs:
+  garage:
+    content: |
+      metadata_dir = "/var/lib/garage/meta"
+      data_dir = "/var/lib/garage/data"
+      db_engine = "sqlite"
+      replication_factor = 1
+      rpc_bind_addr = "[::]:3901"
+      rpc_secret = "0000000000000000000000000000000000000000000000000000000000000000"
+      [s3_api]
+      s3_region = "garage"
+      api_bind_addr = "[::]:3900"

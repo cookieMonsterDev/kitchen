@@ -1,0 +1,215 @@
+# Design decisions
+
+Choices that are not obvious from the code, with the reason for each.
+
+## Database
+
+**SQLite is the only database.** The service then runs without a database server. The price is that all nodes must be on one machine. PostgreSQL would lift that limit, but every query, test and failure would exist twice.
+
+**Times are Unix milliseconds, flags are 0 or 1, and structured values are JSON.** SQLite has no types of its own for them.
+
+**Work queues are time columns.** Uploads (for checks), jobs and events (for deliveries) each have `due_at`. A row may be taken once that time has passed. Taking a row sets a lease token and moves the time to the end of the lease; renewing moves it again. When a node crashes, the row becomes due by itself.
+
+**A node writes through one connection.** SQLite allows one writer at a time. Queueing in the process is fair and cheap, while competing connections would wait and fail with `SQLITE_BUSY`.
+
+**A node pauses for a millisecond between transactions, and asks every millisecond for its turn.** Nodes that share the file cannot queue: they poll for the lock. Next to a busy node without this pause, another one waited up to 10 seconds. SQLite itself polls less and less often, up to every 100 ms. With three busy nodes on a disk that takes 4 ms to store something, one write in a hundred then waited 1.5 seconds; with equal chances for all, it is a tenth of that.
+
+**Triggers count the waiting uploads.** Counting the rows for each new upload took a millisecond with 50,000 of them, during which nothing else could be written. A trigger cannot be forgotten by a query, and an older version of sous-files keeps the numbers right too.
+
+**SQLite is built with two options of its own**, in [`.cargo/config.toml`](../../../.cargo/config.toml). By default it counts its memory under a lock for the whole process, for which all connections wait, and it plans a statement again whenever a bound value may change the plan. `SQLITE_DEFAULT_MEMSTATUS=0` and `SQLITE_ENABLE_QPSG` turn both off. One node then answered 30,000 requests per second instead of refusing a third of them. The price is that a query must write out a value from the condition of a partial index, as in `holds_key = 1`, instead of binding it.
+
+**Older versions accept newer migrations.** During a rolling update an old node may restart after a new one has migrated. Startup therefore ignores migrations it does not know, and each migration must keep the previous version working.
+
+## Docker image
+
+**ffmpeg is compiled from source.** That pins the exact version by checksum, leaves out networking, and enables only the formats sous-files supports, so an untrusted file reaches little parser code. The codec libraries come from the pinned Debian release and receive its security updates when the image is rebuilt.
+
+**AVIF uses libaom.** SVT-AV1 failed on images of 65 pixels and smaller, could not write alpha, and was slower on a 12-megapixel still.
+
+## Sandbox
+
+**ffmpeg runs in a sandbox that sous-files sets up itself.** A new sous-files process limits itself and then becomes ffmpeg. This needs no extra rights, so it works in a default Docker container, and it costs less than a millisecond. Landlock decides about files. A filter of system calls (seccomp) decides about everything else: ffmpeg has no network and cannot reach other processes or start new ones, so killing it leaves nothing behind.
+
+**The filter lists what is allowed.** A list of what is forbidden is never complete. With one, a hijacked ffmpeg could still slow down the node, open the database to other users and leave shared memory behind. The price is that a new version of ffmpeg, a codec or the C library can need a call that is not on the list. It then gets the answer of a kernel that does not know the call. Most programs can handle that, and otherwise the conversion fails, so run the end-to-end tests after such an update.
+
+**The memory limit counts reserved memory.** Linux can also limit only the memory that a program uses. But that limit forgets memory that is made read-only, so a hijacked ffmpeg could take all of the machine. The price is that ffmpeg needs a higher limit than the memory it uses, and that its threads share one heap, which makes images of very many tiles slower.
+
+**Landlock is optional, seccomp is not.** Not every kernel has Landlock. Without it, a hijacked ffmpeg could copy the database and mounted secrets into its output, or destroy them, so a node logs a warning when it starts. Without seccomp a node refuses to process files. This happens when Docker on an ARM Mac emulates the `amd64` image.
+
+**A node hides its environment.** It can hold secrets, and ffmpeg runs as the same user. An init process in front of the node, as from `docker run --init`, has a readable copy, which only Landlock protects.
+
+## Uploads
+
+**The bucket is the only proof.** The completion call, bucket events and the schedule all lead to the same check, so a false signal proves nothing, and a lost one costs only time while the upload is waiting. Many signals for large files can delay the large files of others, so an app asks once for each upload. Only a clear "not there" from the bucket expires an upload. An error of the bucket postpones the check, however long it lasts. For files in parts, what counts as an error depends on the [provider](#files-in-parts). Only an upload that has already expired is given up after a day of errors, until the next signal.
+
+**A failed check is repeated soon, a check without a file ever later.** After an error of the bucket the next check follows after a second, then after two, up to 15 minutes. While the file is just not there, the wait grows with the age of the upload. A check that crashes its node is repeated when its lease ends, without a limit: it reads only the first bytes of a file and its checksum, and decodes nothing.
+
+**Each bucket has its own places for checks.** A bucket that hangs would otherwise fill the places of all others. Of its 256 places, 32 may read files of more than 16 MiB to the end for a checksum. Further checks of such files are repeated after 5 seconds, so that large files do not stop the rest.
+
+**A new upload asks the bucket about its key first.** Not every provider refuses to replace a file, and a client should learn about a taken key before it sends gigabytes. The price is one request to the bucket for each new upload.
+
+**A rejected file is deleted twice.** Its presigned URL still works until it expires, so a client could store the file again. The second deletion runs a minute after that. A new upload can take the key in between, which cancels the second deletion.
+
+**A URL can outlive its upload.** After a rejection, a new upload can take the key while the old URL still works, and the file sent to that URL is then verified as the new one. Waiting for the URL to expire would block a retry for an hour. Both clients were allowed to write this key, and a promised checksum rules it out.
+
+**A completed upload keeps its key for good**, even after your app deletes the file. One key then never stands for two files, so a late check of one upload cannot delete the file of another. Use a new key for each upload.
+
+**One bucket has one alias.** Taken keys are recorded by alias. With two aliases for a bucket, a rejected upload could delete the verified file of another.
+
+**An unknown type is not compared.** `application/octet-stream` means "unknown", and SeaweedFS replaces it with a type guessed from the key. Comparing the two would delete good files. Only at Azure are they compared, because its URLs do not enforce the type: a client could otherwise store HTML under this promise.
+
+**Clocks must be synchronized.** URLs, leases and schedules are times. The machine needs NTP, because the provider checks the times too; a few seconds of difference do no harm.
+
+**Records are kept forever.** Idempotency keys and events stay valid without a time limit. Deleting old rows is not implemented.
+
+### Files in parts
+
+**sous-files completes a multipart upload, not the client.** The check joins the parts when all are there. Clients never handle ETags, which a browser can read only with an extra CORS rule, and a client that stops after the last part loses nothing. The price is one more request to the bucket for each check.
+
+**A file has at most 1000 parts.** Providers list that many in one answer, and the URLs of all parts fit in one answer of the API, of about 500 KB. Larger files get larger parts, not more of them.
+
+**Parts are deleted before the expiry is recorded.** A crash in between repeats both. The other order could leave parts that nothing deletes. If the bucket refuses the deletion, the upload expires anyway, and the lifecycle rule of the bucket removes the parts.
+
+**Joining may take 10 minutes and may be repeated.** AWS can need minutes for a very large file. Azure gives up after one minute, and so does sous-files there. After an interrupted check, the next one either joins the parts or learns that they are gone, and then looks for the file.
+
+**Only a clear refusal to join the parts can expire an upload.** At S3 that is a part that is missing or too small, or a taken key. The parts are deleted when the upload expires, so nothing else may count. Azure has too many codes for this, but keeps the parts, so a later check can still join them. There, every `400`, `409` and `412` counts if the key has no file, even one with a cause that nobody foresaw. The log has its code at the level `debug`. Every other answer is an error of the bucket and postpones the check, as with a single `PUT`.
+
+**An empty file cannot be sent in parts.** Garage refuses an empty part, and an empty file needs none.
+
+## Bucket events
+
+**A token is enough, signatures are not checked.** SNS, Event Grid, Pub/Sub and B2 each sign in their own way, with keys that would have to be fetched or configured. The token only keeps strangers from causing work: an event starts a check, and the bucket decides.
+
+**Every reading of a key is tried.** S3 encodes keys like a form, Azure as part of a URL, and Ceph sends them as they are, although its events look like those of S3. Not every sender documents what it does. A wrong reading at worst starts a check that finds no file. All readings together cost one query.
+
+**An unknown body is refused, an unknown kind of event is not.** The error shows a wrong setup in the monitoring of the sender. Events about deleted files are normal and need no answer that causes a retry.
+
+**All senders together have half of the request slots.** The token is in the URL of some, so it can leak. Whoever has it must not be able to stop the API.
+
+**A request without a token gets `401`, one with a wrong token `404`.** SNS sends the password in its URL only after a `401`. All aliases answer alike, so nobody learns which buckets exist or accept events.
+
+**sous-files confirms a subscription of SNS itself.** Otherwise it would have to log a URL that contains a secret, for somebody to open. It is the only request to an address from outside, so it needs the right token, goes only to `https://sns.<region>.amazonaws.com` (or `.com.cn`), and follows no redirect.
+
+## Processing
+
+**A job makes the outputs of one recipe entry.** One failed conversion then does not repeat or hide the others, and each can be retried alone. The price is that every job downloads and examines the file again. The sizes of a thumbnail belong together, so they are one job.
+
+**The recipe is chosen when the upload is created, its jobs when the upload completes.** A wrong name is refused while the caller can still correct it. A job keeps a copy of its recipe entry, so a changed configuration does not affect jobs that exist.
+
+**A pattern stands only for the supported types.** `image/*` includes SVG, which sous-files does not convert. Refusing the pattern for that reason would make everyone list the types, and accepting such files would create jobs that always fail.
+
+**An attempt is counted before the work starts.** A file that crashes its node would otherwise be tried forever. The attempt is given back when its end says nothing about the file: after a failure of the bucket or the disk, when ffmpeg cannot start, and at a shutdown. A job that keeps failing for such a reason is repeated for a day. A hijacked ffmpeg can cause a full disk to get these attempts, but whoever sent its file could also just send more files.
+
+**A node that does not know a job leaves it to others.** During a rolling update a newer node may record a kind of job, or an option, that an older one does not know. The older one treats this like a failing bucket.
+
+**Each bucket has its own places for jobs, and all share the slots for ffmpeg.** A bucket that hangs fills only its own places. A bucket has twice as many places as there are slots, so that some jobs transfer files while others convert. More would only collect files on the disk.
+
+**A job has temporary files of its own, and a node locks the directory around them.** The lock ends with the process, however it ends. A starting node deletes the directories without a lock, and so never those of another node on the same machine.
+
+**Outputs have fixed names.** An attempt that was interrupted leaves files behind, and the next one replaces them. Nothing has to look for leftovers in the bucket.
+
+**Dimensions are known only after a job.** Verification decodes nothing, which keeps it fast and safe. Without a recipe, `file.media` therefore stays `null`.
+
+## Images
+
+**A damaged picture fails its jobs.** By default ffmpeg turns a photo that ends too early into one with a gray half. With strict error detection it fails instead. A video with a few wrong frames is still worth watching, so it is converted as it is. What follows the end of a JPEG, PNG, WebP or GIF image is ignored: phones put a video or a second image there. HEIC and AVIF files have a place for such additions.
+
+**A time limit, a crash and a lack of memory or threads are not blamed on the file.** A busy node can cause them too. A file is `invalid_file` only when it does not start like its format, or when ffmpeg gives up on reading it.
+
+**Nothing is decoded outside the sandbox.** sous-files itself reads only the size that an image declares, before a decoder needs memory for all pixels, and the structure of the files that ffmpeg made, to add a color profile. Both have limits.
+
+**A color profile is kept, other colors become sRGB.** Phones and cameras describe wide colors with an ICC profile, which every browser understands. Few programs understand the code points that some HEIC and AVIF files have instead. ffmpeg writes no profile into WebP and AVIF, so sous-files adds it itself. A profile of more than 2 MiB is dropped: compressed, it fits into a tiny file, and every thumbnail would carry it. Only a JPEG or PNG made from HEIC or AVIF keeps it, because ffprobe does not tell its size for those.
+
+**One ffmpeg process makes several sizes, up to the allowed number of pixels.** The file is then decoded once. More pixels at once would need more memory than the largest single image.
+
+**Quality is not configurable.** The defaults are those that look like the original at normal size. A setting can follow when somebody needs it.
+
+## Video and audio
+
+**Each format has its own list of decoders.** It holds what devices, browsers and editors write into that format. No other decoder converts it, so a file cannot reach a rare one by naming its codec. The small parsers that split a track into frames run before ffmpeg looks at the list, so they are not limited.
+
+**ffprobe may use the decoders of every format for a video or audio file.** It opens one for each track and gives up when it may not, so one track that no job needs, such as cover art, would make the whole file unreadable. It decodes at most the first frames, and only when the header leaves something out.
+
+**An unsupported codec is `invalid_file`.** A retry makes no sense, and a code of its own would not change what a client does.
+
+**A header is believed only as far as it is safe.** Reading it takes milliseconds in a file of any size. The whole file is read when the header has no duration or frame rate, always for MP3, whose duration ffprobe guesses from the first frames, and before a file is refused for its frame rate: for recordings of a browser, ffprobe can guess 1000 frames per second. Nothing is decoded for it.
+
+**An image of a video falls back to the first frame.** The picture can end before the sound does, or be damaged at that place. In a long video with a single key frame, reaching the frame can take longer than the time limit, because all frames before it must be decoded.
+
+**Pixels become square by growing.** The HTML standard asks the same of browsers, and no detail is lost.
+
+**sous-files sets the color matrix of HD itself.** ffmpeg's decoders for VP8 and Motion JPEG ignore what the file says, and ffmpeg takes a video that says nothing for SD. The colors are then visibly wrong. When the file says nothing, sous-files goes by the size, as players do. The primaries of SD video are treated as sRGB: they are close, and converting them would also change the brightness.
+
+**Video is encoded with constant quality and a limit.** A fixed bit rate would waste space on simple videos and spoil difficult ones. The limit keeps a noisy video from becoming larger than its original, and makes the bandwidth in a playlist true.
+
+**H.264 uses the preset `veryfast`, VP9 the mode `realtime`.** A small server must be able to do it. For VP9, the mode `good` took 2.5 to 5.5 times as much CPU for a picture that measured the same, and saved 6 percent of the size.
+
+**Every encoder, decoder and filter graph gets four threads.** With one for each core, the memory of a run would depend on the machine, and a limit that works on a laptop would fail on a server.
+
+**The frame rate becomes constant.** The control of the bit rate and the segments of a stream need that. With changing times between frames, ffmpeg also gave a recording with a pause near its end a wrong duration. ffmpeg guesses the rate from the first seconds. When those are slower than the rest, or the times of the frames say nothing about the rate, sous-files chooses it instead: a video with a slow start lost up to 70% of its pictures, and a recording that is mostly still up to 80% of its motion. To recognize the latter, it reads the times of the frames, without decoding them. If no second has far more frames than the average one, as in the video of a phone, the average is right. Otherwise the video gets 60 frames per second, or the highest allowed rate if that is lower.
+
+**Sound that loses quality anyway becomes stereo.** Not every player can handle surround sound in AAC or Opus, and MP3 has no more than two channels.
+
+### Streams
+
+**One run of ffmpeg makes all resolutions.** It decodes the video once, and the key frames are at the same times everywhere, so a player can change between any segments.
+
+**The sound goes through one filter graph.** With one for each resolution, ffmpeg 9.1 often stopped forever in a video of 40 seconds: if a decoder feeds several graphs, its scheduler wakes only the first one. For the same reason no other job may feed one track into several graphs.
+
+**Picture and sound of a stream both last as long as the file.** Every segment needs both. A browser plays only where it has them, and where the picture had ended, ffmpeg put all of the remaining sound into the last segment, with a wrong duration in the playlist. So silence and a repeated picture fill what is missing. For that, ffmpeg opens the file twice, once for each. With one input, it kept everything it had made of the picture in memory while it looked for the rest of a sound that had ended: 2 MB for each second of video.
+
+**A stream has at least 10 frames per second.** ffmpeg cuts the sound where it writes the first frame of a segment, which is up to two frames too early. In a recording of slides with a frame every five seconds, that is more than a segment.
+
+**Sound is encoded once for each resolution.** ffmpeg cannot put one encoded track into several of them. A playlist only for the sound would avoid it, but more players have trouble with that, and encoding sound is cheap.
+
+**sous-files writes the playlists itself.** In the master playlist, ffmpeg leaves out the frame rate, and lists nothing at all for a video of less than half a second. The other playlists are written again from the durations in those of ffmpeg, so that a hijacked ffmpeg cannot send players to another address.
+
+**A stream is checked before it is stored.** ffmpeg ignores errors when it writes segments, and ends successfully on a full disk, so sous-files looks for the end of every segment. A stream that is not complete counts as an attempt, unless the disk is full. It may also not have more segments than its duration allows, play longer, or have more than twice the bytes: a hijacked ffmpeg could otherwise fill the bucket with files that take no space on the disk.
+
+## Limits
+
+**`429` for one API key, `503` for the node.** When an API key exceeds its own request rate, open requests or waiting uploads, the answer is `429`. When the node or something it needs is at capacity, it is `503`. Load balancers and monitoring treat `503` as a sick node, which one busy API key must not cause. Both carry `Retry-After`. A request counts as open until its answer is sent, because the answer for a large file in parts has half a megabyte.
+
+**Rates are counted per node, waiting uploads in the database.** A shared counter for each request would cost more than the request. The waiting limits are exact across nodes.
+
+## Load
+
+**Writes are committed in groups.** A disk confirms a limited number of commits per second. Each node collects the writes that arrive while the previous commit runs, up to 256, and commits them together. If the database refuses one, the group is repeated without it, so a bad write fails alone. The queue is bounded; when it is full, the answer is `503`.
+
+**Nodes ask for due work every 500 ms.** Work that a node creates itself wakes it at once. The interval matters only for work from other nodes and from the schedule.
+
+## Storage
+
+**sous-files signs requests itself.** Google's create-only header needs Google's variant of Signature V4, which the AWS SDK does not have. The two differ only in names, so one small signer covers every provider. The published examples of both are part of the tests.
+
+**sous-files uses presigned URLs too.** Its own requests then share the one code path that clients depend on. The exceptions are the two requests that start and join a multipart upload at Google, which accepts a presigned `POST` only for its own resumable uploads. These carry their signature in the `Authorization` header.
+
+**The transfer of a whole file has no time limit, but ends when nothing moves for a minute.** Any limit for the whole transfer would be too short for a large file on a slow connection, or too long for a dead one.
+
+**S3 and Azure are two adapters behind one `Bucket`.** S3 and its relatives differ in names and small habits, which one table covers. Azure has another signature, other headers and no multipart uploads. The rest of sous-files does not know which of the two a bucket uses. Reading, storing and the time limits are shared, because they are plain HTTP.
+
+**Azure is used with an account key.** It is one secret, like at S3, and Azurite accepts it. A key from Microsoft Entra ID could be limited, and could sign the headers of an upload, but it expires after at most a week, so sous-files would have to request new ones all the time. The check finds what the URL does not enforce.
+
+**A file that Azure is still copying is refused.** The right to create a file also allows a client to start a copy. Azure then shows a file that is empty or has only zeros, and fills it later. Confirming it would let the client swap the content after the check. Waiting for the end could take days. A file with an expiry time is refused for the same reason: once it is gone, its URL could store another one at the confirmed key.
+
+**Azure's URLs may create a file but not write one.** The right to write would also replace a verified file. Azure accepts the right to create for the parts of a file only since version 2026-04-06 of its API, so sous-files signs with that version. Azurite 3.38.0 does not know this yet and refuses the parts. A URL that works there would let a client replace its file after the check, so the tests sign the parts themselves instead.
+
+**sous-files signs its own requests to Azure like those of clients.** Each gets a signature for one file and one right, valid for 15 minutes. The other way, a signature in the `Authorization` header, would be a second signer to maintain.
+
+**The parts of an upload to Azure have a random name.** Azure keeps parts with the key of the file, not with an upload, so parts of an expired upload are still there when the next one takes the key. The random name keeps them apart. sous-files makes it up itself, and stores it with the content type in place of the ID that S3 gives a multipart upload. The check does not list the parts before it joins them: a client can send so many of its own that the list has megabytes. It asks Azure to join them, which fails while one is missing.
+
+**Parts at Azure are not deleted.** Azure has no request for it. An empty file stored and deleted at the key would remove them, but it could take the key from a file that is just arriving. Azure deletes the parts itself after a week.
+
+**One limit for every `PUT` of a client to Azure.** Azure allows 5000 MiB for a whole file and 4000 MiB for a part. Clients get 4000 MiB for both, because one number is easier to explain. The outputs of jobs are always whole files and may have 5000 MiB.
+
+## Webhooks
+
+**The body is stored, not built when sending.** It is written in the transaction that changes the upload, so an event exists exactly when the change does, and every try sends the same bytes.
+
+**Deliveries have no order.** Keeping the order would let one failing event block all later ones.
+
+## Telemetry
+
+**Spans use the OpenTelemetry API directly.** Spans of the `tracing` library would also appear in the JSON logs. Only log messages of sous-files itself are exported, because those of libraries may contain anything.
+
+**TLS uses aws-lc-rs.** rustls has deprecated its other provider, `ring`.

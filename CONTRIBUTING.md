@@ -65,7 +65,7 @@ Branch from **`master`**. Use kebab-case, with a Conventional Commit **type** as
 <type>/<short-kebab-description>
 ```
 
-For example `feat/test-1-add-config` or `chore/update-dependencies`. One concern per branch.
+For example `feat/sous-files-add-config` or `chore/update-dependencies`. One concern per branch.
 
 ## Commits
 
@@ -77,7 +77,7 @@ For example `feat/test-1-add-config` or `chore/update-dependencies`. One concern
 
 **Types:** `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `chore`, `ci`, `revert`
 
-**Scope** (optional): the app name, such as `test-1`, or another area of the change.
+**Scope** (optional): the app name, such as `sous-files`, or another area of the change.
 
 **Rules:**
 
@@ -88,7 +88,7 @@ For example `feat/test-1-add-config` or `chore/update-dependencies`. One concern
 - No co-author attribution
 
 ```
-feat(test-1): add config file loading
+feat(sous-files): add config file loading
 chore: update dependencies
 ```
 

@@ -1,0 +1,163 @@
+# sous-files glossary
+
+The domain language of this app. Use these words in code, docs, and reviews.
+
+## Uploads
+
+**Upload**:
+One promise by a client to place one file at one key of a bucket. It is `pending` until it becomes `completed`, `rejected` or `expired`.
+_Avoid_: transfer, asset
+
+**Waiting upload**:
+An upload that is `pending`. Limits count these.
+_Avoid_: open upload, active upload
+
+**Multipart upload**:
+An upload whose file the client sends in parts. The provider keeps them until sous-files joins them to the file or aborts the multipart upload, which deletes them. Azure cannot abort, and deletes them itself after a week.
+_Avoid_: chunked upload, resumable upload
+
+**Part**:
+One piece of the file of a multipart upload, sent with its own presigned URL. All but the last have the same size.
+_Avoid_: chunk, segment, block (except for Azure's own API)
+
+**File**:
+The bytes a client stored for an upload, together with what verification learned about them.
+_Avoid_: object, blob (except for the provider's own API)
+
+**Bucket**:
+A storage container at a provider, known to clients only by its configured alias.
+_Avoid_: container (except for Azure's own API), store
+
+**API key**:
+A credential of the user's backend. It limits which buckets and key prefixes its uploads may use.
+_Avoid_: client, account, token
+
+**Owner**:
+The person or tenant in the user's own product on whose behalf an upload is requested. The uploads of one owner that wait for a file are limited.
+_Avoid_: user, customer
+
+**External ID**:
+The ID of the caller's own record of the file. sous-files only stores and returns it.
+_Avoid_: reference, foreign ID
+
+**Idempotency key**:
+A value chosen by the caller that identifies one request to create an upload, so repeating the request returns the same upload.
+_Avoid_: request ID
+
+**Signal**:
+Any hint from outside that a file may have arrived: the completion call or a bucket event. It is never proof, and leads to a check. Scheduled checks need no signal.
+_Avoid_: notification, callback
+
+**Bucket event**:
+A message in which a provider says that it stored files. Its sender is the provider itself or a service in between, such as Amazon SNS. It is a signal.
+_Avoid_: event (which sous-files sends), bucket notification
+
+**Event token**:
+The secret that the sender of bucket events must know. Each bucket has its own.
+_Avoid_: API key (which belongs to the user's backend)
+
+**Check**:
+One look at the bucket for the file of an upload, followed by verification when the file is there.
+_Avoid_: poll, scan
+
+**Verification**:
+Comparing a stored file with what the upload promised: size, checksum and content type.
+_Avoid_: validation (used for requests and configuration)
+
+**Grace period**:
+The time after an upload's URL expires during which checks continue, for clients that started late.
+_Avoid_: timeout
+
+**File version**:
+The provider's identity of the exact bytes that were verified. Processing reads only this version.
+_Avoid_: revision
+
+## Processing
+
+**Recipe**:
+A named list of jobs to run on a completed upload. The content type or the request chooses it when the upload is created; the name `none` means no processing.
+_Avoid_: pipeline, preset, profile
+
+**Job**:
+One entry of a recipe applied to one upload, such as its thumbnails or a conversion. It is `pending` until it becomes `completed` or `failed`.
+_Avoid_: task, step
+
+**Class**:
+The jobs that share one limit for running ffmpeg: those that make images, or those that make video or audio.
+_Avoid_: queue, type
+
+**Attempt**:
+One try at running a job, counted before the work starts. It is given back when the bucket or the node could not do its part.
+_Avoid_: run, execution
+
+**Output**:
+A file a job stores in the bucket.
+_Avoid_: result, derivative, artifact
+
+**Product**:
+A file ffmpeg made on the temporary disk. It becomes an output when it is stored.
+_Avoid_: output (which is in the bucket)
+
+**Poster**:
+An image of one frame of a video.
+_Avoid_: preview, still
+
+**Resolution**:
+The number of pixels on the shorter side of a video, as in 720p. The size of a thumbnail is that of the longer side.
+_Avoid_: quality, rendition
+
+**Track**:
+The picture or the sound in a file, which can have several of each.
+_Avoid_: stream (which an `hls` job makes)
+
+**Stream**:
+A video in the form of playlists and segments, which a player loads while it plays.
+_Avoid_: track (which is the picture or the sound in a file)
+
+**Variant**:
+A stream in one resolution, with a playlist of its own.
+_Avoid_: rendition, quality level
+
+**Playlist**:
+The text file that names the segments of a variant. The master playlist, which a player reads first, names the playlists of all variants.
+_Avoid_: manifest
+
+**Segment**:
+A few seconds of a variant in a file of their own.
+_Avoid_: chunk, part (which belongs to multipart uploads)
+
+**Media**:
+What a job learned about a file: its dimensions, duration and codecs.
+_Avoid_: metadata (which the caller sends)
+
+## Webhooks
+
+**Event**:
+A recorded fact about an upload or job that the user's API is told about.
+_Avoid_: message, notification
+
+**Delivery**:
+Sending one event to the webhook endpoint, repeated until the endpoint accepts it or the retries end.
+_Avoid_: dispatch, push
+
+**Try**:
+One request to the webhook endpoint for a delivery, or one check since the last one that did not fail. Counting tries spaces out the next ones.
+_Avoid_: attempt (used for jobs)
+
+**Redelivery**:
+A new series of delivery tries for an event, started by the user.
+_Avoid_: replay
+
+## Nodes
+
+**Node**:
+One running sous-files process. Nodes on one machine can share a database file.
+_Avoid_: instance, worker, server
+
+**Role**:
+What a node does: answer the API, with checks and deliveries, run jobs, or both.
+_Avoid_: mode
+
+**Lease**:
+A node's time-limited, renewable right to work on one check, job or delivery. When it ends, another node may take the work.
+_Avoid_: lock, claim
