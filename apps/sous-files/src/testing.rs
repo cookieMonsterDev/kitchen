@@ -4,6 +4,11 @@ use std::{collections::BTreeSet, time::Duration};
 
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
+use tracing::{
+    Dispatch,
+    subscriber::{DefaultGuard, NoSubscriber},
+};
+use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::{
     config::{ApiKey, BucketConfig, Provider, Secret, UploadSettings},
@@ -15,6 +20,16 @@ use crate::{
 };
 
 pub const LEASE: Duration = Duration::from_secs(30);
+
+/// Hands `subscriber` what this thread logs, until the result is dropped.
+///
+/// The second subscriber wants nothing, but must exist. If there is only one, `tracing` asks the
+/// first thread that reaches a log statement whether somebody wants the message. In another test
+/// nobody does, and `tracing` then skips the statement everywhere.
+pub fn collect_logs(subscriber: impl SubscriberInitExt) -> (DefaultGuard, Dispatch) {
+    let second = Dispatch::new(NoSubscriber::default());
+    (subscriber.set_default(), second)
+}
 
 pub const NO_LIMITS: WaitingLimits = WaitingLimits {
     per_api_key: 1000,

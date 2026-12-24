@@ -186,10 +186,9 @@ mod tests {
 
     use axum::{Router, http::StatusCode};
     use tokio::net::TcpListener;
-    use tracing_subscriber::util::SubscriberInitExt;
 
     use super::*;
-    use crate::config::Secret;
+    use crate::{config::Secret, testing::collect_logs};
 
     #[derive(Clone, Default)]
     struct Logs(std::sync::Arc<Mutex<Vec<u8>>>);
@@ -222,10 +221,10 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, router).await });
         let logs = Logs::default();
         let writer = logs.clone();
-        let _guard = tracing_subscriber::fmt()
+        let subscriber = tracing_subscriber::fmt()
             .with_max_level(tracing::Level::WARN)
-            .with_writer(move || writer.clone())
-            .set_default();
+            .with_writer(move || writer.clone());
+        let _logs = collect_logs(subscriber);
 
         let connection = Connection::new(&TelemetryConfig {
             headers: vec![("x-token".to_owned(), Secret::new("hunter2"))],

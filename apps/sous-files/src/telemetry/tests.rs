@@ -31,7 +31,7 @@ use prost::Message;
 use serde_json::{Value as Json, json};
 use tokio::{net::TcpListener, time::timeout};
 use tower::ServiceExt;
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::layer::SubscriberExt;
 
 use super::{
     Telemetry, Work,
@@ -43,7 +43,7 @@ use crate::{
     config::{BucketConfig, Provider, Secret, TelemetryConfig, WebhookConfig},
     storage::{Bucket, Buckets},
     store::testing::TestDatabase,
-    testing::{api_key, bucket_config, lease_keeper, upload_settings},
+    testing::{api_key, bucket_config, collect_logs, lease_keeper, upload_settings},
     webhooks,
     worker::Shutdown,
 };
@@ -57,9 +57,7 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 async fn continues_the_trace_of_the_caller() {
     let collector = Collector::start().await;
     let telemetry = collector.telemetry();
-    let _guard = tracing_subscriber::registry()
-        .with(telemetry.log_layer())
-        .set_default();
+    let _logs = collect_logs(tracing_subscriber::registry().with(telemetry.log_layer()));
     let upload = Journey::of_one_upload(telemetry.clone()).await;
     telemetry.shutdown().await;
 
@@ -164,9 +162,7 @@ async fn exports_nothing_private() {
     let collector = Collector::start().await;
     let telemetry = collector.telemetry();
     // Lets everything through that libraries log, at every level.
-    let _guard = tracing_subscriber::registry()
-        .with(telemetry.log_layer())
-        .set_default();
+    let _logs = collect_logs(tracing_subscriber::registry().with(telemetry.log_layer()));
     let upload = Journey::of_one_upload(telemetry.clone()).await;
     telemetry.shutdown().await;
 
