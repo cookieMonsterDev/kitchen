@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use crate::support::{
-    Answer, Bucket, COMPLETION_EVENTS, Database, GARAGE, METADATA_MARKER, SEAWEEDFS, Server,
-    ServerConfig, WebhookReceiver, send_file, sha256_base64, text, time, unique_key,
+    AZURITE, Answer, Bucket, COMPLETION_EVENTS, Database, GARAGE, METADATA_MARKER, SEAWEEDFS,
+    Server, ServerConfig, WebhookReceiver, send_file, sha256_base64, text, time, unique_key,
     upload_request,
 };
 
@@ -180,7 +180,7 @@ async fn completes_an_upload_of_an_unknown_type() {
     let receiver = WebhookReceiver::start().await;
     let server = Server::start(&database, &receiver).await;
     let client = server.client();
-    for bucket in [&SEAWEEDFS, &GARAGE] {
+    for bucket in [&SEAWEEDFS, &GARAGE, &AZURITE] {
         let mut upload = upload_request(FILE);
         upload["bucket"] = json!(bucket.alias);
         upload["content_type"] = json!("application/octet-stream");

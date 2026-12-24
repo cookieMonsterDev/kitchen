@@ -56,7 +56,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **One bucket has one alias.** Taken keys are recorded by alias. With two aliases for a bucket, a rejected upload could delete the verified file of another.
 
-**An unknown type is not compared.** `application/octet-stream` means "unknown", and SeaweedFS replaces it with a type guessed from the key. Comparing the two would delete good files.
+**An unknown type is not compared.** `application/octet-stream` means "unknown", and SeaweedFS replaces it with a type guessed from the key. Comparing the two would delete good files. Only at Azure are they compared, because its URLs do not enforce the type: a client could otherwise store HTML under this promise.
 
 **Clocks must be synchronized.** URLs, leases and schedules are times. The machine needs NTP, because the provider checks the times too; a few seconds of difference do no harm.
 

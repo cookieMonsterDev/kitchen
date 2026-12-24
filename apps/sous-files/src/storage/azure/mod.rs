@@ -151,5 +151,9 @@ fn stored_blob(headers: &HeaderMap) -> Result<StoredFile, StorageError> {
     if is_being_copied || expires {
         return Err(StorageError::Unreadable);
     }
-    stored_file(headers, Some("x-ms-version-id"))
+    let mut stored = stored_file(headers, Some("x-ms-version-id"))?;
+    // It can also copy a file whose type it has cleared. That is no unreported type, but a wrong
+    // one.
+    stored.content_type.get_or_insert_default();
+    Ok(stored)
 }

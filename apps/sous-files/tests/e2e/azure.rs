@@ -1,5 +1,5 @@
-//! What differs at Azure Blob Storage: its URLs enforce neither the size nor the checksum, and
-//! it knows no multipart uploads.
+//! What differs at Azure Blob Storage: its URLs enforce neither size, content type nor
+//! checksum, and it knows no multipart uploads.
 
 use serde_json::{Value, json};
 
@@ -66,17 +66,22 @@ async fn rejects_and_deletes_what_the_url_does_not_refuse() {
     let receiver = WebhookReceiver::start().await;
     let server = Server::start(&database, &receiver).await;
     let client = server.client();
-    for (file, content_type, code) in [
-        (&b"hello, world"[..], "text/plain", "size_mismatch"),
-        (b"hullo", "text/plain", "checksum_mismatch"),
-        (FILE, "text/html", "content_type_mismatch"),
+    let (text_type, unknown_type) = ("text/plain", "application/octet-stream");
+    for (promised_type, file, sent_type, code) in [
+        (text_type, &b"hello, world"[..], text_type, "size_mismatch"),
+        (text_type, b"hullo", text_type, "checksum_mismatch"),
+        (text_type, FILE, "text/html", "content_type_mismatch"),
+        (unknown_type, FILE, "text/html", "content_type_mismatch"),
+        // Browsers ignore the parameter, whatever its bytes.
+        (unknown_type, FILE, "text/html;x=é", "content_type_mismatch"),
     ] {
         let mut upload = azure_request(FILE.len());
+        upload["content_type"] = json!(promised_type);
         upload["checksum_sha256"] = json!(sha256_base64(FILE));
         let created = client.create_new(&upload).await;
         let (id, key) = (text(&created["id"]), text(&created["key"]));
         let mut request = created["request"].clone();
-        request["headers"]["content-type"] = json!(content_type);
+        request["headers"]["content-type"] = json!(sent_type);
         assert_eq!(send_file(&request, file).await, 201);
         client.check(id).await.expect(202);
 
@@ -86,6 +91,28 @@ async fn rejects_and_deletes_what_the_url_does_not_refuse() {
             AZURITE.head(key).await.is_none().then_some(())
         })
         .await;
+    }
+}
+
+/// A client can make one with its URL, as a copy of a file elsewhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn rejects_a_file_without_a_type() {
+    let database = Database::new();
+    let receiver = WebhookReceiver::start().await;
+    let server = Server::start(&database, &receiver).await;
+    let client = server.client();
+    for promised_type in ["text/plain", "application/octet-stream"] {
+        let mut upload = azure_request(FILE.len());
+        upload["content_type"] = json!(promised_type);
+        let created = client.create_new(&upload).await;
+        let (id, key) = (text(&created["id"]), text(&created["key"]));
+        AZURITE.put(key, promised_type, FILE).await;
+        AZURITE.clear_content_type(key).await;
+        client.check(id).await.expect(202);
+
+        let read = client.wait_until_delivered(id, &["upload.rejected"]).await;
+        assert_eq!(read["rejection"]["code"], "content_type_mismatch");
     }
 }
 

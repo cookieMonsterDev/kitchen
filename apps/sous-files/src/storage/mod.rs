@@ -368,7 +368,10 @@ fn stored_file(
         size: text("content-length")
             .and_then(|size| size.parse().ok())
             .ok_or_else(|| missing("size"))?,
-        content_type: text("content-type"),
+        // A client chooses it at Azure. One that is not ASCII must not count as unreported.
+        content_type: headers
+            .get("content-type")
+            .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned()),
         // That of a multipart upload has the form `<base64>-<parts>`. It is not the
         // checksum of the file.
         checksum_sha256: text(SHA256_HEADER).filter(|checksum| is_sha256(checksum)),

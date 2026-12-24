@@ -192,7 +192,8 @@ pub async fn send_file(request: &Value, file: &[u8]) -> StatusCode {
     let method: Method = text(&request["method"]).parse().unwrap();
     let mut upload = reqwest::Client::new().request(method, text(&request["url"]));
     for (name, value) in request["headers"].as_object().unwrap() {
-        upload = upload.header(name, text(value));
+        // As bytes, because a client may send more than ASCII.
+        upload = upload.header(name, text(value).as_bytes());
     }
     let response = upload.body(file.to_vec()).send().await.unwrap();
     response.status()

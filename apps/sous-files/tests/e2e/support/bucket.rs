@@ -103,6 +103,17 @@ impl Bucket {
         assert!(response.status().is_success(), "{}", response.status());
     }
 
+    /// Removes the content type of a file at Azure.
+    pub async fn clear_content_type(&self, key: &str) {
+        let response = reqwest::Client::new()
+            .put(self.signed_url(&Method::PUT, key, "&comp=properties"))
+            .header("content-length", 0)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
     /// The content type and the bytes of a stored file.
     pub async fn get(&self, key: &str) -> (String, Vec<u8>) {
         let url = self.signed_url(&Method::GET, key, "");

@@ -237,7 +237,7 @@ A rejection has one of these codes:
 | `rejection.code` | Meaning |
 | --- | --- |
 | `size_mismatch` | The file has another size |
-| `content_type_mismatch` | The file is stored with another content type. Not checked for `application/octet-stream` |
+| `content_type_mismatch` | The file is stored with another content type. For `application/octet-stream` only Azure is checked: elsewhere the URL enforces the type, and SeaweedFS reports a guess instead |
 | `content_mismatch` | The first bytes clearly belong to another type, such as HTML sent as `image/png` |
 | `checksum_mismatch` | The file has another SHA-256 checksum |
 | `unreadable` | The client archived the file, encrypted it with a key of its own, let the provider copy it from another place and the copy was not finished, or gave it a time at which it disappears. This is possible only at [Azure](storage.md#azure-blob-storage) |
