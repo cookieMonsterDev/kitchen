@@ -5,10 +5,11 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 use axum::{
     body::{Body, HttpBody},
     extract::{Request, State},
-    http::{HeaderMap, header},
+    http::{HeaderMap, HeaderValue, header},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
+use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
@@ -17,8 +18,9 @@ use tokio::{
     time::timeout,
 };
 use tracing::warn;
+use url::form_urlencoded;
 
-use super::{Api, error::ApiError};
+use super::{Api, error::ApiError, id::Id};
 use crate::{
     config::{ApiKey, SecretHash},
     rate::RateLimiter,
@@ -31,6 +33,8 @@ const OPEN_REQUESTS_RETRY_AFTER: Duration = Duration::from_secs(1);
 
 pub struct Admission {
     request_slots: Arc<Semaphore>,
+    /// Half of them, so that the senders of bucket events leave the others to the API.
+    event_slots: Semaphore,
     credentials: HashMap<SecretHash, Credential>,
 }
 
@@ -54,20 +58,21 @@ impl Admission {
         });
         Self {
             request_slots: Arc::new(Semaphore::new(slots)),
+            event_slots: Semaphore::new(slots.div_ceil(2)),
             credentials: credentials.collect(),
         }
+    }
+
+    fn take_slot(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        Arc::clone(&self.request_slots)
+            .try_acquire_owned()
+            .map_err(|_| ApiError::unavailable("too many requests are running"))
     }
 
     /// The time of the lookup depends only on the hash of what was sent. An attacker cannot
     /// steer that hash towards a known one, so the time tells nothing about a secret.
     fn authenticate(&self, headers: &HeaderMap) -> Option<&Credential> {
-        let authorization = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-        let (scheme, secret) = authorization.split_once(' ')?;
-        if !scheme.eq_ignore_ascii_case("Bearer") {
-            return None;
-        }
-        let hash: SecretHash = Sha256::digest(secret.trim()).into();
-        self.credentials.get(&hash)
+        self.credentials.get(&hash(credentials(headers, "Bearer")?))
     }
 }
 
@@ -79,12 +84,10 @@ pub async fn admit(
     next: Next,
 ) -> Result<Response, ApiError> {
     let admission = &api.admission;
-    let slot = Arc::clone(&admission.request_slots)
-        .try_acquire_owned()
-        .map_err(|_| ApiError::unavailable("too many requests are running"))?;
-    let credential = admission
-        .authenticate(request.headers())
-        .ok_or_else(ApiError::unauthorized)?;
+    let slot = admission.take_slot()?;
+    let credential = admission.authenticate(request.headers()).ok_or_else(|| {
+        ApiError::unauthorized("send a known API key as Authorization: Bearer <key>")
+    })?;
     let key_slot = Arc::clone(&credential.request_slots)
         .try_acquire_owned()
         .map_err(|_| {
@@ -104,13 +107,52 @@ pub async fn admit(
     request
         .extensions_mut()
         .insert(Arc::clone(&credential.api_key));
-    let response = timeout(REQUEST_TIMEOUT, next.run(request))
+    let response = run(request, next).await?;
+    Ok(hold_slots(response, [slot, key_slot]))
+}
+
+/// Runs a request that finds a free slot and has the event token of its bucket. The answers to
+/// others do not tell whether the bucket exists or accepts events.
+pub async fn admit_sender(
+    State(api): State<Arc<Api>>,
+    Id(alias): Id,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let _slot = api.admission.take_slot()?;
+    let Some(token) = event_token(&request) else {
+        let error = ApiError::unauthorized("send the event token of this bucket");
+        let mut response = error.into_response();
+        // SNS sends the password in its URL only when it is asked for one.
+        let scheme = HeaderValue::from_static("Basic realm=\"bucket events\"");
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, scheme);
+        return Ok(response);
+    };
+    let token_sha256 = Some(hash(&token));
+    let bucket = api.buckets.get(&alias);
+    if bucket.is_none_or(|bucket| bucket.config.event_token_sha256 != token_sha256) {
+        let message = "no bucket with this alias accepts this event token";
+        return Err(ApiError::not_found(message));
+    }
+    let _event_slot = api.admission.event_slots.try_acquire().map_err(|_| {
+        ApiError::too_many(
+            "rate_limited",
+            "the senders of bucket events have too many open requests",
+            OPEN_REQUESTS_RETRY_AFTER,
+        )
+    })?;
+    run(request, next).await
+}
+
+async fn run(request: Request, next: Next) -> Result<Response, ApiError> {
+    timeout(REQUEST_TIMEOUT, next.run(request))
         .await
         .map_err(|_| {
             warn!("a request took too long");
             ApiError::unavailable("the request took too long")
-        })?;
-    Ok(hold_slots(response, [slot, key_slot]))
+        })
 }
 
 /// Part of an answer that waits to be sent.
@@ -143,4 +185,35 @@ fn hold_slots(mut response: Response, slots: [OwnedSemaphorePermit; 2]) -> Respo
             })
         }))
     })
+}
+
+/// Senders that cannot set headers have the token in the query or, as a password, in front of
+/// the host. The query comes first, because Google and Azure can send a header of their own.
+fn event_token(request: &Request) -> Option<String> {
+    let query = request.uri().query().unwrap_or_default();
+    let mut parameters = form_urlencoded::parse(query.as_bytes());
+    if let Some((_, token)) = parameters.find(|(name, _)| name == "token") {
+        return Some(token.into_owned());
+    }
+    let headers = request.headers();
+    if let Some(token) = credentials(headers, "Bearer") {
+        return Some(token.to_owned());
+    }
+    let user = BASE64_STANDARD
+        .decode(credentials(headers, "Basic")?)
+        .ok()?;
+    let (_, password) = str::from_utf8(&user).ok()?.split_once(':')?;
+    Some(password.to_owned())
+}
+
+/// The part of the `Authorization` header that follows this scheme.
+fn credentials<'a>(headers: &'a HeaderMap, expected_scheme: &str) -> Option<&'a str> {
+    let authorization = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, credentials) = authorization.split_once(' ')?;
+    let is_expected = scheme.eq_ignore_ascii_case(expected_scheme);
+    is_expected.then(|| credentials.trim())
+}
+
+fn hash(secret: &str) -> SecretHash {
+    Sha256::digest(secret).into()
 }

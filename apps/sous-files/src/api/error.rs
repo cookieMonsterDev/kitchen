@@ -37,9 +37,18 @@ impl ApiError {
         }
     }
 
-    pub fn unauthorized() -> Self {
-        let message = "send a known API key as Authorization: Bearer <key>";
+    pub fn unauthorized(message: &'static str) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message, None)
+    }
+
+    pub fn unknown_event() -> Self {
+        let message = "the body is not an event of a supported sender";
+        Self::new(StatusCode::BAD_REQUEST, "unknown_event", message, None)
+    }
+
+    pub fn body_too_large(message: &'static str) -> Self {
+        let status = StatusCode::PAYLOAD_TOO_LARGE;
+        Self::new(status, "body_too_large", message, None)
     }
 
     /// Does not tell whether the bucket exists.

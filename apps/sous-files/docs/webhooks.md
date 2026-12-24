@@ -21,7 +21,7 @@ echo "whsec_$(openssl rand -base64 32)"
 
 An API that only needs the finished file can wait for `file.ready` and ignore the job events. After a [retried job](api.md#retry-a-job), its event and `file.ready` are sent again.
 
-An upload can still complete after it expired, when its file is found later. This needs a [request for a check](api.md#ask-for-a-check), because an expired upload is no longer checked by itself. Treat `upload.completed` as final and `upload.expired` as "no file so far".
+An upload can still complete after it expired, when its file is found later. This needs a [request for a check](api.md#ask-for-a-check) or a [bucket event](bucket-events.md), because an expired upload is no longer checked by itself. Treat `upload.completed` as final and `upload.expired` as "no file so far".
 
 Answer `2xx` to types you do not know and ignore fields you do not know. Both may be added.
 

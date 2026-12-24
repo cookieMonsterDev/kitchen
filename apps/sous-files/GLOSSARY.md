@@ -48,6 +48,14 @@ _Avoid_: request ID
 Any hint from outside that a file may have arrived: the completion call or a bucket event. It is never proof, and leads to a check. Scheduled checks need no signal.
 _Avoid_: notification, callback
 
+**Bucket event**:
+A message in which a provider says that it stored files. Its sender is the provider itself or a service in between, such as Amazon SNS. It is a signal.
+_Avoid_: event (which sous-files sends), bucket notification
+
+**Event token**:
+The secret that the sender of bucket events must know. Each bucket has its own.
+_Avoid_: API key (which belongs to the user's backend)
+
 **Check**:
 One look at the bucket for the file of an upload, followed by verification when the file is there.
 _Avoid_: poll, scan

@@ -5,7 +5,7 @@ use axum::{
 
 use super::error::ApiError;
 
-/// The `{id}` of a path, with errors in the form of this API.
+/// The `{id}` or `{alias}` of a path, with errors in the form of this API.
 pub struct Id(pub String);
 
 impl<S: Send + Sync> FromRequestParts<S> for Id {
@@ -14,7 +14,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Id {
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
         match Path::<String>::from_request_parts(parts, state).await {
             Ok(Path(id)) => Ok(Self(id)),
-            Err(_) => Err(ApiError::not_found("no such ID")),
+            Err(_) => Err(ApiError::not_found("the path is not valid UTF-8")),
         }
     }
 }

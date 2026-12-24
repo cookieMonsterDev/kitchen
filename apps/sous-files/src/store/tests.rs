@@ -14,6 +14,7 @@ use super::{
     WaitingLimits,
     jobs::TAKE_JOBS,
     testing::{TestDatabase, new_job},
+    uploads::{OF_KEYS, REQUEST_CHECK},
 };
 use crate::{
     model::{
@@ -447,6 +448,81 @@ async fn remembers_a_signal_during_a_check() {
         .await
         .unwrap();
     take_one(&store, CheckReason::Signal).await;
+}
+
+#[tokio::test]
+async fn requests_checks_of_all_uploads_that_need_a_file() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    create_expired(&store, "expired.png").await;
+    let in_an_hour = Timestamp::now() + Duration::from_secs(3600);
+    let elsewhere = NewUpload {
+        bucket: "videos".to_owned(),
+        ..new_upload("elsewhere.png")
+    };
+    for upload in [new_upload("red flower.png"), new_upload("a.png"), elsewhere] {
+        let upload = NewUpload {
+            first_check_at: in_an_hour,
+            ..upload
+        };
+        create(&store, &upload).await;
+    }
+
+    let keys = ["red flower.png", "expired.png", "elsewhere.png", "unknown"];
+    let keys = || keys.map(str::to_owned).to_vec();
+    store.request_checks("photos", keys()).await.unwrap();
+    let checks = take(&store, CheckReason::Signal).await;
+    let mut taken: Vec<_> = checks.iter().map(|check| &*check.item.key).collect();
+    taken.sort_unstable();
+    assert_eq!(taken, ["expired.png", "red flower.png"]);
+
+    for check in &checks {
+        let is_recorded = store
+            .complete_upload(&check.lease, &file(), vec![], vec![])
+            .await
+            .unwrap();
+        assert!(is_recorded);
+    }
+    store.request_checks("photos", keys()).await.unwrap();
+    assert!(take(&store, CheckReason::Signal).await.is_empty());
+}
+
+#[tokio::test]
+async fn wakes_the_checks_only_for_keys_that_need_one() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    create(&store, &new_upload("a.png")).await;
+    for (keys, is_woken) in [
+        (vec![], false),
+        (vec!["unknown".to_owned()], false),
+        (vec!["a.png".to_owned()], true),
+    ] {
+        let mut wanted = Box::pin(store.checks_wanted.notified());
+        assert!(futures_util::poll!(&mut wanted).is_pending());
+        store.request_checks("photos", keys).await.unwrap();
+        assert_eq!(futures_util::poll!(&mut wanted).is_ready(), is_woken);
+    }
+}
+
+/// The steps in which SQLite runs a query, which needs no values for that.
+async fn query_plan(store: &Store, query: &str) -> String {
+    let query = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}"));
+    let steps: Vec<(i64, i64, i64, String)> = sqlx::query_as(query)
+        .fetch_all(&store.reader)
+        .await
+        .unwrap();
+    let steps: Vec<_> = steps.into_iter().map(|step| step.3).collect();
+    steps.join("\n")
+}
+
+#[tokio::test]
+async fn finds_the_uploads_of_keys_through_the_index() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let plan = query_plan(&store, &format!("{REQUEST_CHECK} {OF_KEYS}")).await;
+    let expected = "INDEX uploads_held_key (bucket=? AND object_key=?)";
+    assert!(plan.contains(expected), "{plan}");
+    assert!(!plan.contains("SCAN uploads"), "{plan}");
 }
 
 #[tokio::test]
@@ -1067,19 +1143,7 @@ async fn counts_an_upload_with_waiting_jobs_as_unfinished_once() {
 async fn finds_due_jobs_through_the_index() {
     let database = TestDatabase::new();
     let store = database.open().await;
-    let query = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {TAKE_JOBS}"));
-    let steps: Vec<(i64, i64, i64, String)> = sqlx::query_as(query)
-        .bind("token")
-        .bind(2)
-        .bind("photos")
-        .bind("image")
-        .bind(1)
-        .bind(10)
-        .fetch_all(&store.reader)
-        .await
-        .unwrap();
-    let plan: Vec<_> = steps.into_iter().map(|step| step.3).collect();
-    let plan = plan.join("\n");
+    let plan = query_plan(&store, TAKE_JOBS).await;
     assert!(
         plan.contains("INDEX jobs_queue (bucket=? AND class=? AND due_at<?)"),
         "{plan}"

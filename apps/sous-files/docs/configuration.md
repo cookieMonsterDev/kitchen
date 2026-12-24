@@ -18,7 +18,7 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | `SOUS_FILES_UPLOAD_GRACE_SECONDS` | `3600` | How long to look for a file after its URL has expired |
 | `SOUS_FILES_FIRST_CHECK_SECONDS` | `30` | Delay of the first scheduled check. Later delays double, up to 15 minutes |
 | `SOUS_FILES_SCHEDULED_CHECKS_PER_SECOND` | `50` | Scheduled checks a node starts per second for each bucket. Requested checks, and the first deletion of a rejected file, are not limited |
-| `SOUS_FILES_MAX_CONCURRENT_REQUESTS` | `1024` | Open API requests per node. More are answered with `503`. One API key can have half of them, and gets `429` beyond that |
+| `SOUS_FILES_MAX_CONCURRENT_REQUESTS` | `1024` | Open API requests per node. More are answered with `503`. One API key can have half of them, and so can the senders of [bucket events](bucket-events.md) together. They get `429` beyond that |
 | `SOUS_FILES_IMAGE_JOBS` | `2` | [Jobs](processing.md#limits) that make images for which a node runs ffmpeg at the same time |
 | `SOUS_FILES_IMAGE_TIMEOUT_SECONDS` | `120` | Time for each of these runs of ffmpeg |
 | `SOUS_FILES_IMAGE_MEMORY_BYTES` | `2684354560` | Memory for each of them, at least 256 MiB |
@@ -87,6 +87,7 @@ content_types = ["image/*", "application/pdf"]
 | `max_file_bytes` | 5 GiB | The largest file an upload may promise, up to 5,368,709,120,000 bytes (1000 × 5 GiB). Files above 5 GiB must be [sent in parts](api.md#send-a-large-file-in-parts). For Azure, both limits count 4000 MiB instead of 5 GiB |
 | `content_types` | all | Accepted types, such as `image/png` or `image/*` |
 | `keep_rejected` | `false` | Keep files that fail verification instead of deleting them |
+| `event_token_sha256` | none | SHA-256 of the event token, in hexadecimal. Turns on [bucket events](bucket-events.md) |
 
 [Storage](storage.md) has an example for each kind of provider, and the CORS rule, the permissions and the lifecycle rule a bucket needs.
 

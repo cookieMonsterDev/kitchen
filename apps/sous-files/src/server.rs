@@ -79,6 +79,7 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
         api_keys: config.api_keys,
         uploads: config.uploads,
         max_concurrent_requests: config.max_concurrent_requests,
+        client: client.clone(),
         telemetry: telemetry.clone(),
         recipes: Arc::clone(&recipes),
     };

@@ -89,6 +89,7 @@ pub fn bucket_config(provider: Provider, endpoint: &str) -> BucketConfig {
         max_file_bytes: 1000,
         content_types: vec![],
         keeps_rejected: false,
+        event_token_sha256: None,
     }
 }
 

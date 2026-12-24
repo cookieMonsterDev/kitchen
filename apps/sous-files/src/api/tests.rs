@@ -7,9 +7,11 @@ use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, Request, StatusCode},
 };
+use base64::{Engine, prelude::BASE64_STANDARD};
 use futures_util::StreamExt;
 use jiff::Timestamp;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 use super::*;
@@ -91,6 +93,7 @@ impl Node {
             uploads: upload_settings(),
             recipes: Arc::default(),
             max_concurrent_requests,
+            client: reqwest::Client::new(),
             telemetry: Telemetry::default(),
         };
         // `videos` exists, but no API key may use it.
@@ -629,4 +632,146 @@ async fn retries_only_a_failed_job_of_the_api_key() {
     assert_eq!(answer.body["id"], "job_1");
     assert_eq!(answer.body["status"], "pending");
     assert_eq!(answer.body["attempts"], 0);
+}
+
+/// Has the event token `event-token` for `photos`, and none for `videos`.
+async fn node_with_event_token() -> Node {
+    let config = BucketConfig {
+        event_token_sha256: Some(Sha256::digest("event-token").into()),
+        ..bucket_config(Provider::Seaweedfs, "http://bucket.invalid")
+    };
+    let photos = Bucket::new(config, reqwest::Client::new());
+    Node::with_bucket(photos, vec![api_key("web")], 10).await
+}
+
+fn bucket_event(path: &str, authorization: &str, body: impl Into<Body>) -> Request<Body> {
+    Request::post(format!("/v1/bucket-events/{path}"))
+        .header("authorization", authorization)
+        .body(body.into())
+        .unwrap()
+}
+
+fn stored(keys: impl IntoIterator<Item = String>) -> String {
+    let records = keys
+        .into_iter()
+        .map(|key| json!({ "eventName": "ObjectCreated:Put", "s3": { "object": { "key": key } } }));
+    json!({ "Records": records.collect::<Vec<_>>() }).to_string()
+}
+
+#[tokio::test]
+async fn a_bucket_event_starts_the_check_of_its_upload() {
+    let node = node_with_event_token().await;
+    node.record(Duration::ZERO).await;
+    let take = || {
+        node.store
+            .take_checks("photos", CheckReason::Signal, 10, LEASE)
+    };
+    for (key, count) in [("ann/dog.png", 0), ("ann/cat.png", 1), ("ann/cat.png", 0)] {
+        let body = stored([key.to_owned()]);
+        let request = bucket_event("photos", "Bearer event-token", body);
+        let answer = node.send(request).await;
+        assert_eq!((answer.status.as_u16(), answer.body), (200, json!({})));
+        assert_eq!(take().await.unwrap().len(), count, "{key}");
+    }
+}
+
+#[tokio::test]
+async fn takes_the_event_token_from_each_place() {
+    let node = node_with_event_token().await;
+    let basic = |user: &str| format!("Basic {}", BASE64_STANDARD.encode(user));
+    for (path, authorization) in [
+        ("photos", "Bearer event-token"),
+        ("photos", &basic("sns:event-token")),
+        ("photos", &basic(":event-token")),
+        ("photos?token=event-token", ""),
+        ("photos?a=1&token=event%2Dtoken", "Bearer token-of-google"),
+    ] {
+        let answer = node.send(bucket_event(path, authorization, "[]")).await;
+        assert_eq!(answer.status, 200, "{path} {authorization}");
+    }
+}
+
+#[tokio::test]
+async fn does_not_tell_a_sender_which_buckets_accept_events() {
+    let node = node_with_event_token().await;
+    for alias in ["photos", "videos", "unknown"] {
+        for authorization in ["", "Bearer", "Digest event-token", "Basic event-token"] {
+            let request = bucket_event(alias, authorization, unfinished_body());
+            let answer = node.send(request).await;
+            answer.assert_error(401, "unauthorized");
+            let challenge = &answer.headers["www-authenticate"];
+            assert_eq!(challenge, "Basic realm=\"bucket events\"");
+        }
+    }
+
+    let wrong = [
+        ("photos", "Bearer web-secret"),
+        ("photos", "Bearer "),
+        ("photos?token=other", "Bearer event-token"),
+        ("videos", "Bearer event-token"),
+        ("unknown", "Bearer event-token"),
+    ];
+    let mut bodies = vec![];
+    for (path, authorization) in wrong {
+        let request = bucket_event(path, authorization, unfinished_body());
+        let answer = node.send(request).await;
+        answer.assert_error(404, "not_found");
+        bodies.push(answer.body);
+    }
+    bodies.dedup();
+    assert_eq!(bodies.len(), 1);
+}
+
+#[tokio::test]
+async fn limits_bucket_events() {
+    let node = node_with_event_token().await;
+    let send = |body: String| node.send(bucket_event("photos", "Bearer event-token", body));
+    let keys = |count: usize| (0..count).map(|number| number.to_string());
+    assert_eq!(send(stored(keys(1000))).await.status, 200);
+    let too_many = send(stored(keys(1001))).await;
+    too_many.assert_error(413, "body_too_large");
+    let spaces = |count| " ".repeat(count) + "[]";
+    assert_eq!(send(spaces(256 * 1024 - 2)).await.status, 200);
+    let too_large = send(spaces(256 * 1024 - 1)).await;
+    too_large.assert_error(413, "body_too_large");
+    send("{}".to_owned())
+        .await
+        .assert_error(400, "unknown_event");
+
+    let busy = Node::with(vec![], 0).await;
+    let request = bucket_event("photos", "Bearer event-token", "[]");
+    busy.send(request).await.assert_error(503, "unavailable");
+}
+
+#[tokio::test]
+async fn senders_of_bucket_events_leave_slots_for_the_api() {
+    let node = node_with_event_token().await;
+    let send = |body: Body| {
+        let request = bucket_event("photos", "Bearer event-token", body);
+        node.router.clone().oneshot(request)
+    };
+    let mut open: Vec<_> = (0..5).map(|_| Box::pin(send(unfinished_body()))).collect();
+    for request in &mut open {
+        assert!(futures_util::poll!(request).is_pending());
+    }
+    let refused = node
+        .send(bucket_event("photos", "Bearer event-token", "[]"))
+        .await;
+    refused.assert_error(429, "rate_limited");
+    assert_eq!(refused.retry_after(), 1);
+    let answer = node.call("GET", "/v1/uploads/upl_1").await;
+    answer.assert_error(404, "not_found");
+}
+
+#[tokio::test]
+async fn answers_the_handshake_of_event_grid() {
+    let node = node_with_event_token().await;
+    let validation = json!([{
+        "eventType": "Microsoft.EventGrid.SubscriptionValidationEvent",
+        "data": { "validationCode": "512d38b6" },
+    }]);
+    let request = bucket_event("photos?token=event-token", "", validation.to_string());
+    let answer = node.send(request).await;
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.body, json!({ "validationResponse": "512d38b6" }));
 }

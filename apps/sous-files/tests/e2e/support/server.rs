@@ -28,6 +28,9 @@ const DEFAULT_API_KEY: &str = "web";
 
 const API_KEY_SECRET_PREFIX: &str = "e2e-api-key-secret-of-";
 
+/// The token of every bucket event in the tests.
+pub const EVENT_TOKEN: &str = "e2e-event-token";
+
 /// Longer than the default shutdown timeout with the time to hand work back.
 const STOP_TIMEOUT: Duration = Duration::from_secs(50);
 
@@ -261,6 +264,7 @@ impl Server {
         let webhook_secret = WEBHOOK_SECRET.trim_start_matches("whsec_");
         let forbidden = [
             API_KEY_SECRET_PREFIX,
+            EVENT_TOKEN,
             METADATA_MARKER,
             SEAWEEDFS.secret_access_key,
             GARAGE.secret_access_key,

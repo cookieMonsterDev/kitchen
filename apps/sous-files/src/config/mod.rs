@@ -392,6 +392,11 @@ mod tests {
                 "max_file_bytes = 5368709120001\nregion",
                 "bucket photos: max_file_bytes must be between 1 and 5368709120000",
             ),
+            (
+                "region",
+                "event_token_sha256 = \"hunter2\"\nregion",
+                "bucket photos: event_token_sha256 must be the 64 hexadecimal digits",
+            ),
         ] {
             let buckets = BUCKETS.replace(original, replacement);
             let message = problem(&[("BUCKETS", &buckets)]);

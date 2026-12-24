@@ -18,6 +18,16 @@ const COLUMNS: &str = "id, bucket, object_key, content_type, size, \
     checksum_sha256, owner, external_id, recipe, metadata, multipart, traceparent, status, \
     created_at, expires_at, checks_end_at, tries, file, rejection, finished_at";
 
+/// Asks for a check now, at `$1`. The lease of a running check stays; it ends with another
+/// check.
+pub(super) const REQUEST_CHECK: &str = "UPDATE uploads SET check_requested = 1, \
+    due_at = CASE WHEN lease_token IS NULL THEN $1 ELSE due_at END \
+    WHERE holds_key = 1 AND status IN ('pending', 'expired')";
+
+/// `$2` is the bucket, `$3` a JSON array of keys.
+pub(super) const OF_KEYS: &str =
+    "AND bucket = $2 AND object_key IN (SELECT value FROM json_each($3))";
+
 /// Most uploads one API key and one of its owners may have waiting for a file.
 #[derive(Clone, Copy, Debug)]
 pub struct WaitingLimits {
@@ -156,12 +166,8 @@ impl Store {
             .writer
             .run(ids, |(api_key_id, id), connection| {
                 Box::pin(async move {
-                    // The lease of a running check stays; it ends with another check.
                     let updated = sqlx::query(AssertSqlSafe(format!(
-                        "UPDATE uploads SET check_requested = 1, \
-                         due_at = CASE WHEN lease_token IS NULL THEN $1 ELSE due_at END \
-                         WHERE id = $2 AND api_key_id = $3 AND holds_key = 1 \
-                         AND status IN ('pending', 'expired') RETURNING {COLUMNS}",
+                        "{REQUEST_CHECK} AND id = $2 AND api_key_id = $3 RETURNING {COLUMNS}",
                     )))
                     .bind(Timestamp::now().as_millisecond())
                     .bind(id)
@@ -179,6 +185,35 @@ impl Store {
             self.checks_wanted.notify_waiters();
         }
         Ok(upload)
+    }
+
+    /// Asks for a check now of each upload that holds one of these keys and can need one.
+    pub async fn request_checks(&self, bucket: &str, keys: Vec<String>) -> Result<(), StoreError> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let requested = self
+            .writer
+            .run(
+                (bucket.to_owned(), to_json(&keys)),
+                |(bucket, keys), connection| {
+                    Box::pin(async move {
+                        let updated =
+                            sqlx::query(AssertSqlSafe(format!("{REQUEST_CHECK} {OF_KEYS}")))
+                                .bind(Timestamp::now().as_millisecond())
+                                .bind(bucket)
+                                .bind(keys)
+                                .execute(connection)
+                                .await?;
+                        Ok(updated.rows_affected())
+                    })
+                },
+            )
+            .await?;
+        if requested > 0 {
+            self.checks_wanted.notify_waiters();
+        }
+        Ok(())
     }
 
     /// Counts the uploads of each bucket that still need a check or a job.

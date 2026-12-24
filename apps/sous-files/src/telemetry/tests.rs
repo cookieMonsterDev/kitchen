@@ -426,6 +426,7 @@ impl Journey {
             uploads: upload_settings(),
             recipes: Arc::default(),
             max_concurrent_requests: 10,
+            client: http.clone(),
             telemetry: telemetry.clone(),
         };
         let router = api::router(store.clone(), Arc::clone(&buckets), api);

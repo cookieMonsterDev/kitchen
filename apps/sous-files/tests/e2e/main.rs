@@ -2,6 +2,7 @@
 
 mod access;
 mod azure;
+mod bucket_events;
 mod conversions;
 mod expiry;
 mod fixtures;

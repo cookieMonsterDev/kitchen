@@ -72,6 +72,20 @@ Choices that are not obvious from the code, with the reason for each.
 
 **An empty file cannot be sent in parts.** Garage refuses an empty part, and an empty file needs none.
 
+## Bucket events
+
+**A token is enough, signatures are not checked.** SNS, Event Grid, Pub/Sub and B2 each sign in their own way, with keys that would have to be fetched or configured. The token only keeps strangers from causing work: an event starts a check, and the bucket decides.
+
+**Every reading of a key is tried.** S3 encodes keys like a form, Azure as part of a URL, and Ceph sends them as they are, although its events look like those of S3. Not every sender documents what it does. A wrong reading at worst starts a check that finds no file. All readings together cost one query.
+
+**An unknown body is refused, an unknown kind of event is not.** The error shows a wrong setup in the monitoring of the sender. Events about deleted files are normal and need no answer that causes a retry.
+
+**All senders together have half of the request slots.** The token is in the URL of some, so it can leak. Whoever has it must not be able to stop the API.
+
+**A request without a token gets `401`, one with a wrong token `404`.** SNS sends the password in its URL only after a `401`. All aliases answer alike, so nobody learns which buckets exist or accept events.
+
+**sous-files confirms a subscription of SNS itself.** Otherwise it would have to log a URL that contains a secret, for somebody to open. It is the only request to an address from outside, so it needs the right token, goes only to `https://sns.<region>.amazonaws.com` (or `.com.cn`), and follows no redirect.
+
 ## Processing
 
 **A job makes the outputs of one recipe entry.** One failed conversion then does not repeat or hide the others, and each can be retried alone. The price is that every job downloads and examines the file again. The sizes of a thumbnail belong together, so they are one job.

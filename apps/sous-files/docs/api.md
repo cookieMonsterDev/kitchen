@@ -9,12 +9,13 @@ Requests and answers are JSON. Times are RFC 3339 in UTC, sizes are bytes and ch
 | [`POST /v1/uploads/{id}/check`](#ask-for-a-check) | Report that the file was sent |
 | [`POST /v1/jobs/{id}/retry`](#retry-a-job) | Run a failed job again |
 | [`POST /v1/events/{id}/redeliver`](#redeliver-an-event) | Send a webhook event again |
+| [`POST /v1/bucket-events/{alias}`](#receive-a-bucket-event) | Receive a report of the bucket that it stored files |
 | `GET /health/live` | `200` while the process runs |
 | `GET /health/ready` | `200` while the node can read its database, otherwise `503` |
 
 ## Authentication
 
-Every endpoint except the health endpoints needs an API key:
+Every endpoint needs an API key, except the health endpoints and the one for [bucket events](#receive-a-bucket-event):
 
 ```
 Authorization: Bearer <key>
@@ -229,7 +230,7 @@ The answer is `200` with the upload as above, without `request` or `multipart`, 
 | `pending` | Waiting for the file, or verifying it |
 | `completed` | The file is stored and verified. `file.version` identifies the verified bytes |
 | `rejected` | The file did not match the upload. `rejection` has a `code` and a `message` |
-| `expired` | No file arrived in time, or not all of its parts. It is only checked again when you ask for it, and can then still become `completed`. The parts of a multipart upload are deleted, so create a new upload instead |
+| `expired` | No file arrived in time, or not all of its parts. It is only checked again when you ask for it or a [bucket event](bucket-events.md) names its key, and can then still become `completed`. Except at Azure, the parts of a multipart upload are deleted, so create a new upload instead |
 
 A rejection has one of these codes:
 
@@ -258,7 +259,7 @@ curl -X POST https://files.example.com/v1/uploads/upl_01a2a3e8f640704cb667567975
   -H "Authorization: Bearer $API_KEY"
 ```
 
-Call this once, when the client reports that it has sent the file. The answer is `202` with the upload as it is now; the result follows as a webhook. Without this call the file of a `pending` upload is still found, only later. An `expired` upload is checked only by this call, as long as no newer upload has its key. For a completed or rejected upload the call changes nothing.
+Call this once, when the client reports that it has sent the file. The answer is `202` with the upload as it is now; the result follows as a webhook. Without this call the file of a `pending` upload is still found, only later. An `expired` upload is checked only after this call or a [bucket event](bucket-events.md), as long as no newer upload has its key. For a completed or rejected upload the call changes nothing.
 
 ## Retry a job
 
@@ -278,6 +279,16 @@ curl -X POST https://files.example.com/v1/events/evt_01a2a3e91b0c7a30b5d1c2f4e6a
 
 Starts a new series of tries, also for an event that was already delivered. While a try is running, the new series starts only if that try fails. The answer is `202` with the event, in the form shown under `events`.
 
+## Receive a bucket event
+
+Your provider calls `POST /v1/bucket-events/{alias}` when it has stored a file, so that the check starts even if no client asks for it. [Bucket events](bucket-events.md) describes the setup of each provider.
+
+- `{alias}` is that of the bucket. It must have an `event_token_sha256`.
+- The event token is accepted as `Authorization: Bearer <token>`, as the password of basic authentication, or as `?token=<token>`. The one in the query counts if there are several.
+- The body is the event as the provider sends it, of at most 256 KiB and 1000 files. The `Content-Type` does not matter.
+
+The answer is `200` with `{}` as soon as the checks are requested, also when no upload waits for the file. Events that report something else, such as a deleted file, are ignored. The handshakes of Amazon SNS and Azure Event Grid are answered too.
+
 ## Errors
 
 ```json
@@ -289,14 +300,15 @@ Decide by `code`; the text of `message` may change.
 | Status | `code` | Meaning | Send again? |
 | --- | --- | --- | --- |
 | `400` | `malformed_json` | The body is not JSON | No |
-| `401` | `unauthorized` | The API key is missing or unknown | No |
+| `400` | `unknown_event` | The body is not a [bucket event](#receive-a-bucket-event) of a supported sender | No |
+| `401` | `unauthorized` | The API key is missing or unknown, or a bucket event has no token | No |
 | `403` | `forbidden` | The API key may not use this bucket and key, or the bucket is not configured | No |
-| `404` | `not_found` | No such path, upload, job or event for this API key | No |
+| `404` | `not_found` | No such path, upload, job or event for this API key, or no bucket with this alias accepts this event token | No |
 | `405` | `method_not_allowed` | The path does not support the method | No |
 | `409` | `idempotency_conflict` | The `Idempotency-Key` belongs to a different request | With a new `Idempotency-Key` |
 | `409` | `key_taken` | Another file or upload has the key | With another `key` |
 | `409` | `job_not_failed` | Only a failed job can be retried | No |
-| `413` | `body_too_large` | The request body exceeds 64 KiB | No |
+| `413` | `body_too_large` | The request body exceeds 64 KiB, or a bucket event exceeds 256 KiB or 1000 files | No |
 | `415` | `unsupported_media_type` | `Content-Type` is not `application/json` | No |
 | `422` | `invalid_request` | A field or the `Idempotency-Key` is invalid; `message` names it | No |
 | `422` | `file_too_large` | `size` exceeds the limit of the bucket | No |
@@ -304,7 +316,7 @@ Decide by `code`; the text of `message` may change.
 | `422` | `content_type_not_allowed` | The bucket does not accept the `content_type` | No |
 | `422` | `unknown_recipe` | No recipe has the name in `recipe` | No |
 | `422` | `recipe_not_applicable` | The `recipe` has a job that does not support the `content_type` | No |
-| `429` | `rate_limited` | The API key sends too many requests, or has too many open at once | After `Retry-After` |
+| `429` | `rate_limited` | The API key sends too many requests, or has too many open at once. For [bucket events](bucket-events.md): all senders together have too many open | After `Retry-After` |
 | `429` | `too_many_waiting_uploads` | The API key or the owner has too many `pending` uploads | After `Retry-After` |
 | `503` | `unavailable` | The node is at capacity, a request took over 30 seconds, or the database or bucket is unavailable | After `Retry-After` |
 

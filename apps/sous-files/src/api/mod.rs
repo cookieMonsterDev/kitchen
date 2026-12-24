@@ -1,6 +1,7 @@
 //! The HTTP API. `docs/api.md` describes it for callers.
 
 mod admission;
+mod bucket_events;
 mod error;
 mod events;
 mod health;
@@ -26,7 +27,7 @@ use crate::{
     store::Store,
     telemetry::{Telemetry, record_request},
 };
-use admission::{Admission, admit};
+use admission::{Admission, admit, admit_sender};
 use error::ApiError;
 
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -36,6 +37,7 @@ pub struct ApiConfig {
     pub uploads: UploadSettings,
     pub recipes: Arc<Recipes>,
     pub max_concurrent_requests: u32,
+    pub client: reqwest::Client,
     pub telemetry: Telemetry,
 }
 
@@ -46,6 +48,7 @@ struct Api {
     uploads: UploadSettings,
     recipes: Arc<Recipes>,
     admission: Admission,
+    client: reqwest::Client,
 }
 
 pub fn router(store: Store, buckets: Arc<Buckets>, config: ApiConfig) -> Router {
@@ -55,7 +58,12 @@ pub fn router(store: Store, buckets: Arc<Buckets>, config: ApiConfig) -> Router 
         uploads: config.uploads,
         recipes: config.recipes,
         admission: Admission::new(config.api_keys, config.max_concurrent_requests),
+        client: config.client,
     });
+    let bucket_events = Router::new()
+        .route("/v1/bucket-events/{alias}", post(bucket_events::receive))
+        .route_layer(DefaultBodyLimit::max(bucket_events::MAX_BODY_BYTES))
+        .route_layer(from_fn_with_state(Arc::clone(&api), admit_sender));
     let routes = Router::new()
         .route("/v1/uploads", post(uploads::create))
         .route("/v1/uploads/{id}", get(uploads::read))
@@ -65,6 +73,7 @@ pub fn router(store: Store, buckets: Arc<Buckets>, config: ApiConfig) -> Router 
         .route_layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Covers only the routes above: probes must work without a key and under load.
         .route_layer(from_fn_with_state(Arc::clone(&api), admit))
+        .merge(bucket_events)
         .route_layer(from_fn_with_state(config.telemetry, record_request))
         .with_state(api);
     add_health(routes, store)

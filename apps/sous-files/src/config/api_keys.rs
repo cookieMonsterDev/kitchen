@@ -47,6 +47,13 @@ fn default_max_waiting_uploads_per_owner() -> u32 {
     100
 }
 
+pub fn parse_hash(field: &str, text: &str) -> Result<SecretHash, String> {
+    let mut hash = SecretHash::default();
+    hex::decode_to_slice(text, &mut hash)
+        .map_err(|_| format!("{field} must be the 64 hexadecimal digits of a SHA-256"))?;
+    Ok(hash)
+}
+
 /// Checks the keys against the configured bucket aliases.
 pub fn resolve<'a>(
     entries: BTreeMap<String, ApiKeyEntry>,
@@ -59,10 +66,8 @@ pub fn resolve<'a>(
     entries
         .into_iter()
         .map(|(id, entry)| {
-            let mut secret_sha256 = SecretHash::default();
-            hex::decode_to_slice(&entry.secret_sha256, &mut secret_sha256).map_err(|_| {
-                format!("key {id}: secret_sha256 must be the 64 hexadecimal digits of a SHA-256")
-            })?;
+            let secret_sha256 = parse_hash("secret_sha256", &entry.secret_sha256)
+                .map_err(|problem| format!("key {id}: {problem}"))?;
             if !hashes.insert(secret_sha256) {
                 return Err(format!("key {id}: another key has the same secret"));
             }

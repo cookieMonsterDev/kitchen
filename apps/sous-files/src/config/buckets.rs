@@ -4,7 +4,10 @@ use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::Deserialize;
 use url::Url;
 
-use super::secret::Secret;
+use super::{
+    api_keys::{SecretHash, parse_hash},
+    secret::Secret,
+};
 use crate::content_type::ContentTypePattern;
 
 /// The largest file one `PUT` can store at S3 and most compatible providers, and also the
@@ -63,6 +66,8 @@ pub struct BucketConfig {
     /// Accepted content types. Empty means all.
     pub content_types: Vec<ContentTypePattern>,
     pub keeps_rejected: bool,
+    /// Of the token that senders of bucket events must have. `None` refuses all events.
+    pub event_token_sha256: Option<SecretHash>,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +85,7 @@ pub struct BucketEntry {
     content_types: Vec<ContentTypePattern>,
     #[serde(default)]
     keep_rejected: bool,
+    event_token_sha256: Option<String>,
 }
 
 /// Buckets by alias.
@@ -163,6 +169,10 @@ fn resolve_entry(entry: BucketEntry) -> Result<BucketConfig, String> {
     if !(1..=limit).contains(&max_file_bytes) {
         return Err(format!("max_file_bytes must be between 1 and {limit}"));
     }
+    let event_token_sha256 = entry
+        .event_token_sha256
+        .map(|hash| parse_hash("event_token_sha256", &hash))
+        .transpose()?;
     Ok(BucketConfig {
         provider: entry.provider,
         name: entry.bucket,
@@ -174,6 +184,7 @@ fn resolve_entry(entry: BucketEntry) -> Result<BucketConfig, String> {
         max_file_bytes,
         content_types: entry.content_types,
         keeps_rejected: entry.keep_rejected,
+        event_token_sha256,
     })
 }
 
