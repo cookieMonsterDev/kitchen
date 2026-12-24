@@ -1,6 +1,8 @@
 //! Every supported conversion. They need the ffmpeg of the Docker image, so these tests do
 //! nothing when the built binary is tested.
 
+use std::time::Duration;
+
 use futures_util::future::join_all;
 use image::{ImageFormat, RgbaImage};
 use serde_json::{Value, json};
@@ -30,6 +32,10 @@ const AUDIO_FORMATS: [(&str, &str, &str, &str); 5] = [
     ("wav", "wav", "audio/wav", "pcm_s16le"),
 ];
 
+/// The files of a test wait for each other, because only a few jobs run at a time. For each image
+/// of an HDR video ffmpeg first computes a table of colors, which takes seconds on a slow machine.
+const PATIENCE: Duration = Duration::from_secs(60);
+
 /// A server with one recipe for all of its files.
 struct Kitchen {
     server: Server,
@@ -41,7 +47,8 @@ impl Kitchen {
     async fn open(patterns: &[&str], jobs: &str) -> Self {
         let recipe = format!("[[recipe]]\nname = \"all\"\nmatch = {patterns:?}\n{jobs}");
         let database = Database::new();
-        let receiver = WebhookReceiver::start().await;
+        let mut receiver = WebhookReceiver::start().await;
+        receiver.patience = PATIENCE;
         let server = ServerConfig::new(&database, &receiver)
             .set("RECIPES", recipe)
             .start()
