@@ -14,7 +14,7 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | `SOUS_FILES_RECIPES` | none | [Recipes](processing.md#recipes), in TOML. Without them nothing is processed |
 | `SOUS_FILES_ROLE` | `all` | What the node does: `all`, `api` or `processing`. See [Roles](#roles) |
 | `SOUS_FILES_LISTEN_ADDR` | `0.0.0.0:8080` | Address of the HTTP server |
-| `SOUS_FILES_UPLOAD_URL_LIFETIME_SECONDS` | `3600` | How long a presigned URL works, at most 7 days |
+| `SOUS_FILES_UPLOAD_URL_LIFETIME_SECONDS` | `3600` | How long presigned URLs work, at most 7 days. All [parts](api.md#send-a-large-file-in-parts) of a large file must be sent in this time |
 | `SOUS_FILES_UPLOAD_GRACE_SECONDS` | `3600` | How long to look for a file after its URL has expired |
 | `SOUS_FILES_FIRST_CHECK_SECONDS` | `30` | Delay of the first scheduled check. Later delays double, up to 15 minutes |
 | `SOUS_FILES_SCHEDULED_CHECKS_PER_SECOND` | `50` | Scheduled checks a node starts per second for each bucket. Requested checks, and the first deletion of a rejected file, are not limited |
@@ -78,11 +78,11 @@ content_types = ["image/*", "application/pdf"]
 | `access_key_id`, `secret_access_key` | required | Credentials that reach only this bucket |
 | `region`, `endpoint` | [by provider](storage.md#providers) | Where the provider is |
 | `public_endpoint` | `endpoint` | Where clients reach it, when that is another address |
-| `max_file_bytes` | 5 GiB | The largest file an upload may promise |
+| `max_file_bytes` | 5 GiB | The largest file an upload may promise, up to 5,368,709,120,000 bytes (1000 × 5 GiB). Files above 5 GiB must be [sent in parts](api.md#send-a-large-file-in-parts) |
 | `content_types` | all | Accepted types, such as `image/png` or `image/*` |
 | `keep_rejected` | `false` | Keep files that fail verification instead of deleting them |
 
-[Storage](storage.md) has an example for each kind of provider, and the CORS rule and permissions a bucket needs.
+[Storage](storage.md) has an example for each kind of provider, and the CORS rule, the permissions and the lifecycle rule a bucket needs.
 
 An alias must stay configured while uploads use it: their checks and jobs wait until it is back, and a node warns about them when it starts. Two aliases cannot share one bucket. To give clients different rights in it, use API keys with different prefixes.
 

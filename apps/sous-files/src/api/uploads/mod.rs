@@ -9,10 +9,11 @@ use axum::{
 };
 use jiff::Timestamp;
 use serde::Serialize;
+use tracing::warn;
 
 use super::{Api, error::ApiError, id::Id};
 use crate::{
-    config::{ApiKey, BucketConfig},
+    config::{ApiKey, BucketConfig, MAX_SINGLE_PUT_BYTES},
     model::{Event, File, Job, Metadata, NewUpload, Rejection, Upload, UploadStatus, new_id},
     storage::{Bucket, PresignedRequest, PutConditions},
     store::{CreateOutcome, IdempotencyLookup, UploadDetails, WaitingLimits},
@@ -46,9 +47,18 @@ pub struct UploadBody {
     #[serde(skip_serializing_if = "Option::is_none")]
     request: Option<PresignedRequest>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    multipart: Option<PresignedParts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     jobs: Option<Vec<Job>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     events: Option<Vec<Event>>,
+}
+
+/// What a client must send to store a file in parts.
+#[derive(Serialize)]
+struct PresignedParts {
+    part_size: u64,
+    parts: Vec<PresignedRequest>,
 }
 
 impl From<Upload> for UploadBody {
@@ -71,6 +81,7 @@ impl From<Upload> for UploadBody {
             file: upload.file,
             rejection: upload.rejection,
             request: None,
+            multipart: None,
             jobs: None,
             events: None,
         }
@@ -106,6 +117,12 @@ pub async fn create(
     if bucket.is_taken(&request.key).await? {
         return Err(key_taken());
     }
+    let multipart = if request.multipart {
+        let start = bucket.start_multipart(&request.key, &request.content_type, request.size);
+        Some(start.await?)
+    } else {
+        None
+    };
 
     let created_at = current_second();
     let expires_at = created_at + api.uploads.url_lifetime;
@@ -123,6 +140,7 @@ pub async fn create(
         external_id: request.external_id,
         recipe,
         metadata: request.metadata,
+        multipart,
         traceparent: current_traceparent().or_else(|| traceparent(&headers)),
         created_at,
         expires_at,
@@ -133,7 +151,18 @@ pub async fn create(
         per_api_key: api_key.max_waiting_uploads,
         per_owner: api_key.max_waiting_uploads_per_owner,
     };
-    match api.store.create_upload(upload, limits).await? {
+    let key = upload.key.clone();
+    let multipart = upload.multipart.clone();
+    let outcome = api.store.create_upload(upload, limits).await;
+    if let Some(multipart) = multipart
+        && !matches!(outcome, Ok(CreateOutcome::Created(_)))
+    {
+        let aborted = bucket.abort_multipart(&key, &multipart).await;
+        if let Err(error) = aborted {
+            warn!(%error, "cannot abort the multipart upload of a refused request");
+        }
+    }
+    match outcome? {
         CreateOutcome::Created(upload) => {
             Ok((StatusCode::CREATED, Json(with_request(*upload, bucket))))
         }
@@ -199,6 +228,12 @@ fn check_bucket_limits(bucket: &BucketConfig, request: &CreateRequest) -> Result
             format!("size must be at most {limit} for this bucket"),
         ));
     }
+    if request.size > MAX_SINGLE_PUT_BYTES && !request.multipart {
+        return Err(ApiError::unprocessable(
+            "multipart_required",
+            format!("a file of more than {MAX_SINGLE_PUT_BYTES} bytes needs \"multipart\": true"),
+        ));
+    }
     let is_accepted = bucket.content_types.is_empty()
         || bucket
             .content_types
@@ -222,26 +257,33 @@ fn repeated(upload: Upload, bucket: &Bucket) -> (StatusCode, Json<UploadBody>) {
     (StatusCode::OK, Json(with_request(upload, bucket)))
 }
 
-/// Adds the presigned request while the client can still use it. It is signed with the times
-/// of the record, so a repeated request gets the same URL.
+/// Adds what the client must send, while it can still do so. It is signed with the times of
+/// the record, so a repeated request gets the same URLs.
 fn with_request(upload: Upload, bucket: &Bucket) -> UploadBody {
     let is_usable = upload.status == UploadStatus::Pending && Timestamp::now() < upload.expires_at;
-    let request = is_usable.then(|| {
+    if !is_usable {
+        return upload.into();
+    }
+    let (key, size, signed_at) = (&upload.key, upload.size, upload.created_at);
+    let lifetime = upload.expires_at.duration_since(signed_at).unsigned_abs();
+    let (request, multipart) = if let Some(multipart) = &upload.multipart {
+        let parts = PresignedParts {
+            part_size: multipart.part_size,
+            parts: bucket.presign_parts(key, multipart, size, signed_at, lifetime),
+        };
+        (None, Some(parts))
+    } else {
         let conditions = PutConditions {
             content_type: &upload.content_type,
-            size: upload.size,
+            size,
             checksum_sha256: upload.checksum_sha256.as_deref(),
         };
-        let lifetime = upload.expires_at.duration_since(upload.created_at);
-        bucket.presign_put(
-            &upload.key,
-            conditions,
-            upload.created_at,
-            lifetime.unsigned_abs(),
-        )
-    });
+        let request = bucket.presign_put(key, conditions, signed_at, lifetime);
+        (Some(request), None)
+    };
     UploadBody {
         request,
+        multipart,
         ..upload.into()
     }
 }

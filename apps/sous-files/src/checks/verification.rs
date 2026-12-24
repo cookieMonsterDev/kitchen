@@ -3,6 +3,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
+use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError};
 
 use super::signatures::{HEAD_BYTES, conflicts};
 use crate::{
@@ -15,11 +16,18 @@ use crate::{
 pub enum Finding {
     /// The bucket has no file at the key.
     Absent,
+    /// The file is large, and too many of them are being read already.
+    Postponed,
     Verified(File),
     Rejected(Rejection),
 }
 
-pub async fn inspect(bucket: &Bucket, upload: &Upload) -> Result<Finding, StorageError> {
+/// Reads a large file to its end only with a permit of `large_file_reads`.
+pub async fn inspect(
+    bucket: &Bucket,
+    upload: &Upload,
+    large_file_reads: &Semaphore,
+) -> Result<Finding, StorageError> {
     let Some(mut stored) = bucket.stat(&upload.key).await? else {
         return Ok(Finding::Absent);
     };
@@ -27,6 +35,9 @@ pub async fn inspect(bucket: &Bucket, upload: &Upload) -> Result<Finding, Storag
     let mut verdict = verify(upload, &stored, &head);
     let needs_checksum = upload.checksum_sha256.is_some() && stored.checksum_sha256.is_none();
     if verdict.is_ok() && needs_checksum {
+        let Ok(_permit) = admit_read(stored.size, large_file_reads) else {
+            return Ok(Finding::Postponed);
+        };
         stored.checksum_sha256 = Some(compute_checksum(bucket, upload, &stored).await?);
         verdict = verify(upload, &stored, &head);
     }
@@ -40,6 +51,20 @@ pub async fn inspect(bucket: &Bucket, upload: &Upload) -> Result<Finding, Storag
         }),
         Err(rejection) => Finding::Rejected(rejection),
     })
+}
+
+/// Reading a file up to this size takes about as long as the other requests of a check.
+const MAX_QUICK_READ_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Fails instead of waiting for a permit, which would keep the place of another check.
+fn admit_read(
+    bytes: u64,
+    large_file_reads: &Semaphore,
+) -> Result<Option<SemaphorePermit<'_>>, TryAcquireError> {
+    if bytes <= MAX_QUICK_READ_BYTES {
+        return Ok(None);
+    }
+    large_file_reads.try_acquire().map(Some)
 }
 
 /// Means only "unknown". SeaweedFS then reports a type it guesses from the key.
@@ -149,6 +174,19 @@ mod tests {
                 version_id: None,
             },
         }
+    }
+
+    #[test]
+    fn only_large_files_need_a_permit() {
+        let permits = Semaphore::new(1);
+        let large = MAX_QUICK_READ_BYTES + 1;
+        let _permit = admit_read(large, &permits).unwrap().unwrap();
+        assert!(admit_read(large, &permits).is_err());
+        assert!(
+            admit_read(MAX_QUICK_READ_BYTES, &permits)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@ Requests and answers are JSON. Times are RFC 3339 in UTC, sizes are bytes and ch
 
 | Endpoint | Purpose |
 | --- | --- |
-| [`POST /v1/uploads`](#create-an-upload) | Create an upload and get its presigned URL |
+| [`POST /v1/uploads`](#create-an-upload) | Create an upload and get its presigned URLs |
 | [`GET /v1/uploads/{id}`](#read-an-upload) | Read an upload, its jobs and its events |
 | [`POST /v1/uploads/{id}/check`](#ask-for-a-check) | Report that the file was sent |
 | [`POST /v1/jobs/{id}/retry`](#retry-a-job) | Run a failed job again |
@@ -45,12 +45,13 @@ curl -X POST https://files.example.com/v1/uploads \
 | `bucket` | Alias of a configured bucket |
 | `key` | 1 to 900 bytes, no control characters. No segment between `/` may be empty, `.` or `..`, or end in `.outputs` |
 | `content_type` | The type the file is stored with, such as `image/png`. Parameters are allowed, commas are not |
-| `size` | Exact size of the file |
+| `size` | Exact size of the file. More than 5 GiB needs `multipart` |
 | `checksum_sha256` | Optional. SHA-256 of the file, in base64 rather than hexadecimal |
 | `owner` | 1 to 255 bytes, no control characters |
 | `external_id` | Optional. [The ID of your own record](#link-it-to-your-own-record), with 1 to 255 bytes and no control characters |
 | `metadata` | Optional. Any JSON object of at most 8 KiB, returned in answers and webhooks |
 | `recipe` | Optional. Name of the [recipe](processing.md#recipes) to run on the file, or `none`. Without it, the `content_type` decides |
+| `multipart` | Optional. `true` to [send the file in parts](#send-a-large-file-in-parts), which needs a `size` of at least 1 |
 
 Unknown fields are refused. The answer is `201`:
 
@@ -80,7 +81,7 @@ Unknown fields are refused. The answer is `201`:
 }
 ```
 
-`recipe` is the one that will run, or `null` for none. `request` appears only in this answer. Anyone who has its URL can store the file until `expires_at`, so keep it out of logs.
+`recipe` is the one that will run, or `null` for none. `request` appears only in this answer. With `multipart`, the answer has [`multipart`](#send-a-large-file-in-parts) instead. Anyone who has a presigned URL can use it until `expires_at`, so keep it out of logs.
 
 ### Link it to your own record
 
@@ -92,7 +93,7 @@ The same ID also makes a good `Idempotency-Key`: if your API stops before it has
 
 `Idempotency-Key` is required: 1 to 255 visible ASCII characters, unique for each upload of an API key. After a timeout or a `5xx`, send the same request with the same key:
 
-- The same body returns the same upload with `200`. `request` has the same URL, and is missing once the upload is no longer `pending` or the URL has expired.
+- The same body returns the same upload with `200`. `request` or `multipart` has the same URLs, and is missing once the upload is no longer `pending` or the URLs have expired.
 - A different body returns `409 idempotency_conflict`. The order and spacing of the JSON do not matter.
 
 ### Send the file
@@ -115,6 +116,60 @@ Any `2xx` answer of the provider means that the file is stored. Then [ask for a 
 
 An upload keeps its key until it is `expired`, or `rejected` and its file is deleted. To try again after that, create a new upload with a new `Idempotency-Key`.
 
+### Send a large file in parts
+
+A single `PUT` can store at most 5 GiB, and starts again from zero when the connection breaks. With `"multipart": true` the client sends the file in parts and repeats only those that fail. This is worthwhile from about 100 MB, and required above 5 GiB. The largest file has 1000 parts of 5 GiB, if the [bucket](configuration.md#buckets) allows it.
+
+The answer then has `multipart` instead of `request`:
+
+```json
+{
+  "multipart": {
+    "part_size": 16777216,
+    "parts": [
+      { "method": "PUT", "url": "https://…", "headers": {} },
+      { "method": "PUT", "url": "https://…", "headers": {} }
+    ]
+  }
+}
+```
+
+Cut the file into pieces of `part_size` bytes. The first piece belongs to the first entry of `parts`, and the last piece is the rest. There are at most 1000 parts of at least 16 MiB. This sends four at a time:
+
+```js
+async function sendParts(file, { part_size, parts }) {
+  const waiting = [...parts.entries()];
+
+  async function sendNext() {
+    while (waiting.length > 0) {
+      const [index, part] = waiting.shift();
+      const start = index * part_size;
+      await sendPart(part, file.slice(start, start + part_size));
+    }
+  }
+
+  await Promise.all([sendNext(), sendNext(), sendNext(), sendNext()]);
+}
+
+async function sendPart({ method, url, headers }, body) {
+  for (const seconds of [0, 1, 2, 4, 8, 16]) {
+    await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+    const response = await fetch(url, { method, headers, body }).catch(() => null);
+    if (response?.ok) return;
+    if ([403, 404].includes(response?.status)) break;
+  }
+  throw new Error("cannot send a part of the file");
+}
+```
+
+- Send the parts in any order. A part that is sent again replaces the earlier one.
+- The rules for the headers and `Content-Length` are those of a single `PUT`.
+- To continue after the page was closed, [repeat the request](#repeat-a-request-safely) to get the same URLs, and send the parts that are missing. Your app has to remember which ones were stored.
+- All parts must be sent before `expires_at`. For large files, [raise the lifetime of the URLs](configuration.md).
+- `403` has the same meaning as for a single `PUT`. `404` means that the upload has ended and its URLs no longer work.
+
+When every part is stored, [ask for a check](#ask-for-a-check). sous-files then joins the parts to the file and verifies it. You do not collect the `ETag` headers or complete the upload at the provider yourself. While a part is missing, the upload stays `pending`.
+
 ## Read an upload
 
 ```sh
@@ -122,7 +177,7 @@ curl https://files.example.com/v1/uploads/upl_01a2a3e8f640704cb667567975fb636f \
   -H "Authorization: Bearer $API_KEY"
 ```
 
-The answer is `200` with the upload as above, without `request`, with its `jobs` in the order of the recipe and its `events`, oldest first. For a completed upload these fields are filled in:
+The answer is `200` with the upload as above, without `request` or `multipart`, with its `jobs` in the order of the recipe and its `events`, oldest first. For a completed upload these fields are filled in:
 
 ```json
 {
@@ -174,7 +229,7 @@ The answer is `200` with the upload as above, without `request`, with its `jobs`
 | `pending` | Waiting for the file, or verifying it |
 | `completed` | The file is stored and verified. `file.version` identifies the verified bytes |
 | `rejected` | The file did not match the upload. `rejection` has a `code` and a `message` |
-| `expired` | No file arrived in time. It is only checked again when you ask for it, and can then still become `completed` |
+| `expired` | No file arrived in time, or not all of its parts. It is only checked again when you ask for it, and can then still become `completed`. The parts of a multipart upload are deleted, so create a new upload instead |
 
 A rejection has one of these codes:
 
@@ -202,7 +257,7 @@ curl -X POST https://files.example.com/v1/uploads/upl_01a2a3e8f640704cb667567975
   -H "Authorization: Bearer $API_KEY"
 ```
 
-Call this when the client reports that it has sent the file. The answer is `202` with the upload as it is now; the result follows as a webhook. Without this call the file of a `pending` upload is still found, only later. An `expired` upload is checked only by this call, as long as no newer upload has its key. For a completed or rejected upload the call changes nothing.
+Call this once, when the client reports that it has sent the file. The answer is `202` with the upload as it is now; the result follows as a webhook. Without this call the file of a `pending` upload is still found, only later. An `expired` upload is checked only by this call, as long as no newer upload has its key. For a completed or rejected upload the call changes nothing.
 
 ## Retry a job
 
@@ -244,6 +299,7 @@ Decide by `code`; the text of `message` may change.
 | `415` | `unsupported_media_type` | `Content-Type` is not `application/json` | No |
 | `422` | `invalid_request` | A field or the `Idempotency-Key` is invalid; `message` names it | No |
 | `422` | `file_too_large` | `size` exceeds the limit of the bucket | No |
+| `422` | `multipart_required` | `size` exceeds 5 GiB, the limit of a single `PUT` | With `"multipart": true` |
 | `422` | `content_type_not_allowed` | The bucket does not accept the `content_type` | No |
 | `422` | `unknown_recipe` | No recipe has the name in `recipe` | No |
 | `422` | `recipe_not_applicable` | The `recipe` has a job that does not support the `content_type` | No |

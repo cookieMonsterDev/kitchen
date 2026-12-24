@@ -24,7 +24,7 @@ use crate::recipes::Recipes;
 use env::EnvReader;
 
 pub use api_keys::{ApiKey, SecretHash};
-pub use buckets::{BucketConfig, Provider};
+pub use buckets::{BucketConfig, MAX_PARTS, MAX_SINGLE_PUT_BYTES, Provider};
 #[cfg(test)]
 pub use processing::ClassSettings;
 pub use processing::{ProcessingSettings, Role};
@@ -299,6 +299,11 @@ mod tests {
             ("region", "regoin", "line 4: unknown field `regoin`"),
             ("\"hunter2\"", "\"hunter2", "line 6"),
             ("\"AKIA\"", "7", "line 5"),
+            (
+                "region",
+                "max_file_bytes = 5368709120001\nregion",
+                "bucket photos: max_file_bytes must be between 1 and 5368709120000",
+            ),
         ] {
             let buckets = BUCKETS.replace(original, replacement);
             let message = problem(&[("BUCKETS", &buckets)]);

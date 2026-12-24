@@ -9,9 +9,11 @@ use tokio::{
     time::Instant,
 };
 
+use super::testing::{ReceivedRequest, scripted_bucket};
 use super::*;
 use crate::{
     config::Secret,
+    model::Multipart,
     testing::{self, bucket_config},
 };
 
@@ -72,6 +74,188 @@ fn presigns_what_each_provider_enforces() {
         let signs_length = request.url.contains("content-length%3B");
         assert_eq!(signs_length, provider != Provider::Gcs, "{provider:?}");
         assert_eq!(request, presign());
+    }
+}
+
+#[test]
+fn presigns_each_part_with_its_size() {
+    const PART: u64 = 16 * 1024 * 1024;
+    let multipart = Multipart {
+        id: "id+/=".to_owned(),
+        part_size: PART,
+    };
+    let signed_at = "2026-01-02T03:04:05Z".parse().unwrap();
+    for provider in [Provider::Aws, Provider::Gcs] {
+        let bucket = bucket(provider, "https://public.example");
+        let presign = |size| bucket.presign_parts("a/b c", &multipart, size, signed_at, HOUR);
+        let parts = presign(2 * PART + 1);
+        assert_eq!(parts, presign(2 * PART + 1));
+        assert_eq!(parts.len(), 3);
+        for (number, (part, size)) in (1..).zip(parts.iter().zip([PART, PART, 1])) {
+            assert_eq!(part.method, "PUT");
+            let url = &part.url;
+            assert!(
+                url.starts_with("https://public.example/files/a/b%20c?X-"),
+                "{url}"
+            );
+            let query = format!("&partNumber={number}&uploadId=id%2B%2F%3D&");
+            assert!(url.contains(&query), "{url}");
+            let mut headers = BTreeMap::new();
+            if provider == Provider::Gcs {
+                headers.insert("x-goog-content-length-range", format!("{size},{size}"));
+            }
+            assert_eq!(part.headers, headers);
+            let signs_length = url.contains("SignedHeaders=content-length%3Bhost");
+            assert_eq!(signs_length, provider != Provider::Gcs, "{url}");
+        }
+        // The signature covers the size.
+        assert_ne!(parts[2], presign(2 * PART + 2)[2]);
+    }
+}
+
+/// Of a file of 10 bytes in parts of 5.
+const PARTS: &str = "<?xml version=\"1.0\"?><ListPartsResult><IsTruncated>false</IsTruncated>\
+    <Part><ETag>&#34;b&#34;</ETag><PartNumber>2</PartNumber></Part>\
+    <Part><PartNumber>1</PartNumber><ETag>&quot;a&quot;</ETag></Part></ListPartsResult>";
+
+fn multipart() -> Multipart {
+    Multipart {
+        id: "id".to_owned(),
+        part_size: 5,
+    }
+}
+
+/// Joins a file of 10 bytes at a provider that gives these answers.
+async fn join(
+    list: (u16, &'static str),
+    joined: (u16, &'static str),
+) -> (Result<Parts, StorageError>, Vec<String>) {
+    let script = move |operation: &str| match operation {
+        "GET uploadId" => list,
+        "POST uploadId" => joined,
+        other => panic!("{other}"),
+    };
+    let (bucket, requests) = scripted_bucket(Provider::Aws, script).await;
+    let result = bucket.join_parts("a", &multipart(), 10).await;
+    (result, requests.take_operations())
+}
+
+#[tokio::test]
+async fn joins_all_parts_in_order() {
+    const JOINED: &str = "  <CompleteMultipartUploadResult></CompleteMultipartUploadResult>";
+    for (provider, condition) in [(Provider::Aws, Some("*")), (Provider::B2, None)] {
+        let script = |operation: &str| match operation {
+            "GET uploadId" => (200, PARTS),
+            _ => (200, JOINED),
+        };
+        let (bucket, requests) = scripted_bucket(provider, script).await;
+        let parts = bucket.join_parts("a", &multipart(), 10).await.unwrap();
+        assert_eq!(parts, Parts::Gone);
+
+        let request = requests.take().pop().unwrap();
+        assert_eq!(request.operation, "POST uploadId");
+        assert_eq!(
+            request.body,
+            "<CompleteMultipartUpload xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <Part><PartNumber>1</PartNumber><ETag>&quot;a&quot;</ETag></Part>\
+             <Part><PartNumber>2</PartNumber><ETag>&#34;b&#34;</ETag></Part>\
+             </CompleteMultipartUpload>"
+        );
+        let sent = request.headers.get("if-none-match");
+        assert_eq!(sent.map(|value| value.to_str().unwrap()), condition);
+    }
+}
+
+#[tokio::test]
+async fn joins_nothing_while_parts_are_missing() {
+    for list in [
+        "<ListPartsResult></ListPartsResult>",
+        "<ListPartsResult><Part><PartNumber>2</PartNumber><ETag>b</ETag></Part></ListPartsResult>",
+    ] {
+        let (parts, operations) = join((200, list), (500, "")).await;
+        assert_eq!(parts.unwrap(), Parts::Kept);
+        assert_eq!(operations, ["GET uploadId"]);
+    }
+}
+
+#[tokio::test]
+async fn never_takes_an_unclear_answer_for_missing_parts() {
+    for (status, list) in [
+        (200, ""),
+        (200, "<html></html>"),
+        (
+            200,
+            "<ListPartsResult><Part><ETag>b</ETag></Part></ListPartsResult>",
+        ),
+        (
+            200,
+            "<ListPartsResult><IsTruncated>true</IsTruncated></ListPartsResult>",
+        ),
+        (403, "<Error><Code>AccessDenied</Code></Error>"),
+        (404, "<Error><Code>NoSuchBucket</Code></Error>"),
+        (404, ""),
+    ] {
+        let (result, operations) = join((status, list), (500, "")).await;
+        assert!(result.is_err(), "{status} {list}");
+        assert_eq!(operations, ["GET uploadId"]);
+    }
+}
+
+#[tokio::test]
+async fn understands_why_parts_were_not_joined() {
+    const NOT_THERE: &str = "<Error><Code>NoSuchUpload</Code></Error>";
+    const TAKEN: &str = "<Error><Code>PreconditionFailed</Code></Error>";
+    let (parts, operations) = join((404, NOT_THERE), (500, "")).await;
+    assert_eq!(parts.unwrap(), Parts::Gone);
+    assert_eq!(operations, ["GET uploadId"]);
+
+    for (status, answer, expected) in [
+        (412, TAKEN, Some(Parts::Kept)),
+        (200, TAKEN, Some(Parts::Kept)),
+        (404, NOT_THERE, Some(Parts::Gone)),
+        (200, "<Error><Code>InternalError</Code></Error>", None),
+        (200, "", None),
+        (
+            409,
+            "<Error><Code>ConditionalRequestConflict</Code></Error>",
+            None,
+        ),
+        (400, "<Error><Code>InvalidPart</Code></Error>", None),
+    ] {
+        let (result, _) = join((200, PARTS), (status, answer)).await;
+        assert_eq!(result.ok(), expected, "{status} {answer}");
+    }
+}
+
+#[tokio::test]
+async fn starts_a_multipart_upload_only_with_a_usable_id() {
+    for (answer, id) in [
+        ("<UploadId>2~a_b.c-d</UploadId>", Some("2~a_b.c-d")),
+        ("<UploadId></UploadId>", None),
+        ("<UploadId>a&amp;b</UploadId>", None),
+        ("<html></html>", None),
+    ] {
+        let (bucket, _) = scripted_bucket(Provider::Aws, move |_| (200, answer)).await;
+        let result = bucket.start_multipart("a", "video/mp4", 1).await;
+        assert_eq!(result.ok().map(|multipart| multipart.id).as_deref(), id);
+    }
+}
+
+/// Google documents that it accepts a presigned `POST` only for resumable uploads.
+#[tokio::test]
+async fn presigns_no_post_for_google() {
+    for provider in [Provider::Gcs, Provider::Aws] {
+        let script = |_: &str| (200, "<UploadId>id</UploadId>");
+        let (bucket, requests) = scripted_bucket(provider, script).await;
+        bucket.start_multipart("a", "video/mp4", 1).await.unwrap();
+        bucket.abort_multipart("a", &multipart()).await.unwrap();
+
+        let [start, abort] = requests.take().try_into().ok().unwrap();
+        let is_presigned = |request: &ReceivedRequest| request.query.contains("Signature=");
+        assert_eq!(is_presigned(&start), provider != Provider::Gcs);
+        let is_signed_by_header = start.headers.contains_key("authorization");
+        assert_eq!(is_signed_by_header, provider == Provider::Gcs);
+        assert!(is_presigned(&abort));
     }
 }
 
@@ -512,6 +696,121 @@ mod live {
                 let content = read(&bucket, &key, &file.version, limit).await.unwrap();
                 assert!(content.is_empty());
             }
+        }
+    }
+
+    /// Smaller parts than those of an upload. The last one has a single byte.
+    const PART_BYTES: u64 = 5 * 1024 * 1024;
+
+    async fn start_multipart(bucket: &Bucket, key: &str) -> Multipart {
+        let content_type = "text/plain; charset=utf-8";
+        let started = bucket.start_multipart(key, content_type, 1).await.unwrap();
+        Multipart {
+            part_size: PART_BYTES,
+            ..started
+        }
+    }
+
+    fn presign_parts(
+        bucket: &Bucket,
+        key: &str,
+        multipart: &Multipart,
+        body: &[u8],
+    ) -> Vec<PresignedRequest> {
+        bucket.presign_parts(key, multipart, body.len() as u64, Timestamp::now(), HOUR)
+    }
+
+    #[tokio::test]
+    #[ignore = "needs compose.test.yaml"]
+    async fn joins_parts_sent_in_any_order() {
+        let body: Vec<u8> = (0..=2 * PART_BYTES)
+            .map(|byte| (byte % 251) as u8)
+            .collect();
+        let size = body.len() as u64;
+        for bucket in [seaweedfs(), garage()] {
+            let key = new_key("é cat.txt");
+            let multipart = start_multipart(&bucket, &key).await;
+            let requests = presign_parts(&bucket, &key, &multipart, &body);
+            let slices: Vec<_> = body.chunks(PART_BYTES as usize).collect();
+            assert!(put(&requests[2], b"xx").await.is_client_error());
+            let parts = bucket.join_parts(&key, &multipart, size).await.unwrap();
+            assert_eq!(parts, Parts::Kept);
+            for index in [2, 1, 0, 1] {
+                let status = put(&requests[index], slices[index]).await;
+                assert_eq!(status, StatusCode::OK);
+            }
+            assert_eq!(bucket.stat(&key).await.unwrap(), None);
+
+            for _ in 0..2 {
+                let parts = bucket.join_parts(&key, &multipart, size).await.unwrap();
+                assert_eq!(parts, Parts::Gone);
+                bucket.abort_multipart(&key, &multipart).await.unwrap();
+            }
+            let file = bucket.stat(&key).await.unwrap().unwrap();
+            assert_eq!(file.size, size);
+            assert_eq!(file.content_type.unwrap(), "text/plain; charset=utf-8");
+            assert_eq!(file.checksum_sha256, None);
+            assert!(read(&bucket, &key, &file.version, None).await.unwrap() == body);
+            let status = put(&requests[2], slices[2]).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "the parts are joined");
+            bucket.delete(&key).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs compose.test.yaml"]
+    async fn deletes_the_parts_of_an_aborted_upload() {
+        for bucket in [seaweedfs(), garage()] {
+            let key = new_key("a.txt");
+            let multipart = start_multipart(&bucket, &key).await;
+            let requests = presign_parts(&bucket, &key, &multipart, b"hello");
+            assert_eq!(put(&requests[0], b"hello").await, StatusCode::OK);
+            for _ in 0..2 {
+                bucket.abort_multipart(&key, &multipart).await.unwrap();
+            }
+            let parts = bucket.join_parts(&key, &multipart, 5).await.unwrap();
+            assert_eq!(parts, Parts::Gone);
+            assert_eq!(bucket.stat(&key).await.unwrap(), None);
+            assert_eq!(put(&requests[0], b"hello").await, StatusCode::NOT_FOUND);
+        }
+    }
+
+    /// SeaweedFS refuses to join them, and Garage has ended the multipart upload.
+    #[tokio::test]
+    #[ignore = "needs compose.test.yaml"]
+    async fn does_not_replace_a_file_that_arrived_before_the_parts_were_joined() {
+        for (bucket, expected) in [(seaweedfs(), Parts::Kept), (garage(), Parts::Gone)] {
+            let key = new_key("a.txt");
+            let multipart = start_multipart(&bucket, &key).await;
+            let requests = presign_parts(&bucket, &key, &multipart, b"parts");
+            assert_eq!(put(&requests[0], b"parts").await, StatusCode::OK);
+            let other = store(&bucket, &key, b"other").await;
+            let parts = bucket.join_parts(&key, &multipart, 5).await.unwrap();
+            assert_eq!(parts, expected);
+            assert_eq!(bucket.stat(&key).await.unwrap(), Some(other));
+            bucket.abort_multipart(&key, &multipart).await.unwrap();
+        }
+    }
+
+    /// Only Google needs this signature, and it cannot be tested here.
+    #[tokio::test]
+    #[ignore = "needs compose.test.yaml"]
+    async fn accepts_a_signature_by_header() {
+        for bucket in [seaweedfs(), garage()] {
+            let key = new_key("a+b c.txt");
+            let request = signer::Request {
+                method: "POST",
+                endpoint: &bucket.config.endpoint,
+                path: &bucket.path(&key),
+                query: &[("uploads", "")],
+                headers: &BTreeMap::new(),
+            };
+            let (url, headers) = bucket.signer().sign(&request, Timestamp::now());
+            let mut request = bucket.http.post(url).header(CONTENT_LENGTH, 0);
+            for (name, value) in headers {
+                request = request.header(name, value);
+            }
+            assert_eq!(request.send().await.unwrap().status(), StatusCode::OK);
         }
     }
 

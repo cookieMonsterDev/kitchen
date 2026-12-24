@@ -7,6 +7,9 @@ pub struct Protocol {
     pub dialect: Dialect,
     /// The header that makes a `PUT` fail when the key is taken.
     pub create_only: Option<(&'static str, &'static str)>,
+    /// Whether parts can be joined with `If-None-Match: *`, so that this fails when the key
+    /// is taken.
+    pub joins_create_only: bool,
     /// Whether a `PUT` may carry a SHA-256 and a `HEAD` may ask for it. A provider that
     /// does not know the headers can refuse the whole request.
     pub has_sha256: bool,
@@ -26,6 +29,7 @@ impl Protocol {
         let basic = Self {
             dialect: AWS4,
             create_only: None,
+            joins_create_only: false,
             has_sha256: false,
             version_id: None,
         };
@@ -35,15 +39,23 @@ impl Protocol {
             parameter: "versionId",
         });
         match provider {
-            Provider::Aws | Provider::Seaweedfs | Provider::Ceph => Self {
+            Provider::Aws | Provider::Seaweedfs => Self {
                 create_only,
+                joins_create_only: true,
                 has_sha256: true,
                 version_id,
                 ..basic
             },
             Provider::R2 => Self {
                 create_only,
+                joins_create_only: true,
                 has_sha256: true,
+                ..basic
+            },
+            Provider::Ceph => Self {
+                create_only,
+                has_sha256: true,
+                version_id,
                 ..basic
             },
             Provider::Wasabi => Self {
@@ -62,6 +74,7 @@ impl Protocol {
             Provider::Gcs => Self {
                 dialect: GOOG4,
                 create_only: Some(("x-goog-if-generation-match", "0")),
+                joins_create_only: false,
                 has_sha256: false,
                 version_id: Some(VersionId {
                     header: "x-goog-generation",

@@ -7,6 +7,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, Request, StatusCode},
 };
+use futures_util::StreamExt;
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -14,11 +15,12 @@ use tower::ServiceExt;
 use super::*;
 use crate::{
     config::{BucketConfig, Provider},
-    media::ImageFormat,
-    model::{EventType, JobClass, JobError, NewJob, NewUpload, Upload},
-    recipes::JobSpec,
-    storage::Bucket,
-    store::{CheckReason, CreateOutcome, testing::TestDatabase},
+    model::{EventType, JobClass, JobError, Multipart, NewJob, NewUpload, Upload},
+    storage::{Bucket, testing::scripted_bucket},
+    store::{
+        CheckReason, CreateOutcome,
+        testing::{TestDatabase, new_job},
+    },
     testing::{LEASE, NO_LIMITS, api_key, bucket_config, file, new_upload, upload_settings},
     webhooks::{job_events, upload_event},
 };
@@ -74,6 +76,14 @@ impl Node {
     }
 
     async fn with(api_keys: Vec<ApiKey>, max_concurrent_requests: u32) -> Self {
+        Self::with_bucket(bucket(), api_keys, max_concurrent_requests).await
+    }
+
+    async fn with_bucket(
+        photos: Bucket,
+        api_keys: Vec<ApiKey>,
+        max_concurrent_requests: u32,
+    ) -> Self {
         let database = TestDatabase::new();
         let store = database.open().await;
         let config = ApiConfig {
@@ -84,7 +94,8 @@ impl Node {
             telemetry: Telemetry::default(),
         };
         // `videos` exists, but no API key may use it.
-        let buckets = ["photos", "videos"].map(|alias| (alias.to_owned(), Arc::new(bucket())));
+        let buckets = [("photos", photos), ("videos", bucket())]
+            .map(|(alias, bucket)| (alias.to_owned(), Arc::new(bucket)));
         Self {
             router: router(store.clone(), Arc::new(Buckets::from(buckets)), config),
             store,
@@ -135,6 +146,10 @@ impl Node {
             expires_at: created_at + Duration::from_secs(60),
             recipe: request.recipe,
             metadata: request.metadata,
+            multipart: request.multipart.then(|| Multipart {
+                id: "id".to_owned(),
+                part_size: 40,
+            }),
             ..new_upload(&request.key)
         };
         let outcome = self.store.create_upload(upload, NO_LIMITS).await.unwrap();
@@ -257,9 +272,20 @@ async fn one_api_key_leaves_slots_for_others() {
 }
 
 #[tokio::test]
-async fn frees_the_slot_of_a_finished_request() {
+async fn frees_the_slot_of_a_request_when_its_answer_is_sent() {
     let node = Node::with(vec![api_key("web")], 1).await;
     for _ in 0..3 {
+        let request = create_request("web", upload_request().to_string());
+        let response = node.router.clone().oneshot(request).await.unwrap();
+        let length = response.headers()["content-length"].clone();
+        let mut body = response.into_body().into_data_stream();
+        let bytes = body.next().await.unwrap().unwrap();
+        assert_eq!(length, bytes.len().to_string());
+        assert!(body.next().await.is_none());
+        drop(body);
+        let refused = node.call("GET", "/v1/uploads/upl_1").await;
+        refused.assert_error(503, "unavailable");
+        drop(bytes);
         assert_eq!(node.call("GET", "/v1/uploads/upl_1").await.status, 404);
     }
 }
@@ -410,6 +436,48 @@ async fn repeats_a_request_without_an_expired_url() {
 }
 
 #[tokio::test]
+async fn repeats_the_requests_for_all_parts() {
+    let node = Node::start().await;
+    let mut request = upload_request();
+    request["multipart"] = true.into();
+    node.record_request(request.clone(), Duration::ZERO).await;
+    let first = node.create(&request).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.body.get("request"), None);
+    assert_eq!(first.body["multipart"]["part_size"], 40);
+    let parts = first.body["multipart"]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 2);
+    for part in parts {
+        assert_eq!(part["method"], "PUT");
+        assert_eq!(part["headers"], json!({}));
+    }
+    assert_eq!(node.create(&request).await.body, first.body);
+    let read = node.call("GET", "/v1/uploads/upl_1").await;
+    assert_eq!(read.body.get("multipart"), None);
+}
+
+#[tokio::test]
+async fn aborts_the_multipart_upload_of_a_refused_request() {
+    let script = |operation: &str| match operation {
+        "HEAD" => (404, ""),
+        "POST uploads" => (200, "<UploadId>id</UploadId>"),
+        _ => (204, ""),
+    };
+    let (bucket, requests) = scripted_bucket(Provider::Garage, script).await;
+    let full = ApiKey {
+        max_waiting_uploads: 0,
+        ..api_key("web")
+    };
+    let node = Node::with_bucket(bucket, vec![full], 10).await;
+    let mut request = upload_request();
+    request["multipart"] = true.into();
+    let answer = node.create(&request).await;
+    answer.assert_error(429, "too_many_waiting_uploads");
+    let operations = requests.take_operations();
+    assert_eq!(operations, ["HEAD", "POST uploads", "DELETE uploadId"]);
+}
+
+#[tokio::test]
 async fn repeats_a_request_whose_recipe_is_gone() {
     let node = Node::start().await;
     let mut request = upload_request();
@@ -523,11 +591,7 @@ async fn retries_only_a_failed_job_of_the_api_key() {
     let node = Node::start().await;
     let job = NewJob {
         id: "job_1".to_owned(),
-        name: "web".to_owned(),
-        class: JobClass::Image,
-        spec: JobSpec::Convert {
-            format: ImageFormat::Webp,
-        },
+        ..new_job("web")
     };
     node.record_completed(vec![job]).await;
     let path = "/v1/jobs/job_1/retry";

@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use hmac::{Hmac, KeyInit, Mac};
 use jiff::Timestamp;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use sha2::{Digest, Sha256};
 use url::{Position, Url};
 
@@ -15,6 +16,8 @@ pub struct Dialect {
     service: &'static str,
     request_type: &'static str,
     parameter_prefix: &'static str,
+    date_header: &'static str,
+    payload_header: &'static str,
 }
 
 pub const AWS4: Dialect = Dialect {
@@ -23,6 +26,8 @@ pub const AWS4: Dialect = Dialect {
     service: "s3",
     request_type: "aws4_request",
     parameter_prefix: "X-Amz-",
+    date_header: "x-amz-date",
+    payload_header: "x-amz-content-sha256",
 };
 
 pub const GOOG4: Dialect = Dialect {
@@ -31,7 +36,12 @@ pub const GOOG4: Dialect = Dialect {
     service: "storage",
     request_type: "goog4_request",
     parameter_prefix: "X-Goog-",
+    date_header: "x-goog-date",
+    payload_header: "x-goog-content-sha256",
 };
+
+/// Stands for the hash of the payload, which the signature then does not cover.
+const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 
 pub struct Signer<'a> {
     pub dialect: Dialect,
@@ -53,22 +63,49 @@ pub struct Request<'a> {
 
 impl Signer<'_> {
     pub fn presign(&self, request: &Request<'_>, time: Timestamp, lifetime: Duration) -> String {
-        let time = time.strftime("%Y%m%dT%H%M%SZ").to_string();
+        let time = format_time(time);
         let query = self.query(request, &time, lifetime);
         let signature = self.signature(&time, &self.string_to_sign(request, &time, &query));
         format!(
-            "{}{}?{query}&{}Signature={signature}",
-            &request.endpoint[..Position::AfterPort],
-            encode_path(request.path),
+            "{}&{}Signature={signature}",
+            url(request, &query),
             self.dialect.parameter_prefix,
         )
     }
 
+    /// Signs a request by header, for what a presigned URL cannot do. Returns the URL and
+    /// the headers to add.
+    pub fn sign(
+        &self,
+        request: &Request<'_>,
+        time: Timestamp,
+    ) -> (String, [(&'static str, String); 3]) {
+        let time = format_time(time);
+        let date = (self.dialect.date_header, time.clone());
+        let payload = (self.dialect.payload_header, UNSIGNED_PAYLOAD.to_owned());
+        let mut headers = request.headers.clone();
+        headers.extend([date.clone(), payload.clone()]);
+        let request = Request {
+            headers: &headers,
+            ..*request
+        };
+        let query = encode_query(Vec::new(), request.query);
+        let signature = self.signature(&time, &self.string_to_sign(&request, &time, &query));
+        let authorization = format!(
+            "{} Credential={}, SignedHeaders={}, Signature={signature}",
+            self.dialect.algorithm,
+            self.credential(&time),
+            signed_header_names(&request),
+        );
+        let headers = [date, payload, ("authorization", authorization)];
+        (url(&request, &query), headers)
+    }
+
     /// The encoded query, complete except for the signature.
     fn query(&self, request: &Request<'_>, time: &str, lifetime: Duration) -> String {
-        let credential = format!("{}/{}", self.access_key_id, self.scope(time).join("/"));
+        let credential = self.credential(time);
         let prefix = self.dialect.parameter_prefix;
-        let mut parameters = vec![
+        let parameters = vec![
             (format!("{prefix}Algorithm"), encode(self.dialect.algorithm)),
             (format!("{prefix}Credential"), encode(&credential)),
             (format!("{prefix}Date"), time.to_owned()),
@@ -78,15 +115,11 @@ impl Signer<'_> {
                 encode(&signed_header_names(request)),
             ),
         ];
-        for (name, value) in request.query {
-            parameters.push((encode(name), encode(value)));
-        }
-        parameters.sort();
-        let parameters: Vec<_> = parameters
-            .into_iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect();
-        parameters.join("&")
+        encode_query(parameters, request.query)
+    }
+
+    fn credential(&self, time: &str) -> String {
+        format!("{}/{}", self.access_key_id, self.scope(time).join("/"))
     }
 
     fn string_to_sign(&self, request: &Request<'_>, time: &str, query: &str) -> String {
@@ -98,7 +131,7 @@ impl Signer<'_> {
             })
             .collect();
         let canonical_request = format!(
-            "{}\n{}\n{query}\n{headers}\n{}\nUNSIGNED-PAYLOAD",
+            "{}\n{}\n{query}\n{headers}\n{}\n{UNSIGNED_PAYLOAD}",
             request.method,
             encode_path(request.path),
             signed_header_names(request),
@@ -132,6 +165,28 @@ impl Signer<'_> {
     }
 }
 
+fn format_time(time: Timestamp) -> String {
+    time.strftime("%Y%m%dT%H%M%SZ").to_string()
+}
+
+fn url(request: &Request<'_>, query: &str) -> String {
+    let origin = &request.endpoint[..Position::AfterPort];
+    format!("{origin}{}?{query}", encode_path(request.path))
+}
+
+/// Adds the parameters of the request to the `encoded` ones, in the order that is signed.
+fn encode_query(mut encoded: Vec<(String, String)>, query: &[(&str, &str)]) -> String {
+    for (name, value) in query {
+        encoded.push((encode(name), encode(value)));
+    }
+    encoded.sort();
+    let parameters: Vec<_> = encoded
+        .into_iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    parameters.join("&")
+}
+
 fn signed_headers<'a>(request: &'a Request<'_>) -> BTreeMap<&'a str, &'a str> {
     let mut headers: BTreeMap<_, _> = request
         .headers
@@ -160,15 +215,15 @@ fn encode_path(path: &str) -> String {
     path.split('/').map(encode).collect::<Vec<_>>().join("/")
 }
 
+/// Everything but the characters that the scheme leaves as they are.
+const ENCODED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
 fn encode(text: &str) -> String {
-    text.bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                char::from(byte).to_string()
-            }
-            _ => format!("%{byte:02X}"),
-        })
-        .collect()
+    utf8_percent_encode(text, ENCODED).to_string()
 }
 
 #[cfg(test)]

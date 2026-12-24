@@ -12,6 +12,14 @@ _Avoid_: transfer, asset
 An upload that is `pending`. Limits count these.
 _Avoid_: open upload, active upload
 
+**Multipart upload**:
+An upload whose file the client sends in parts. The provider keeps them until sous-files joins them to the file or aborts the multipart upload, which deletes them.
+_Avoid_: chunked upload, resumable upload
+
+**Part**:
+One piece of the file of a multipart upload, sent with its own presigned URL. All but the last have the same size.
+_Avoid_: chunk, segment
+
 **File**:
 The bytes a client stored for an upload, together with what verification learned about them.
 _Avoid_: object (except for the provider's own API), blob

@@ -10,13 +10,14 @@ use std::{fmt::Display, sync::Arc, time::Duration};
 
 use futures_util::future::join_all;
 use jiff::Timestamp;
+use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
 use crate::{
     config::UploadSettings,
     model::{EventType, File, NewJob, Rejection, Upload, UploadStatus},
     recipes::Recipes,
-    storage::{Bucket, Buckets},
+    storage::{Bucket, Buckets, Parts, StorageError},
     store::{Lease, Leased, Store, StoreError},
     telemetry::{Outcome, Telemetry, Work},
     webhooks::{file_ready, upload_event},
@@ -28,6 +29,13 @@ use verification::{Finding, inspect};
 /// Checks a node runs at the same time for one bucket. Every bucket has its own places, so
 /// that one that hangs does not delay the others.
 const CONCURRENCY: usize = 64;
+
+/// How many of them may read a large file to its end. Such files would otherwise take all
+/// places, and everything else that arrives in the bucket would wait for hours.
+const LARGE_FILE_READS: usize = CONCURRENCY / 2;
+
+/// How long a large file waits when that many are read already.
+const LARGE_FILE_DELAY: Duration = Duration::from_secs(5);
 
 /// Runs due checks until the shutdown.
 pub async fn run(
@@ -50,6 +58,7 @@ pub async fn run(
             bucket: Arc::clone(bucket),
             recipes: Arc::clone(&recipes),
             first_check_after: settings.first_check_after,
+            large_file_reads: Arc::new(Semaphore::new(LARGE_FILE_READS)),
         };
         let (keeper, telemetry) = (&keeper, &telemetry);
         let start_check = move |Leased { lease, item }: Leased<Upload>| {
@@ -85,6 +94,7 @@ struct Checker {
     bucket: Arc<Bucket>,
     recipes: Arc<Recipes>,
     first_check_after: Duration,
+    large_file_reads: Arc<Semaphore>,
 }
 
 impl Checker {
@@ -113,7 +123,7 @@ impl Checker {
         // Read before looking, so that an upload expires only if its file was still absent
         // at the end of the grace period.
         let started_at = Timestamp::now();
-        match inspect(&self.bucket, &upload).await {
+        match self.find_file(&upload, started_at).await {
             Ok(Finding::Verified(file)) => match self.new_jobs(&upload) {
                 Some(jobs) => (
                     Ok("completed"),
@@ -134,11 +144,44 @@ impl Checker {
                 Ok("absent"),
                 self.report_absent(lease, upload, started_at).await,
             ),
+            Ok(Finding::Postponed) => {
+                debug!(upload_id = upload.id, outcome = "postponed", "checked");
+                let next = Timestamp::now() + LARGE_FILE_DELAY;
+                (
+                    Ok("postponed"),
+                    self.store.postpone_check(lease, Some(next)).await,
+                )
+            }
             Err(error) => (
                 Err("failed"),
                 self.retry_later(lease, &upload, &error).await,
             ),
         }
+    }
+
+    /// Inspects the file of the upload. That of a multipart upload is first made from its
+    /// parts, if all are there.
+    async fn find_file(&self, upload: &Upload, now: Timestamp) -> Result<Finding, StorageError> {
+        let Some(multipart) = &upload.multipart else {
+            return inspect(&self.bucket, upload, &self.large_file_reads).await;
+        };
+        let (bucket, key) = (&self.bucket, &upload.key);
+        let parts = bucket.join_parts(key, multipart, upload.size).await?;
+        // This also finds a file whose parts were joined by a check that could not record it.
+        let finding = inspect(bucket, upload, &self.large_file_reads).await?;
+        let is_waiting = match finding {
+            Finding::Absent => now < upload.checks_end_at,
+            Finding::Postponed => true,
+            Finding::Verified(_) | Finding::Rejected(_) => false,
+        };
+        // Before the result is recorded, so that a crash in between leaves no parts behind.
+        if parts == Parts::Kept && !is_waiting {
+            let aborted = bucket.abort_multipart(key, multipart).await;
+            if let Err(error) = aborted {
+                warn!(upload_id = upload.id, %error, "cannot abort a multipart upload");
+            }
+        }
+        Ok(finding)
     }
 
     /// Returns `None` when the recipe was removed or changed after the upload was created.
@@ -263,6 +306,8 @@ impl Checker {
 
 #[cfg(test)]
 mod tests {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use sha2::{Digest, Sha256};
     use tokio::{
         net::TcpListener,
         time::{sleep, timeout},
@@ -271,8 +316,8 @@ mod tests {
     use super::*;
     use crate::{
         config::{BucketConfig, Provider},
-        model::{EventStatus, NewUpload},
-        storage::testing::MemoryBucket,
+        model::{EventStatus, Multipart, NewUpload},
+        storage::testing::{MemoryBucket, scripted_bucket},
         store::{CheckReason, UploadDetails, testing::TestDatabase},
         testing::{
             LEASE, NO_LIMITS, bucket_config, file, lease_keeper, new_upload, recipe,
@@ -318,6 +363,7 @@ mod tests {
                     bucket: Arc::new(bucket),
                     recipes: Arc::default(),
                     first_check_after: Duration::ZERO,
+                    large_file_reads: Arc::new(Semaphore::new(1)),
                 },
                 _database: database,
             }
@@ -603,6 +649,111 @@ mod tests {
         assert_eq!(waiting.status, UploadStatus::Pending);
         assert!(events.is_empty());
         fixture.wait_for_retry().await;
+    }
+
+    #[tokio::test]
+    async fn a_large_file_waits_while_too_many_are_read() {
+        let bytes = vec![0; 17 << 20];
+        let files = MemoryBucket::default();
+        files.put("a.bin", "application/x-test", bytes.clone());
+        let fixture = Fixture::with_bucket(files.start().await).await;
+        let upload = NewUpload {
+            content_type: "application/x-test".to_owned(),
+            size: bytes.len() as u64,
+            checksum_sha256: Some(STANDARD.encode(Sha256::digest(&bytes))),
+            ..new_upload("a.bin")
+        };
+        let id = fixture.create_with(upload).await;
+        let checker = &fixture.checker;
+        let reads = Arc::clone(&checker.large_file_reads);
+        let other_read = reads.try_acquire().unwrap();
+        let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+        assert_eq!(checker.run(&lease, upload).await, Ok("postponed"));
+        fixture.assert_nothing_is_due().await;
+        assert_eq!(fixture.read(&id).await.0.status, UploadStatus::Pending);
+
+        drop(other_read);
+        fixture.signal(&id).await;
+        let (lease, upload) = fixture.take(CheckReason::Signal).await.unwrap();
+        // Waiting did not count as a failure.
+        assert_eq!(upload.tries, 1);
+        assert_eq!(checker.run(&lease, upload).await, Ok("completed"));
+    }
+
+    /// An upload of 42 bytes in two parts.
+    fn new_multipart_upload() -> NewUpload {
+        NewUpload {
+            multipart: Some(Multipart {
+                id: "id".to_owned(),
+                part_size: 40,
+            }),
+            ..new_upload("a.png")
+        }
+    }
+
+    const NO_PARTS: (u16, &str) = (200, "<ListPartsResult></ListPartsResult>");
+
+    #[tokio::test]
+    async fn aborts_a_multipart_upload_when_it_expires() {
+        // An upload expires even if the provider refuses to abort.
+        for abort_status in [204, 403] {
+            let script = move |operation: &str| match operation {
+                "GET uploadId" => NO_PARTS,
+                "DELETE uploadId" => (abort_status, ""),
+                _ => (404, "<Code>NoSuchKey</Code>"),
+            };
+            let (bucket, requests) = scripted_bucket(Provider::Garage, script).await;
+            let fixture = Fixture::with_bucket(bucket).await;
+            let id = fixture.create_with(new_multipart_upload()).await;
+            let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+            assert_eq!(fixture.checker.run(&lease, upload).await, Ok("absent"));
+            let look = ["GET uploadId", "HEAD", "GET"];
+            assert_eq!(requests.take_operations(), look);
+
+            let (lease, mut upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+            upload.checks_end_at = upload.created_at - Duration::from_secs(60);
+            assert_eq!(fixture.checker.run(&lease, upload).await, Ok("absent"));
+            let operations = requests.take_operations();
+            assert_eq!(operations, [&look[..], &["DELETE uploadId"]].concat());
+            assert_eq!(fixture.read(&id).await.0.status, UploadStatus::Expired);
+        }
+    }
+
+    #[tokio::test]
+    async fn verifies_a_file_that_was_not_made_from_the_parts() {
+        const FILE: &str = "another file";
+        let script = |operation: &str| match operation {
+            "GET uploadId" => NO_PARTS,
+            "DELETE uploadId" => (204, ""),
+            _ => (200, FILE),
+        };
+        let (bucket, requests) = scripted_bucket(Provider::Garage, script).await;
+        let fixture = Fixture::with_bucket(bucket).await;
+        let id = fixture.create_with(new_multipart_upload()).await;
+        let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+        assert_eq!(fixture.checker.run(&lease, upload).await, Ok("rejected"));
+        let (rejected, _) = fixture.read(&id).await;
+        assert_eq!(rejected.rejection.unwrap().code, "size_mismatch");
+        assert_eq!(
+            requests.take_operations().last().unwrap(),
+            "DELETE uploadId"
+        );
+    }
+
+    #[tokio::test]
+    async fn waits_when_the_parts_cannot_be_joined() {
+        let script = |operation: &str| match operation {
+            "GET uploadId" => (503, "<Code>SlowDown</Code>"),
+            _ => (404, "<Code>NoSuchKey</Code>"),
+        };
+        let (bucket, requests) = scripted_bucket(Provider::Garage, script).await;
+        let fixture = Fixture::with_bucket(bucket).await;
+        let id = fixture.create_with(new_multipart_upload()).await;
+        let (lease, mut upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+        upload.checks_end_at = upload.created_at;
+        assert_eq!(fixture.checker.run(&lease, upload).await, Err("failed"));
+        assert_eq!(fixture.read(&id).await.0.status, UploadStatus::Pending);
+        assert_eq!(requests.take_operations(), ["GET uploadId"]);
     }
 
     #[tokio::test]

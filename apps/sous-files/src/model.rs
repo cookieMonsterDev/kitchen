@@ -92,6 +92,7 @@ pub struct NewUpload {
     /// `None` means no processing.
     pub recipe: Option<String>,
     pub metadata: Metadata,
+    pub multipart: Option<Multipart>,
     pub traceparent: Option<String>,
     pub created_at: Timestamp,
     pub expires_at: Timestamp,
@@ -112,6 +113,7 @@ pub struct Upload {
     pub external_id: Option<String>,
     pub recipe: Option<String>,
     pub metadata: Metadata,
+    pub multipart: Option<Multipart>,
     pub traceparent: Option<String>,
     pub status: UploadStatus,
     pub created_at: Timestamp,
@@ -122,6 +124,15 @@ pub struct Upload {
     pub file: Option<File>,
     pub rejection: Option<Rejection>,
     pub finished_at: Option<Timestamp>,
+}
+
+/// How the file of an upload is sent in parts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Multipart {
+    /// The provider's ID.
+    pub id: String,
+    /// Of every part but the last, which has the rest.
+    pub part_size: u64,
 }
 
 /// A verified file.

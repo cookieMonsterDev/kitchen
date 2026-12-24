@@ -19,6 +19,7 @@ pub fn upload() -> Upload {
         external_id: new.external_id,
         recipe: new.recipe,
         metadata: new.metadata,
+        multipart: new.multipart,
         traceparent: new.traceparent,
         status: UploadStatus::Pending,
         created_at: new.created_at,

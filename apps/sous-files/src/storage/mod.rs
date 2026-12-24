@@ -1,5 +1,6 @@
 //! Access to the buckets clients upload to.
 
+mod multipart;
 mod protocol;
 mod signer;
 #[cfg(test)]
@@ -98,6 +99,15 @@ pub struct StoredFile {
     pub version: FileVersion,
 }
 
+/// What the provider still has of a multipart upload after [`Bucket::join_parts`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Parts {
+    /// Some are missing, or another file has the key.
+    Kept,
+    /// They were joined or deleted.
+    Gone,
+}
+
 pub struct Bucket {
     pub config: BucketConfig,
     protocol: Protocol,
@@ -136,6 +146,19 @@ impl Bucket {
         {
             headers.insert(SHA256_HEADER, checksum.to_owned());
         }
+        self.presign_bytes(key, &[], headers, size, signed_at, lifetime)
+    }
+
+    /// Presigns a `PUT` of exactly `size` bytes.
+    fn presign_bytes(
+        &self,
+        key: &str,
+        query: &[(&str, &str)],
+        mut headers: BTreeMap<&'static str, String>,
+        size: u64,
+        signed_at: Timestamp,
+        lifetime: Duration,
+    ) -> PresignedRequest {
         if self.is_google() {
             // Google documents this limit, but not the effect of a signed Content-Length.
             headers.insert("x-goog-content-length-range", format!("{size},{size}"));
@@ -147,7 +170,7 @@ impl Bucket {
                 method: "PUT",
                 endpoint: &self.config.public_endpoint,
                 path: &self.path(key),
-                query: &[],
+                query,
                 headers: &headers,
             },
             signed_at,
@@ -308,13 +331,16 @@ impl Bucket {
 
     /// Deletes the current file. Succeeds when there is none.
     pub async fn delete(&self, key: &str) -> Result<(), StorageError> {
-        let answer = self.send(Method::DELETE, key, &[], Vec::new());
-        let response = answer.await?;
+        self.delete_at(key, &[]).await
+    }
+
+    async fn delete_at(&self, key: &str, query: &[(&str, &str)]) -> Result<(), StorageError> {
+        let response = self.send(Method::DELETE, key, query, Vec::new()).await?;
         if response.status().is_success() {
             return Ok(());
         }
         let refusal = Refusal::read(response).await;
-        if refusal.is_missing_file() {
+        if refusal.is_missing_file() || refusal.is_missing_multipart() {
             Ok(())
         } else {
             Err(refusal.into())
@@ -347,19 +373,24 @@ impl Bucket {
             .filter(|(name, _)| name.starts_with("x-"))
             .cloned()
             .collect();
-        let url = self.signer().presign(
-            &signer::Request {
-                method: method.as_str(),
-                endpoint: &self.config.endpoint,
-                path: &self.path(key),
-                query,
-                headers: &signed_headers,
-            },
-            Timestamp::now(),
-            REQUEST_LIFETIME,
-        );
+        let signed = signer::Request {
+            method: method.as_str(),
+            endpoint: &self.config.endpoint,
+            path: &self.path(key),
+            query,
+            headers: &signed_headers,
+        };
+        let time = Timestamp::now();
+        // Google accepts a presigned `POST` only for uploads of its own kind.
+        let (url, signature) = if self.is_google() && method == Method::POST {
+            let (url, signature) = self.signer().sign(&signed, time);
+            (url, signature.to_vec())
+        } else {
+            let url = self.signer().presign(&signed, time, REQUEST_LIFETIME);
+            (url, Vec::new())
+        };
         let mut request = self.http.request(method, url);
-        for (name, value) in headers {
+        for (name, value) in headers.into_iter().chain(signature) {
             request = request.header(name, value);
         }
         request
@@ -456,6 +487,11 @@ impl Refusal {
         self.status == StatusCode::NOT_FOUND
             && matches!(self.code.as_deref(), Some("NoSuchKey" | "NoSuchVersion"))
     }
+
+    /// Whether the parts were joined or aborted.
+    fn is_missing_multipart(&self) -> bool {
+        self.code.as_deref() == Some("NoSuchUpload")
+    }
 }
 
 impl From<Refusal> for StorageError {
@@ -467,10 +503,16 @@ impl From<Refusal> for StorageError {
 
 /// Reads nothing else from the answer, because the rest can quote the signature.
 fn error_code(body: &str) -> Option<String> {
-    let (_, rest) = body.split_once("<Code>")?;
-    let (code, _) = rest.split_once("</Code>")?;
+    let code = element(body, "Code")?;
     let is_plain = code.len() <= 64 && code.bytes().all(|byte| byte.is_ascii_alphanumeric());
     is_plain.then(|| code.to_owned())
+}
+
+/// The text of the first XML element with this name, which has no attributes.
+fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let (_, rest) = xml.split_once(&format!("<{name}>"))?;
+    let (text, _) = rest.split_once(&format!("</{name}>"))?;
+    Some(text)
 }
 
 /// Waits for the end of a transfer that reports its progress.

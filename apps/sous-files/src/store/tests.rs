@@ -18,7 +18,7 @@ use super::{
 use crate::{
     model::{
         Delivery, Event, EventStatus, EventType, Job, JobClass, JobError, JobStatus, Media,
-        Metadata, NewEvent, NewUpload, Output, Rejection, Upload, UploadStatus, new_id,
+        Metadata, Multipart, NewEvent, NewUpload, Output, Rejection, Upload, UploadStatus, new_id,
     },
     testing::{self, LEASE, NO_LIMITS, file},
     webhooks::job_events,
@@ -28,6 +28,10 @@ fn new_upload(key: &str) -> NewUpload {
     NewUpload {
         external_id: Some("7".to_owned()),
         metadata: Metadata::from_iter([("album".to_owned(), "été".into())]),
+        multipart: Some(Multipart {
+            id: "2~id".to_owned(),
+            part_size: 16,
+        }),
         traceparent: Some("00-trace-span-01".to_owned()),
         ..testing::new_upload(key)
     }
@@ -123,6 +127,7 @@ async fn returns_a_created_upload() {
     assert_eq!(upload.key, "a.png");
     assert_eq!(upload.external_id, new.external_id);
     assert_eq!(upload.metadata, new.metadata);
+    assert_eq!(upload.multipart, new.multipart);
     assert_eq!(upload.status, UploadStatus::Pending);
     assert_eq!(
         upload.expires_at.as_millisecond(),

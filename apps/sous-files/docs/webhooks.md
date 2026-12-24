@@ -14,7 +14,7 @@ echo "whsec_$(openssl rand -base64 32)"
 | --- | --- |
 | `upload.completed` | The file is in the bucket and passed verification |
 | `upload.rejected` | A file arrived but differs from what the upload promised |
-| `upload.expired` | No file arrived before the end of the grace period |
+| `upload.expired` | No file, or not every part of it, arrived before the end of the grace period |
 | `job.completed` | A [job](processing.md) stored its outputs |
 | `job.failed` | A job failed and is not tried again by itself |
 | `file.ready` | All jobs of the file have ended, whether they completed or failed. Without jobs this comes right after `upload.completed` |

@@ -42,6 +42,9 @@ pub struct CreateRequest {
     /// The name of a recipe, or [`NO_RECIPE`]. Without it, the content type decides.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recipe: Option<String>,
+    /// Whether the client sends the file in parts.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub multipart: bool,
 }
 
 impl CreateRequest {
@@ -58,6 +61,12 @@ impl CreateRequest {
         if !is_trimmed || content_type::essence(&self.content_type).is_none() {
             return Err(ApiError::invalid_request(
                 "content_type must look like image/png",
+            ));
+        }
+        // Not every provider accepts an empty part.
+        if self.multipart && self.size == 0 {
+            return Err(ApiError::invalid_request(
+                "size must be at least 1 for a multipart upload",
             ));
         }
         if !self.checksum_sha256.as_deref().is_none_or(is_sha256) {
@@ -150,6 +159,10 @@ fn is_name(text: &str) -> bool {
     (1..=MAX_NAME_BYTES).contains(&text.len()) && !text.contains(char::is_control)
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 fn to_json(value: &impl Serialize) -> String {
     serde_json::to_string(value).expect("requests serialize to JSON")
 }
@@ -185,6 +198,8 @@ mod tests {
             ("key", json!("k".repeat(900))),
             ("content_type", json!("text/plain; charset=utf-8")),
             ("size", json!(0)),
+            ("multipart", json!(true)),
+            ("multipart", json!(false)),
             ("checksum_sha256", json!(SHA256)),
             ("checksum_sha256", json!(null)),
             ("owner", json!("o".repeat(255))),
@@ -234,6 +249,14 @@ mod tests {
     }
 
     #[test]
+    fn refuses_an_empty_file_in_parts() {
+        let mut request = request("multipart", json!(true));
+        request.size = 0;
+        let message = format!("{:?}", request.validate().unwrap_err());
+        assert!(message.contains("\"size must"), "{message}");
+    }
+
+    #[test]
     fn resolves_the_recipe() {
         let recipes = Recipes(vec![
             recipe("avatar", &[], &["web"]),
@@ -277,8 +300,10 @@ mod tests {
         assert_eq!(request("metadata", json!({})).hash(), plain.hash());
         assert_eq!(request("external_id", json!(null)).hash(), plain.hash());
         assert_eq!(request("recipe", json!(null)).hash(), plain.hash());
+        assert_eq!(request("multipart", json!(false)).hash(), plain.hash());
         assert_ne!(request("external_id", json!("7")).hash(), plain.hash());
         assert_ne!(request("recipe", json!("none")).hash(), plain.hash());
+        assert_ne!(request("multipart", json!(true)).hash(), plain.hash());
         assert_ne!(request("size", json!(43)).hash(), plain.hash());
     }
 

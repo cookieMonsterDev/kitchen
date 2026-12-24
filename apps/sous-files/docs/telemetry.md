@@ -71,6 +71,7 @@ To send to several services, or to one that accepts another format, put an [Open
 | `rejected` | The file differs from what the upload promised |
 | `absent` | The bucket has no file yet |
 | `deleted` | A file rejected earlier was deleted |
+| `postponed` | Too many large files of the bucket are being read. The check is repeated after 5 seconds |
 | `failed` | The bucket did not answer as expected, or the recipe is no longer configured. The check is repeated |
 | `unrecorded` | The result could not be stored. The check is repeated |
 | `interrupted` | A shutdown or a lost lease ended the check. It is repeated |

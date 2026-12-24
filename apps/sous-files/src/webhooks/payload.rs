@@ -130,6 +130,7 @@ mod tests {
             external_id: Some("7".to_owned()),
             recipe: Some("photo".to_owned()),
             metadata: Metadata::from_iter([("album".to_owned(), json!({"id": 7}))]),
+            multipart: None,
             traceparent: None,
             status,
             created_at,

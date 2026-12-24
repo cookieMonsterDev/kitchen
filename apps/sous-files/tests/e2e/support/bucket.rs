@@ -22,6 +22,12 @@ pub struct Bucket {
     pub secret_access_key: &'static str,
 }
 
+/// A part of a multipart upload, with its fields as they are in the XML of the provider.
+pub struct Part {
+    pub number: String,
+    etag: String,
+}
+
 const NAME: &str = "files";
 
 pub const SEAWEEDFS: Bucket = Bucket {
@@ -66,7 +72,7 @@ impl Bucket {
     /// Stores a file without any of the conditions of a presigned request.
     pub async fn put(&self, key: &str, content_type: &str, file: &[u8]) {
         let response = reqwest::Client::new()
-            .put(self.signed_url(&Method::PUT, key))
+            .put(self.signed_url(&Method::PUT, key, ""))
             .header("content-type", content_type)
             .body(file.to_vec())
             .send()
@@ -77,7 +83,7 @@ impl Bucket {
 
     /// The content type and the bytes of a stored file.
     pub async fn get(&self, key: &str) -> (String, Vec<u8>) {
-        let url = self.signed_url(&Method::GET, key);
+        let url = self.signed_url(&Method::GET, key, "");
         let response = reqwest::get(url).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK, "GET {key}");
         let content_type = response.headers()["content-type"].to_str().unwrap();
@@ -87,7 +93,7 @@ impl Bucket {
 
     /// The headers of a stored file, or `None` when the key is free.
     pub async fn head(&self, key: &str) -> Option<HeaderMap> {
-        let url = self.signed_url(&Method::HEAD, key);
+        let url = self.signed_url(&Method::HEAD, key, "");
         let response = reqwest::Client::new().head(url).send().await.unwrap();
         match response.status() {
             StatusCode::NOT_FOUND => None,
@@ -101,15 +107,60 @@ impl Bucket {
         headers["etag"].to_str().unwrap().to_owned()
     }
 
+    pub async fn delete(&self, key: &str) {
+        let url = self.signed_url(&Method::DELETE, key, "");
+        let response = reqwest::Client::new().delete(url).send().await.unwrap();
+        assert!(response.status().is_success(), "{}", response.status());
+    }
+
+    /// The parts the bucket keeps for a multipart upload, or `None` when it knows no such
+    /// upload, for example because the parts were joined or aborted.
+    pub async fn parts(&self, key: &str, multipart_id: &str) -> Option<Vec<Part>> {
+        let query = format!("&uploadId={multipart_id}");
+        let url = self.signed_url(&Method::GET, key, &query);
+        let response = reqwest::get(url).await.unwrap();
+        match response.status() {
+            StatusCode::NOT_FOUND => return None,
+            status => assert_eq!(status, StatusCode::OK, "GET {key}"),
+        }
+        let list = response.text().await.unwrap();
+        let part = |xml| Part {
+            number: element(xml, "PartNumber"),
+            etag: element(xml, "ETag"),
+        };
+        Some(list.split("<Part>").skip(1).map(part).collect())
+    }
+
+    /// Joins the parts of a multipart upload to its file.
+    pub async fn join(&self, key: &str, multipart_id: &str) {
+        let parts = self.parts(key, multipart_id).await.unwrap();
+        let parts = parts.into_iter().map(|Part { number, etag }| {
+            format!("<Part><PartNumber>{number}</PartNumber><ETag>{etag}</ETag></Part>")
+        });
+        let parts: String = parts.collect();
+        let query = format!("&uploadId={multipart_id}");
+        let response = reqwest::Client::new()
+            .post(self.signed_url(&Method::POST, key, &query))
+            .body(format!(
+                "<CompleteMultipartUpload>{parts}</CompleteMultipartUpload>"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "POST {key}");
+    }
+
     /// Signs with AWS Signature Version 4 in the query, which every S3 server accepts.
-    fn signed_url(&self, method: &Method, key: &str) -> String {
+    /// `more_query` starts with `&`. Its names must sort after `X-Amz-`, as those with small
+    /// letters do.
+    fn signed_url(&self, method: &Method, key: &str, more_query: &str) -> String {
         const LIFETIME: Duration = Duration::from_secs(60);
         let time = Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string();
         let date = &time[..8];
         let scope = format!("{date}/{}/s3/aws4_request", self.region);
         let query = format!(
             "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={}&X-Amz-Date={time}\
-             &X-Amz-Expires={}&X-Amz-SignedHeaders=host",
+             &X-Amz-Expires={}&X-Amz-SignedHeaders=host{more_query}",
             encode(&format!("{}/{scope}", self.access_key_id)),
             LIFETIME.as_secs(),
         );
@@ -129,6 +180,12 @@ impl Bucket {
         let signature = hex::encode(hmac_sha256(&signing_key, &text_to_sign));
         format!("{}?{query}&X-Amz-Signature={signature}", self.url(key))
     }
+}
+
+fn element(xml: &str, name: &str) -> String {
+    let (_, rest) = xml.split_once(&format!("<{name}>")).unwrap();
+    let (text, _) = rest.split_once(&format!("</{name}>")).unwrap();
+    text.to_owned()
 }
 
 fn path(key: &str) -> String {

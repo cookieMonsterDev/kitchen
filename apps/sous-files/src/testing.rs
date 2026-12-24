@@ -38,6 +38,7 @@ pub fn new_upload(key: &str) -> NewUpload {
         external_id: None,
         recipe: None,
         metadata: Metadata::new(),
+        multipart: None,
         traceparent: None,
         created_at: now,
         expires_at: now + Duration::from_secs(60),

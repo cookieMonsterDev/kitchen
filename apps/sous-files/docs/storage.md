@@ -1,6 +1,6 @@
 # Storage
 
-Clients upload directly to your bucket with a presigned `PUT`. The URL is valid only for the promised size and content type. Depending on the provider, it also enforces the checksum and refuses to replace an existing file.
+Clients upload directly to your bucket with a presigned `PUT`. The URL is valid only for the promised size and content type. Depending on the provider, it also enforces the checksum and refuses to replace an existing file. A large file can be sent in [parts](#multipart-uploads).
 
 Buckets are configured by alias in `SOUS_FILES_BUCKETS`.
 
@@ -35,6 +35,69 @@ With `b2`, `spaces`, `wasabi` and `garage`, a `PUT` can replace a file until its
 With create-only uploads, a URL works again once its file has been deleted, until it expires.
 
 While an upload is waiting, its key belongs to sous-files. A file that something else stores there is verified like any other, and deleted when it does not match. After a rejection this lasts until a minute after the URL has expired.
+
+## Multipart uploads
+
+For a file that is [sent in parts](api.md#send-a-large-file-in-parts), sous-files starts a multipart upload at the provider and presigns a `PUT` for each part. The check joins the parts to the file once all are there.
+
+| `provider` | Joining refuses to replace a file | Good to know |
+| --- | --- | --- |
+| `aws` | yes | |
+| `r2` | yes | Deletes unfinished uploads after 7 days, unless you change the bucket's lifecycle rule |
+| `b2` | not documented | Its large files need at least two parts, so use `multipart` only above 16 MiB |
+| `spaces`, `wasabi`, `ceph` | not documented | |
+| `seaweedfs` | yes | |
+| `garage` | no | Another `PUT` or `DELETE` of the key ends the multipart upload |
+| `gcs` | no | |
+
+Only `seaweedfs` and `garage` were tested, in the versions above.
+
+- **Taken keys:** where joining can replace a file, it replaces one that something else stored at the key after the upload was created.
+- **Late requests:** the URL of a part stops working when the parts are joined or deleted. It cannot replace the file, as the URL of a single `PUT` can at some providers.
+- **Size of the parts:** the URL of a part is valid only for the size of that part. Google documents the header for it only for a whole file. If it ignores the header for parts, a client can send up to 5 GiB for each, which sous-files finds and deletes only when the parts are joined or the upload expires.
+- **SHA-256:** S3 does not know it for a whole file that was sent in parts. To verify a promised checksum, sous-files downloads the file once.
+
+### Unfinished uploads
+
+sous-files deletes the parts of an upload that expires. Parts can stay behind when the bucket refuses that, or when the database is lost. They cost money but are missing from the list of files, so add a lifecycle rule. Its number of days must be longer than the [lifetime of the URLs and the grace period](configuration.md) together.
+
+For S3 and compatible providers, save this as `lifecycle.json`. The command replaces all lifecycle rules of the bucket, so include those it already has:
+
+```json
+{
+  "Rules": [
+    {
+      "ID": "delete-unfinished-uploads",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "" },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 2 }
+    }
+  ]
+}
+```
+
+```sh
+aws s3api put-bucket-lifecycle-configuration --bucket example-photos --lifecycle-configuration file://lifecycle.json
+```
+
+For Google Cloud Storage:
+
+```json
+{
+  "rule": [
+    {
+      "action": { "type": "AbortIncompleteMultipartUpload" },
+      "condition": { "age": 2 }
+    }
+  ]
+}
+```
+
+```sh
+gcloud storage buckets update gs://example-photos --lifecycle-file=lifecycle.json
+```
+
+B2 calls the setting `daysFromStartingToCancelingUnfinishedLargeFiles`. For SeaweedFS, run `s3.clean.uploads -timeAgo=48h` in `weed shell` from time to time.
 
 ## Examples
 
@@ -84,7 +147,7 @@ secret_access_key = "..."
 
 ## Browser uploads
 
-A browser asks the bucket for permission before it sends the `PUT`, so the bucket needs a CORS rule that names your site and every header of the presigned request. Wasabi allows all sites by default.
+A browser asks the bucket for permission before it sends the `PUT`, so the bucket needs a CORS rule that names your site and every header of the presigned request. The rules below also cover the parts of a large file. Wasabi allows all sites by default.
 
 For S3 and compatible providers, save this as `cors.json`:
 
@@ -134,7 +197,14 @@ Use credentials that reach only the configured buckets. On AWS:
   "Statement": [
     {
       "Effect": "Allow",
-      "Action": ["s3:PutObject", "s3:GetObject", "s3:GetObjectVersion", "s3:DeleteObject"],
+      "Action": [
+        "s3:PutObject",
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+        "s3:DeleteObject",
+        "s3:ListMultipartUploadParts",
+        "s3:AbortMultipartUpload"
+      ],
       "Resource": "arn:aws:s3:::example-photos/*"
     },
     {
@@ -148,7 +218,8 @@ Use credentials that reach only the configured buckets. On AWS:
 
 - `s3:ListBucket` is required. Without it S3 answers 403 instead of 404 for a missing file, and sous-files cannot tell that the file has not arrived.
 - `s3:PutObject` is for the presigned uploads and for the [outputs](processing.md#outputs) of jobs, which are under `<key>.outputs/`. If you limit it to some keys, include these.
-- A bucket policy that demands `if-none-match` for every `PUT` refuses outputs, because a repeated job replaces them.
+- `s3:ListMultipartUploadParts` and `s3:AbortMultipartUpload` are needed only for [multipart uploads](#multipart-uploads).
+- A bucket policy that demands `if-none-match` for every `PUT` refuses outputs, because a repeated job replaces them. It also refuses parts, unless it [exempts them](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes-enforce.html).
 - `s3:GetObjectVersion` is needed only for buckets with versioning.
 - A bucket encrypted with your own KMS key also needs `kms:Decrypt` and `kms:GenerateDataKey` on that key.
 

@@ -15,8 +15,8 @@ use crate::model::{
 };
 
 const COLUMNS: &str = "id, bucket, object_key, content_type, size, \
-    checksum_sha256, owner, external_id, recipe, metadata, traceparent, status, created_at, expires_at, \
-    checks_end_at, tries, file, rejection, finished_at";
+    checksum_sha256, owner, external_id, recipe, metadata, multipart, traceparent, status, \
+    created_at, expires_at, checks_end_at, tries, file, rejection, finished_at";
 
 /// Most uploads one API key and one of its owners may have waiting for a file.
 #[derive(Clone, Copy, Debug)]
@@ -439,10 +439,10 @@ async fn insert_upload(
     sqlx::query(AssertSqlSafe(format!(
         "INSERT INTO uploads (id, api_key_id, idempotency_key, request_hash, bucket, \
          object_key, content_type, size, checksum_sha256, owner, external_id, recipe, metadata, \
-         traceparent, created_at, expires_at, checks_end_at, due_at, status, holds_key, \
+         multipart, traceparent, created_at, expires_at, checks_end_at, due_at, status, holds_key, \
          check_requested, deletes_file) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-         'pending', 1, 0, 0) \
+         $19, 'pending', 1, 0, 0) \
          ON CONFLICT DO NOTHING RETURNING {COLUMNS}"
     )))
     .bind(&upload.id)
@@ -458,6 +458,7 @@ async fn insert_upload(
     .bind(&upload.external_id)
     .bind(&upload.recipe)
     .bind(Json(&upload.metadata))
+    .bind(upload.multipart.as_ref().map(Json))
     .bind(&upload.traceparent)
     .bind(upload.created_at.as_millisecond())
     .bind(upload.expires_at.as_millisecond())
@@ -552,6 +553,9 @@ fn upload_from_row(row: &SqliteRow) -> sqlx::Result<Upload> {
         external_id: row.try_get("external_id")?,
         recipe: row.try_get("recipe")?,
         metadata: row.try_get::<Json<_>, _>("metadata")?.0,
+        multipart: row
+            .try_get::<Option<Json<_>>, _>("multipart")?
+            .map(|json| json.0),
         traceparent: row.try_get("traceparent")?,
         status: decode(row, "status")?,
         created_at: timestamp(row, "created_at")?,

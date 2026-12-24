@@ -14,6 +14,11 @@ services:
       - "127.0.0.1:58333:8333"
     tmpfs:
       - /data
+    healthcheck:
+      # It creates the bucket some seconds after it has started.
+      test: wget -q --spider http://127.0.0.1:8888/buckets/files/
+      interval: 1s
+      retries: 30
 
   # Has no create-only uploads.
   garage:

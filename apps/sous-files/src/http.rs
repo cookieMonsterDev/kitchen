@@ -10,6 +10,7 @@ use hyper_util::{
     server::graceful::GracefulShutdown,
     service::TowerToHyperService,
 };
+use rustix::net::sockopt::set_socket_send_buffer_size;
 use tokio::{net::TcpListener, sync::Semaphore, time::sleep};
 use tokio_io_timeout::TimeoutStream;
 use tracing::warn;
@@ -21,9 +22,12 @@ use crate::worker::Shutdown;
 /// closed reports an error to its client.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(75);
 
-/// Together these two bound the memory that connections use. Further clients wait.
+/// Together these three bound the memory that connections use. Further clients wait.
 pub const MAX_CONNECTIONS: usize = 4096;
 const MAX_BUFFER_BYTES: usize = 32 * 1024;
+
+/// The operating system would otherwise take megabytes for a client that reads slowly.
+const SEND_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Time for a client to read some more of its answer.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -37,6 +41,7 @@ pub async fn serve(listener: TcpListener, router: Router, shutdown: Shutdown) {
     http.timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
         .max_buf_size(MAX_BUFFER_BYTES);
+    limit_send_buffers(&listener);
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let connections = GracefulShutdown::new();
 
@@ -73,11 +78,19 @@ pub async fn serve(listener: TcpListener, router: Router, shutdown: Shutdown) {
     connections.shutdown().await;
 }
 
+/// Accepted connections inherit the size.
+fn limit_send_buffers(listener: &TcpListener) {
+    if let Err(error) = set_socket_send_buffer_size(listener, SEND_BUFFER_BYTES) {
+        warn!(%error, "cannot limit the send buffers of connections");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
 
     use axum::routing::get;
+    use rustix::net::sockopt::socket_send_buffer_size;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
@@ -152,14 +165,30 @@ mod tests {
         assert_eq!(started_at.elapsed().as_secs(), HEADER_TIMEOUT.as_secs());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn closes_a_connection_whose_client_reads_nothing() {
+    #[tokio::test]
+    async fn closes_a_connection_whose_client_stops_reading() {
         let (address, _server) = start(&Shutdown::default()).await;
         let mut stream = send(address, "GET /large HTTP/1.1\r\nhost: a\r\n\r\n").await;
-        sleep(WRITE_TIMEOUT * 2).await;
+        stream.read_exact(&mut [0; 1]).await.unwrap();
+        tokio::time::pause();
+        // The buffers of the system can take some more in between.
+        sleep(WRITE_TIMEOUT * 20).await;
 
         let mut answer = Vec::new();
         let _ = stream.read_to_end(&mut answer).await;
         assert!(answer.len() < LARGE);
+    }
+
+    #[tokio::test]
+    async fn limits_what_the_system_buffers_for_a_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        limit_send_buffers(&listener);
+        let address = listener.local_addr().unwrap();
+        let (_client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+        let (stream, _) = accepted.unwrap();
+        // Systems round it up, and Linux doubles it to make room for its own data.
+        let size = socket_send_buffer_size(&stream).unwrap();
+        let expected = SEND_BUFFER_BYTES..=2 * SEND_BUFFER_BYTES;
+        assert!(expected.contains(&size), "{size}");
     }
 }

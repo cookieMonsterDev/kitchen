@@ -6,8 +6,14 @@ use url::Url;
 use super::secret::Secret;
 use crate::content_type::ContentTypePattern;
 
-/// The largest file one `PUT` can store at S3 and most compatible providers.
-const MAX_SINGLE_PUT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+/// The largest file one `PUT` can store at S3 and most compatible providers, and also the
+/// largest part of a multipart upload.
+pub const MAX_SINGLE_PUT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Most parts of a multipart upload. Every provider lists this many in one answer.
+pub const MAX_PARTS: u64 = 1000;
+
+const MAX_FILE_BYTES: u64 = MAX_PARTS * MAX_SINGLE_PUT_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -121,9 +127,9 @@ fn resolve_entry(entry: BucketEntry) -> Result<BucketConfig, String> {
         }
     }
     let max_file_bytes = entry.max_file_bytes.unwrap_or(MAX_SINGLE_PUT_BYTES);
-    if !(1..=MAX_SINGLE_PUT_BYTES).contains(&max_file_bytes) {
+    if !(1..=MAX_FILE_BYTES).contains(&max_file_bytes) {
         return Err(format!(
-            "max_file_bytes must be between 1 and {MAX_SINGLE_PUT_BYTES}"
+            "max_file_bytes must be between 1 and {MAX_FILE_BYTES}"
         ));
     }
     Ok(BucketConfig {

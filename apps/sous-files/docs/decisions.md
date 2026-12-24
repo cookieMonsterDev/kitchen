@@ -36,11 +36,11 @@ Choices that are not obvious from the code, with the reason for each.
 
 ## Uploads
 
-**The bucket is the only proof.** The completion call, bucket events and the schedule all lead to the same check, so a false signal does no harm, and a lost one costs only time while the upload is waiting. Only a clear "not there" from the bucket expires an upload. An error of the bucket postpones the check, however long it lasts. Only an upload that has already expired is given up after a day of errors, until the next signal.
+**The bucket is the only proof.** The completion call, bucket events and the schedule all lead to the same check, so a false signal proves nothing, and a lost one costs only time while the upload is waiting. Many signals for large files can delay the large files of others, so an app asks once for each upload. Only a clear "not there" from the bucket expires an upload. An error of the bucket postpones the check, however long it lasts. Only an upload that has already expired is given up after a day of errors, until the next signal.
 
 **A failed check is repeated soon, a check without a file ever later.** After an error of the bucket the next check follows after a second, then after two, up to 15 minutes. While the file is just not there, the wait grows with the age of the upload. A check that crashes its node is repeated when its lease ends, without a limit: it reads only the first bytes of a file and its checksum, and decodes nothing.
 
-**Each bucket has its own places for checks.** A bucket that hangs would otherwise fill the places of all others.
+**Each bucket has its own places for checks.** A bucket that hangs would otherwise fill the places of all others. Half of the places may read files of more than 16 MiB to the end for a checksum. Further checks of such files are repeated after 5 seconds, so that large files do not stop the rest.
 
 **A new upload asks the bucket about its key first.** Not every provider refuses to replace a file, and a client should learn about a taken key before it sends gigabytes. The price is one request to the bucket for each new upload.
 
@@ -57,6 +57,20 @@ Choices that are not obvious from the code, with the reason for each.
 **Clocks must be synchronized.** URLs, leases and schedules are times. The machine needs NTP, because the provider checks the times too; a few seconds of difference do no harm.
 
 **Records are kept forever.** Idempotency keys and events stay valid without a time limit. Deleting old rows is not implemented.
+
+### Files in parts
+
+**sous-files completes a multipart upload, not the client.** The check lists the parts and joins them when all are there. Clients never handle ETags, which a browser can read only with an extra CORS rule, and a client that stops after the last part loses nothing. The price is one more request to the bucket for each check.
+
+**A file has at most 1000 parts.** Providers list that many in one answer, and the URLs of all parts fit in one answer of the API, of about 500 KB. Larger files get larger parts, not more of them.
+
+**Parts are deleted before the expiry is recorded.** A crash in between repeats both. The other order could leave parts that nothing deletes. If the bucket refuses the deletion, the upload expires anyway, and the lifecycle rule of the bucket removes the parts.
+
+**Joining may take 10 minutes and may be repeated.** AWS can need minutes for a very large file. After an interrupted check, the next one either joins the parts or learns that they are gone, and then looks for the file.
+
+**Parts that cannot be joined never expire an upload.** Missing parts are a clear "not there". Every other answer is an error of the bucket and postpones the check, as with a single `PUT`.
+
+**An empty file cannot be sent in parts.** Garage refuses an empty part, and an empty file needs none.
 
 ## Processing
 
@@ -94,7 +108,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 ## Limits
 
-**`429` for one API key, `503` for the node.** When an API key exceeds its own request rate, open requests or waiting uploads, the answer is `429`. When the node or something it needs is at capacity, it is `503`. Load balancers and monitoring treat `503` as a sick node, which one busy API key must not cause. Both carry `Retry-After`.
+**`429` for one API key, `503` for the node.** When an API key exceeds its own request rate, open requests or waiting uploads, the answer is `429`. When the node or something it needs is at capacity, it is `503`. Load balancers and monitoring treat `503` as a sick node, which one busy API key must not cause. Both carry `Retry-After`. A request counts as open until its answer is sent, because the answer for a large file in parts has half a megabyte.
 
 **Rates are counted per node, waiting uploads in the database.** A shared counter for each request would cost more than the request. The waiting limits are exact across nodes.
 
@@ -108,7 +122,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **sous-files signs requests itself.** Google's create-only header needs Google's variant of Signature V4, which the AWS SDK does not have. The two differ only in names, so one small signer covers every provider. The published examples of both are part of the tests.
 
-**The server uses presigned URLs too.** Its own requests then share the one code path that clients depend on.
+**The server uses presigned URLs too.** Its own requests then share the one code path that clients depend on. The exceptions are the two requests that start and join a multipart upload at Google, which accepts a presigned `POST` only for its own resumable uploads. These carry their signature in the `Authorization` header.
 
 **The transfer of a whole file has no time limit, but ends when nothing moves for a minute.** Any limit for the whole transfer would be too short for a large file on a slow connection, or too long for a dead one.
 
