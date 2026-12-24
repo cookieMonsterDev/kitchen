@@ -1,17 +1,18 @@
 use std::time::Duration;
 
 use jiff::Timestamp;
-use sqlx::{AssertSqlSafe, Row, SqliteConnection, sqlite::SqliteRow, types::Json};
+use serde_json::Value;
+use sqlx::{AnyConnection, AssertSqlSafe, Connection, Row, any::AnyRow};
 use uuid::Uuid;
 
 use super::{
     Lease, Leased, Queue, Store, StoreError,
     events::{events_of, insert_events},
     jobs::{insert_jobs, jobs_of},
-    row::{decode, optional_timestamp, timestamp},
+    row::{decode, json, number, optional_json, optional_timestamp, timestamp, to_json},
 };
 use crate::model::{
-    Event, File, Job, NewEvent, NewJob, NewUpload, Rejection, Upload, UploadStatus,
+    Event, File, Job, Media, NewEvent, NewJob, NewUpload, Rejection, Upload, UploadStatus,
 };
 
 const COLUMNS: &str = "id, bucket, key, content_type, size, \
@@ -24,8 +25,14 @@ pub(super) const REQUEST_CHECK: &str = "UPDATE uploads SET check_requested = 1, 
     due_at = CASE WHEN lease_token IS NULL THEN $1 ELSE due_at END \
     WHERE holds_key = 1 AND status IN ('pending', 'expired')";
 
-/// `$2` is the bucket, `$3` a JSON array of keys.
-pub(super) const OF_KEYS: &str = "AND bucket = $2 AND key IN (SELECT value FROM json_each($3))";
+/// `$2` is the bucket, and the keys follow.
+pub(super) fn of_keys(count: usize) -> String {
+    let keys: Vec<_> = (3..)
+        .take(count)
+        .map(|number| format!("${number}"))
+        .collect();
+    format!("AND bucket = $2 AND key IN ({})", keys.join(", "))
+}
 
 /// Most uploads one API key and one of its owners may have waiting for a file.
 #[derive(Clone, Copy, Debug)]
@@ -102,10 +109,10 @@ impl Store {
         idempotency_key: &str,
         request_hash: &str,
     ) -> Result<Option<CreateOutcome>, StoreError> {
-        let mut connection = self.reader.acquire().await?;
-        let lookup =
-            find_repeated_request(&mut connection, api_key_id, idempotency_key, request_hash);
-        Ok(lookup.await?)
+        self.read(async |connection| {
+            find_repeated_request(connection, api_key_id, idempotency_key, request_hash).await
+        })
+        .await
     }
 
     /// Records an upload. A key held by an expired upload, or by a rejected one whose file
@@ -128,24 +135,27 @@ impl Store {
         api_key_id: &str,
         id: &str,
     ) -> Result<Option<UploadDetails>, StoreError> {
-        // All reads see the same moment, so a completed job comes with its media details.
-        let mut snapshot = self.reader.begin().await?;
-        let Some(upload) = find_upload(&mut snapshot, api_key_id, id).await? else {
-            return Ok(None);
-        };
-        // A waiting upload has neither, and most reads are of waiting uploads.
-        let (jobs, events) = match upload.status {
-            UploadStatus::Pending => (Vec::new(), Vec::new()),
-            _ => (
-                jobs_of(&mut snapshot, id).await?,
-                events_of(&mut snapshot, id).await?,
-            ),
-        };
-        Ok(Some(UploadDetails {
-            upload,
-            jobs,
-            events,
-        }))
+        self.read(async |connection| {
+            // All reads see the same moment, so a completed job comes with its media details.
+            let mut snapshot = connection.begin_with(self.engine.begin_read()).await?;
+            let Some(upload) = find_upload(&mut snapshot, api_key_id, id).await? else {
+                return Ok(None);
+            };
+            // A waiting upload has neither, and most reads are of waiting uploads.
+            let (jobs, events) = match upload.status {
+                UploadStatus::Pending => (Vec::new(), Vec::new()),
+                _ => (
+                    jobs_of(&mut snapshot, id).await?,
+                    events_of(&mut snapshot, id).await?,
+                ),
+            };
+            Ok(Some(UploadDetails {
+                upload,
+                jobs,
+                events,
+            }))
+        })
+        .await
     }
 
     /// Asks for a check now. An upload that needs none is returned unchanged.
@@ -187,21 +197,18 @@ impl Store {
         }
         let requested = self
             .writer
-            .run(
-                (bucket.to_owned(), to_json(&keys)),
-                |(bucket, keys), connection| {
-                    Box::pin(async move {
-                        let updated =
-                            sqlx::query(AssertSqlSafe(format!("{REQUEST_CHECK} {OF_KEYS}")))
-                                .bind(Timestamp::now().as_millisecond())
-                                .bind(bucket)
-                                .bind(keys)
-                                .execute(connection)
-                                .await?;
-                        Ok(updated.rows_affected())
-                    })
-                },
-            )
+            .run((bucket.to_owned(), keys), |(bucket, keys), connection| {
+                Box::pin(async move {
+                    let query = format!("{REQUEST_CHECK} {}", of_keys(keys.len()));
+                    let mut query = sqlx::query(AssertSqlSafe(query))
+                        .bind(Timestamp::now().as_millisecond())
+                        .bind(bucket);
+                    for key in keys {
+                        query = query.bind(key);
+                    }
+                    Ok(query.execute(connection).await?.rows_affected())
+                })
+            })
             .await?;
         if requested > 0 {
             self.checks_wanted.notify_waiters();
@@ -210,12 +217,13 @@ impl Store {
     }
 
     /// Counts the uploads of each bucket that still need a check or a job.
-    pub async fn unfinished_uploads(&self) -> Result<Vec<(String, u32)>, StoreError> {
+    pub async fn unfinished_uploads(&self) -> Result<Vec<(String, i64)>, StoreError> {
         let query = "SELECT bucket, COUNT(*) FROM ( \
                 SELECT bucket, id FROM uploads WHERE due_at IS NOT NULL \
-                UNION SELECT bucket, upload_id FROM jobs WHERE due_at IS NOT NULL) \
-            GROUP BY bucket";
-        Ok(sqlx::query_as(query).fetch_all(&self.reader).await?)
+                UNION SELECT bucket, upload_id FROM jobs WHERE due_at IS NOT NULL) AS unfinished \
+            GROUP BY bucket ORDER BY bucket";
+        self.read(async |connection| sqlx::query_as(query).fetch_all(connection).await)
+            .await
     }
 
     /// Leases due checks of a bucket, the longest waiting first, and counts a try for each.
@@ -240,9 +248,9 @@ impl Store {
                              ORDER BY due_at LIMIT $3) \
                          RETURNING {COLUMNS}"
                     )))
-                    .bind(reason == CheckReason::Signal)
+                    .bind(i64::from(reason == CheckReason::Signal))
                     .bind(now.as_millisecond())
-                    .bind(limit)
+                    .bind(i64::from(limit))
                     .bind(&token)
                     .bind((now + lease_duration).as_millisecond())
                     .bind(bucket)
@@ -416,7 +424,7 @@ impl Store {
 }
 
 async fn create_upload(
-    connection: &mut SqliteConnection,
+    connection: &mut AnyConnection,
     upload: &NewUpload,
     limits: WaitingLimits,
 ) -> sqlx::Result<CreateOutcome> {
@@ -450,26 +458,27 @@ async fn create_upload(
 }
 
 async fn fits_limits(
-    connection: &mut SqliteConnection,
+    connection: &mut AnyConnection,
     upload: &NewUpload,
     limits: WaitingLimits,
 ) -> sqlx::Result<bool> {
-    sqlx::query_scalar(
-        "SELECT COALESCE(SUM(uploads) FILTER (WHERE owner = ''), 0) < $3 \
-         AND COALESCE(SUM(uploads) FILTER (WHERE owner = $2), 0) < $4 \
-         FROM waiting_uploads WHERE api_key_id = $1 AND owner IN ('', $2)",
+    let counts: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT owner, uploads FROM waiting_uploads WHERE api_key_id = $1 AND owner IN ('', $2)",
     )
     .bind(&upload.api_key_id)
     .bind(&upload.owner)
-    .bind(limits.per_api_key)
-    .bind(limits.per_owner)
-    .fetch_one(connection)
-    .await
+    .fetch_all(connection)
+    .await?;
+    let is_below = |owner: &str, limit: u32| {
+        let count = counts.iter().find(|(counted, _)| counted == owner);
+        count.map_or(0, |(_, uploads)| *uploads) < i64::from(limit)
+    };
+    Ok(is_below("", limits.per_api_key) && is_below(&upload.owner, limits.per_owner))
 }
 
 /// Returns `None` when another upload holds the bucket key.
 async fn insert_upload(
-    connection: &mut SqliteConnection,
+    connection: &mut AnyConnection,
     upload: &NewUpload,
 ) -> sqlx::Result<Option<Upload>> {
     sqlx::query(AssertSqlSafe(format!(
@@ -493,8 +502,8 @@ async fn insert_upload(
     .bind(&upload.owner)
     .bind(&upload.external_id)
     .bind(&upload.recipe)
-    .bind(Json(&upload.metadata))
-    .bind(upload.multipart.as_ref().map(Json))
+    .bind(to_json(&upload.metadata))
+    .bind(upload.multipart.as_ref().map(to_json))
     .bind(&upload.traceparent)
     .bind(upload.created_at.as_millisecond())
     .bind(upload.expires_at.as_millisecond())
@@ -508,7 +517,7 @@ async fn insert_upload(
 }
 
 async fn find_repeated_request(
-    connection: &mut SqliteConnection,
+    connection: &mut AnyConnection,
     api_key_id: &str,
     idempotency_key: &str,
     request_hash: &str,
@@ -532,7 +541,7 @@ async fn find_repeated_request(
 }
 
 async fn find_upload(
-    connection: &mut SqliteConnection,
+    connection: &mut AnyConnection,
     api_key_id: &str,
     id: &str,
 ) -> sqlx::Result<Option<Upload>> {
@@ -549,7 +558,7 @@ async fn find_upload(
 }
 
 pub async fn upload_of_job(
-    connection: &mut SqliteConnection,
+    connection: &mut AnyConnection,
     upload_id: &str,
 ) -> sqlx::Result<Upload> {
     let query = AssertSqlSafe(format!("SELECT {COLUMNS} FROM uploads WHERE id = $1"));
@@ -557,37 +566,49 @@ pub async fn upload_of_job(
     upload_from_row(&row.await?)
 }
 
-fn upload_from_row(row: &SqliteRow) -> sqlx::Result<Upload> {
+/// Leaves alone what a newer version may have added to the file.
+pub async fn record_media(
+    connection: &mut AnyConnection,
+    upload_id: &str,
+    media: &Media,
+) -> sqlx::Result<Upload> {
+    let row = sqlx::query("SELECT file FROM uploads WHERE id = $1")
+        .bind(upload_id)
+        .fetch_one(&mut *connection)
+        .await?;
+    let mut file: Value = json(&row, "file")?;
+    file["media"] = serde_json::to_value(media).expect("records serialize to JSON");
+    let row = sqlx::query(AssertSqlSafe(format!(
+        "UPDATE uploads SET file = $1 WHERE id = $2 RETURNING {COLUMNS}"
+    )))
+    .bind(file.to_string())
+    .bind(upload_id)
+    .fetch_one(connection)
+    .await?;
+    upload_from_row(&row)
+}
+
+fn upload_from_row(row: &AnyRow) -> sqlx::Result<Upload> {
     Ok(Upload {
         id: row.try_get("id")?,
         bucket: row.try_get("bucket")?,
         key: row.try_get("key")?,
         content_type: row.try_get("content_type")?,
-        size: row.try_get("size")?,
+        size: number(row, "size")?,
         checksum_sha256: row.try_get("checksum_sha256")?,
         owner: row.try_get("owner")?,
         external_id: row.try_get("external_id")?,
         recipe: row.try_get("recipe")?,
-        metadata: row.try_get::<Json<_>, _>("metadata")?.0,
-        multipart: row
-            .try_get::<Option<Json<_>>, _>("multipart")?
-            .map(|json| json.0),
+        metadata: json(row, "metadata")?,
+        multipart: optional_json(row, "multipart")?,
         traceparent: row.try_get("traceparent")?,
         status: decode(row, "status")?,
         created_at: timestamp(row, "created_at")?,
         expires_at: timestamp(row, "expires_at")?,
         checks_end_at: timestamp(row, "checks_end_at")?,
-        tries: row.try_get("tries")?,
-        file: row
-            .try_get::<Option<Json<_>>, _>("file")?
-            .map(|json| json.0),
-        rejection: row
-            .try_get::<Option<Json<_>>, _>("rejection")?
-            .map(|json| json.0),
+        tries: number(row, "tries")?,
+        file: optional_json(row, "file")?,
+        rejection: optional_json(row, "rejection")?,
         finished_at: optional_timestamp(row, "finished_at")?,
     })
-}
-
-fn to_json(value: &impl serde::Serialize) -> String {
-    serde_json::to_string(value).expect("records serialize to JSON")
 }

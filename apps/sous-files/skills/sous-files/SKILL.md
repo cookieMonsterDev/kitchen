@@ -23,7 +23,7 @@ sources:
 
 # sous-files
 
-sous-files is one HTTP server with one SQLite file. It replaces the cloud functions that apps use
+sous-files is one HTTP server with a SQLite file, or PostgreSQL for several machines. It replaces the cloud functions that apps use
 to confirm bucket uploads:
 
 1. Your backend stores its own record of the file, then asks sous-files for an upload.

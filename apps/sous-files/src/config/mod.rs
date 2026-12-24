@@ -2,6 +2,7 @@
 
 mod api_keys;
 mod buckets;
+mod database;
 mod env;
 mod processing;
 mod recipes;
@@ -25,6 +26,7 @@ use env::EnvReader;
 
 pub use api_keys::{ApiKey, SecretHash};
 pub use buckets::{BucketConfig, MAX_PARTS, Provider};
+pub use database::DatabaseConfig;
 #[cfg(test)]
 pub use processing::ClassSettings;
 pub use processing::{ProcessingSettings, Role};
@@ -37,7 +39,7 @@ const MAX_URL_LIFETIME_SECONDS: u32 = 7 * 24 * 60 * 60;
 
 pub struct Config {
     pub listen_addr: SocketAddr,
-    pub database_path: PathBuf,
+    pub database: DatabaseConfig,
     /// Buckets by alias.
     pub buckets: BTreeMap<String, BucketConfig>,
     pub api_keys: Vec<ApiKey>,
@@ -100,7 +102,7 @@ impl Config {
         let mut env = EnvReader::new(variables);
 
         let listen_addr = listen_addr(&mut env);
-        let database_path = database_path(&mut env);
+        let database = database::read(&mut env);
         let buckets = env
             .toml("BUCKETS")
             .and_then(|entries| resolved(&mut env, "BUCKETS", buckets::resolve(entries)));
@@ -134,7 +136,7 @@ impl Config {
         };
         Ok(Self {
             listen_addr,
-            database_path,
+            database,
             buckets,
             api_keys,
             webhook,
@@ -179,17 +181,6 @@ fn upload_settings(env: &mut EnvReader) -> UploadSettings {
         first_check_after: seconds(env.parsed("FIRST_CHECK_SECONDS", non_zero(30))),
         scheduled_checks_per_second: env.parsed("SCHEDULED_CHECKS_PER_SECOND", non_zero(50)),
     }
-}
-
-/// SQLite gives names such as `:memory:` a meaning of their own. A database in memory would
-/// lose every acknowledged upload.
-fn database_path(env: &mut EnvReader) -> PathBuf {
-    let path = PathBuf::from(env.required("DATABASE_PATH"));
-    // A missing value is already reported.
-    if path.is_relative() && !path.as_os_str().is_empty() {
-        env.problem("DATABASE_PATH", "must be an absolute path");
-    }
-    path
 }
 
 #[cfg(test)]
@@ -283,6 +274,29 @@ mod tests {
     fn rejects_a_database_in_memory() {
         problem(&[("DATABASE_PATH", ":memory:")]);
         problem(&[("DATABASE_PATH", "file::memory:")]);
+    }
+
+    #[test]
+    fn prefers_the_url_of_a_database_server() {
+        let url = "postgres://sous:hunter2@db.example.com/files?sslmode=verify-full";
+        let config = load(&[("DATABASE_URL", url)]).unwrap();
+        assert!(
+            matches!(&config.database, DatabaseConfig::Postgres(found) if found.expose() == url)
+        );
+        assert!(!format!("{:?}", config.database).contains("hunter2"));
+        assert!(config.unknown_variables.is_empty());
+
+        for url in [
+            "mysql://sous:hunter2@db.example.com/files",
+            "/data/hunter2.db",
+            "postgres://sous:hunter2#@db.example.com/files",
+            "postgres://sous:4711?hunter2@db.example.com/files",
+            "postgres://sous@db.example.com/files?password=hunter2",
+            "postgres://sous@db.example.com/files#hunter2",
+        ] {
+            let message = problem(&[("DATABASE_URL", url)]);
+            assert!(message.contains("SOUS_FILES_DATABASE_URL "), "{message}");
+        }
     }
 
     #[test]

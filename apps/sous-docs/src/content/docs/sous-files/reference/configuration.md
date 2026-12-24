@@ -10,7 +10,8 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `SOUS_FILES_DATABASE_PATH` | required, `/data/sous-files.db` in the image | Absolute path of the [database](#database) file, which is created when it is missing |
+| `SOUS_FILES_DATABASE_PATH` | required without a URL, `/data/sous-files.db` in the image | Absolute path of the [SQLite](#sqlite) file, which is created when it is missing |
+| `SOUS_FILES_DATABASE_URL` | none | URL of a [PostgreSQL](#postgresql) database, such as `postgres://user:password@host/database`. The path is then ignored |
 | `SOUS_FILES_BUCKETS` | required | [Buckets](#buckets), in TOML |
 | `SOUS_FILES_API_KEYS` | required | [API keys](#api-keys), in TOML |
 | `SOUS_FILES_WEBHOOK_URL` | required | Where [events](../../guides/webhooks/) are sent |
@@ -47,13 +48,29 @@ A node speaks plain HTTP/1.1. API keys and presigned URLs cross that connection,
 
 ## Database
 
-The database is one SQLite file. It must be on a local disk, never on a network file system, because SQLite's locking is unreliable there. It runs with WAL and `synchronous=FULL`, so an acknowledged write survives a power loss. It uses the files `<name>-wal` and `<name>-shm` next to it.
+Nodes that share a database [share the work](../../guides/hosting/#run-several-nodes) and may start together.
 
-Several nodes on one machine can share the file, for example in containers with the same volume. They share the work, take over from each other after a crash, and may start together. Do not pause one of them, for example with `docker pause`: it can hold the lock for writing, and the others then answer `503` until it continues. Nodes on several machines cannot share a database.
+### SQLite
+
+The database is one file. It must be on a local disk, never on a network file system, because SQLite's locking is unreliable there. It runs with WAL and `synchronous=FULL`, so an acknowledged write survives a power loss. It uses the files `<name>-wal` and `<name>-shm` next to it.
+
+Several nodes on one machine can share the file, for example in containers with the same volume. Do not pause one of them, for example with `docker pause`: it can hold the lock for writing, and the others then answer `503` until it continues. Nodes on several machines cannot share a file.
 
 A new database is readable only by the user who runs the node. The mode of an existing file stays as it is.
 
 A plain copy of the file can be incomplete. See how to [back it up](../../guides/hosting/#back-up-the-database).
+
+### PostgreSQL
+
+Nodes on [several machines](../../guides/hosting/#use-several-machines) need PostgreSQL. A node creates its tables in the first schema of the user's search path, which is usually `public`. The URL can have these parameters, and no others:
+
+| Parameter | Meaning |
+| --- | --- |
+| `sslmode` | `verify-full` encrypts and checks the certificate and the name of the server, `verify-ca` only the certificate. `require` encrypts without a check, and the default, `prefer`, only if the server supports it |
+| `sslrootcert` | File with the certificates of the authorities to trust, in addition to the public ones |
+| `sslcert`, `sslkey` | Files with the certificate and key of the client |
+
+While the server does not answer, a running node answers `503` and is not ready. It goes on by itself afterwards. A node that starts meanwhile stops with an error, so let Docker or your orchestrator start it again.
 
 ## Roles
 
@@ -63,7 +80,7 @@ A plain copy of the file can be incomplete. See how to [back it up](../../guides
 | `api` | yes | yes | no |
 | `processing` | only health probes | no | yes |
 
-Separate roles let you limit the processor and memory of the container that runs jobs, so that conversions do not slow down the API. The nodes still share one [database](#database), so they run on one machine. Without a node that runs jobs, all jobs wait.
+Separate roles let you limit the processor and memory of the container that runs jobs, so that conversions do not slow down the API. The nodes still share one [database](#database). Without a node that runs jobs, all jobs wait.
 
 Give every node the same variables except this one. All required variables are required for every role.
 

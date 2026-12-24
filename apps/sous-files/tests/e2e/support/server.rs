@@ -28,6 +28,9 @@ const DEFAULT_API_KEY: &str = "web";
 
 const API_KEY_SECRET_PREFIX: &str = "e2e-api-key-secret-of-";
 
+/// Of the PostgreSQL server in `compose.test.yaml`.
+const DATABASE_PASSWORD: &str = "test-database-password";
+
 /// The token of every bucket event in the tests.
 pub const EVENT_TOKEN: &str = "e2e-event-token";
 
@@ -60,8 +63,9 @@ impl ServerConfig {
             buckets: BTreeMap::new(),
             api_keys: BTreeMap::new(),
         };
+        let (variable, value) = database.variable();
         config
-            .set("DATABASE_PATH", database.path())
+            .set(variable, value)
             // The most detailed level, because the output is searched for secrets.
             .set("LOG", "trace")
             .set("WEBHOOK_URL", &receiver.url)
@@ -277,6 +281,7 @@ impl Server {
             GARAGE.secret_access_key,
             AZURITE.secret_access_key,
             webhook_secret,
+            DATABASE_PASSWORD,
             "X-Amz-Signature",
             "&sig=",
         ]

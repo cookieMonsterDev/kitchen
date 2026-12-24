@@ -58,6 +58,22 @@ services:
     tmpfs:
       - /data
 
+  # For the tests that use it instead of SQLite. Each one creates a database of its own.
+  postgres:
+    profiles: [postgres]
+    image: postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    command: -c max_connections=1000
+    environment:
+      POSTGRES_PASSWORD: test-database-password
+    ports:
+      - "127.0.0.1:55432:5432"
+    tmpfs:
+      - /var/lib/postgresql
+    healthcheck:
+      test: pg_isready --host 127.0.0.1 --username postgres
+      interval: 1s
+      retries: 30
+
 configs:
   garage:
     content: |

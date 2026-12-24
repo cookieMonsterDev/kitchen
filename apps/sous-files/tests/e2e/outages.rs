@@ -6,7 +6,7 @@ use std::{collections::BTreeSet, io::Cursor, time::Duration};
 use futures_util::future::join_all;
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use serde_json::json;
-use sqlx::{Connection, SqliteConnection};
+use sqlx::Connection;
 use tokio::time::sleep;
 
 use crate::support::{
@@ -129,8 +129,7 @@ async fn goes_on_after_the_database_was_locked() {
     let client = server.client();
     let id = &send_unchecked(&client).await;
 
-    let mut other = SqliteConnection::connect(&database.path()).await.unwrap();
-    let lock = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let lock = database.lock().await;
     let later = upload_request(FILE);
     let (refused, unchecked) = tokio::join!(client.create("later", &later), client.check(id));
     refused.expect_error(503, "unavailable");
@@ -139,9 +138,39 @@ async fn goes_on_after_the_database_was_locked() {
     assert_eq!(client.read(id).await.expect(200)["status"], "pending");
     assert_eq!(server.status("/health/ready").await, Some(200));
 
-    lock.rollback().await.unwrap();
+    lock.close().await.unwrap();
     client.create("later", &later).await.expect(201);
     client.wait_until_delivered(id, &COMPLETION_EVENTS).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn goes_on_after_the_database_was_unavailable() {
+    let database = Database::new();
+    let Some((gate, url)) = database.gate().await else {
+        return; // SQLite is part of the server.
+    };
+    let receiver = WebhookReceiver::start().await;
+    let server = ServerConfig::new(&database, &receiver)
+        .set("DATABASE_URL", url)
+        .set("FIRST_CHECK_SECONDS", FIRST_CHECK.as_secs())
+        .start()
+        .await;
+    let client = server.client();
+    let id = &send_unchecked(&client).await;
+
+    gate.close();
+    let later = upload_request(FILE);
+    let refused = client.create("later", &later).await;
+    refused.expect_error(503, "unavailable");
+    assert_eq!(server.status("/health/ready").await, Some(503));
+    assert_eq!(server.status("/health/live").await, Some(200));
+    sleep(UNTIL_DUE).await;
+
+    gate.open();
+    client.create("later", &later).await.expect(201);
+    client.wait_until_delivered(id, &COMPLETION_EVENTS).await;
+    assert_eq!(server.status("/health/ready").await, Some(200));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

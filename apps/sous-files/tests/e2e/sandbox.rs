@@ -151,6 +151,11 @@ async fn keeps_the_sandbox_in_the_directory_of_its_job() {
         return;
     }
     let container = Container::start().await;
+    // With PostgreSQL the server does not create it.
+    let touched = container
+        .server
+        .run_in_container(&["touch", "/data/sous-files.db"]);
+    assert!(touched.status.success(), "{touched:?}");
     for (mode, path) in [
         ("<", "/data/sous-files.db"),
         (">>", "/data/sous-files.db"),

@@ -151,7 +151,7 @@ _Avoid_: replay
 ## Nodes
 
 **Node**:
-One running sous-files process. Nodes on one machine can share a database file.
+One running sous-files process. Nodes share the work through their database: a file on one machine, or PostgreSQL.
 _Avoid_: instance, worker, server
 
 **Role**:

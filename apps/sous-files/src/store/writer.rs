@@ -4,37 +4,42 @@
 use std::{sync::Arc, time::Duration};
 
 use futures_util::future::BoxFuture;
-use sqlx::{Sqlite, SqliteConnection, SqlitePool, Transaction};
+use sqlx::{AnyConnection, AnyPool, Connection};
 use tokio::{
     sync::{mpsc, oneshot},
     time::{Instant, sleep},
 };
 
-use super::{StoreError, is_locked};
+use super::{StoreError, engine::Engine, run_on};
 
 /// Writes waiting beyond this number are refused, which reaches clients as `503`.
 const QUEUE_CAPACITY: usize = 4096;
 const MAX_BATCH: usize = 256;
+
+/// A transaction takes no more writes after this time. Far from the database, a full batch would
+/// otherwise take too long, for itself and for the other nodes that wait.
+const BATCH_TIME: Duration = Duration::from_millis(250);
 
 /// Pause between two transactions, and between two tries to start one while another node
 /// writes. Nodes that share the file cannot queue for their turn. With the same pause for all,
 /// each finds one soon.
 const TURN_GAP: Duration = Duration::from_millis(1);
 
-/// How long a write waits for those of other nodes.
+/// How long a write waits for those of other nodes, like `lock_timeout` in
+/// [`Engine::begin_write`].
 const TURN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct Writer {
     queue: mpsc::Sender<Box<dyn Write>>,
-    pool: SqlitePool,
+    pool: AnyPool,
 }
 
 impl Writer {
     /// Starts the task that runs one transaction after another on `pool`.
-    pub fn start(pool: SqlitePool) -> Self {
+    pub fn start(engine: Engine, pool: AnyPool) -> Self {
         let (queue, receiver) = mpsc::channel(QUEUE_CAPACITY);
-        tokio::spawn(run_batches(pool.clone(), receiver));
+        tokio::spawn(run_batches(engine, pool.clone(), receiver));
         Self { queue, pool }
     }
 
@@ -45,7 +50,7 @@ impl Writer {
     where
         I: Send + 'static,
         T: Send + 'static,
-        F: for<'a> Fn(&'a I, &'a mut SqliteConnection) -> BoxFuture<'a, sqlx::Result<T>>
+        F: for<'a> Fn(&'a I, &'a mut AnyConnection) -> BoxFuture<'a, sqlx::Result<T>>
             + Send
             + 'static,
     {
@@ -70,7 +75,7 @@ impl Writer {
 trait Write: Send {
     fn apply<'a>(
         &'a mut self,
-        connection: &'a mut SqliteConnection,
+        connection: &'a mut AnyConnection,
     ) -> BoxFuture<'a, sqlx::Result<()>>;
     fn finish(self: Box<Self>, result: Result<(), StoreError>);
 }
@@ -86,11 +91,11 @@ impl<I, T, F> Write for Pending<I, T, F>
 where
     I: Send,
     T: Send,
-    F: for<'a> Fn(&'a I, &'a mut SqliteConnection) -> BoxFuture<'a, sqlx::Result<T>> + Send,
+    F: for<'a> Fn(&'a I, &'a mut AnyConnection) -> BoxFuture<'a, sqlx::Result<T>> + Send,
 {
     fn apply<'a>(
         &'a mut self,
-        connection: &'a mut SqliteConnection,
+        connection: &'a mut AnyConnection,
     ) -> BoxFuture<'a, sqlx::Result<()>> {
         let result = (self.write)(&self.input, connection);
         let output = &mut self.output;
@@ -108,19 +113,22 @@ where
     }
 }
 
-async fn run_batches(pool: SqlitePool, mut queue: mpsc::Receiver<Box<dyn Write>>) {
+async fn run_batches(engine: Engine, pool: AnyPool, mut queue: mpsc::Receiver<Box<dyn Write>>) {
     let mut batch = Vec::with_capacity(MAX_BATCH);
     while queue.recv_many(&mut batch, MAX_BATCH).await > 0 {
         while !batch.is_empty() {
-            match commit(&pool, &mut batch).await {
-                Ok(()) => {
-                    for write in batch.drain(..) {
+            let committed = run_on(&pool, async |connection| {
+                commit(engine, connection, &mut batch).await
+            });
+            match committed.await {
+                Ok(Ok(count)) => {
+                    for write in batch.drain(..count) {
                         write.finish(Ok(()));
                     }
                 }
                 // The others are tried again without it.
-                Err((Some(refused), error)) => batch.remove(refused).finish(Err(error.into())),
-                Err((None, error)) => {
+                Ok(Err((refused, error))) => batch.remove(refused).finish(Err(error.into())),
+                Err(error) => {
                     let error = Arc::new(error);
                     for write in batch.drain(..) {
                         write.finish(Err(StoreError::Database(Arc::clone(&error))));
@@ -132,29 +140,34 @@ async fn run_batches(pool: SqlitePool, mut queue: mpsc::Receiver<Box<dyn Write>>
     }
 }
 
-/// Waits until no other node writes. A transaction that started as a read could not wait later.
-async fn begin(pool: &SqlitePool) -> sqlx::Result<Transaction<'static, Sqlite>> {
+/// Commits the first writes together, once no other node writes, and returns their number. When the
+/// database refuses one of them, commits none and returns its position with the error.
+async fn commit(
+    engine: Engine,
+    connection: &mut AnyConnection,
+    batch: &mut [Box<dyn Write>],
+) -> sqlx::Result<Result<usize, (usize, sqlx::Error)>> {
     let deadline = Instant::now() + TURN_TIMEOUT;
-    loop {
-        match pool.begin_with("BEGIN IMMEDIATE").await {
-            Err(error) if is_locked(&error) && Instant::now() < deadline => {
+    let mut transaction = loop {
+        // PostgreSQL waits itself.
+        match connection.begin_with(engine.begin_write()).await {
+            Err(error) if engine.is_locked(&error) && Instant::now() < deadline => {
                 sleep(TURN_GAP).await;
             }
-            result => return result,
+            result => break result?,
+        }
+    };
+    let start = Instant::now();
+    let mut count = 0;
+    for write in batch {
+        if let Err(error) = write.apply(&mut transaction).await {
+            return Ok(Err((count, error)));
+        }
+        count += 1;
+        if start.elapsed() > BATCH_TIME {
+            break;
         }
     }
-}
-
-/// Commits all writes or none. An error comes with the position of the write that caused it,
-/// unless it concerns the whole transaction.
-async fn commit(
-    pool: &SqlitePool,
-    batch: &mut [Box<dyn Write>],
-) -> Result<(), (Option<usize>, sqlx::Error)> {
-    let mut transaction = begin(pool).await.map_err(|error| (None, error))?;
-    for (position, write) in batch.iter_mut().enumerate() {
-        let result = write.apply(&mut transaction).await;
-        result.map_err(|error| (Some(position), error))?;
-    }
-    transaction.commit().await.map_err(|error| (None, error))
+    transaction.commit().await?;
+    Ok(Ok(count))
 }

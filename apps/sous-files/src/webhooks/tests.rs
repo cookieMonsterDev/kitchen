@@ -11,7 +11,6 @@ use axum::{
 };
 use jiff::{SignedDuration, Timestamp};
 use reqwest::redirect::Policy;
-use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -340,7 +339,7 @@ impl Node {
 
     async fn wait_for_next_try(&self) -> Option<SignedDuration> {
         let due_at: Option<i64> = sqlx::query_scalar("SELECT due_at FROM events")
-            .fetch_one(&mut self.connect().await)
+            .fetch_one(&mut self.database.connect().await)
             .await
             .unwrap();
         due_at.map(|due_at| {
@@ -352,14 +351,9 @@ impl Node {
 
     async fn execute(&self, sql: impl Into<String>) {
         sqlx::query(sqlx::AssertSqlSafe(sql.into()))
-            .execute(&mut self.connect().await)
+            .execute(&mut self.database.connect().await)
             .await
             .unwrap();
-    }
-
-    async fn connect(&self) -> SqliteConnection {
-        let options = SqliteConnectOptions::new().filename(&self.database.path);
-        SqliteConnection::connect_with(&options).await.unwrap()
     }
 }
 

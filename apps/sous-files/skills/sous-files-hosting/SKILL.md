@@ -4,8 +4,8 @@ description: >
   Use when running sous-files: the Docker image, environment variables and secret files, connecting
   buckets at AWS S3, Cloudflare R2, Backblaze B2, DigitalOcean Spaces, Wasabi, Google Cloud Storage,
   Azure Blob Storage, SeaweedFS, Garage or Ceph, CORS, permissions, lifecycle rules, bucket events,
-  API keys, several nodes on one machine, the SQLite database and its backup, telemetry with
-  OpenTelemetry or Sentry, upgrades, or a node that does not start.
+  API keys, several nodes on one machine or on several, the SQLite or PostgreSQL database and its
+  backup, telemetry with OpenTelemetry or Sentry, upgrades, or a node that does not start.
 metadata:
   purpose: >-
     Takes a project from nothing to a running, secured sous-files with a connected bucket, and
@@ -40,7 +40,7 @@ create the files with the secrets, and start it with Docker Compose. The
 
 - Each secret is in a file that is not committed, named in a `_FILE` variable.
 - `api-keys.toml` has only the hash of an API key. The key itself goes to your backend.
-- `/data` is a volume on a local disk.
+- `/data` is a volume on a local disk, unless the database is PostgreSQL.
 - The port is bound to `127.0.0.1`, behind a reverse proxy with TLS.
 - `stop_grace_period` is `45s`.
 - The secret files stay readable, and their folder keeps other users out, because the image runs as
@@ -68,12 +68,19 @@ another address than sous-files, set `public_endpoint`.
 
 ### Run several nodes
 
-Nodes share one SQLite file, so all run on one machine, with the same volume and the same variables.
-They share the work and take over from each other after a crash, but do not write faster: one node
-is [enough for most apps](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/performance/). Use a second one to keep conversions from
-slowing down the API: one container with `SOUS_FILES_ROLE=api` and one with `processing`, as in the
-[guide](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/#run-several-nodes). Without a node of the role `processing` or `all`,
-jobs wait forever.
+Nodes that share a database share the work and take over from each other after a crash. With SQLite
+all run on one machine, with the same volume and the same variables. For nodes on several machines,
+set `SOUS_FILES_DATABASE_URL` to a PostgreSQL database and follow
+[the guide](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/#use-several-machines):
+the URL is a secret, uses `sslmode=verify-full`, and the clocks of the machines are in sync. MySQL
+is not supported.
+
+More nodes do not write faster: one with SQLite is
+[enough for most apps](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/performance/).
+Use a second one to keep conversions from slowing down the API: one container with
+`SOUS_FILES_ROLE=api` and one with `processing`, as in the
+[guide](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/#run-several-nodes).
+Without a node of the role `processing` or `all`, jobs wait forever.
 
 ### Watch it
 
@@ -100,9 +107,9 @@ The guide has the steps to [back up](https://cookiemonsterdev.github.io/kitchen/
 
 - **CRITICAL — A public bucket.** Everybody can then open a file before it was checked, and every
   original with its GPS position. See [Connect the bucket](#connect-the-bucket).
-- **CRITICAL — The database on a network file system, or nodes on several machines.** SQLite's
-  locks do not work there, and the file gets damaged. Use a local disk and one machine.
-- **CRITICAL — No volume for `/data`.** A new container then starts with an empty database, and
+- **CRITICAL — A SQLite file on a network file system, or shared by several machines.** Its locks do
+  not work there, and the file gets damaged. Use a local disk and one machine, or PostgreSQL.
+- **CRITICAL — No volume for `/data` with SQLite.** A new container then starts with an empty database, and
   uploads and undelivered webhooks are lost.
 - **HIGH — Trusting a completed file at `b2`, `spaces`, `wasabi` or `garage`.** Until the URL
   expires, its client can store something else under the same key. For files of people you do not

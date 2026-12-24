@@ -35,6 +35,8 @@ const MAX_AGE_SECONDS: i64 = 5 * 60;
 /// [`WEBHOOK_SECRET`].
 pub struct WebhookReceiver {
     pub url: String,
+    /// How long to wait for an event.
+    pub patience: Duration,
     shared: Arc<Shared>,
 }
 
@@ -103,7 +105,11 @@ impl WebhookReceiver {
             .fallback(receive)
             .with_state(Arc::clone(&shared));
         let url = format!("{}/webhooks", serve(router).await);
-        Self { url, shared }
+        Self {
+            url,
+            patience: PATIENCE,
+            shared,
+        }
     }
 
     /// Answers all later requests like this.
@@ -132,7 +138,7 @@ impl WebhookReceiver {
         };
         let mut tries = self.shared.tries.subscribe();
         let wait = tries.wait_for(|tries| select(tries).len() >= count);
-        match timeout(PATIENCE, wait).await {
+        match timeout(self.patience, wait).await {
             Ok(tries) => select(&tries.unwrap()),
             Err(_) => panic!("{event_type} of {upload_id} did not arrive {count} times"),
         }

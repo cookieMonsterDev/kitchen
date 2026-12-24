@@ -6,7 +6,7 @@
 
 <p align="center">
   Small Rust apps to host yourself.<br>
-  Each one does a single job, as one binary that runs on one machine.
+  Each one does a single job, as one binary.
 </p>
 
 <p align="center">
