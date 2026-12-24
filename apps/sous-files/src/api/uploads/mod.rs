@@ -13,7 +13,7 @@ use tracing::warn;
 
 use super::{Api, error::ApiError, id::Id};
 use crate::{
-    config::{ApiKey, BucketConfig, MAX_SINGLE_PUT_BYTES},
+    config::{ApiKey, BucketConfig},
     model::{Event, File, Job, Metadata, NewUpload, Rejection, Upload, UploadStatus, new_id},
     storage::{Bucket, PresignedRequest, PutConditions},
     store::{CreateOutcome, IdempotencyLookup, UploadDetails, WaitingLimits},
@@ -228,10 +228,11 @@ fn check_bucket_limits(bucket: &BucketConfig, request: &CreateRequest) -> Result
             format!("size must be at most {limit} for this bucket"),
         ));
     }
-    if request.size > MAX_SINGLE_PUT_BYTES && !request.multipart {
+    let max_put_bytes = bucket.provider.max_put_bytes();
+    if request.size > max_put_bytes && !request.multipart {
         return Err(ApiError::unprocessable(
             "multipart_required",
-            format!("a file of more than {MAX_SINGLE_PUT_BYTES} bytes needs \"multipart\": true"),
+            format!("a file of more than {max_put_bytes} bytes needs \"multipart\": true"),
         ));
     }
     let is_accepted = bucket.content_types.is_empty()

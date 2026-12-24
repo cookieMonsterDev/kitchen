@@ -1,10 +1,7 @@
 use std::{num::NonZeroU32, path::PathBuf, str::FromStr};
 
 use super::{env::EnvReader, non_zero, seconds};
-use crate::{
-    config::buckets::MAX_SINGLE_PUT_BYTES,
-    media::{Limits, PlaybackLimits},
-};
+use crate::media::{Limits, PlaybackLimits};
 
 /// Enough for an image with the default number of pixels.
 const DEFAULT_IMAGE_MEMORY_BYTES: u64 = 2560 * 1024 * 1024;
@@ -14,6 +11,9 @@ const DEFAULT_VIDEO_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// 4096x2176, the largest picture of level 5.1 of H.264.
 const DEFAULT_MAX_VIDEO_PIXELS: u32 = 8_912_896;
+
+/// The largest file that Azure can store with one `PUT`. S3 allows a little more.
+const MAX_OUTPUT_BYTES: u64 = 5000 * 1024 * 1024;
 
 /// With less, ffmpeg cannot write even the smallest AVIF image.
 const MIN_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
@@ -77,7 +77,7 @@ pub fn settings(env: &mut EnvReader) -> ProcessingSettings {
                 timeout: seconds(env.parsed("VIDEO_TIMEOUT_SECONDS", non_zero(2 * 60 * 60))),
                 memory_bytes: memory(env, "VIDEO_MEMORY_BYTES", DEFAULT_VIDEO_MEMORY_BYTES),
                 max_pixels: max_video_pixels.get().into(),
-                max_file_bytes: MAX_SINGLE_PUT_BYTES,
+                max_file_bytes: MAX_OUTPUT_BYTES,
                 playback: Some(PlaybackLimits {
                     max_duration: seconds(env.parsed("MAX_VIDEO_SECONDS", non_zero(60 * 60))),
                     max_frame_rate: env.parsed("MAX_VIDEO_FRAME_RATE", non_zero(60)).get(),

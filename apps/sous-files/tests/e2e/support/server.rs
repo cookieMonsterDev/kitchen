@@ -16,8 +16,8 @@ use tempfile::TempDir;
 use tokio::time::sleep;
 
 use super::{
-    Bucket, Client, Database, GARAGE, METADATA_MARKER, PATIENCE, SEAWEEDFS, WEBHOOK_SECRET,
-    WebhookReceiver,
+    AZURITE, Bucket, Client, Database, GARAGE, METADATA_MARKER, PATIENCE, SEAWEEDFS,
+    WEBHOOK_SECRET, WebhookReceiver,
 };
 
 /// The network that `compose.test.yaml` creates. Its services are reachable there by name.
@@ -65,9 +65,10 @@ impl ServerConfig {
             .set("WEBHOOK_SECRETS", WEBHOOK_SECRET)
             .bucket(SEAWEEDFS.alias, &SEAWEEDFS, "")
             .bucket(GARAGE.alias, &GARAGE, "")
+            .bucket(AZURITE.alias, &AZURITE, "")
             .api_key(
                 DEFAULT_API_KEY,
-                &[SEAWEEDFS.alias, GARAGE.alias],
+                &[SEAWEEDFS.alias, GARAGE.alias, AZURITE.alias],
                 "requests_per_second = 1000",
             )
     }
@@ -263,8 +264,10 @@ impl Server {
             METADATA_MARKER,
             SEAWEEDFS.secret_access_key,
             GARAGE.secret_access_key,
+            AZURITE.secret_access_key,
             webhook_secret,
             "X-Amz-Signature",
+            "&sig=",
         ]
         .map(str::to_lowercase);
         for line in self.output().to_lowercase().lines() {

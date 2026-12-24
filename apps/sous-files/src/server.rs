@@ -3,7 +3,6 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
-use reqwest::redirect::Policy;
 use rustix::{
     fs::Mode,
     process::{Resource, Rlimit, getrlimit, setrlimit, umask},
@@ -20,7 +19,7 @@ use crate::{
     api::{self, ApiConfig},
     checks,
     config::{Config, Role},
-    http,
+    http, http_client,
     jobs::{self, Workspace},
     media,
     storage::{Bucket, Buckets},
@@ -60,7 +59,7 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
     if config.role != Role::Api && !config.recipes.0.is_empty() {
         media::check_tools().await?;
     }
-    let client = http_client()?;
+    let client = http_client::new()?;
     let buckets: Arc<Buckets> = Arc::new(
         config
             .buckets
@@ -179,17 +178,6 @@ fn allow_open_files() {
             "the limit of open files is too low for many clients"
         );
     }
-}
-
-/// The client for buckets and the webhook endpoint, which limit the time of their requests
-/// themselves: a `read_timeout` would also cover all the time it takes to send a large file.
-/// It follows no redirects: a signed request is only meant for the configured host.
-fn http_client() -> anyhow::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .context("cannot create the HTTP client")
 }
 
 async fn finish(parts: &mut JoinSet<()>) {

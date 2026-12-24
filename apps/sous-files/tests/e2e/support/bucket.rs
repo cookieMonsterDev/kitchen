@@ -2,12 +2,14 @@
 
 use std::time::Duration;
 
+use base64::{Engine, prelude::BASE64_STANDARD};
 use hmac::{Hmac, KeyInit, Mac};
 use jiff::Timestamp;
 use reqwest::{Method, StatusCode, header::HeaderMap};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::server::is_image_tested;
+use super::{api::send_file, server::is_image_tested};
 
 /// A bucket of `compose.test.yaml`.
 pub struct Bucket {
@@ -30,6 +32,9 @@ pub struct Part {
 
 const NAME: &str = "files";
 
+/// Of the signatures.
+const LIFETIME: Duration = Duration::from_secs(60);
+
 pub const SEAWEEDFS: Bucket = Bucket {
     alias: "seaweedfs",
     public_endpoint: "http://127.0.0.1:58333",
@@ -46,6 +51,16 @@ pub const GARAGE: Bucket = Bucket {
     region: "garage",
     access_key_id: "GK000000000000000000000000",
     secret_access_key: "1111111111111111111111111111111111111111111111111111111111111111",
+};
+
+pub const AZURITE: Bucket = Bucket {
+    alias: "azure",
+    public_endpoint: "http://127.0.0.1:50000/devstoreaccount1",
+    container_endpoint: "http://azurite:10000/devstoreaccount1",
+    region: "",
+    access_key_id: "devstoreaccount1",
+    secret_access_key: "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/\
+                        K1SZFPTOtr/KBHBeksoGMGw==",
 };
 
 impl Bucket {
@@ -74,6 +89,8 @@ impl Bucket {
         let response = reqwest::Client::new()
             .put(self.signed_url(&Method::PUT, key, ""))
             .header("content-type", content_type)
+            // Azure requires it, and the others ignore it.
+            .header("x-ms-blob-type", "BlockBlob")
             .body(file.to_vec())
             .send()
             .await
@@ -150,11 +167,60 @@ impl Bucket {
         assert_eq!(response.status(), StatusCode::OK, "POST {key}");
     }
 
-    /// Signs with AWS Signature Version 4 in the query, which every S3 server accepts.
-    /// `more_query` starts with `&`. Its names must sort after `X-Amz-`, as those with small
-    /// letters do.
+    /// Sends a part to its presigned URL, to Azurite with a signature of the tests. It does not
+    /// know yet that the permission in the presigned URL is enough for a part since version
+    /// 2026-04-06. This checks that it finds nothing else wrong with the URL.
+    pub async fn send_part(&self, key: &str, part: &Value, file: &[u8]) {
+        if self.alias != AZURITE.alias {
+            assert_eq!(send_file(part, file).await, 200);
+            return;
+        }
+        let http = reqwest::Client::new();
+        let url = part["url"].as_str().unwrap();
+        let refused = http.put(url).body(file.to_vec()).send().await.unwrap();
+        let code = &refused.headers()["x-ms-error-code"];
+        assert_eq!(code, "AuthorizationPermissionMismatch");
+
+        let (_, query) = url.split_once('?').unwrap();
+        let (block, _) = query.split_once("&sv=").unwrap();
+        let url = self.signed_url(&Method::PUT, key, &format!("&{block}"));
+        let response = http.put(url).body(file.to_vec()).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    /// `more_query` starts with `&`.
     fn signed_url(&self, method: &Method, key: &str, more_query: &str) -> String {
-        const LIFETIME: Duration = Duration::from_secs(60);
+        let query = if self.alias == AZURITE.alias {
+            self.azure_signature(method, key) + more_query
+        } else {
+            self.aws_signature(method, key, more_query)
+        };
+        format!("{}?{query}", self.url(key))
+    }
+
+    /// A service SAS for one blob.
+    fn azure_signature(&self, method: &Method, key: &str) -> String {
+        const VERSION: &str = "2020-12-06";
+        let permission = match *method {
+            Method::PUT => "w",
+            Method::DELETE => "d",
+            _ => "r",
+        };
+        let expiry = (Timestamp::now() + LIFETIME).strftime("%Y-%m-%dT%H:%M:%SZ");
+        let blob = format!("/blob/{}/{NAME}/{key}", self.access_key_id);
+        let text_to_sign =
+            format!("{permission}\n\n{expiry}\n{blob}\n\n\n\n{VERSION}\nb\n\n\n\n\n\n\n");
+        let account_key = BASE64_STANDARD.decode(self.secret_access_key).unwrap();
+        let signature = BASE64_STANDARD.encode(hmac_sha256(&account_key, &text_to_sign));
+        format!(
+            "sv={VERSION}&se={expiry}&sr=b&sp={permission}&sig={}",
+            encode(&signature)
+        )
+    }
+
+    /// AWS Signature Version 4 in the query, which every S3 server accepts. The names in
+    /// `more_query` must sort after `X-Amz-`, as those with small letters do.
+    fn aws_signature(&self, method: &Method, key: &str, more_query: &str) -> String {
         let time = Timestamp::now().strftime("%Y%m%dT%H%M%SZ").to_string();
         let date = &time[..8];
         let scope = format!("{date}/{}/s3/aws4_request", self.region);
@@ -178,7 +244,7 @@ impl Bucket {
             .into_iter()
             .fold(secret, |key, part| hmac_sha256(&key, part));
         let signature = hex::encode(hmac_sha256(&signing_key, &text_to_sign));
-        format!("{}?{query}&X-Amz-Signature={signature}", self.url(key))
+        format!("{query}&X-Amz-Signature={signature}")
     }
 }
 

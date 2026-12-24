@@ -1,6 +1,7 @@
 //! Black-box tests of the running server. They rely only on what `docs/` promises.
 
 mod access;
+mod azure;
 mod conversions;
 mod expiry;
 mod fixtures;

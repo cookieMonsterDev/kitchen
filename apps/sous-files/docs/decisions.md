@@ -36,7 +36,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 ## Uploads
 
-**The bucket is the only proof.** The completion call, bucket events and the schedule all lead to the same check, so a false signal proves nothing, and a lost one costs only time while the upload is waiting. Many signals for large files can delay the large files of others, so an app asks once for each upload. Only a clear "not there" from the bucket expires an upload. An error of the bucket postpones the check, however long it lasts. Only an upload that has already expired is given up after a day of errors, until the next signal.
+**The bucket is the only proof.** The completion call, bucket events and the schedule all lead to the same check, so a false signal proves nothing, and a lost one costs only time while the upload is waiting. Many signals for large files can delay the large files of others, so an app asks once for each upload. Only a clear "not there" from the bucket expires an upload. An error of the bucket postpones the check, however long it lasts. For files in parts, what counts as an error depends on the [provider](#files-in-parts). Only an upload that has already expired is given up after a day of errors, until the next signal.
 
 **A failed check is repeated soon, a check without a file ever later.** After an error of the bucket the next check follows after a second, then after two, up to 15 minutes. While the file is just not there, the wait grows with the age of the upload. A check that crashes its node is repeated when its lease ends, without a limit: it reads only the first bytes of a file and its checksum, and decodes nothing.
 
@@ -60,15 +60,15 @@ Choices that are not obvious from the code, with the reason for each.
 
 ### Files in parts
 
-**sous-files completes a multipart upload, not the client.** The check lists the parts and joins them when all are there. Clients never handle ETags, which a browser can read only with an extra CORS rule, and a client that stops after the last part loses nothing. The price is one more request to the bucket for each check.
+**sous-files completes a multipart upload, not the client.** The check joins the parts when all are there. Clients never handle ETags, which a browser can read only with an extra CORS rule, and a client that stops after the last part loses nothing. The price is one more request to the bucket for each check.
 
 **A file has at most 1000 parts.** Providers list that many in one answer, and the URLs of all parts fit in one answer of the API, of about 500 KB. Larger files get larger parts, not more of them.
 
 **Parts are deleted before the expiry is recorded.** A crash in between repeats both. The other order could leave parts that nothing deletes. If the bucket refuses the deletion, the upload expires anyway, and the lifecycle rule of the bucket removes the parts.
 
-**Joining may take 10 minutes and may be repeated.** AWS can need minutes for a very large file. After an interrupted check, the next one either joins the parts or learns that they are gone, and then looks for the file.
+**Joining may take 10 minutes and may be repeated.** AWS can need minutes for a very large file. Azure gives up after one minute, and so does sous-files there. After an interrupted check, the next one either joins the parts or learns that they are gone, and then looks for the file.
 
-**Parts that cannot be joined never expire an upload.** Missing parts are a clear "not there". Every other answer is an error of the bucket and postpones the check, as with a single `PUT`.
+**Only a clear refusal to join the parts can expire an upload.** At S3 that is a part that is missing or too small, or a taken key. The parts are deleted when the upload expires, so nothing else may count. Azure has too many codes for this, but keeps the parts, so a later check can still join them. There, every `400`, `409` and `412` counts if the key has no file, even one with a cause that nobody foresaw. The log has its code at the level `debug`. Every other answer is an error of the bucket and postpones the check, as with a single `PUT`.
 
 **An empty file cannot be sent in parts.** Garage refuses an empty part, and an empty file needs none.
 
@@ -167,6 +167,22 @@ Choices that are not obvious from the code, with the reason for each.
 **The server uses presigned URLs too.** Its own requests then share the one code path that clients depend on. The exceptions are the two requests that start and join a multipart upload at Google, which accepts a presigned `POST` only for its own resumable uploads. These carry their signature in the `Authorization` header.
 
 **The transfer of a whole file has no time limit, but ends when nothing moves for a minute.** Any limit for the whole transfer would be too short for a large file on a slow connection, or too long for a dead one.
+
+**S3 and Azure are two adapters behind one `Bucket`.** S3 and its relatives differ in names and small habits, which one table covers. Azure has another signature, other headers and no multipart uploads. The rest of the server does not know which of the two a bucket uses. Reading, storing and the time limits are shared, because they are plain HTTP.
+
+**Azure is used with an account key.** It is one secret, like at S3, and Azurite accepts it. A key from Microsoft Entra ID could be limited, and could sign the headers of an upload, but it expires after at most a week, so sous-files would have to request new ones all the time. The check finds what the URL does not enforce.
+
+**A file that Azure is still copying is refused.** The right to create a file also allows a client to start a copy. Azure then shows a file that is empty or has only zeros, and fills it later. Confirming it would let the client swap the content after the check. Waiting for the end could take days. A file with an expiry time is refused for the same reason: once it is gone, its URL could store another one at the confirmed key.
+
+**Azure's URLs may create a file but not write one.** The right to write would also replace a verified file. Azure accepts the right to create for the parts of a file only since version 2026-04-06 of its API, so sous-files signs with that version. Azurite 3.38.0 does not know this yet and refuses the parts. A URL that works there would let a client replace its file after the check, so the tests sign the parts themselves instead.
+
+**The server signs its own requests to Azure like those of clients.** Each gets a signature for one file and one right, valid for 15 minutes. The other way, a signature in the `Authorization` header, would be a second signer to maintain.
+
+**The parts of an upload to Azure have a random name.** Azure keeps parts with the key of the file, not with an upload, so parts of an expired upload are still there when the next one takes the key. The random name keeps them apart. sous-files makes it up itself, and stores it with the content type in place of the ID that S3 gives a multipart upload. The check does not list the parts before it joins them: a client can send so many of its own that the list has megabytes. It asks Azure to join them, which fails while one is missing.
+
+**Parts at Azure are not deleted.** Azure has no request for it. An empty file stored and deleted at the key would remove them, but it could take the key from a file that is just arriving. Azure deletes the parts itself after a week.
+
+**One limit for every `PUT` of a client to Azure.** Azure allows 5000 MiB for a whole file and 4000 MiB for a part. Clients get 4000 MiB for both, because one number is easier to explain. The outputs of jobs are always whole files and may have 5000 MiB.
 
 ## Webhooks
 

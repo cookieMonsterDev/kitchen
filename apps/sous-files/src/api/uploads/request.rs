@@ -52,8 +52,8 @@ impl CreateRequest {
     pub fn validate(&self) -> Result<(), ApiError> {
         if !is_valid_key(&self.key) {
             return Err(ApiError::invalid_request(format!(
-                "key must have 1 to {MAX_KEY_BYTES} bytes, no control characters, and no \
-                 segment that is empty, . or .., or ends in .outputs",
+                "key must have 1 to {MAX_KEY_BYTES} bytes, no control characters, no \\, and \
+                 no segment that is empty, . or .., or ends in .outputs",
             )));
         }
         // HTTP clients trim header values, and the presigned URL would then not match.
@@ -149,6 +149,8 @@ pub fn traceparent(headers: &HeaderMap) -> Option<String> {
 
 fn is_valid_key(key: &str) -> bool {
     key.len() <= MAX_KEY_BYTES
+        // Azure turns it into a `/`.
+        && !key.contains('\\')
         && !key.contains(char::is_control)
         && key.split('/').all(|segment| {
             !matches!(segment, "" | "." | "..") && !segment.ends_with(RESERVED_SUFFIX)
@@ -227,6 +229,7 @@ mod tests {
             ("key", json!("a\0b")),
             ("key", json!("a\u{85}b")),
             ("key", json!("cat.png.outputs/thumbnail.webp")),
+            ("key", json!("ann\\cat.png")),
             ("key", json!("k".repeat(901))),
             ("content_type", json!("png")),
             ("content_type", json!("image/png ")),

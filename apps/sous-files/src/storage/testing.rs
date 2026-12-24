@@ -105,7 +105,7 @@ pub struct Requests(Arc<Mutex<Vec<ReceivedRequest>>>);
 
 pub struct ReceivedRequest {
     /// The method, followed by the parameter that makes it about a multipart upload, such as
-    /// `POST uploads` or `GET uploadId`.
+    /// `POST uploads`, `GET uploadId` or, at Azure, `PUT comp`.
     pub operation: String,
     pub query: String,
     pub headers: HeaderMap,
@@ -134,7 +134,7 @@ pub async fn scripted_bucket(
     let received = requests.clone();
     let answer = async move |method: Method, uri: Uri, headers: HeaderMap, body: String| {
         let query = uri.query().unwrap_or_default().to_owned();
-        let parameter = ["uploads", "uploadId"]
+        let parameter = ["uploads", "uploadId", "comp"]
             .into_iter()
             .find(|name| query.contains(&format!("{name}=")));
         let words: Vec<_> = [method.as_str()].into_iter().chain(parameter).collect();

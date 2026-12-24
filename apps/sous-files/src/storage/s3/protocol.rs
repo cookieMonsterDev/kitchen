@@ -1,4 +1,5 @@
-//! What sous-files relies on from each provider. `docs/storage.md` explains it to users.
+//! What sous-files relies on from each provider that speaks S3. `docs/storage.md` explains it
+//! to users.
 
 use super::signer::{AWS4, Dialect, GOOG4};
 use crate::config::Provider;
@@ -25,7 +26,8 @@ pub struct VersionId {
 }
 
 impl Protocol {
-    pub fn of(provider: Provider) -> Self {
+    /// Returns `None` for a provider that does not speak S3.
+    pub fn of(provider: Provider) -> Option<Self> {
         let basic = Self {
             dialect: AWS4,
             create_only: None,
@@ -38,7 +40,8 @@ impl Protocol {
             header: "x-amz-version-id",
             parameter: "versionId",
         });
-        match provider {
+        Some(match provider {
+            Provider::Azure => return None,
             Provider::Aws | Provider::Seaweedfs => Self {
                 create_only,
                 joins_create_only: true,
@@ -81,6 +84,6 @@ impl Protocol {
                     parameter: "generation",
                 }),
             },
-        }
+        })
     }
 }

@@ -3,8 +3,8 @@
 use serde_json::{Value, json};
 
 use crate::support::{
-    Bucket, COMPLETION_EVENTS, Database, GARAGE, SEAWEEDFS, Server, ServerConfig, WebhookReceiver,
-    eventually, send_file, sha256_base64, text, upload_request,
+    AZURITE, Bucket, COMPLETION_EVENTS, Database, GARAGE, SEAWEEDFS, Server, ServerConfig,
+    WebhookReceiver, eventually, send_file, sha256_base64, text, upload_request,
 };
 
 const FILE: &[u8] = b"hello";
@@ -45,6 +45,12 @@ async fn completes_a_file_of_three_parts_at_garage() {
     completes_a_file_of_three_parts(&GARAGE).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn completes_a_file_of_three_parts_at_azure() {
+    completes_a_file_of_three_parts(&AZURITE).await;
+}
+
 /// The only test that sends whole parts.
 async fn completes_a_file_of_three_parts(bucket: &Bucket) {
     let database = Database::new();
@@ -54,9 +60,11 @@ async fn completes_a_file_of_three_parts(bucket: &Bucket) {
     let mut file = vec![b'a'; PART_BYTES];
     file.resize(2 * PART_BYTES, b'b');
     file.push(b'c');
-
+    let is_azure = bucket.alias == AZURITE.alias;
     let upload = multipart_request(bucket, file.len() as u64);
-    let created = client.create_new(&upload).await;
+    let created = client.create("request-1", &upload).await.expect(201);
+    let repeated = client.create("request-1", &upload).await.expect(200);
+    assert_eq!(repeated, created);
     let (id, key) = (text(&created["id"]), text(&created["key"]));
     assert_eq!(created["multipart"]["part_size"], PART_BYTES);
     let parts = parts_of(&created);
@@ -69,15 +77,17 @@ async fn completes_a_file_of_three_parts(bucket: &Bucket) {
     }
 
     let slices: Vec<_> = file.chunks(PART_BYTES).collect();
-    let status = send_file(&parts[2], b"cc").await;
-    assert_eq!(status, 403, "another size");
+    if !is_azure {
+        let status = send_file(&parts[2], b"cc").await;
+        assert_eq!(status, 403, "another size");
+    }
     for index in [2, 0] {
-        assert_eq!(send_file(&parts[index], slices[index]).await, 200);
+        bucket.send_part(key, &parts[index], slices[index]).await;
     }
     // Too early, which does no harm.
     client.check(id).await.expect(202);
     for index in [0, 1] {
-        assert_eq!(send_file(&parts[index], slices[index]).await, 200);
+        bucket.send_part(key, &parts[index], slices[index]).await;
     }
     client.check(id).await.expect(202);
 
@@ -95,7 +105,9 @@ async fn completes_a_file_of_three_parts(bucket: &Bucket) {
     let (content_type, stored) = bucket.get(key).await;
     assert_eq!(content_type, "text/plain");
     assert!(stored == file, "the parts are joined in order");
-    assert_eq!(send_file(&parts[2], slices[2]).await, 404, "a late part");
+    if !is_azure {
+        assert_eq!(send_file(&parts[2], slices[2]).await, 404, "a late part");
+    }
     bucket.delete(key).await;
 }
 
@@ -107,13 +119,13 @@ async fn compares_the_file_with_a_promised_checksum() {
     let receiver = WebhookReceiver::start().await;
     let server = Server::start(&database, &receiver).await;
     let client = server.client();
-    for bucket in [&SEAWEEDFS, &GARAGE] {
+    for bucket in [&SEAWEEDFS, &GARAGE, &AZURITE] {
         for file in [FILE, SAME_SIZE] {
             let mut upload = multipart_request(bucket, FILE.len() as u64);
             upload["checksum_sha256"] = json!(sha256_base64(FILE));
             let created = client.create_new(&upload).await;
-            assert_eq!(send_file(&parts_of(&created)[0], file).await, 200);
             let (id, key) = (text(&created["id"]), text(&created["key"]));
+            bucket.send_part(key, &parts_of(&created)[0], file).await;
             client.check(id).await.expect(202);
             let read = client.wait_until(id, |upload| upload["status"] != "pending");
             let read = read.await;
@@ -158,6 +170,37 @@ async fn deletes_the_parts_of_an_expired_upload() {
         assert!(parts.is_none(), "{}", bucket.alias);
         assert!(bucket.head(key).await.is_none());
     }
+}
+
+/// Azure keeps the parts of the first upload, but they never get into the file of the second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn never_joins_the_parts_of_an_expired_upload_at_azure() {
+    let database = Database::new();
+    let receiver = WebhookReceiver::start().await;
+    let server = ServerConfig::new(&database, &receiver)
+        .set("UPLOAD_URL_LIFETIME_SECONDS", 2)
+        .set("UPLOAD_GRACE_SECONDS", 1)
+        .set("FIRST_CHECK_SECONDS", 1)
+        .start()
+        .await;
+    let client = server.client();
+    let mut upload = multipart_request(&AZURITE, PART_BYTES as u64 + 1);
+    let created = client.create_new(&upload).await;
+    let (id, key) = (text(&created["id"]), text(&created["key"]));
+    AZURITE.send_part(key, &parts_of(&created)[1], b"c").await;
+    client.check(id).await.expect(202);
+    receiver.first_try(id, "upload.expired").await;
+    assert!(AZURITE.head(key).await.is_none());
+
+    upload["size"] = json!(FILE.len());
+    let created = client.create_new(&upload).await;
+    AZURITE.send_part(key, &parts_of(&created)[0], FILE).await;
+    let id = text(&created["id"]);
+    client.check(id).await.expect(202);
+    client.wait_until_delivered(id, &COMPLETION_EVENTS).await;
+    assert_eq!(AZURITE.get(key).await.1, FILE);
+    AZURITE.delete(key).await;
 }
 
 /// As after a crash between joining the parts and recording it.

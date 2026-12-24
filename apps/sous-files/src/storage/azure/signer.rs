@@ -1,0 +1,97 @@
+//! The signature of Azure Blob Storage: a service SAS, which allows operations on one blob.
+//!
+//! https://learn.microsoft.com/en-us/rest/api/storageservices/create-service-sas
+
+use base64::{Engine, prelude::BASE64_STANDARD};
+use jiff::Timestamp;
+
+use crate::storage::signing::{encode, hmac_sha256};
+
+/// The first version in which [`Permission::Create`] is enough to send a block. It also decides
+/// how Azure answers, because the requests do not name a version of their own.
+const VERSION: &str = "2026-04-06";
+
+/// An operation is not signed, so each URL allows everything that its permission does.
+#[derive(Clone, Copy)]
+pub enum Permission {
+    Read,
+    /// Allows a new blob and its blocks, but no change to an existing one.
+    Create,
+    Write,
+    Delete,
+}
+
+pub struct Signer<'a> {
+    pub account: &'a str,
+    /// In base64.
+    pub account_key: &'a str,
+}
+
+/// What a signature allows.
+pub struct Grant<'a> {
+    pub permission: Permission,
+    /// The container and the name of the blob, with a `/` between them. Not encoded.
+    pub blob: &'a str,
+    /// Selects one version of the blob instead of the current one.
+    pub version_id: Option<&'a str>,
+    pub expires_at: Timestamp,
+}
+
+impl Signer<'_> {
+    /// Returns the query parameters that carry the signature.
+    pub fn sign(&self, grant: &Grant<'_>) -> String {
+        let key = BASE64_STANDARD.decode(self.account_key);
+        let key = key.expect("the configuration accepts only base64");
+        let signature = hmac_sha256(&key, &self.string_to_sign(grant));
+        format!(
+            "sv={VERSION}&se={}&sr={}&sp={}&sig={}",
+            encode(&grant.expiry()),
+            grant.resource(),
+            grant.permission.code(),
+            encode(&BASE64_STANDARD.encode(signature)),
+        )
+    }
+
+    fn string_to_sign(&self, grant: &Grant<'_>) -> String {
+        let fields: [&str; 16] = [
+            grant.permission.code(),
+            "", // Start.
+            &grant.expiry(),
+            &format!("/blob/{}/{}", self.account, grant.blob),
+            "", // Access policy.
+            "", // IP addresses.
+            "", // Protocol.
+            VERSION,
+            grant.resource(),
+            grant.version_id.unwrap_or_default(),
+            "", // Encryption scope.
+            "", // The rest are response headers to override.
+            "",
+            "",
+            "",
+            "",
+        ];
+        fields.join("\n")
+    }
+}
+
+impl Grant<'_> {
+    fn resource(&self) -> &'static str {
+        if self.version_id.is_some() { "bv" } else { "b" }
+    }
+
+    fn expiry(&self) -> String {
+        self.expires_at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
+    }
+}
+
+impl Permission {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Read => "r",
+            Self::Create => "c",
+            Self::Write => "w",
+            Self::Delete => "d",
+        }
+    }
+}

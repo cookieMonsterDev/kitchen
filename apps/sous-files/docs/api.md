@@ -43,9 +43,9 @@ curl -X POST https://files.example.com/v1/uploads \
 | Field | Rule |
 | --- | --- |
 | `bucket` | Alias of a configured bucket |
-| `key` | 1 to 900 bytes, no control characters. No segment between `/` may be empty, `.` or `..`, or end in `.outputs` |
+| `key` | 1 to 900 bytes, no control characters and no `\`. No segment between `/` may be empty, `.` or `..`, or end in `.outputs` |
 | `content_type` | The type the file is stored with, such as `image/png`. Parameters are allowed, commas are not |
-| `size` | Exact size of the file. More than 5 GiB needs `multipart` |
+| `size` | Exact size of the file. More than 5 GiB, or 4000 MiB at Azure, needs `multipart` |
 | `checksum_sha256` | Optional. SHA-256 of the file, in base64 rather than hexadecimal |
 | `owner` | 1 to 255 bytes, no control characters |
 | `external_id` | Optional. [The ID of your own record](#link-it-to-your-own-record), with 1 to 255 bytes and no control characters |
@@ -109,16 +109,16 @@ await fetch(request.url, {
 ```
 
 - Set exactly the returned headers.
-- The body must be exactly `size` bytes. `Content-Length` is signed too: browsers set it themselves, while a backend that streams must set it instead of using chunked encoding.
+- The body must be exactly `size` bytes. `Content-Length` is signed too: browsers set it themselves, while a backend that streams must set it instead of using chunked encoding. Azure does not enforce the size; the check rejects a file of another size.
 - A browser also needs a CORS rule on the bucket that allows `PUT` and the returned headers from your origin.
 
-Any `2xx` answer of the provider means that the file is stored. Then [ask for a check](#ask-for-a-check). `403` usually means that the URL has expired or the request differs from what was signed. `412`, or `409` at some providers, means that the key already has a file. After a repeated `PUT` that can be your own, so ask for a check as well.
+Any `2xx` answer of the provider means that the file is stored. Then [ask for a check](#ask-for-a-check). `403` usually means that the URL has expired or the request differs from what was signed. `412`, or `409` at some providers, means that the key already has a file. Azure answers `403` for that too. After a repeated `PUT` that can be your own, so ask for a check as well.
 
 An upload keeps its key until it is `expired`, or `rejected` and its file is deleted. To try again after that, create a new upload with a new `Idempotency-Key`.
 
 ### Send a large file in parts
 
-A single `PUT` can store at most 5 GiB, and starts again from zero when the connection breaks. With `"multipart": true` the client sends the file in parts and repeats only those that fail. This is worthwhile from about 100 MB, and required above 5 GiB. The largest file has 1000 parts of 5 GiB, if the [bucket](configuration.md#buckets) allows it.
+A single `PUT` can store at most 5 GiB (4000 MiB at Azure), and starts again from zero when the connection breaks. With `"multipart": true` the client sends the file in parts and repeats only those that fail. This is worthwhile from about 100 MB, and required above that size. The largest file has 1000 parts of it, if the [bucket](configuration.md#buckets) allows it.
 
 The answer then has `multipart` instead of `request`:
 
@@ -166,7 +166,7 @@ async function sendPart({ method, url, headers }, body) {
 - The rules for the headers and `Content-Length` are those of a single `PUT`.
 - To continue after the page was closed, [repeat the request](#repeat-a-request-safely) to get the same URLs, and send the parts that are missing. Your app has to remember which ones were stored.
 - All parts must be sent before `expires_at`. For large files, [raise the lifetime of the URLs](configuration.md).
-- `403` has the same meaning as for a single `PUT`. `404` means that the upload has ended and its URLs no longer work.
+- `403` has the same meaning as for a single `PUT`. `404` means that the upload has ended and its URLs no longer work. At Azure they work until they expire, but the parts are no longer used.
 
 When every part is stored, [ask for a check](#ask-for-a-check). sous-files then joins the parts to the file and verifies it. You do not collect the `ETag` headers or complete the upload at the provider yourself. While a part is missing, the upload stays `pending`.
 
@@ -239,6 +239,7 @@ A rejection has one of these codes:
 | `content_type_mismatch` | The file is stored with another content type. Not checked for `application/octet-stream` |
 | `content_mismatch` | The first bytes clearly belong to another type, such as HTML sent as `image/png` |
 | `checksum_mismatch` | The file has another SHA-256 checksum |
+| `unreadable` | The client archived the file, encrypted it with a key of its own, let the provider copy it from another place and the copy was not finished, or gave it a time at which it disappears. This is possible only at [Azure](storage.md#azure-blob-storage) |
 
 `file.media` is `null` until a job has examined the file, so it stays `null` without a recipe. `width` and `height` are those of the image as it is displayed. The other fields are `null` for a still image. An animated GIF has a duration and the video codec `gif`.
 
@@ -299,7 +300,7 @@ Decide by `code`; the text of `message` may change.
 | `415` | `unsupported_media_type` | `Content-Type` is not `application/json` | No |
 | `422` | `invalid_request` | A field or the `Idempotency-Key` is invalid; `message` names it | No |
 | `422` | `file_too_large` | `size` exceeds the limit of the bucket | No |
-| `422` | `multipart_required` | `size` exceeds 5 GiB, the limit of a single `PUT` | With `"multipart": true` |
+| `422` | `multipart_required` | `size` exceeds 5 GiB, or 4000 MiB at Azure, the limit of a single `PUT` | With `"multipart": true` |
 | `422` | `content_type_not_allowed` | The bucket does not accept the `content_type` | No |
 | `422` | `unknown_recipe` | No recipe has the name in `recipe` | No |
 | `422` | `recipe_not_applicable` | The `recipe` has a job that does not support the `content_type` | No |

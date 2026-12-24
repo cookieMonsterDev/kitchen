@@ -19,7 +19,7 @@ use tokio::time::sleep;
 use uuid::Uuid;
 
 pub use api::{Answer, Client, send_file};
-pub use bucket::{Bucket, GARAGE, SEAWEEDFS};
+pub use bucket::{AZURITE, Bucket, GARAGE, SEAWEEDFS};
 pub use database::Database;
 pub use server::{Server, ServerConfig, is_image_tested, run_to_exit};
 pub use webhook_receiver::{Reply, WEBHOOK_SECRET, WebhookReceiver, serve};

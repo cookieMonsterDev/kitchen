@@ -157,7 +157,7 @@ A `thumbnail` has one of these formats, too.
 - **Colors** become normal ones (SDR) with 8 bits, also those of an HDR video. Transparent parts of a GIF are shown on white.
 - **Frame rate** is constant afterwards. A screen recording that pauses shows the same picture for that time, so its length does not change. A recording with irregular times gets its average rate. If its pictures come much faster at some times than at others, it gets 60 frames per second, or the highest allowed rate if that is lower, so that its motion stays smooth.
 - **Resolution** stays, but a side with an odd number of pixels loses one.
-- **Quality** is fixed. A video gets as many bits as its content needs, up to a limit that grows with resolution and frame rate: 1.6 Mbit/s for 360p, 4.5 for 720p, 8 for 1080p and 23 for 4K with 30 frames per second, and 1.4 times as much with 60. A long video gets fewer, so that the file stays below 5 GiB.
+- **Quality** is fixed. A video gets as many bits as its content needs, up to a limit that grows with resolution and frame rate: 1.6 Mbit/s for 360p, 4.5 for 720p, 8 for 1080p and 23 for 4K with 30 frames per second, and 1.4 times as much with 60. A long video gets fewer, so that the file stays below 5000 MiB, the most that Azure can store at once.
 - **Interlaced video**, as from old cameras and TV, keeps its stripes.
 - **Metadata** and chapters are removed. The original keeps them.
 
@@ -222,7 +222,7 @@ A failed attempt is repeated after 10 seconds and then after a minute. After the
 | `invalid_file` | The file is damaged, is not what its content type says, or has a codec that is [not supported](#codecs) | Upload another file |
 | `limit_exceeded` | The file is beyond a [limit](#limits), or the picture is longer than the [format](#images) can be. `message` says which | For a limit, raise it and retry. For a side that is too long, change the recipe and upload the file under a new key |
 | `missing_track` | The job needs a picture or sound, and the file has none | Use another recipe for such files |
-| `file_changed` | The verified file was replaced or deleted | Upload it again under a new key |
+| `file_changed` | The verified file was replaced, archived or deleted | Upload it again under a new key |
 | `conversion_failed` | ffmpeg failed, took too long or ran out of memory, three times | Retry. If it fails again, look at the [limits](#limits) |
 | `interrupted` | The node stopped during the last of the three attempts, for example because it ran out of memory | Look at the logs of the nodes before you retry |
 | `unavailable` | The bucket, the temporary disk or ffmpeg did not work for 24 hours | Solve the cause, then retry |

@@ -28,6 +28,21 @@ pub async fn inspect(
     upload: &Upload,
     large_file_reads: &Semaphore,
 ) -> Result<Finding, StorageError> {
+    match compare(bucket, upload, large_file_reads).await {
+        // The app could not read the file either.
+        Err(error @ StorageError::Unreadable) => {
+            let rejection = rejection("unreadable", error.to_string());
+            Ok(Finding::Rejected(rejection))
+        }
+        result => result,
+    }
+}
+
+async fn compare(
+    bucket: &Bucket,
+    upload: &Upload,
+    large_file_reads: &Semaphore,
+) -> Result<Finding, StorageError> {
     let Some(mut stored) = bucket.stat(&upload.key).await? else {
         return Ok(Finding::Absent);
     };

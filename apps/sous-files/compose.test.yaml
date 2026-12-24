@@ -34,6 +34,30 @@ services:
     ports:
       - "127.0.0.1:53900:3900"
 
+  # Azure Blob Storage. The account and its key are the ones that Azurite documents.
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite:3.38.0@sha256:c26024d62bf4a5b88a40968afd217234c00e1fc9a4790dc6105d1ca7979f6eec
+    command: >-
+      azurite-blob --blobHost 0.0.0.0 --inMemoryPersistence --extentMemoryLimit 512
+      --disableTelemetry --silent
+    healthcheck:
+      # Azurite has no setting for a first container, so this creates it. Later runs are told
+      # that it exists.
+      test:
+        - CMD
+        - node
+        - --eval
+        - >-
+          fetch('http://127.0.0.1:10000/devstoreaccount1/files?restype=container&sv=2026-04-06&ss=b&srt=c&sp=c&se=2100-01-01&sig=eiMMu%2FP9bk6ewiDjKZq%2B3pFIb627bbEo1%2FkZRyMubMI%3D',
+          { method: 'PUT' }).then(({ status }) => process.exit([201, 409].includes(status) ? 0 : 1))
+      interval: 60s
+      start_period: 30s
+      start_interval: 500ms
+    ports:
+      - "127.0.0.1:50000:10000"
+    tmpfs:
+      - /data
+
 configs:
   garage:
     content: |

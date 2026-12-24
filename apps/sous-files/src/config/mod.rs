@@ -24,7 +24,7 @@ use crate::recipes::Recipes;
 use env::EnvReader;
 
 pub use api_keys::{ApiKey, SecretHash};
-pub use buckets::{BucketConfig, MAX_PARTS, MAX_SINGLE_PUT_BYTES, Provider};
+pub use buckets::{BucketConfig, MAX_PARTS, Provider};
 #[cfg(test)]
 pub use processing::ClassSettings;
 pub use processing::{ProcessingSettings, Role};
@@ -207,6 +207,12 @@ mod tests {
         access_key_id = "AKIA"
         secret_access_key = "hunter2"
     "#;
+    const AZURE_BUCKET: &str = r#"[photos]
+        provider = "azure"
+        bucket = "example-photos"
+        access_key_id = "exampleuploads"
+        secret_access_key = "aHVudGVyMg=="
+    "#;
     const API_KEYS: &str = r#"[web]
         secret_sha256 = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
         buckets = ["photos"]
@@ -299,6 +305,79 @@ mod tests {
         assert_eq!(bucket.public_endpoint, bucket.endpoint);
         assert_eq!(config.api_keys[0].id, "web");
         assert_eq!(config.webhook.keys[0].len(), 24);
+    }
+
+    #[test]
+    fn knows_a_storage_account_by_its_name_or_endpoint() {
+        let config = load(&[("BUCKETS", AZURE_BUCKET)]).unwrap();
+        let bucket = &config.buckets["photos"];
+        let expected = "https://exampleuploads.blob.core.windows.net/";
+        assert_eq!(bucket.endpoint.as_str(), expected);
+        assert_eq!(bucket.region, "");
+
+        let endpoint = "http://127.0.0.1:10000/exampleuploads";
+        let more = format!("endpoint = \"{endpoint}\"\nmax_file_bytes = 4194304000000\n");
+        let config = load(&[("BUCKETS", &format!("{AZURE_BUCKET}{more}"))]).unwrap();
+        let bucket = &config.buckets["photos"];
+        assert_eq!(bucket.endpoint.as_str(), endpoint);
+        assert_eq!(bucket.public_endpoint, bucket.endpoint);
+        assert_eq!(bucket.max_file_bytes, 4_194_304_000_000);
+
+        for (buckets, endpoint, expected) in [
+            // S3 servers have no path.
+            (BUCKETS, endpoint, "http://host:port"),
+            (
+                AZURE_BUCKET,
+                "http://127.0.0.1:10000/exampleuploads/",
+                "http://host:port/account",
+            ),
+            (
+                AZURE_BUCKET,
+                "https://exampleuploads.blob.core.windows.net/files",
+                "http://host:port/account",
+            ),
+        ] {
+            let buckets = format!("{buckets}endpoint = \"{endpoint}\"\n");
+            let message = problem(&[("BUCKETS", &buckets)]);
+            assert!(message.ends_with(expected), "{message}");
+        }
+    }
+
+    #[test]
+    fn explains_problems_with_a_storage_account() {
+        for (original, replacement, expected) in [
+            (
+                "bucket =",
+                "region = \"westeurope\"\nbucket =",
+                "region must not be set for this provider",
+            ),
+            (
+                "\"exampleuploads\"",
+                "\"example.com/\"",
+                "access_key_id must be the name of the storage account",
+            ),
+            (
+                "\"exampleuploads\"",
+                "\"\"",
+                "access_key_id must be the name of the storage account",
+            ),
+            (
+                "aHVudGVyMg==",
+                "hunter2",
+                "secret_access_key must be the account key in base64",
+            ),
+            (
+                "bucket =",
+                "max_file_bytes = 4194304000001\nbucket =",
+                "max_file_bytes must be between 1 and 4194304000000",
+            ),
+        ] {
+            let bucket = AZURE_BUCKET.replace(original, replacement);
+            let message = problem(&[("BUCKETS", &bucket)]);
+            let expected = format!("bucket photos: {expected}");
+            assert!(message.contains(&expected), "{message}");
+            assert!(!message.contains("aHVudGVyMg"), "{message}");
+        }
     }
 
     #[test]

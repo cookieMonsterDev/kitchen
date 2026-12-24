@@ -4,39 +4,40 @@
 use std::{collections::BTreeMap, fmt::Write, time::Duration};
 
 use jiff::Timestamp;
-use reqwest::{Method, Response};
+use reqwest::{
+    Method, Response,
+    header::{CONTENT_LENGTH, CONTENT_TYPE, IF_NONE_MATCH},
+};
 
 use super::{
-    Bucket, Parts, PresignedRequest, Refusal, StorageError, connection_error, element, error_code,
+    super::{
+        Parts, PresignedRequest, Refusal, StorageError, connection_error, element, error_code,
+        parts::{part_count, part_size},
+        send, send_deletion,
+    },
+    S3,
 };
-use crate::{config::MAX_PARTS, model::Multipart};
-
-const MIB: u64 = 1024 * 1024;
-
-/// Providers demand at least 5 MiB. Larger parts need fewer requests, and are still quick to
-/// send again.
-const MIN_PART_BYTES: u64 = 16 * MIB;
+use crate::model::Multipart;
 
 /// Joining a very large file can take minutes, in which AWS only keeps the connection open.
 /// When the provider ends its work after this time, the next check finds the file.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// Several times the list of [`MAX_PARTS`] parts, which needs about 300 KB.
-const MAX_ANSWER_BYTES: usize = 2 * MIB as usize;
+/// Several times the list of [`crate::config::MAX_PARTS`] parts, which needs about 300 KB.
+const MAX_ANSWER_BYTES: usize = 2 * 1024 * 1024;
 
-impl Bucket {
+impl S3<'_> {
     pub async fn start_multipart(
         &self,
         key: &str,
         content_type: &str,
         size: u64,
     ) -> Result<Multipart, StorageError> {
-        let headers = vec![
-            ("content-type", content_type.to_owned()),
-            ("content-length", "0".to_owned()),
-        ];
-        let answer = self.send(Method::POST, key, &[("uploads", "")], headers);
-        let response = answer.await?;
+        let request = self
+            .request(Method::POST, key, &[("uploads", "")])
+            .header(CONTENT_TYPE, content_type)
+            .header(CONTENT_LENGTH, 0);
+        let response = send(request).await?;
         if !response.status().is_success() {
             return Err(Refusal::read(response).await.into());
         }
@@ -49,8 +50,6 @@ impl Bucket {
         })
     }
 
-    /// What the client must send to store each part, in the order of the parts. The same
-    /// arguments always give the same URLs, like those of [`Bucket::presign_put`].
     pub fn presign_parts(
         &self,
         key: &str,
@@ -68,9 +67,6 @@ impl Bucket {
         (1..=part_count(multipart, size)).map(presign).collect()
     }
 
-    /// Joins the parts to the file if all are there.
-    ///
-    /// Repeating it is safe: once the parts are joined or aborted, it does nothing.
     pub async fn join_parts(
         &self,
         key: &str,
@@ -78,7 +74,7 @@ impl Bucket {
         size: u64,
     ) -> Result<Parts, StorageError> {
         let query = [("uploadId", multipart.id.as_str())];
-        let response = self.send(Method::GET, key, &query, Vec::new()).await?;
+        let response = send(self.request(Method::GET, key, &query)).await?;
         if !response.status().is_success() {
             let refusal = Refusal::read(response).await;
             return if refusal.is_missing_multipart() {
@@ -93,16 +89,14 @@ impl Bucket {
             return Ok(Parts::Kept);
         }
 
-        let body = join_request(&parts);
-        let mut headers = vec![
-            ("content-type", "application/xml".to_owned()),
-            ("content-length", body.len().to_string()),
-        ];
+        let mut request = self
+            .request(Method::POST, key, &query)
+            .header(CONTENT_TYPE, "application/xml");
         if self.protocol.joins_create_only {
-            headers.push(("if-none-match", "*".to_owned()));
+            request = request.header(IF_NONE_MATCH, "*");
         }
-        let request = self.request(Method::POST, key, &query, headers);
-        let answer = request.timeout(JOIN_TIMEOUT).body(body).send().await;
+        let request = request.timeout(JOIN_TIMEOUT).body(join_request(&parts));
+        let answer = request.send().await;
         let response = answer.map_err(connection_error)?;
         let status = response.status();
         let refusal = if status.is_success() {
@@ -119,31 +113,22 @@ impl Bucket {
             Refusal::read(response).await
         };
         match refusal.code.as_deref() {
-            Some("PreconditionFailed") => Ok(Parts::Kept),
+            // A part can be too small where its URL does not enforce the size.
+            Some("PreconditionFailed" | "EntityTooSmall") => Ok(Parts::Kept),
             // Another check was faster.
             _ if refusal.is_missing_multipart() => Ok(Parts::Gone),
             _ => Err(refusal.into()),
         }
     }
 
-    /// Deletes the parts, and refuses further ones. Succeeds when there is nothing to abort.
     pub async fn abort_multipart(
         &self,
         key: &str,
         multipart: &Multipart,
     ) -> Result<(), StorageError> {
-        self.delete_at(key, &[("uploadId", &multipart.id)]).await
+        let query = [("uploadId", multipart.id.as_str())];
+        send_deletion(self.request(Method::DELETE, key, &query)).await
     }
-}
-
-/// R2 demands that all parts but the last have the same size.
-fn part_size(file_size: u64) -> u64 {
-    let smallest = file_size.div_ceil(MAX_PARTS).next_multiple_of(MIB);
-    smallest.max(MIN_PART_BYTES)
-}
-
-fn part_count(multipart: &Multipart, file_size: u64) -> u64 {
-    file_size.div_ceil(multipart.part_size)
 }
 
 /// The ETags by part number, as they are written in the XML of the provider. Returns `None`
@@ -171,6 +156,7 @@ fn join_request(parts: &BTreeMap<u64, &str>) -> String {
     xml + "</CompleteMultipartUpload>"
 }
 
+/// Reads the whole answer to a request about parts.
 async fn read_answer(mut response: Response) -> Result<String, StorageError> {
     let mut answer = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(connection_error)? {
@@ -183,33 +169,8 @@ async fn read_answer(mut response: Response) -> Result<String, StorageError> {
     Ok(String::from_utf8_lossy(&answer).into_owned())
 }
 
-/// `operation` is what was asked for, such as `list`.
+/// `operation` completes "to … a multipart upload".
 fn unexpected(operation: &str) -> StorageError {
     let problem = format!("it gave an unexpected answer to the {operation} of a multipart upload");
     StorageError::Unavailable(problem)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::MAX_SINGLE_PUT_BYTES;
-
-    #[test]
-    fn splits_a_file_into_a_limited_number_of_parts() {
-        for (size, part_mib, count) in [
-            (1, 16, 1),
-            (16 * MIB, 16, 1),
-            (16 * MIB + 1, 16, 2),
-            (16_000 * MIB, 16, 1000),
-            (16_000 * MIB + 1, 17, 942),
-            (1000 * MAX_SINGLE_PUT_BYTES, 5 * 1024, 1000),
-        ] {
-            let multipart = Multipart {
-                id: String::new(),
-                part_size: part_size(size),
-            };
-            assert_eq!(multipart.part_size, part_mib * MIB, "{size}");
-            assert_eq!(part_count(&multipart, size), count, "{size}");
-        }
-    }
 }

@@ -59,7 +59,9 @@ impl Failure {
 impl From<StorageError> for Failure {
     fn from(error: StorageError) -> Self {
         match error {
-            StorageError::Changed => Self::Final(job_error("file_changed", error)),
+            StorageError::Changed | StorageError::Unreadable => {
+                Self::Final(job_error("file_changed", error))
+            }
             StorageError::Unavailable(_) | StorageError::LocalFile(_) => {
                 Self::Environment(error.to_string())
             }

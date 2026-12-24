@@ -79,12 +79,12 @@ content_types = ["image/*", "application/pdf"]
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `provider` | required | `aws`, `r2`, `b2`, `spaces`, `wasabi`, `seaweedfs`, `garage`, `ceph` or `gcs` |
-| `bucket` | required | Name of the bucket at the provider |
-| `access_key_id`, `secret_access_key` | required | Credentials that reach only this bucket |
-| `region`, `endpoint` | [by provider](storage.md#providers) | Where the provider is |
+| `provider` | required | `aws`, `r2`, `b2`, `spaces`, `wasabi`, `seaweedfs`, `garage`, `ceph`, `gcs` or `azure` |
+| `bucket` | required | Name of the bucket at the provider, or of the container at Azure |
+| `access_key_id`, `secret_access_key` | required | Credentials that reach only this bucket. For Azure, the name of the storage account and one of its [account keys](storage.md#account-key-of-azure) |
+| `region`, `endpoint` | [by provider](storage.md#providers) | Where the provider is. Azure has no `region` |
 | `public_endpoint` | `endpoint` | Where clients reach it, when that is another address |
-| `max_file_bytes` | 5 GiB | The largest file an upload may promise, up to 5,368,709,120,000 bytes (1000 × 5 GiB). Files above 5 GiB must be [sent in parts](api.md#send-a-large-file-in-parts) |
+| `max_file_bytes` | 5 GiB | The largest file an upload may promise, up to 5,368,709,120,000 bytes (1000 × 5 GiB). Files above 5 GiB must be [sent in parts](api.md#send-a-large-file-in-parts). For Azure, both limits count 4000 MiB instead of 5 GiB |
 | `content_types` | all | Accepted types, such as `image/png` or `image/*` |
 | `keep_rejected` | `false` | Keep files that fail verification instead of deleting them |
 

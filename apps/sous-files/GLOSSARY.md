@@ -13,20 +13,20 @@ An upload that is `pending`. Limits count these.
 _Avoid_: open upload, active upload
 
 **Multipart upload**:
-An upload whose file the client sends in parts. The provider keeps them until sous-files joins them to the file or aborts the multipart upload, which deletes them.
+An upload whose file the client sends in parts. The provider keeps them until sous-files joins them to the file or aborts the multipart upload, which deletes them. Azure cannot abort, and deletes them itself after a week.
 _Avoid_: chunked upload, resumable upload
 
 **Part**:
 One piece of the file of a multipart upload, sent with its own presigned URL. All but the last have the same size.
-_Avoid_: chunk, segment
+_Avoid_: chunk, segment, block (except for Azure's own API)
 
 **File**:
 The bytes a client stored for an upload, together with what verification learned about them.
-_Avoid_: object (except for the provider's own API), blob
+_Avoid_: object, blob (except for the provider's own API)
 
 **Bucket**:
 A storage container at a provider, known to clients only by its configured alias.
-_Avoid_: container, store
+_Avoid_: container (except for Azure's own API), store
 
 **API key**:
 A credential of the user's backend. It limits which buckets and key prefixes its uploads may use.

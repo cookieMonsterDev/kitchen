@@ -2,7 +2,7 @@
 
 A self-hosted server that replaces the cloud functions apps use to confirm bucket uploads. It issues presigned URLs, detects and verifies the uploaded files, processes them with ffmpeg, and reports to your API through webhooks.
 
-> **Status:** in development. Uploads, verification, webhooks and processing work. Azure Blob Storage and bucket events follow.
+> **Status:** in development. Uploads, verification, webhooks and processing work. Bucket events follow.
 
 - [API](docs/api.md)
 - [Webhooks](docs/webhooks.md)

@@ -4,6 +4,7 @@ mod config;
 mod content_type;
 mod healthcheck;
 mod http;
+mod http_client;
 mod jobs;
 mod media;
 mod model;

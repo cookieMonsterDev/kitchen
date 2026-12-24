@@ -1,8 +1,9 @@
 //! Access to the buckets clients upload to.
 
-mod multipart;
-mod protocol;
-mod signer;
+mod azure;
+mod parts;
+mod s3;
+mod signing;
 #[cfg(test)]
 pub mod testing;
 #[cfg(test)]
@@ -17,7 +18,10 @@ use futures_util::{
     stream::{self, BoxStream},
 };
 use jiff::Timestamp;
-use reqwest::{Body, Method, RequestBuilder, Response, StatusCode, header::HeaderMap};
+use reqwest::{
+    Body, Method, RequestBuilder, Response, StatusCode,
+    header::{CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, RANGE},
+};
 use serde::Serialize;
 use tokio::{
     fs,
@@ -28,11 +32,12 @@ use tokio::{
 use tokio_util::io::ReaderStream;
 
 use crate::{
-    config::{BucketConfig, Provider},
-    model::{File, FileVersion},
+    config::BucketConfig,
+    http_client,
+    model::{File, FileVersion, Multipart},
 };
-use protocol::Protocol;
-use signer::Signer;
+use azure::Azure;
+use s3::S3;
 
 const SHA256_HEADER: &str = "x-amz-checksum-sha256";
 
@@ -62,6 +67,9 @@ pub enum StorageError {
     /// The file is gone, or its bytes are no longer the ones that were verified.
     #[error("the file changed or was deleted")]
     Changed,
+    /// Only at Azure, where a client can choose this for its file.
+    #[error("the file is archived, encrypted with another key, being copied, or set to expire")]
+    Unreadable,
     /// Any other failure. Trying again later can help, also after a configuration fix.
     #[error("the bucket failed: {0}")]
     Unavailable(String),
@@ -74,8 +82,8 @@ pub enum StorageError {
 pub struct PresignedRequest {
     pub method: &'static str,
     pub url: String,
-    /// Headers the client must set exactly like this. The size is enforced too, through the
-    /// `Content-Length` that HTTP clients set themselves.
+    /// Headers the client must set exactly like this. Except by Azure, the size is enforced
+    /// too, through the `Content-Length` that HTTP clients set themselves.
     pub headers: BTreeMap<&'static str, String>,
 }
 
@@ -102,7 +110,8 @@ pub struct StoredFile {
 /// What the provider still has of a multipart upload after [`Bucket::join_parts`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Parts {
-    /// Some are missing, or another file has the key.
+    /// Some are missing, or the provider cannot join them, for example because another file has
+    /// the key.
     Kept,
     /// They were joined or deleted.
     Gone,
@@ -110,16 +119,29 @@ pub enum Parts {
 
 pub struct Bucket {
     pub config: BucketConfig,
-    protocol: Protocol,
     http: reqwest::Client,
+}
+
+/// What differs between the providers.
+enum Adapter<'a> {
+    S3(S3<'a>),
+    Azure(Azure<'a>),
 }
 
 impl Bucket {
     pub fn new(config: BucketConfig, http: reqwest::Client) -> Self {
-        Self {
-            protocol: Protocol::of(config.provider),
-            config,
-            http,
+        Self { config, http }
+    }
+
+    fn adapter(&self) -> Adapter<'_> {
+        let (config, http) = (&self.config, &self.http);
+        match s3::Protocol::of(config.provider) {
+            Some(protocol) => Adapter::S3(S3 {
+                config,
+                protocol,
+                http,
+            }),
+            None => Adapter::Azure(Azure { config, http }),
         }
     }
 
@@ -132,100 +154,29 @@ impl Bucket {
         signed_at: Timestamp,
         lifetime: Duration,
     ) -> PresignedRequest {
-        let PutConditions {
-            content_type,
-            size,
-            checksum_sha256,
-        } = conditions;
-        let mut headers = BTreeMap::from([("content-type", content_type.to_owned())]);
-        if let Some((name, value)) = self.protocol.create_only {
-            headers.insert(name, value.to_owned());
-        }
-        if let Some(checksum) = checksum_sha256
-            && self.protocol.has_sha256
-        {
-            headers.insert(SHA256_HEADER, checksum.to_owned());
-        }
-        self.presign_bytes(key, &[], headers, size, signed_at, lifetime)
-    }
-
-    /// Presigns a `PUT` of exactly `size` bytes.
-    fn presign_bytes(
-        &self,
-        key: &str,
-        query: &[(&str, &str)],
-        mut headers: BTreeMap<&'static str, String>,
-        size: u64,
-        signed_at: Timestamp,
-        lifetime: Duration,
-    ) -> PresignedRequest {
-        if self.is_google() {
-            // Google documents this limit, but not the effect of a signed Content-Length.
-            headers.insert("x-goog-content-length-range", format!("{size},{size}"));
-        } else {
-            headers.insert("content-length", size.to_string());
-        }
-        let url = self.signer().presign(
-            &signer::Request {
-                method: "PUT",
-                endpoint: &self.config.public_endpoint,
-                path: &self.path(key),
-                query,
-                headers: &headers,
-            },
-            signed_at,
-            lifetime,
-        );
-        headers.remove("content-length");
-        PresignedRequest {
-            method: "PUT",
-            url,
-            headers,
+        match self.adapter() {
+            Adapter::S3(s3) => s3.presign_put(key, conditions, signed_at, lifetime),
+            Adapter::Azure(azure) => azure.presign_put(key, conditions, signed_at, lifetime),
         }
     }
 
-    /// Whether the bucket has a file at the key. This takes one request where
+    /// Whether the bucket has a file at the key. At S3 this takes one request where
     /// [`Bucket::stat`] can take two, but a missing bucket looks like a free key.
     pub async fn is_taken(&self, key: &str) -> Result<bool, StorageError> {
-        let answer = self.send(Method::HEAD, key, &[], Vec::new());
-        let response = answer.await?;
-        match response.status() {
-            StatusCode::NOT_FOUND => Ok(false),
-            status if status.is_success() => Ok(true),
-            _ => Err(Refusal::read(response).await.into()),
+        match self.adapter() {
+            Adapter::S3(s3) => s3.is_taken(key).await,
+            Adapter::Azure(azure) => match azure.stat(key).await {
+                Err(StorageError::Unreadable) => Ok(true),
+                stored => Ok(stored?.is_some()),
+            },
         }
     }
 
     /// Returns `None` only when the provider says that the key does not exist.
     pub async fn stat(&self, key: &str) -> Result<Option<StoredFile>, StorageError> {
-        let mut headers = self.stored_bytes_headers();
-        if self.protocol.has_sha256 {
-            headers.push(("x-amz-checksum-mode", "ENABLED".to_owned()));
-        }
-        let answer = self.send(Method::HEAD, key, &[], headers);
-        let response = answer.await?;
-        let status = response.status();
-        if status.is_success() {
-            return self.stored_file(response.headers()).map(Some);
-        }
-        if !status.is_client_error() {
-            return Err(Refusal::read(response).await.into());
-        }
-
-        // The answer to HEAD has no body, so a missing key looks like a missing bucket, and
-        // a wrong secret like a missing permission. The answer to GET names the reason.
-        let headers = vec![("range", "bytes=0-0".to_owned())];
-        let answer = self.send(Method::GET, key, &[], headers);
-        let response = answer.await?;
-        if response.status().is_success() {
-            let problem = format!("it answered HEAD with {status}, but GET succeeded");
-            return Err(StorageError::Unavailable(problem));
-        }
-        let refusal = Refusal::read(response).await;
-        if refusal.is_missing_file() {
-            Ok(None)
-        } else {
-            Err(refusal.into())
+        match self.adapter() {
+            Adapter::S3(s3) => s3.stat(key).await,
+            Adapter::Azure(azure) => azure.stat(key).await,
         }
     }
 
@@ -236,19 +187,13 @@ impl Bucket {
         version: &FileVersion,
         limit: Option<u64>,
     ) -> Result<BoxStream<'static, Result<Bytes, StorageError>>, StorageError> {
-        let mut headers = self.stored_bytes_headers();
-        let mut query = Vec::new();
-        match (&self.protocol.version_id, &version.version_id) {
-            (Some(names), Some(id)) => query.push((names.parameter, id.as_str())),
-            _ => headers.push(("if-match", version.etag.clone())),
-        }
+        let mut request = match self.adapter() {
+            Adapter::S3(s3) => s3.read_request(key, version),
+            Adapter::Azure(azure) => azure.read_request(key, version),
+        };
         if let Some(limit) = limit {
-            headers.push(("range", format!("bytes=0-{}", limit.saturating_sub(1))));
-        }
-
-        let mut request = self.request(Method::GET, key, &query, headers);
-        if limit.is_some() {
-            request = request.timeout(ANSWER_TIMEOUT);
+            let range = format!("bytes=0-{}", limit.saturating_sub(1));
+            request = request.header(RANGE, range).timeout(ANSWER_TIMEOUT);
         }
         let response = timeout(STALL_TIMEOUT, request.send())
             .await
@@ -305,18 +250,19 @@ impl Bucket {
         file: fs::File,
     ) -> Result<u64, StorageError> {
         let size = file.metadata().await?.len();
-        let headers = vec![
-            ("content-type", content_type.to_owned()),
-            ("content-length", size.to_string()),
-        ];
+        let request = match self.adapter() {
+            Adapter::S3(s3) => s3.request(Method::PUT, key, &[]),
+            Adapter::Azure(azure) => azure.store_request(key),
+        };
         // The connection asks for a chunk when it has room for it.
         let progress = Arc::new(Notify::new());
         let chunks = ReaderStream::with_capacity(file, CHUNK_BYTES).inspect({
             let progress = Arc::clone(&progress);
             move |_| progress.notify_one()
         });
-        let answer = self
-            .request(Method::PUT, key, &[], headers)
+        let answer = request
+            .header(CONTENT_TYPE, content_type)
+            .header(CONTENT_LENGTH, size)
             .body(Body::wrap_stream(chunks))
             .send();
         let response = while_moving(answer, &progress)
@@ -331,122 +277,108 @@ impl Bucket {
 
     /// Deletes the current file. Succeeds when there is none.
     pub async fn delete(&self, key: &str) -> Result<(), StorageError> {
-        self.delete_at(key, &[]).await
-    }
-
-    async fn delete_at(&self, key: &str, query: &[(&str, &str)]) -> Result<(), StorageError> {
-        let response = self.send(Method::DELETE, key, query, Vec::new()).await?;
-        if response.status().is_success() {
-            return Ok(());
-        }
-        let refusal = Refusal::read(response).await;
-        if refusal.is_missing_file() || refusal.is_missing_multipart() {
-            Ok(())
-        } else {
-            Err(refusal.into())
-        }
-    }
-
-    async fn send(
-        &self,
-        method: Method,
-        key: &str,
-        query: &[(&str, &str)],
-        headers: Vec<(&'static str, String)>,
-    ) -> Result<Response, StorageError> {
-        let request = self.request(method, key, query, headers);
-        let answer = request.timeout(ANSWER_TIMEOUT).send().await;
-        answer.map_err(connection_error)
-    }
-
-    fn request(
-        &self,
-        method: Method,
-        key: &str,
-        query: &[(&str, &str)],
-        headers: Vec<(&'static str, String)>,
-    ) -> RequestBuilder {
-        // The scheme requires a signature only for the provider's own headers. A proxy, such
-        // as Google's, may change others on the way.
-        let signed_headers = headers
-            .iter()
-            .filter(|(name, _)| name.starts_with("x-"))
-            .cloned()
-            .collect();
-        let signed = signer::Request {
-            method: method.as_str(),
-            endpoint: &self.config.endpoint,
-            path: &self.path(key),
-            query,
-            headers: &signed_headers,
-        };
-        let time = Timestamp::now();
-        // Google accepts a presigned `POST` only for uploads of its own kind.
-        let (url, signature) = if self.is_google() && method == Method::POST {
-            let (url, signature) = self.signer().sign(&signed, time);
-            (url, signature.to_vec())
-        } else {
-            let url = self.signer().presign(&signed, time, REQUEST_LIFETIME);
-            (url, Vec::new())
-        };
-        let mut request = self.http.request(method, url);
-        for (name, value) in headers.into_iter().chain(signature) {
-            request = request.header(name, value);
-        }
-        request
-    }
-
-    fn signer(&self) -> Signer<'_> {
-        Signer {
-            dialect: self.protocol.dialect,
-            region: &self.config.region,
-            access_key_id: &self.config.access_key_id,
-            secret_access_key: self.config.secret_access_key.expose(),
-        }
-    }
-
-    /// The bucket is part of the path, because not every self-hosted provider has a host
-    /// name for each bucket.
-    fn path(&self, key: &str) -> String {
-        format!("/{}/{key}", self.config.name)
-    }
-
-    fn is_google(&self) -> bool {
-        self.config.provider == Provider::Gcs
-    }
-
-    /// Google decompresses files stored with `Content-Encoding: gzip`, and then leaves out
-    /// their size, unless the reader accepts gzip.
-    fn stored_bytes_headers(&self) -> Vec<(&'static str, String)> {
-        if self.is_google() {
-            vec![("accept-encoding", "gzip".to_owned())]
-        } else {
-            Vec::new()
-        }
-    }
-
-    fn stored_file(&self, headers: &HeaderMap) -> Result<StoredFile, StorageError> {
-        let text = |name: &str| Some(headers.get(name)?.to_str().ok()?.to_owned());
-        let missing = |name| StorageError::Unavailable(format!("it did not report the {name}"));
-        let names = self.protocol.version_id.as_ref();
-        Ok(StoredFile {
-            size: text("content-length")
-                .and_then(|size| size.parse().ok())
-                .ok_or_else(|| missing("size"))?,
-            content_type: text("content-type"),
-            // That of a multipart upload has the form `<base64>-<parts>`. It is not the
-            // checksum of the file.
-            checksum_sha256: text(SHA256_HEADER).filter(|checksum| is_sha256(checksum)),
-            version: FileVersion {
-                etag: text("etag").ok_or_else(|| missing("ETag"))?,
-                // A file stored without versioning has the ID `null`, and so does the next
-                // one that replaces it.
-                version_id: names
-                    .and_then(|names| text(names.header))
-                    .filter(|id| id != "null"),
-            },
+        send_deletion(match self.adapter() {
+            Adapter::S3(s3) => s3.request(Method::DELETE, key, &[]),
+            Adapter::Azure(azure) => azure.delete_request(key),
         })
+        .await
     }
+
+    pub async fn start_multipart(
+        &self,
+        key: &str,
+        content_type: &str,
+        size: u64,
+    ) -> Result<Multipart, StorageError> {
+        match self.adapter() {
+            Adapter::S3(s3) => s3.start_multipart(key, content_type, size).await,
+            Adapter::Azure(_) => Ok(azure::start_multipart(content_type, size)),
+        }
+    }
+
+    /// What the client must send to store each part, in the order of the parts. The same
+    /// arguments always give the same URLs, like those of [`Bucket::presign_put`].
+    pub fn presign_parts(
+        &self,
+        key: &str,
+        multipart: &Multipart,
+        size: u64,
+        signed_at: Timestamp,
+        lifetime: Duration,
+    ) -> Vec<PresignedRequest> {
+        match self.adapter() {
+            Adapter::S3(s3) => s3.presign_parts(key, multipart, size, signed_at, lifetime),
+            Adapter::Azure(azure) => azure.presign_parts(key, multipart, size, signed_at, lifetime),
+        }
+    }
+
+    /// Joins the parts to the file if all are there.
+    ///
+    /// Repeating it is safe: it does nothing once the parts are joined, or gone.
+    pub async fn join_parts(
+        &self,
+        key: &str,
+        multipart: &Multipart,
+        size: u64,
+    ) -> Result<Parts, StorageError> {
+        match self.adapter() {
+            Adapter::S3(s3) => s3.join_parts(key, multipart, size).await,
+            Adapter::Azure(azure) => azure.join_parts(key, multipart, size).await,
+        }
+    }
+
+    /// Deletes the parts, and refuses further ones. Succeeds when there is nothing to abort.
+    ///
+    /// Azure has no such request. It deletes the parts itself after a week, and the URLs of
+    /// the parts work until they expire.
+    pub async fn abort_multipart(
+        &self,
+        key: &str,
+        multipart: &Multipart,
+    ) -> Result<(), StorageError> {
+        match self.adapter() {
+            Adapter::S3(s3) => s3.abort_multipart(key, multipart).await,
+            Adapter::Azure(_) => Ok(()),
+        }
+    }
+}
+
+/// Succeeds when there is nothing to delete.
+async fn send_deletion(request: RequestBuilder) -> Result<(), StorageError> {
+    let response = send(request).await?;
+    if response.status().is_success() {
+        return Ok(());
+    }
+    let refusal = Refusal::read(response).await;
+    if refusal.is_missing_file() || refusal.is_missing_multipart() {
+        Ok(())
+    } else {
+        Err(refusal.into())
+    }
+}
+
+/// `version_id_header` is the response header that reports the version ID, if there is one.
+fn stored_file(
+    headers: &HeaderMap,
+    version_id_header: Option<&str>,
+) -> Result<StoredFile, StorageError> {
+    let text = |name: &str| Some(headers.get(name)?.to_str().ok()?.to_owned());
+    let missing = |name| StorageError::Unavailable(format!("it did not report the {name}"));
+    Ok(StoredFile {
+        size: text("content-length")
+            .and_then(|size| size.parse().ok())
+            .ok_or_else(|| missing("size"))?,
+        content_type: text("content-type"),
+        // That of a multipart upload has the form `<base64>-<parts>`. It is not the
+        // checksum of the file.
+        checksum_sha256: text(SHA256_HEADER).filter(|checksum| is_sha256(checksum)),
+        version: FileVersion {
+            etag: text("etag").ok_or_else(|| missing("ETag"))?,
+            // A file stored without versioning has the ID `null`, and so does the next
+            // one that replaces it.
+            version_id: version_id_header.and_then(text).filter(|id| id != "null"),
+        },
+    })
 }
 
 /// Whether the text is a SHA-256 in base64.
@@ -465,6 +397,9 @@ struct Refusal {
 
 impl Refusal {
     async fn read(mut response: Response) -> Self {
+        // Azure sends the code in a header too, which the answer to HEAD needs.
+        let header = response.headers().get("x-ms-error-code");
+        let header_code = header.and_then(|code| plain_code(code.to_str().ok()?));
         let mut body = Vec::new();
         let read = async {
             while body.len() < MAX_ERROR_BODY_BYTES
@@ -477,7 +412,7 @@ impl Refusal {
         let _ = timeout(ANSWER_TIMEOUT, read).await;
         Self {
             status: response.status(),
-            code: error_code(&String::from_utf8_lossy(&body)),
+            code: header_code.or_else(|| error_code(&String::from_utf8_lossy(&body))),
         }
     }
 
@@ -485,7 +420,24 @@ impl Refusal {
     /// bucket name or endpoint, says nothing about the file.
     fn is_missing_file(&self) -> bool {
         self.status == StatusCode::NOT_FOUND
-            && matches!(self.code.as_deref(), Some("NoSuchKey" | "NoSuchVersion"))
+            && matches!(
+                self.code.as_deref(),
+                Some("NoSuchKey" | "NoSuchVersion" | "BlobNotFound")
+            )
+    }
+
+    /// Whether the client stored the file in a way that nobody else can read.
+    fn is_unreadable_file(&self) -> bool {
+        matches!(
+            self.code.as_deref(),
+            Some(
+                "BlobArchived"
+                    | "BlobBeingRehydrated"
+                    | "BlobUsesCustomerSpecifiedEncryption"
+                    | "OperationNotAllowedOnIncrementalCopyBlob"
+                    | "PendingCopyOperation"
+            )
+        )
     }
 
     /// Whether the parts were joined or aborted.
@@ -495,15 +447,21 @@ impl Refusal {
 }
 
 impl From<Refusal> for StorageError {
-    fn from(Refusal { status, code }: Refusal) -> Self {
-        let code = code.unwrap_or("no error code".to_owned());
-        Self::Unavailable(format!("it answered {status} ({code})"))
+    fn from(refusal: Refusal) -> Self {
+        if refusal.is_unreadable_file() {
+            return Self::Unreadable;
+        }
+        let code = refusal.code.as_deref().unwrap_or("no error code");
+        Self::Unavailable(format!("it answered {} ({code})", refusal.status))
     }
 }
 
 /// Reads nothing else from the answer, because the rest can quote the signature.
 fn error_code(body: &str) -> Option<String> {
-    let code = element(body, "Code")?;
+    plain_code(element(body, "Code")?)
+}
+
+fn plain_code(code: &str) -> Option<String> {
     let is_plain = code.len() <= 64 && code.bytes().all(|byte| byte.is_ascii_alphanumeric());
     is_plain.then(|| code.to_owned())
 }
@@ -513,6 +471,11 @@ fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let (_, rest) = xml.split_once(&format!("<{name}>"))?;
     let (text, _) = rest.split_once(&format!("</{name}>"))?;
     Some(text)
+}
+
+async fn send(request: RequestBuilder) -> Result<Response, StorageError> {
+    let answer = request.timeout(ANSWER_TIMEOUT).send().await;
+    answer.map_err(connection_error)
 }
 
 /// Waits for the end of a transfer that reports its progress.
@@ -545,8 +508,6 @@ fn stalled() -> StorageError {
     StorageError::Unavailable("the transfer stalled".to_owned())
 }
 
-/// Leaves out the URL, which contains a signature.
 fn connection_error(error: reqwest::Error) -> StorageError {
-    let error = anyhow::Error::new(error.without_url());
-    StorageError::Unavailable(format!("{error:#}"))
+    StorageError::Unavailable(http_client::describe(error))
 }

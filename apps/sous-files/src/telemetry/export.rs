@@ -16,7 +16,7 @@ use reqwest::redirect::Policy;
 use tokio::runtime::Handle;
 use tracing::warn;
 
-use crate::config::TelemetryConfig;
+use crate::{config::TelemetryConfig, http_client};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -155,7 +155,10 @@ impl HttpClient for ExportClient {
                 Ok(response)
             }
             Err(error) => {
-                let reason = without_url(error);
+                let reason = match error.downcast() {
+                    Ok(error) => http_client::describe(*error),
+                    Err(error) => error.to_string(),
+                };
                 self.warn(&reason);
                 Err(reason.into())
             }
@@ -174,14 +177,6 @@ impl ExportClient {
             *warned_at = Some(Instant::now());
             warn!(signal = self.signal, reason, "cannot export telemetry");
         }
-    }
-}
-
-/// The URL can contain a password.
-fn without_url(error: HttpError) -> String {
-    match error.downcast::<reqwest::Error>() {
-        Ok(error) => format!("{:#}", anyhow::Error::new(error.without_url())),
-        Err(error) => error.to_string(),
     }
 }
 
