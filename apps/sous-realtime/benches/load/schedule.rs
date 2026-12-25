@@ -40,13 +40,17 @@ impl Schedule {
         }
     }
 
+    /// When a message is due, in nanoseconds after the start.
+    pub fn due_after(&self, number: u64) -> u64 {
+        (u128::from(number) * u128::from(NANOSECONDS) / u128::from(self.rate)) as u64
+    }
+
     fn turn(&self, round: u64, sender: u64) -> Option<Turn> {
         let number = round * self.senders + sender;
         (sender < self.senders && number < self.total).then(|| Turn {
             number,
             sender,
-            due_after: (u128::from(number) * u128::from(NANOSECONDS) / u128::from(self.rate))
-                as u64,
+            due_after: self.due_after(number),
         })
     }
 }

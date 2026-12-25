@@ -14,20 +14,24 @@ use crate::{
     options::{Options, cpus},
     saturation::{highest_rate, is_generator_busy, is_generator_the_limit, shortfall},
     scenarios::{HIGHEST_RATE, Metric, Scenario},
-    servers::{API_KEY, Server, current_image},
+    servers::{API_KEY, REDIS_IMAGE, Server, checkout, own_image},
     table::table,
 };
 
-const LOAD_IMAGE: &str = "sous-realtime-bench:load";
 const DOCKERFILE: &str = "apps/sous-realtime/Dockerfile";
 
 /// For both sides, far above the number of connections.
 const OPEN_FILES: &str = "nofile=1048576:1048576";
 
+/// Far more than it needs.
+const REDIS_MEMORY_MB: u64 = 1024;
+
 pub struct Runner {
     options: Options,
     /// The directory of the cgroup of a container, with `{id}` in place of its ID.
     cgroup_pattern: &'static str,
+    server_cpus: Vec<u64>,
+    load_image: String,
     load_threads: usize,
     output: PathBuf,
     report: Value,
@@ -44,20 +48,37 @@ impl Runner {
             Some("systemd") => "/host-cgroup/system.slice/docker-{id}.scope",
             _ => "/host-cgroup/docker/{id}",
         };
-        let load_cpus = cpus(&options.load_cpus)?;
-        check_cpus(&cpus(&options.server_cpus)?, &load_cpus, &info)?;
+        let most_nodes = options.scenarios.iter().map(|one| one.nodes).max();
+        let most_nodes = most_nodes.unwrap_or(1);
+        let (server_cpus, load_cpus) = (cpus(&options.server_cpus)?, cpus(&options.load_cpus)?);
+        let redis_cpus = if most_nodes > 1 {
+            cpus(&options.redis_cpus)?
+        } else {
+            Vec::new()
+        };
+        check_cpus(&[&server_cpus, &load_cpus, &redis_cpus], &info)?;
+        if server_cpus.len() % most_nodes != 0 {
+            bail!("each of the {most_nodes} nodes needs the same number of CPUs");
+        }
 
+        let load_image = own_image("load");
         if options.builds_images {
             eprintln!("Building the images …");
-            let current = current_image();
-            let mut images = vec![(LOAD_IMAGE, "bench")];
+            let current = own_image("server");
+            let mut images = vec![(load_image.as_str(), "bench")];
             if options.servers.iter().any(|one| one.image == current) {
                 images.push((&current, ""));
             }
             let dockerfile = workspace.join(DOCKERFILE);
             let paths = (dockerfile.to_str(), workspace.to_str());
             let (dockerfile, context) = paths.0.zip(paths.1).context("the path is not UTF-8")?;
-            docker::build(&images, dockerfile, context)?;
+            let build_argument = format!("CHECKOUT={}", checkout());
+            docker::build(&images, dockerfile, &build_argument, context)?;
+        }
+        let mut images = vec![load_image.as_str()];
+        images.extend(options.servers.iter().map(|server| server.image.as_str()));
+        if most_nodes > 1 {
+            images.push(REDIS_IMAGE);
         }
         let time = output_of("date", &["-u", "+%Y%m%d%H%M%S"], workspace)?;
         fs::create_dir_all(&options.output)?;
@@ -70,15 +91,18 @@ impl Runner {
             "machine": describe_machine(&info),
             "server_cpus": options.server_cpus,
             "load_cpus": options.load_cpus,
+            "redis_cpus": (most_nodes > 1).then_some(&options.redis_cpus),
             "server_memory_mb": options.server_memory_mb,
             "payload_bytes": options.payload,
             "p99_limit_ms": options.p99_limit_ms,
-            "images": describe_images(&options.servers)?,
+            "images": describe_images(&images)?,
             "scenarios": [],
         });
         Ok(Self {
             options,
             cgroup_pattern,
+            server_cpus,
+            load_image,
             load_threads: load_cpus.len(),
             output,
             report,
@@ -119,7 +143,7 @@ impl Runner {
             .iter()
             .filter_map(|(server, run)| self.warning(*server, run));
         let warnings: Vec<_> = warnings.collect();
-        self.print(scenario, encoding, scenario.metrics(), &runs, &warnings);
+        self.print(scenario, encoding, &scenario.metrics(), &runs, &warnings);
         self.save(scenario, encoding, &runs)
     }
 
@@ -191,61 +215,74 @@ impl Runner {
         scenario: &Scenario,
         encoding: &str,
     ) -> anyhow::Result<Value> {
-        let memory = format!("{}m", self.options.server_memory_mb);
-        let mut arguments = strings(&[
-            // Only a loopback interface, which the generator shares.
-            "--network",
-            "none",
-            "--cpuset-cpus",
-            &self.options.server_cpus,
-            "--memory",
-            &memory,
-            "--memory-swap",
-            &memory,
-            "--ulimit",
-            OPEN_FILES,
-            // It would run in the cgroup of the server.
-            "--no-healthcheck",
-        ]);
-        for (name, value) in server.settings(scenario.name) {
-            arguments.push("--env".to_owned());
-            arguments.push(format!("{name}={value}"));
+        let nodes = scenario.nodes;
+        // The first one has only a loopback interface, which all others share.
+        let mut containers: Vec<Container> = Vec::new();
+        let cgroup = |container: &Container| self.cgroup_pattern.replace("{id}", &container.id);
+        let redis_cgroup = if nodes > 1 {
+            let mut arguments = limits(None, &self.options.redis_cpus, REDIS_MEMORY_MB);
+            arguments.extend(strings(&[REDIS_IMAGE, "redis-server"]));
+            // The snapshots of its default settings would take time in some runs.
+            arguments.extend(strings(&["--save", "", "--appendonly", "no"]));
+            let redis = Container::create("redis", &arguments)?;
+            redis.start()?;
+            let cgroup = cgroup(&redis);
+            containers.push(redis);
+            Some(cgroup)
+        } else {
+            None
+        };
+        let cpus_of_nodes = self.server_cpus.chunks(self.server_cpus.len() / nodes);
+        let mut cgroups = Vec::new();
+        for (node, (cpus, role)) in cpus_of_nodes.zip(["server", "server-2"]).enumerate() {
+            let cpus = cpus.iter().map(u64::to_string).collect::<Vec<_>>();
+            let memory = self.options.server_memory_mb / nodes as u64;
+            let mut arguments = limits(containers.first(), &cpus.join(","), memory);
+            for (name, value) in server.settings(scenario, node) {
+                arguments.push("--env".to_owned());
+                arguments.push(format!("{name}={value}"));
+            }
+            arguments.push(server.image.clone());
+            let container = Container::create(role, &arguments)?;
+            container.start()?;
+            cgroups.push(cgroup(&container));
+            containers.push(container);
         }
-        arguments.push(server.image.clone());
-        let server_container = Container::create("server", &arguments)?;
-        server_container.start()?;
 
-        let cgroup = self.cgroup_pattern.replace("{id}", &server_container.id);
         let mut arguments = strings(&[
             "--network",
-            &format!("container:{}", server_container.name),
+            &format!("container:{}", containers[0].name),
             "--cpuset-cpus",
             &self.options.load_cpus,
             "--ulimit",
             OPEN_FILES,
             "--volume",
             "/sys/fs/cgroup:/host-cgroup:ro",
-            LOAD_IMAGE,
+            &self.load_image,
         ]);
         let mut load_arguments = scenario.arguments();
-        load_arguments.extend(strings(server.load_arguments(scenario.name)));
+        load_arguments.extend(server.load_arguments(scenario));
         load_arguments.extend(strings(&[
             "--api-key",
             API_KEY,
             "--cgroup",
-            &cgroup,
+            &cgroups.join(","),
             "--encoding",
             encoding,
             "--payload",
-            &self.options.payload.to_string(),
+            &scenario.payload(self.options.payload).to_string(),
             "--threads",
             &self.load_threads.to_string(),
         ]));
+        if let Some(cgroup) = redis_cgroup {
+            load_arguments.extend(["--redis-cgroup".to_owned(), cgroup]);
+        }
         arguments.extend_from_slice(&load_arguments);
         let load_container = Container::create("load", &arguments)?;
-        let result = load_container.run();
-        let result = result
-            .with_context(|| format!("the log of the server: {:?}", server_container.logs()))?;
+        let result = load_container.run().with_context(|| {
+            let logs = containers.iter().map(Container::logs);
+            format!("the logs of the server: {:?}", logs.collect::<Vec<_>>())
+        })?;
         let mut result: Value = serde_json::from_str(&result)?;
         result["load_arguments"] = json!(load_arguments);
         Ok(result)
@@ -285,7 +322,8 @@ impl Runner {
     ) {
         println!("\n### {}: {}\n", scenario.title(), scenario.description);
         let options = scenario.arguments()[1..].join(" ");
-        println!("{encoding}, {} bytes, `{options}`\n", self.options.payload);
+        let payload = scenario.payload(self.options.payload);
+        println!("{encoding}, {payload} bytes, `{options}`\n");
         let servers = self.options.servers.iter().enumerate();
         let columns: Vec<_> = servers
             .map(|(index, server)| {
@@ -307,13 +345,14 @@ impl Runner {
         runs: &[(usize, Value)],
     ) -> anyhow::Result<()> {
         let servers = &self.options.servers;
-        let settings = servers.iter().map(|server| server.to_json(scenario.name));
+        let settings = servers.iter().map(|server| server.to_json(scenario));
         let runs = runs
             .iter()
             .map(|(server, run)| json!({ "server": servers[*server].label, "result": run }));
         let scenario = json!({
             "scenario": scenario.name,
             "title": scenario.title(),
+            "nodes": scenario.nodes,
             "encoding": encoding,
             "servers": settings.collect::<Vec<_>>(),
             "runs": runs.collect::<Vec<_>>(),
@@ -344,15 +383,39 @@ fn turns(rounds: usize, servers: usize) -> Vec<(usize, usize)> {
     turns.collect()
 }
 
-fn check_cpus(server: &[u64], load: &[u64], info: &Value) -> anyhow::Result<()> {
+/// The options of a container that is measured.
+fn limits(network_of: Option<&Container>, cpus: &str, memory_mb: u64) -> Vec<String> {
+    let network = network_of.map(|container| format!("container:{}", container.name));
+    let memory = format!("{memory_mb}m");
+    strings(&[
+        "--network",
+        network.as_deref().unwrap_or("none"),
+        "--cpuset-cpus",
+        cpus,
+        "--memory",
+        &memory,
+        "--memory-swap",
+        &memory,
+        "--ulimit",
+        OPEN_FILES,
+        // It would run in the same cgroup.
+        "--no-healthcheck",
+    ])
+}
+
+fn check_cpus(sets: &[&[u64]], info: &Value) -> anyhow::Result<()> {
     let available = info["NCPU"].as_u64().unwrap_or_default();
-    if server.iter().any(|cpu| load.contains(cpu)) {
-        bail!("the server and the generator need different CPUs");
+    let mut all = sets.concat();
+    let needed = all.len();
+    all.sort_unstable();
+    all.dedup();
+    if all.len() < needed {
+        bail!("the server, the generator and Redis need different CPUs");
     }
-    if server.iter().chain(load).any(|&cpu| cpu >= available) {
+    if all.last().is_some_and(|&cpu| cpu >= available) {
         bail!("Docker has only {available} CPUs");
     }
-    if (server.len() + load.len()) as u64 == available {
+    if needed as u64 == available {
         eprintln!("No CPU is left for the rest of the machine, which makes the results noisy.");
     }
     Ok(())
@@ -385,13 +448,7 @@ fn describe_machine(info: &Value) -> Value {
     })
 }
 
-fn describe_images(servers: &[Server]) -> anyhow::Result<Value> {
-    let mut images = vec![LOAD_IMAGE];
-    for server in servers {
-        if !images.contains(&server.image.as_str()) {
-            images.push(&server.image);
-        }
-    }
+fn describe_images(images: &[&str]) -> anyhow::Result<Value> {
     let describe = |image: &str| {
         let is_missing = docker(&["image", "inspect", image]).is_err();
         if is_missing {
@@ -405,7 +462,9 @@ fn describe_images(servers: &[Server]) -> anyhow::Result<Value> {
             "version": details.pointer("/Config/Labels/org.opencontainers.image.version"),
         }))
     };
-    let images = images.into_iter().map(describe);
+    let is_first = |index: usize| !images[..index].contains(&images[index]);
+    let different = (0..images.len()).filter(|&index| is_first(index));
+    let images = different.map(|index| describe(images[index]));
     Ok(Value::Array(images.collect::<anyhow::Result<_>>()?))
 }
 
@@ -442,8 +501,9 @@ mod tests {
     #[test]
     fn checks_the_cpus() {
         let info = json!({ "NCPU": 4 });
-        assert!(check_cpus(&[0, 1], &[2], &info).is_ok());
-        assert!(check_cpus(&[0, 1], &[1, 2], &info).is_err());
-        assert!(check_cpus(&[0, 1], &[2, 4], &info).is_err());
+        assert!(check_cpus(&[&[0, 1], &[2], &[]], &info).is_ok());
+        assert!(check_cpus(&[&[0, 1], &[1, 2]], &info).is_err());
+        assert!(check_cpus(&[&[0, 1], &[2], &[2]], &info).is_err());
+        assert!(check_cpus(&[&[0, 1], &[2, 4]], &info).is_err());
     }
 }

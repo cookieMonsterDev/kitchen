@@ -5,17 +5,17 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
-use crate::{
-    frame,
-    payload::{self, Stamp},
-};
+use crate::{frame, payload};
 
 pub const API_KEY: &str = "test-key";
 
@@ -28,6 +28,12 @@ pub struct Faults {
     pub delay: Duration,
     /// Closes the connections of all subscribers after the message with this number.
     pub closes_after: Option<u64>,
+    /// Sends clients that come back nothing of what they missed.
+    pub forgets_history: bool,
+    /// So many clients that come back are told to try again later.
+    pub refused_returns: u64,
+    /// Counts clients that have unsubscribed as present.
+    pub has_stale_presence: bool,
 }
 
 impl Default for Faults {
@@ -37,6 +43,9 @@ impl Default for Faults {
             is_duplicated: |_| false,
             delay: Duration::ZERO,
             closes_after: None,
+            forgets_history: false,
+            refused_returns: 0,
+            has_stale_presence: false,
         }
     }
 }
@@ -47,7 +56,17 @@ pub struct FaultyServer {
 
 struct State {
     faults: Faults,
-    subscribers: Mutex<HashMap<String, Vec<TcpStream>>>,
+    channels: Mutex<HashMap<String, Channel>>,
+    returns: AtomicU64,
+}
+
+#[derive(Default)]
+struct Channel {
+    subscribers: Vec<TcpStream>,
+    /// Those who have unsubscribed.
+    gone: usize,
+    /// The data of all messages. The first one has the offset 1.
+    history: Vec<String>,
 }
 
 impl FaultyServer {
@@ -57,7 +76,8 @@ impl FaultyServer {
         let address = listener.local_addr().unwrap();
         let state = Arc::new(State {
             faults,
-            subscribers: Mutex::default(),
+            channels: Mutex::default(),
+            returns: AtomicU64::new(0),
         });
         thread::spawn(move || {
             for stream in listener.incoming() {
@@ -79,16 +99,36 @@ impl State {
             if head.starts_with("GET /connection/websocket ") {
                 return self.serve_subscriber(reader, stream);
             }
-            assert!(head.starts_with("POST /api/publish "), "{head}");
             assert!(head.contains(&format!("X-API-Key: {API_KEY}\r\n")));
             let (_, len) = head.split_once("Content-Length: ").unwrap();
             let mut body = vec![0; len.trim().parse().unwrap()];
             reader.read_exact(&mut body)?;
             let request: Value = serde_json::from_slice(&body).unwrap();
-            self.publish(&request);
-            let answer = "HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"result\":{}}";
-            (&stream).write_all(answer.as_bytes())?;
+            let result = if head.starts_with("POST /api/publish ") {
+                self.publish(&request);
+                json!({})
+            } else {
+                let clients = self.count_present(&request);
+                let names = (0..clients).map(|client| (client.to_string(), json!({})));
+                let presence: Map<_, _> = names.collect();
+                // The other of the two methods ignores what it does not know.
+                json!({ "presence": presence, "num_clients": clients })
+            };
+            let body = json!({ "result": result }).to_string();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            (&stream).write_all((head + &body).as_bytes())?;
         }
+    }
+
+    fn count_present(&self, request: &Value) -> usize {
+        let channels = self.channels.lock().unwrap();
+        let channel = &channels[request["channel"].as_str().unwrap()];
+        let stale = if self.faults.has_stale_presence {
+            channel.gone
+        } else {
+            0
+        };
+        channel.subscribers.len() + stale
     }
 
     fn serve_subscriber(
@@ -125,26 +165,50 @@ impl State {
                 return stream.shutdown(Shutdown::Both);
             }
             let command: Value = serde_json::from_slice(&message).unwrap();
-            let id = &command["id"];
-            let reply = if command.get("connect").is_some() {
-                format!(r#"{{"id":{id},"connect":{{"client":"c","ping":1,"pong":true}}}}"#)
-            } else if let Some(request) = command.get("subscribe") {
-                let channel = request["channel"].as_str().unwrap().to_owned();
-                let mut subscribers = self.subscribers.lock().unwrap();
-                subscribers
-                    .entry(channel)
-                    .or_default()
-                    .push(stream.try_clone()?);
-                is_subscribed = true;
-                format!(r#"{{"id":{id},"subscribe":{{}}}}"#)
-            } else if let Some(request) = command.get("publish") {
-                self.publish(request);
-                format!(r#"{{"id":{id},"publish":{{}}}}"#)
-            } else {
+            if command == json!({}) {
                 pinged_at = None;
                 continue;
-            };
-            let _writes = self.subscribers.lock().unwrap();
+            }
+            if let Some(request) = command.get("publish") {
+                self.publish(request);
+            }
+            let mut channels = self.channels.lock().unwrap();
+            let mut result = json!({});
+            if let Some(request) = command.get("subscribe") {
+                let is_return = request["recover"] == true;
+                if is_return
+                    && self.returns.fetch_add(1, Ordering::Relaxed) < self.faults.refused_returns
+                {
+                    write_frame(&stream, frame::CLOSE, b"\x0b\xc5too many requests")?;
+                    return stream.shutdown(Shutdown::Both);
+                }
+                let name = request["channel"].as_str().unwrap().to_owned();
+                let channel = channels.entry(name).or_default();
+                channel.subscribers.push(stream.try_clone()?);
+                is_subscribed = true;
+                result = json!({ "epoch": "e", "offset": channel.history.len() });
+                if is_return && !self.faults.forgets_history {
+                    assert_eq!(request["epoch"], "e");
+                    let offset = request["offset"].as_u64().unwrap() as usize;
+                    let missed = channel.history[offset..].iter();
+                    let missed = missed.map(|data| {
+                        let data: Value = serde_json::from_str(data).unwrap();
+                        json!({ "data": data })
+                    });
+                    result["publications"] = missed.collect();
+                    result["recovered"] = true.into();
+                }
+            } else if let Some(request) = command.get("unsubscribe") {
+                let name = request["channel"].as_str().unwrap();
+                let channel = channels.get_mut(name).unwrap();
+                let client = stream.peer_addr()?;
+                channel
+                    .subscribers
+                    .retain(|one| one.peer_addr().is_ok_and(|one| one != client));
+                channel.gone += 1;
+            }
+            // The type of the result is only of interest for a subscription.
+            let reply = format!(r#"{{"id":{},"subscribe":{result}}}"#, command["id"]);
             write_frame(&stream, frame::TEXT, reply.as_bytes())?;
         }
     }
@@ -152,22 +216,27 @@ impl State {
     fn publish(&self, request: &Value) {
         thread::sleep(self.faults.delay);
         let data = request["data"].to_string();
-        let start = payload::find(data.as_bytes()).unwrap();
-        let Stamp { number, .. } = payload::read_at(data.as_bytes(), start).unwrap();
-        let channel = &request["channel"];
-        let push = format!(r#"{{"push":{{"channel":{channel},"pub":{{"data":{data}}}}}}}"#);
+        // The end of an activity has none.
+        let stamp = payload::find_all(data.as_bytes()).next();
+        let number = stamp.map(|stamp| stamp.number);
+        let name = &request["channel"];
+        let push = format!(r#"{{"push":{{"channel":{name},"pub":{{"data":{data}}}}}}}"#);
         let copies = match number {
-            number if (self.faults.is_lost)(number) => 0,
-            number if (self.faults.is_duplicated)(number) => 2,
+            Some(number) if (self.faults.is_lost)(number) => 0,
+            Some(number) if (self.faults.is_duplicated)(number) => 2,
             _ => 1,
         };
-        let subscribers = self.subscribers.lock().unwrap();
-        for subscriber in &subscribers[channel.as_str().unwrap()] {
+        let mut channels = self.channels.lock().unwrap();
+        let channel = channels
+            .entry(name.as_str().unwrap().to_owned())
+            .or_default();
+        channel.history.push(data);
+        for subscriber in &channel.subscribers {
             // The subscriber may be gone.
             for _ in 0..copies {
                 let _ = write_frame(subscriber, frame::TEXT, push.as_bytes());
             }
-            if self.faults.closes_after == Some(number) {
+            if number.is_some() && self.faults.closes_after == number {
                 let _ = write_frame(subscriber, frame::CLOSE, b"\x0b\xc0slow");
             }
         }

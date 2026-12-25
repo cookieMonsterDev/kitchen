@@ -42,6 +42,17 @@ pub fn find(message: &[u8]) -> Option<usize> {
     message.windows(START.len()).position(|part| part == START)
 }
 
+/// The stamps of all payloads in a message, from the first to the last.
+pub fn find_all(message: &[u8]) -> impl Iterator<Item = Stamp> {
+    let mut position = 0;
+    std::iter::from_fn(move || {
+        position += find(&message[position..])?;
+        let stamp = read_at(message, position)?;
+        position += MIN_LEN;
+        Some(stamp)
+    })
+}
+
 fn read_number(digits: &[u8]) -> u64 {
     digits.iter().fold(0, |number, digit| {
         let is_letter = digit >> 6;
@@ -70,5 +81,21 @@ mod tests {
             let data: serde_json::Value = serde_json::from_slice(&message[6..]).unwrap();
             assert!(data["load"].is_string());
         }
+    }
+
+    #[test]
+    fn finds_all_payloads_of_a_message() {
+        let stamps = [3, 1, 2].map(|number| Stamp { due_at: 9, number });
+        for len in [MIN_LEN, 100] {
+            let mut message = b"[".to_vec();
+            for stamp in stamps {
+                write(stamp, len, &mut message);
+                message.push(b',');
+            }
+            assert!(find_all(&message).eq(stamps));
+            message.truncate(1 + 2 * (len + 1) + MIN_LEN - 1);
+            assert!(find_all(&message).eq(stamps[..2].iter().copied()));
+        }
+        assert_eq!(find_all(b"{}").count(), 0);
     }
 }

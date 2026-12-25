@@ -8,35 +8,62 @@ use super::{
     FIRST_API_TOKEN, Worker,
     socket::{Input, fill, flush, send},
 };
-use crate::{http, payload::Stamp, protocol::channel_name};
+use crate::{
+    http,
+    payload::Stamp,
+    protocol::channel_name,
+    statistics::{Latencies, Statistics},
+};
 
 pub struct ApiConnection {
     stream: TcpStream,
     input: Vec<u8>,
     output: Vec<u8>,
-    /// When the request without an answer was sent, and whether its message is measured.
-    request: Option<(u64, bool)>,
+    /// The one that has no answer yet.
+    request: Option<Request>,
+}
+
+pub struct Request {
+    pub method: Method,
+    /// From when its latency counts.
+    pub since: u64,
+    pub is_measured: bool,
+}
+
+pub enum Method {
+    Publish(Stamp),
+    Presence,
+    PresenceStats,
+}
+
+impl Method {
+    fn latencies(self, statistics: &mut Statistics) -> &mut Latencies {
+        match self {
+            Self::Publish(_) => &mut statistics.publish_latency,
+            Self::Presence => &mut statistics.presence_latency,
+            Self::PresenceStats => &mut statistics.presence_stats_latency,
+        }
+    }
 }
 
 impl Worker {
-    pub fn publish_through_api(
-        &mut self,
-        key: usize,
-        stamp: Stamp,
-        now: u64,
-        is_measured: bool,
-    ) -> bool {
-        let channel = channel_name(stamp.number % self.options.plan.channels);
-        let mut request = Vec::with_capacity(self.options.payload_len + 256);
-        self.publish_requests.write(&channel, stamp, &mut request);
+    pub fn ask_api(&mut self, key: usize, channel: u64, request: Request) -> bool {
+        let channel = channel_name(channel);
+        let mut bytes = Vec::with_capacity(self.options.payload_len + 256);
+        let requests = &self.api_requests;
+        match request.method {
+            Method::Publish(stamp) => requests.publish(&channel, stamp, &mut bytes),
+            Method::Presence => requests.ask("presence", &channel, &mut bytes),
+            Method::PresenceStats => requests.ask("presence_stats", &channel, &mut bytes),
+        }
         let connection = &mut self.api_connections[key];
-        connection.request = Some((now, is_measured));
+        connection.request = Some(request);
         // An error of the socket also makes an event, which opens the connection again.
-        send(&mut connection.stream, &mut connection.output, &request).is_ok()
+        send(&mut connection.stream, &mut connection.output, &bytes).is_ok()
     }
 
     pub fn open_api_connection(&self, key: usize) -> io::Result<ApiConnection> {
-        let stream = std::net::TcpStream::connect(self.options.address)?;
+        let stream = std::net::TcpStream::connect(self.options.api_address())?;
         stream.set_nodelay(true)?;
         stream.set_nonblocking(true)?;
         let mut stream = TcpStream::from_std(stream);
@@ -84,18 +111,17 @@ impl Worker {
             match http::read_response(bytes)? {
                 None => connection.input = bytes.to_vec(),
                 Some(response) => {
-                    let (sent_at, is_measured) = connection
-                        .request
-                        .take()
-                        .ok_or("an answer without a request")?;
+                    let request = connection.request.take();
+                    let request = request.ok_or("an answer without a request")?;
                     if response.status != 200 || !response.body.starts_with(br#"{"result""#) {
-                        let body = String::from_utf8_lossy(response.body);
+                        let body = String::from_utf8_lossy(&response.body);
                         let problem = format!("API: {} {body}", response.status);
                         self.statistics.note_problem(problem);
                         self.statistics.refused += 1;
-                    } else if is_measured {
-                        let latency = self.shared.now() - sent_at;
-                        self.statistics.publish_latency.record(latency);
+                    } else if request.is_measured {
+                        let latency = self.shared.now() - request.since;
+                        let latencies = request.method.latencies(&mut self.statistics);
+                        latencies.record(latency);
                     }
                     self.free_api_connections.push(key);
                 }

@@ -89,7 +89,7 @@ pub fn clean_up_on_signals() -> anyhow::Result<()> {
 }
 
 /// The names must be known before the containers exist, for the cleanup.
-const ROLES: [&str; 2] = ["server", "load"];
+const ROLES: [&str; 4] = ["redis", "server", "server-2", "load"];
 
 fn name(role: &str) -> String {
     debug_assert!(ROLES.contains(&role));
@@ -122,11 +122,17 @@ pub fn docker_json(arguments: &[&str]) -> anyhow::Result<Value> {
 }
 
 /// Builds images at the same time, and shows the output only of those that fail.
-pub fn build(images: &[(&str, &str)], dockerfile: &str, context: &str) -> anyhow::Result<()> {
+pub fn build(
+    images: &[(&str, &str)],
+    dockerfile: &str,
+    build_argument: &str,
+    context: &str,
+) -> anyhow::Result<()> {
     let builds: Vec<_> = images
         .iter()
         .map(|(image, target)| {
             let mut arguments = vec!["build", "--file", dockerfile, "--tag", image];
+            arguments.extend(["--build-arg", build_argument]);
             if !target.is_empty() {
                 arguments.extend(["--target", target]);
             }

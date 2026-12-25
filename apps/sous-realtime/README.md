@@ -53,8 +53,10 @@ The [comparison with Centrifugo](https://cookiemonsterdev.github.io/kitchen/docs
 
 ```sh
 docker tag sous-realtime-bench:server sous-realtime-bench:before
-cargo bench -p sous-realtime --bench compare -- --servers sous-realtime@before,sous-realtime
+cargo bench -p sous-realtime --bench compare -- --nodes 1 --servers sous-realtime@before,sous-realtime
 ```
+
+Without `--nodes 1`, it also measures two nodes that share their messages through Redis. All options are in [its source](benches/compare/main.rs).
 
 ## Licenses
 

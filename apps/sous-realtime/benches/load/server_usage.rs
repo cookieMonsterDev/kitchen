@@ -1,6 +1,10 @@
-//! The CPU time and memory of the server under test, from its cgroup (version 2).
+//! The CPU time and memory of the server under test, from its cgroups (version 2).
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    ops::{Add, AddAssign},
+    path::{Path, PathBuf},
+};
 
 use anyhow::Context;
 use serde::Serialize;
@@ -35,6 +39,17 @@ pub struct Memory {
 }
 
 impl Usage {
+    /// Reads what all nodes of a server use together.
+    pub fn of_all(cgroups: &[PathBuf]) -> anyhow::Result<Self> {
+        let mut all = Self::default();
+        for cgroup in cgroups {
+            let Self { cpu, memory } = Self::read(cgroup)?;
+            all.cpu += cpu;
+            all.memory = all.memory.combine(memory, Add::add);
+        }
+        Ok(all)
+    }
+
     pub fn read(cgroup: &Path) -> anyhow::Result<Self> {
         let read = |name: &str| {
             let path = cgroup.join(name);
@@ -58,6 +73,14 @@ impl Usage {
     }
 }
 
+impl AddAssign for Cpu {
+    fn add_assign(&mut self, other: Self) {
+        self.total += other.total;
+        self.user += other.user;
+        self.system += other.system;
+    }
+}
+
 impl Cpu {
     /// The time used since an earlier reading, in seconds.
     pub fn since(self, earlier: Self) -> Value {
@@ -71,6 +94,21 @@ impl Cpu {
 }
 
 impl Memory {
+    /// Raises each value to that of another reading.
+    pub fn raise_to(&mut self, other: Self) {
+        *self = self.combine(other, u64::max);
+    }
+
+    fn combine(self, other: Self, combine: fn(u64, u64) -> u64) -> Self {
+        Self {
+            current: combine(self.current, other.current),
+            anon: combine(self.anon, other.anon),
+            sock: combine(self.sock, other.sock),
+            kernel: combine(self.kernel, other.kernel),
+            slab: combine(self.slab, other.slab),
+        }
+    }
+
     /// The growth since an earlier reading for each connection.
     pub fn per_connection(self, earlier: Self, connections: u64) -> Value {
         let share = |now: u64, before: u64| (now as f64 - before as f64) / connections as f64;
@@ -106,8 +144,14 @@ mod tests {
         fs::write(cgroup.join("memory.stat"), memory).unwrap();
         fs::write(cgroup.join("memory.current"), "100\n").unwrap();
         let usage = Usage::read(&cgroup);
+        let of_two = Usage::of_all(&[cgroup.clone(), cgroup.clone()]);
         fs::remove_dir_all(cgroup).unwrap();
-        let usage = usage.unwrap();
+        let (usage, of_two) = (usage.unwrap(), of_two.unwrap());
+        assert_eq!((of_two.cpu.total, of_two.memory.anon), (60, 2));
+        let mut highest = usage.memory;
+        highest.raise_to(of_two.memory);
+        highest.raise_to(usage.memory);
+        assert_eq!(highest, of_two.memory);
         assert_eq!(
             (usage.cpu.total, usage.cpu.user, usage.cpu.system),
             (30, 20, 10)

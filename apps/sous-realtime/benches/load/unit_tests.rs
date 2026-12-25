@@ -13,6 +13,7 @@ mod frame;
 mod http;
 mod options;
 mod payload;
+mod presence;
 mod protocol;
 mod run;
 mod schedule;
@@ -22,9 +23,15 @@ mod worker;
 
 fn run_against(faults: Faults, arguments: &str) -> Value {
     let server = FaultyServer::start(faults);
+    run_with(&[server], arguments)
+}
+
+fn run_with(nodes: &[FaultyServer], arguments: &str) -> Value {
+    let urls = nodes.iter().map(|node| format!("http://{}", node.address));
+    let urls = urls.collect::<Vec<_>>().join(",");
+    let (scenario, options) = arguments.split_once(' ').unwrap();
     let line = format!(
-        "{arguments} --url http://{} --api-key {} --warm-up 1 --seconds 1 --patience 2",
-        server.address,
+        "{scenario} --url {urls} --api-key {} --warm-up 1 --seconds 1 --patience 2 {options}",
         faulty_server::API_KEY
     );
     let arguments = line.split_whitespace().map(str::to_owned);
@@ -153,4 +160,121 @@ fn replaces_connections_as_fast_as_the_server_allows() {
     );
     assert_eq!(result["connections"]["failed"], 0, "{result:#}");
     assert_eq!(result["problems"], serde_json::json!({}));
+}
+
+#[test]
+fn spreads_the_clients_over_the_nodes() {
+    // They do not share anything, so what is published on the first is lost for the second.
+    let nodes = [Faults::default(); 2].map(FaultyServer::start);
+    let result = run_with(&nodes, "fanout --subscribers 5 --rate 100");
+    assert_eq!(result["deliveries"]["delivered"], 100 * 3, "{result:#}");
+    assert_eq!(result["deliveries"]["lost"], 100 * 2, "{result:#}");
+}
+
+const RECOVERY: &str =
+    "recovery --channels 4 --subscribers 5 --rate 100 --seconds 2 --outage 1 --in-progress 8";
+
+#[test]
+fn clients_recover_what_they_missed() {
+    let result = run_against(Faults::default(), RECOVERY);
+    let recovery = serde_json::json!({
+        "recovered": 20, "not_recovered": 0, "absent": 0, "failed_attempts": 0
+    });
+    assert_eq!(result["recovery"], recovery, "{result:#}");
+    assert_eq!(result["latency_microseconds"]["recovery"]["count"], 20);
+    let deliveries = &result["deliveries"];
+    assert_eq!(deliveries["expected"], 200 * 5, "{result:#}");
+    for fault in ["lost", "duplicated", "misrouted"] {
+        assert_eq!(deliveries[fault], 0, "{result:#}");
+    }
+    assert_eq!(result["problems"], serde_json::json!({}));
+}
+
+#[test]
+fn reports_clients_that_did_not_recover() {
+    let faults = Faults {
+        forgets_history: true,
+        ..Faults::default()
+    };
+    let result = run_against(faults, RECOVERY);
+    assert_eq!(result["recovery"]["recovered"], 0, "{result:#}");
+    assert_eq!(result["recovery"]["not_recovered"], 20, "{result:#}");
+    // Those of the second without connections, and maybe one more.
+    let lost = result["deliveries"]["lost"].as_u64().unwrap();
+    assert!((100 * 5..150 * 5).contains(&lost), "{result:#}");
+}
+
+#[test]
+fn clients_that_are_refused_come_back_later() {
+    let faults = Faults {
+        refused_returns: 6,
+        ..Faults::default()
+    };
+    let result = run_against(faults, RECOVERY);
+    assert_eq!(result["recovery"]["recovered"], 20, "{result:#}");
+    assert_eq!(result["recovery"]["failed_attempts"], 6, "{result:#}");
+    assert_eq!(result["deliveries"]["lost"], 0, "{result:#}");
+    let slowest = &result["latency_microseconds"]["recovery"]["max"];
+    assert!(slowest.as_u64().unwrap() >= 500_000, "{result:#}");
+}
+
+const PRESENCE: &str =
+    "presence --channels 3 --subscribers 4 --rate 100 --presence-reads 100 --patience 1";
+
+#[test]
+fn checks_who_is_present() {
+    let result = run_against(Faults::default(), PRESENCE);
+    assert_eq!(result["channels_with_wrong_presence"], 0, "{result:#}");
+    assert_eq!(result["deliveries"]["delivered"], 100, "{result:#}");
+    assert_eq!(result["deliveries"]["lost"], 0, "{result:#}");
+    let reads = ["presence", "presence_stats"].map(|name| {
+        let latency = &result["latency_microseconds"][name];
+        latency["count"].as_u64().unwrap()
+    });
+    assert_eq!(reads, [50, 50], "{result:#}");
+    assert_eq!(result["problems"], serde_json::json!({}));
+}
+
+#[test]
+fn detects_a_wrong_presence() {
+    let faults = Faults {
+        has_stale_presence: true,
+        ..Faults::default()
+    };
+    let result = run_against(faults, PRESENCE);
+    assert_eq!(result["channels_with_wrong_presence"], 3, "{result:#}");
+}
+
+/// Each of the 6 clients takes a step every 300 ms.
+const ACTIVITY: &str = "activity --activity publications --channels 3 --subscribers 4 --active 2 \
+                        --rate 20 --payload 43";
+
+#[test]
+fn renewals_of_an_activity_are_no_faults() {
+    let result = run_against(Faults::default(), ACTIVITY);
+    let deliveries = &result["deliveries"];
+    assert!(deliveries["expected"].as_u64().unwrap() >= 40, "{result:#}");
+    for fault in ["lost", "duplicated", "misrouted"] {
+        assert_eq!(deliveries[fault], 0, "{result:#}");
+    }
+    // Four receivers of each step, and the answer to the client that takes it.
+    let received = &result["connections"]["received_messages_in_window"];
+    assert!(
+        (90..=110).contains(&received.as_u64().unwrap()),
+        "{result:#}"
+    );
+    assert_eq!(result["problems"], serde_json::json!({}));
+}
+
+#[test]
+fn detects_an_activity_that_nobody_hears_of() {
+    let faults = Faults {
+        is_lost: |number| number >= 20,
+        ..Faults::default()
+    };
+    let result = run_against(faults, ACTIVITY);
+    assert!(
+        result["deliveries"]["lost"].as_u64().unwrap() > 0,
+        "{result:#}"
+    );
 }

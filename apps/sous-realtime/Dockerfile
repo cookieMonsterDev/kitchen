@@ -22,19 +22,23 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
 
 FROM toolchain AS server
 ARG TARGETARCH
+# Cargo goes by the times of files, so a cache is only for one checkout of the sources. Builds of
+# several checkouts on one machine need a name for each.
+ARG CHECKOUT
 # The slow optimizations are only worth it for the image of this app, not for the workspace.
 ENV CARGO_PROFILE_RELEASE_LTO=fat \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=sous-realtime-target-${TARGETARCH} \
+    --mount=type=cache,target=/src/target,id=sous-realtime-target-${TARGETARCH}${CHECKOUT} \
     cargo build --release --locked -p sous-realtime --target "$(cat /rust-target)" \
     && cp "target/$(cat /rust-target)/release/sous-realtime" /sous-realtime
 
 FROM toolchain AS load
 ARG TARGETARCH
+ARG CHECKOUT
 # Cargo gives the file of a benchmark a new name for each version, and prints it on stderr.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=sous-realtime-bench-target-${TARGETARCH} \
+    --mount=type=cache,target=/src/target,id=sous-realtime-bench-target-${TARGETARCH}${CHECKOUT} \
     cargo bench --no-run --locked -p sous-realtime --bench load \
         --target "$(cat /rust-target)" 2> /build.log \
         || { cat /build.log >&2; exit 1; } \
