@@ -4,7 +4,7 @@ description: Let users connect and subscribe with tokens, or let your backend de
 order: 1
 ---
 
-A connection belongs to a user, by an ID that you choose. There are three ways to find out who it is:
+A connection belongs to a user, by an ID that you choose. The user can be a person, but also a device or a service. There are three ways to find out who it is:
 
 | | How it works | Choose it when |
 | --- | --- | --- |
@@ -12,11 +12,11 @@ A connection belongs to a user, by an ID that you choose. There are three ways t
 | [Backend](#ask-your-backend) | sous-realtime asks your backend, for example with the cookies of the user | You have sessions and do not want to issue tokens |
 | [Anonymous](#anonymous-clients) | Nobody is asked, and the connection has no user | The content is public |
 
-A client with a token always connects with that. One without a token is asked about at your backend, if you set that up, and is anonymous otherwise.
+A client with a token always connects with that. About one without a token, the server asks your backend if you have set that up. Otherwise the client is anonymous if you allow that, and is refused if not.
 
 ## Tokens
 
-A token is a [JWT](https://www.rfc-editor.org/rfc/rfc7519) with the claims of Centrifugo. Make a secret and give it to both servers:
+A token is a [JWT](https://www.rfc-editor.org/rfc/rfc7519). Make a secret, and give it to sous-realtime and to your backend:
 
 ```sh
 export SOUS_REALTIME_TOKEN_HMAC_SECRET=$(openssl rand -hex 32)
@@ -38,19 +38,30 @@ const token = await new SignJWT({ sub: "42", info: { name: "Ann" } })
 The client needs a function that gets a token from your backend. The SDK calls it to connect, and again when the token is about to expire:
 
 ```js
-import { Centrifuge } from "centrifuge";
+import { Centrifuge, UnauthorizedError } from "centrifuge";
+
+async function getToken(url) {
+  const response = await fetch(url);
+  // The user may not have one, so the SDK gives up.
+  if (response.status === 401 || response.status === 403) throw new UnauthorizedError();
+  // After any other error, the SDK tries again.
+  if (!response.ok) throw new Error(`no token: ${response.status}`);
+  return response.text();
+}
 
 const client = new Centrifuge("wss://realtime.example.com/connection/websocket", {
-  getToken: async () => (await fetch("/realtime-token")).text(),
+  getToken: () => getToken("/realtime-token"),
 });
 client.connect();
 ```
+
+Check the status as here. The server refuses the text of an error page as a token, and the SDK then never connects again.
 
 ### Claims of a connection
 
 | Claim | Meaning |
 | --- | --- |
-| `sub` | The ID of the user. Without it the client is anonymous |
+| `sub` | The ID of the user, as text. Without it the client is [anonymous](#anonymous-clients) |
 | `exp` | The Unix time at which the token expires. The connection ends 25 seconds later, unless the client sends a new token |
 | `expire_at` | Replaces `exp` as the end of the connection. `0` is never |
 | `nbf` | The token is not valid before this time |
@@ -65,16 +76,20 @@ When a client renews its token, the new times, `info` and `hidden` apply. The ne
 
 ### Token for a subscription
 
-A token can also let a user subscribe to one channel. It has `sub` with the same user, and `channel`. `exp`, `expire_at` and `info` work as above, `data` is JSON for the client, and `override` changes [options of the namespace](../../reference/configuration/#namespaces) for this subscription, such as `{"presence": {"value": true}}`. For the channel `status`, `ids` lists [whom the user may watch](../status/#who-may-watch-whom). A renewed token changes the times, `info`, and in `override` only `activity`. It can take `ids` away.
+A token can also let a user subscribe to one channel. It has `sub` with the same user, if there is one, and `channel`. `exp`, `expire_at` and `info` work as above, `data` is JSON that the client gets in the event `subscribed`, and `override` changes [options of the namespace](../../reference/configuration/#namespaces) for this subscription, such as `{"presence": {"value": true}}`. For the channel `status`, `ids` lists [whom the user may watch](../status/#who-may-watch-whom). A renewed token changes the times, `info`, and in `override` only `activity`. It can take `ids` away.
+
+With the function `getToken` from above:
 
 ```js
 const subscription = client.newSubscription("chat:room-1", {
-  getToken: async (context) => (await fetch(`/realtime-token?channel=${context.channel}`)).text(),
+  getToken: ({ channel }) => getToken(`/realtime-token?channel=${encodeURIComponent(channel)}`),
 });
 subscription.subscribe();
 ```
 
 Your backend decides in that request whether the user may read the channel.
+
+Leave the option `subscribe` out in the namespace of such channels, so that it stays `"nobody"`. It says who may subscribe **without** a token, and a client can always leave its token out. With `subscribe = "users"`, every user gets into `chat:room-1`, whatever your backend has decided. The options `publish`, `read_history` and `read_presence` can be `"subscribers"` there, but not `"users"` or `"everyone"`, which need no subscription.
 
 ### Keys
 
@@ -94,7 +109,9 @@ The same variables with `SOUS_REALTIME_SUBSCRIPTION_TOKEN_` are for the tokens o
 
 ## Anonymous clients
 
-`SOUS_REALTIME_ALLOW_ANONYMOUS=true` lets clients connect without a token. Such a connection has no user, only an ID of its own. In a channel it may do what [`"everyone"` or `"subscribers"`](../channels/#who-may-do-what) may do. An app without users needs nothing else.
+`SOUS_REALTIME_ALLOW_ANONYMOUS=true` lets clients connect without a token. Such a connection has no user, only an ID of its own, which is another one after each reconnect. In a channel it may do what [`"everyone"` or `"subscribers"`](../channels/#who-may-do-what) may do. It has no [status](../status/).
+
+To let in only your own clients, leave this off and sign tokens. `sub` can be the ID of whatever the client is, such as a machine in a workshop, which then has everything that a user has. Leave `sub` out only when nothing identifies the client. It is then anonymous too, and a name in `info` tells others who it is.
 
 ## Ask your backend
 
@@ -104,11 +121,15 @@ sous-realtime can ask your backend through HTTP when something happens. The requ
 # SOUS_REALTIME_BACKEND
 [connect]
 url = "https://app.example.com/realtime/connect"
+headers = { X-Key = "…" }
 forward_headers = ["Cookie"]
 
 [rpc]
 url = "https://app.example.com/realtime/rpc"
+headers = { X-Key = "…" }
 ```
+
+**Your backend has to refuse a question without the right key.** Otherwise anybody who reaches it can ask the same with a `user` of their choice, and act as this user. Make the key with `openssl rand -hex 32`, and put the configuration into a file that others cannot read, with `SOUS_REALTIME_BACKEND_FILE`.
 
 | Table | Asked when | Turned on by |
 | --- | --- | --- |
@@ -133,7 +154,7 @@ Every request is a `POST` with JSON:
 }
 ```
 
-`user` is missing in the question about `connect`, `channel` is there when the question is about one, and `data` is what the client sent with it. `rpc` has the `method`. `connect` has the `name` and `version` of the client, if it sent them, and the `channels` that it wants to recover.
+`user` is missing in the question about `connect`, and empty for an anonymous client. `channel` is there when the question is about one, and `data` is what the client sent with it. `rpc` has the `method`. `connect` has the `name` and `version` of the client, if it sent them, and the `channels` that it wants to recover.
 
 Answer with the status `401` or `403` to refuse, or with `200` and one of these:
 
@@ -158,18 +179,20 @@ What your backend allows until `expire_at` has to start again after that: the co
 
 ### Headers
 
-`forward_headers` names headers of the client's request that your backend gets too, such as `Cookie`. Browsers cannot set headers for a WebSocket, so a client can send them with `connect` instead, and `forward_claimed_headers` names those. A client can write anything there. A header that your reverse proxy sets, and that your backend trusts, belongs in `forward_headers` and never in `forward_claimed_headers`. A client can have 50 headers with 6 KB together, because many HTTP servers refuse a request with 100 headers or with 8 KB of them, and your backend could then not answer. A client with more is disconnected.
+`forward_headers` names headers of the client's request that your backend gets too, such as `Cookie`. Browsers cannot set headers for a WebSocket, so a client can send them with `connect` instead, in JavaScript with the option `headers` of the client. `forward_claimed_headers` names those. A client can write anything there. A header that your reverse proxy sets, and that your backend trusts, belongs in `forward_headers` and never in `forward_claimed_headers`. A client can have 50 headers with 6 KB together, because many HTTP servers refuse a request with 100 headers or with 8 KB of them, and your backend could then not answer. A client with more is disconnected.
 
 ### When the backend does not answer
 
 A question may take one second, and the [configuration](../../reference/configuration/#backend) can change that. When there is no useful answer, the command fails with the temporary error `100`, and SDKs try again. A connection or a subscription whose time is over stays, and the backend is asked again a minute later. So a backend that is down ends nothing that it has allowed before. An answer with another status than `200`, `401` and `403` counts as none.
+
+For `refresh` and `sub_refresh`, every redirect and every other status from `400` to `499` refuses too, except `404`, `408` and `429`, which can be over soon. A client could otherwise keep its access for ever, for example when your framework sends a user who is no longer signed in to a login page, or when the client chooses a [header](#headers) that your server cannot read. So pass on only headers that say who the client is, such as `Cookie`. Answer `401` or `403`, and not `404`, for a user who no longer exists, and set no rate limit for these questions.
 
 ## Origins
 
 A browser sends the cookies of your user even when the page belongs to somebody else. So a page may connect only when the server knows its origin:
 
 ```sh
-SOUS_REALTIME_ALLOWED_ORIGINS="https://example.com https://*.example.com"
+export SOUS_REALTIME_ALLOWED_ORIGINS="https://example.com https://*.example.com"
 ```
 
 Pages that come from the same host and port as sous-realtime itself are always allowed in browsers that send `Sec-Fetch-Site`, which all current ones do. Programs that are not browsers send no origin, and are not restricted.

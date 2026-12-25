@@ -4,7 +4,7 @@ description: Let your backend learn when channels get subscribers or lose them, 
 order: 5
 ---
 
-sous-realtime can tell your backend when a channel gets its first subscriber or loses the last one, and when a user comes online or goes offline. So your backend can, for example, read prices only while somebody looks at them, or send an email to those who are away.
+sous-realtime can tell your backend when a channel gets its first subscriber or loses the last one, and when a user comes online or goes offline. So your backend can, for example, read prices only while somebody looks at them, or send an email to those who are offline.
 
 It sends events to one endpoint, as [Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md) describes it, so its libraries can verify every request.
 
@@ -12,14 +12,30 @@ This is not how your backend [decides what a client may do](../authentication/#a
 
 ## Turn it on
 
+Make a secret next to [the others](../hosting/#create-the-secrets). Your backend needs it too:
+
 ```sh
-SOUS_REALTIME_WEBHOOK_URL=https://app.example.com/realtime/events
-SOUS_REALTIME_WEBHOOK_SECRETS="whsec_$(openssl rand -base64 32)"
+echo "whsec_$(openssl rand -base64 32)" > secrets/webhook
 ```
+
+Then add it to the [Compose file](../hosting/#start-it):
+
+```yaml
+services:
+  sous-realtime:
+    environment:
+      SOUS_REALTIME_WEBHOOK_URL: https://app.example.com/realtime/events
+      SOUS_REALTIME_WEBHOOK_SECRETS_FILE: /run/secrets/webhook
+    secrets: [token-secret, api-keys, webhook]
+secrets:
+  webhook: { file: secrets/webhook }
+```
+
+Without Docker, the [service](../hosting/#run-it-without-docker) needs one more `LoadCredential`, and two more lines with `Environment` for these variables. The file is then `%d/webhook`.
 
 Use `https` outside a private network: the signature protects an event from changes, not from being read.
 
-Then choose what your backend learns:
+Now choose what your backend learns:
 
 ```toml
 # SOUS_REALTIME_NAMESPACES
@@ -30,8 +46,8 @@ empty_delay = "10s"
 ```
 
 ```sh
-SOUS_REALTIME_STATUSES="online,away"
-SOUS_REALTIME_STATUS_WEBHOOKS=true
+export SOUS_REALTIME_STATUSES="online,away"
+export SOUS_REALTIME_STATUS_WEBHOOKS=true
 ```
 
 ## Events
@@ -131,7 +147,7 @@ The metric [`sous_realtime.webhook.events`](../telemetry/#metrics) counts the ev
 
 One node keeps in its memory what your backend knows. Before it stops, it says that its channels are empty and its users offline, for up to 5 seconds. After a crash it cannot do that. So when your backend has to be sure, it compares what it knows with [`channels`](../../reference/api/#channels) and [`status`](../../reference/api/#status) after a restart.
 
-[Several nodes with Redis](../hosting/#run-several-nodes) keep it there, and another node sends what is left. When Redis itself loses its data, your backend learns again about everything that is there, but not about what has ended in the meantime.
+[Several nodes with Redis](../hosting/#run-several-nodes) keep it there, and another node sends what is left. After a crash this takes about 20 seconds, and about a minute for what the node was sending just then. When Redis itself loses its data, your backend learns again about everything that is there, but not about what has ended in the meantime.
 
 ## Rotate the secret
 

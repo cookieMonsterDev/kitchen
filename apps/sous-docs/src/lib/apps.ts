@@ -18,7 +18,7 @@ export const APPS = [
     id: 'sous-realtime',
     blurb: 'Real-time messages',
     description:
-      'A self-hosted server that keeps connections to the users of your app and delivers messages to them in real time. It speaks the client protocol of Centrifugo.',
+      'A self-hosted server that keeps connections to the clients of your app and delivers messages to them in real time. It speaks the client protocol of Centrifugo.',
   },
 ] as const satisfies App[];
 

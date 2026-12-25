@@ -38,7 +38,9 @@ await client.rpc("activity:clear", board);
 
 `data` is optional, and can be any JSON up to `max_data_bytes`. Call `activity:set` again to change the data, or to go on for longer than the `lifetime`. The answer has both times that matter for this, in milliseconds: `lifetime_ms`, and `min_interval_ms`, the time to leave between two calls. One call may come early, and another one then fails with the error `111`.
 
-This function goes on until you call the one that it returns:
+For data that changes all the time, such as the position of a cursor, call `activity:set` with the newest data, at most every `min_interval_ms`. Also call it before `lifetime_ms` is over if the cursor should stay visible while it rests.
+
+For everything else, this function goes on until you call the one that it returns:
 
 ```js
 export function startActivity(client, channel, kind, data) {
@@ -70,6 +72,8 @@ export function startActivity(client, channel, kind, data) {
 }
 ```
 
+It tries again after every error. When others see nothing, call `activity:set` once as above, and the error says why.
+
 By default, every subscriber of the channel may do this, also one without a user. `set = "users"` limits a kind to clients with a user, and `set = "nobody"` to those whose token allows it. A [token for the subscription](../authentication/#token-for-a-subscription), or the answer of your backend, can allow or forbid all kinds to a client with `"override": {"activity": {"value": true}}` or `false`. When a renewed token forbids what the client is doing, that ends at once.
 
 ## Follow what others do
@@ -92,9 +96,9 @@ The activity in the channel `board:1` is in a channel of its own, `activity:boar
 | `active` | Those who have begun it, or whose data has changed. A client replaces what it knows about the same `id` |
 | `ended` | The IDs of those whom a client forgets |
 
-A kind in which nothing has changed is missing. In `active`, each has the `id` of its user, `conn_info` and `chan_info` as in the [presence](../channels/#presence), and its `data`. Without a user, `id` is that of the connection, and there is `"anonymous": true`.
+A kind in which nothing has changed is missing. In `active`, each has the `id` of its user, `conn_info` and `chan_info` as in the [presence](../channels/#presence), and its `data`. Without a user, `id` is that of the connection, and there is `"anonymous": true`. A client has another one after a reconnect, so put a name into `data` or into the `info` of its [token](../authentication/#anonymous-clients) if others have to recognize it.
 
-This function keeps the whole picture, and gives it to `onChange` each time:
+This function keeps the whole picture, and gives it to `onChange` each time: a map with the `count` of each kind, and in `listed` those who are named, by their `id`.
 
 ```js
 export function followActivity(client, channel, onChange) {

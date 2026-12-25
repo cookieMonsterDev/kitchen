@@ -9,9 +9,9 @@ sous-realtime always writes JSON logs to standard output. It can also export tra
 ## Turn it on
 
 ```sh
-SOUS_REALTIME_OTEL_ENABLED=true
-OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318
-OTEL_RESOURCE_ATTRIBUTES=service.instance.id=node-1
+export SOUS_REALTIME_OTEL_ENABLED=true
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318
+export OTEL_RESOURCE_ATTRIBUTES=service.instance.id=node-1
 ```
 
 The export uses OTLP over HTTP with protobuf, usually on port 4318. gRPC, usually on port 4317, is not supported, and neither is compression. With several nodes, each needs its own `service.instance.id`, or their metrics overwrite each other.

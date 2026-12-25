@@ -11,7 +11,13 @@ async function expectAccessible(page: Page) {
 }
 
 for (const [device, viewport] of Object.entries({ desktop: DESKTOP, mobile: MOBILE })) {
-  for (const path of ['', PAGE, 'docs/sous-files/providers/amazon-s3/', 'missing/']) {
+  for (const path of [
+    '',
+    PAGE,
+    'docs/sous-files/providers/amazon-s3/',
+    'docs/sous-realtime/guides/hosting/',
+    'missing/',
+  ]) {
     test(`/${path} is accessible on ${device}`, async ({ page }) => {
       await page.setViewportSize(viewport);
       await page.goto(path);
@@ -91,8 +97,10 @@ test('the app switcher leads to the introduction of an app', async ({ page }) =>
   await expect(app).toBeHidden();
 
   await switcher.locator('summary').click();
-  await app.click();
+  await switcher.getByRole('link', { name: /^sous-realtime/ }).click();
+  await expect(page).toHaveURL(/\/docs\/sous-realtime\/start\/introduction\/$/);
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Introduction');
+  await expect(switcher.locator('summary')).toContainText('sous-realtime');
 });
 
 test('the mobile menu keeps the focus, and Escape closes the switcher before the menu', async ({ page }) => {
@@ -129,6 +137,7 @@ test('the open mobile menu has the search and the link of the header at the same
 
   await menuSearch.click();
   await page.getByRole('combobox', { name: 'Search terms' }).fill('hosting');
+  await expect(page.getByRole('option').first()).toContainText('Hosting');
   await page.keyboard.press('Enter');
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Hosting');
 });
@@ -173,7 +182,8 @@ test('code can be copied', async ({ page, context }) => {
 
 test('pages fit a width of 320 pixels, and what overflows scrolls with the keyboard', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
-  for (const path of ['', 'missing/', PAGE, 'docs/sous-files/reference/configuration/']) {
+  const references = ['sous-realtime', 'sous-files'].map((app) => `docs/${app}/reference/configuration/`);
+  for (const path of ['', 'missing/', PAGE, ...references]) {
     await page.goto(path);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
   }

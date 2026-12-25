@@ -11,10 +11,12 @@ Your backend controls sous-realtime with HTTP requests. Paths, fields and codes 
 Every method is a `POST` to `/api/<method>` with a JSON body and an [API key](../configuration/#api-keys):
 
 ```sh
-curl https://realtime.example.com/api/publish \
+curl https://realtime.internal/api/publish \
   -H "X-API-Key: $API_KEY" \
   -d '{"channel": "chat:room-1", "data": {"text": "hello"}}'
 ```
+
+`realtime.internal` stands for an address that only your backend reaches. The [proxy for clients](../../guides/hosting/#put-a-proxy-in-front-of-it) does not pass on `/api/`.
 
 `Authorization: apikey <key>` works too. The key belongs on your backend, never in a browser or an app.
 
@@ -47,7 +49,7 @@ Sends a message to all subscribers of a channel.
 | `skip_history` | `true` to deliver the message without keeping it |
 | `tags` | An object with text values, passed on with the message |
 
-The result has the `offset` and `epoch` of the message, if the channel has a history.
+The result has the `offset` and `epoch` of the message, if it is kept in a history.
 
 ### `broadcast`
 
@@ -110,7 +112,7 @@ Closes the connections. `disconnect` can have a `code` from 3000 to 4999 and a `
 
 ### `refresh`
 
-Changes when the connections end: `expire_at` is a Unix time, and without it they have no end. `expired: true` closes them. Together with `expire_at`, `info` replaces what others see of the user.
+Changes when the connections end: `expire_at` is a Unix time, and without it they have no end. A client that came with a token has 25 seconds more, to send a new one. `expired: true` closes them. Together with `expire_at`, `info` replaces what others see of the user.
 
 ## Statuses
 
@@ -181,7 +183,7 @@ Clients get the same codes as the backend. After a temporary error, the same com
 | --- | --- |
 | `100` | Internal error, for example because your backend, your identity provider or [Redis](../../guides/hosting/#when-something-fails) did not answer. Temporary |
 | `102` | The namespace of the channel is not configured |
-| `103` | Not allowed. For the backend: the API key does not have this method or namespace. Temporary when a client follows the [activity](../../guides/activity/) of a channel before it is subscribed there |
+| `103` | Not allowed, or the token with which a client subscribes is not valid. For the backend: the API key does not have this method or namespace. Temporary when a client follows the [activity](../../guides/activity/) of a channel before it is subscribed there |
 | `104` | A batch has a method that does not exist, or a client calls one that begins with `activity:` or `status:` and does not exist |
 | `105` | Already subscribed |
 | `106` | Too many subscriptions or watched users, the data of an activity is too large, or the replies of a batch are |
@@ -202,9 +204,9 @@ Clients get the same codes as the backend. After a temporary error, the same com
 | `3005`, `3006` | The connection or a subscription has expired | yes |
 | `3008` | The client was too slow | yes |
 | `3010` | Messages may be missing in a channel that the server chose, and it could not subscribe the client again, for example because Redis is gone again. Or the node was without Redis when your backend [took away access](../../guides/hosting/#when-something-fails). The client recovers if it can | yes |
-| `3012` | The client did not answer a ping, or one without WebSocket did not read it | yes |
+| `3012` | The client did not answer a ping, or one without WebSocket has read nothing since the last one | yes |
 | `3013` | Too many commands, or too many clients connected at once | yes |
-| `3500` | The token is not valid, or is for another user or channel | no |
+| `3500` | The token with which a client connects or renews something is not valid, or a token is for another user or channel | no |
 | `3501` | The client sent something that is not valid, or no token where it needs one | no |
 | `3502` | The client did not send `connect` in time | no |
 | `3503` | The backend closed the connection | no |

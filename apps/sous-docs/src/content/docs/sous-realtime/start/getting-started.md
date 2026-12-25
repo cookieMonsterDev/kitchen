@@ -4,7 +4,7 @@ description: Run sous-realtime on your computer, connect a client, and send it a
 order: 2
 ---
 
-This needs [Rust](https://rustup.rs).
+This needs [Rust](https://rustup.rs), and [Node.js](https://nodejs.org) 22 or newer for the client.
 
 ## Start the server
 
@@ -12,6 +12,7 @@ This needs [Rust](https://rustup.rs).
 git clone https://github.com/cookieMonsterDev/kitchen.git
 cd kitchen
 
+export SOUS_REALTIME_LISTEN_ADDR=127.0.0.1:8080
 export SOUS_REALTIME_ALLOW_ANONYMOUS=true
 export SOUS_REALTIME_NAMESPACES='
   [default]
@@ -24,11 +25,13 @@ export SOUS_REALTIME_API_KEYS="
 cargo run -p sous-realtime
 ```
 
-Anybody who reaches this server can subscribe to every channel, so use this configuration only on your computer. [Configuration](../../reference/configuration/) has every setting.
+The first build takes a few minutes. The server is ready when it logs `listening`.
+
+Only programs on your computer reach this server, and all of them can subscribe to every channel. Do not use this configuration anywhere else. [Configuration](../../reference/configuration/) has every setting.
 
 ## Connect a client
 
-Clients use one of the [official SDKs](https://centrifugal.dev/docs/transports/client_sdk) of Centrifugo. With JavaScript and [Node.js](https://nodejs.org) 22 or newer:
+Clients use one of the [official SDKs](https://centrifugal.dev/docs/transports/client_sdk) of Centrifugo, here the one for JavaScript. In a second terminal:
 
 ```sh
 mkdir client && cd client
@@ -46,9 +49,11 @@ news.subscribe();
 client.connect();
 ```
 
-Run it with `node client.mjs` in another terminal. In a browser, also allow the address of your page with `SOUS_REALTIME_ALLOWED_ORIGINS`, such as `http://localhost:3000`.
+Run it with `node client.mjs`. In a browser, also allow the address of your page with `SOUS_REALTIME_ALLOWED_ORIGINS`, such as `http://localhost:3000`.
 
 ## Publish a message
+
+In a third terminal:
 
 ```sh
 curl http://localhost:8080/api/publish \

@@ -4,15 +4,16 @@
 
 <h1 align="center">sous-realtime</h1>
 
-A self-hosted server that keeps connections to the users of your app and delivers messages to them in real time. It speaks the client protocol of [Centrifugo](https://centrifugal.dev), for which there are official client SDKs.
-
-> **Status:** in development.
+A self-hosted server that keeps connections to the clients of your app and delivers messages to them in real time. It speaks the client protocol of [Centrifugo](https://centrifugal.dev), for which there are official client SDKs.
 
 **[Documentation](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/start/introduction/)** · [Getting started](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/start/getting-started/) · [Hosting](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/hosting/) · [API](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/api/) · [Glossary](GLOSSARY.md)
+
+Each [release](https://github.com/cookieMonsterDev/kitchen/releases) has a Docker image and programs for Linux and macOS. [Hosting](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/hosting/) says how to run them.
 
 ## In this folder
 
 - [`src/`](src): the server
+- [`skills/`](skills): [skills for coding agents](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/start/agent-skills/) that use or host sous-realtime
 - [`Dockerfile`](Dockerfile): the image
 - [`benches/`](benches): the load generator, and the comparison with Centrifugo
 

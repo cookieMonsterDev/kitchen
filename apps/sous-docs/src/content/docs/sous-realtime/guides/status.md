@@ -6,15 +6,21 @@ order: 4
 
 The status of a user says whether they are there, and how. Your app names the statuses: `online,away` for people, or `ready,busy,charging` for robots. Only `offline` is that of the server, because only the server notices it.
 
-A user is whoever has the [ID that you gave to a connection](../authentication/): a person, a device or a service. The connections of [anonymous clients](../authentication/#anonymous-clients) have no such ID, so they have no status. An app without users leaves this off.
+A user is whoever has the [ID that you gave to a connection](../authentication/): a person, a device or a service. The connections of [anonymous clients](../authentication/#anonymous-clients) have no such ID, so they have no status. Leave this off if nothing identifies your clients.
 
 ## Turn it on
 
 ```sh
-SOUS_REALTIME_STATUSES="online,away"
+export SOUS_REALTIME_STATUSES="online,away"
 ```
 
-The order matters twice. Whoever comes online has the first status, and when the connections of a user differ, the one that comes first in the list wins. So somebody who is `online` on the phone and `away` on the laptop is `online`.
+The order decides three things:
+
+- **Whoever comes online has the first status**, until the client says something else.
+- **The earlier one wins** when the connections of a user differ. Somebody who is `online` on the phone and `away` on the laptop is `online`.
+- **Only the first one counts as active.** The time in [`last_active`](#watch-others) is when the user had it last. With `ready,busy,charging`, that of a robot that has been `busy` for an hour is an hour ago.
+
+So begin with the status of somebody who is there and can be reached, such as `online` or `ready`.
 
 ## Change the status
 
@@ -31,13 +37,14 @@ For example, set `away` when nobody has touched the page for some minutes, and `
 A client subscribes to the channel `status`, with the IDs of those it wants to watch. They need not have a channel in common:
 
 ```js
-export function watchStatuses(client, ids, onChange) {
+// `getToken` is only for those who watch with a token, and `ids` can be missing then.
+export function watchStatuses(client, ids, onChange, getToken) {
   const statuses = new Map();
   const apply = ({ data }) => {
     Object.entries(data).forEach(([id, status]) => statuses.set(id, status));
     onChange(statuses);
   };
-  const subscription = client.newSubscription("status", { data: { ids } });
+  const subscription = client.newSubscription("status", { data: { ids }, getToken });
   subscription.on("subscribed", (context) => {
     // These are all whom the client watches now.
     statuses.clear();
