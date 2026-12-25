@@ -18,6 +18,7 @@ use crate::{
     },
     protocol::Publication,
     telemetry::Telemetry,
+    webhooks::Webhooks,
 };
 
 /// Namespaces from TOML, and two statuses that everybody may watch.
@@ -46,23 +47,23 @@ fn config(namespaces: &str) -> NodeConfig {
 
 /// A node, and the inboxes of its shards.
 pub fn node(namespaces: &str, shards: usize) -> (Arc<Node>, Vec<Inbox>) {
-    start(config(namespaces), shards)
+    start(config(namespaces), None, shards)
 }
 
 /// A node that has settings for Redis, but no connection to it.
-pub fn node_with(redis: RedisSettings) -> (Arc<Node>, Vec<Inbox>) {
+pub fn node_with(redis: RedisSettings, webhooks: Webhooks) -> (Arc<Node>, Vec<Inbox>) {
     let config = NodeConfig {
         redis: Some(redis),
         ..config("[default]")
     };
-    start(config, 1)
+    start(config, Some(webhooks), 1)
 }
 
-fn start(config: NodeConfig, shards: usize) -> (Arc<Node>, Vec<Inbox>) {
+fn start(config: NodeConfig, webhooks: Option<Webhooks>, shards: usize) -> (Arc<Node>, Vec<Inbox>) {
     let auth = Auth::new(TokenSettings::default()).unwrap();
     let telemetry = Telemetry::default();
     let backend = Backend::new(BackendSettings::default(), &telemetry).unwrap();
-    let (node, inboxes) = Node::new(config, auth, backend, shards);
+    let (node, inboxes) = Node::new(config, auth, backend, webhooks, shards);
     (Arc::new(node), inboxes)
 }
 

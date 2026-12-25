@@ -223,7 +223,7 @@ impl Shard {
             let mut watched = self.watched.borrow_mut();
             for id in ids {
                 let name = watched.name(&id);
-                let name = name.unwrap_or_else(|| self.node.watched.join(&id, self.index));
+                let name = name.unwrap_or_else(|| self.node.watched.join(&id, self.index).0);
                 let place = watched.add(&name, connection, FEED_READER);
                 users.push((name, place));
             }

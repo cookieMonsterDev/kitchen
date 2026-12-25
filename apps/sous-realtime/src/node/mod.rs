@@ -6,6 +6,7 @@ mod agenda;
 mod broadcast;
 mod channels;
 mod control;
+mod events;
 mod feed;
 mod inbox;
 mod memory;
@@ -50,12 +51,15 @@ use crate::{
         Publication, Push, StreamPosition,
     },
     shard::SessionId,
+    webhooks::Webhooks,
 };
 use activity::{Activities, Changes};
 pub use activity::{Actor, Entry};
 pub use broadcast::Broadcast;
 use channels::Channels;
 pub use control::{Control, Order, Target};
+use events::Events;
+pub use events::{Event, Subject};
 pub use feed::{Feed, STATUS_CHANNEL, activity_channel};
 use inbox::Outbox;
 pub use inbox::{Arrival, Inbox, Loss, ShardMessage};
@@ -78,7 +82,7 @@ const TOLERATED_CONNECTIONS: u32 = 16;
 /// enough for what changes at the moment of an interruption.
 const MAX_OFFLINE_WITH_REDIS: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
-/// Time to write down the last changes when the node stops.
+/// Time to write down or to send the last changes when the node stops.
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// About how long what has expired stays in the memory.
@@ -142,6 +146,9 @@ pub struct Node {
     pub config: NodeConfig,
     pub auth: Auth,
     pub backend: Backend,
+    pub webhooks: Option<Webhooks>,
+    /// What the backend does not know yet, without Redis.
+    events: Events,
     pub id: Uuid,
     pub users: Users,
     /// Has a permit for each client whose `connect` may be handled at the same time.
@@ -174,6 +181,7 @@ impl Node {
         config: NodeConfig,
         auth: Auth,
         backend: Backend,
+        webhooks: Option<Webhooks>,
         shards: usize,
     ) -> (Self, Vec<Inbox>) {
         let (shards, inboxes) = (0..shards).map(|_| inbox::channel()).unzip();
@@ -202,6 +210,8 @@ impl Node {
             config,
             auth,
             backend,
+            webhooks,
+            events: Events::default(),
             id: Uuid::new_v4(),
             started_at: Instant::now(),
             channels: Channels::default(),
@@ -605,9 +615,10 @@ impl Node {
         let Some(redis) = &self.redis else {
             let tell_status =
                 |user: &Arc<str>, number, status: Status| self.tell_status(user, number, &status);
+            let come_or_go = |user: &Arc<str>, is_online| self.check_user(user, is_online);
             tokio::join!(
                 self.activities.run(tell_activity, || self.admit()),
-                self.statuses.run(tell_status, || self.admit()),
+                self.statuses.run(tell_status, come_or_go, || self.admit()),
             );
             return;
         };
@@ -617,6 +628,7 @@ impl Node {
             self.activities.run(|_, _, _| {}, || ready(())),
             self.statuses.run(
                 |user, _, status| redis.statuses.add(Arc::clone(user), status),
+                |_, _| {},
                 || redis.up(),
             ),
         );
@@ -743,7 +755,11 @@ impl Node {
 
     /// Makes the publications of the channel reach the shard. Returns the shared name.
     pub fn join(&self, channel: &str, shard: ShardIndex) -> Arc<str> {
-        self.channels.join(channel, shard)
+        let (name, is_first) = self.channels.join(channel, shard);
+        if is_first {
+            self.check_occupied(channel);
+        }
+        name
     }
 
     /// Waits until the publications of a channel that a shard has joined reach this node.
@@ -769,15 +785,54 @@ impl Node {
         if let Some(redis) = &self.redis {
             redis.left(channel);
         }
+        self.check_occupied(channel);
+    }
+
+    /// Lets the backend learn whether the channel has subscribers, if it wants to.
+    fn check_occupied(&self, channel: &str) {
+        let namespace = self.config.namespaces.of(channel);
+        let Some(namespace) = namespace.filter(|namespace| namespace.webhooks) else {
+            return;
+        };
+        if self.feed(channel).is_some() {
+            return;
+        }
+        if let Some(redis) = &self.redis {
+            redis.check_occupied(channel);
+            return;
+        }
+        let subject = Subject::Channel(channel.into());
+        let is_there = || self.channels.contains(channel);
+        self.events.check(subject, namespace.empty_delay, is_there);
+    }
+
+    /// Lets the backend learn that a user has come online or gone offline, if it wants to.
+    fn check_user(&self, user: &Arc<str>, is_online: bool) {
+        if self.config.statuses.webhooks {
+            let user = Subject::User(Arc::clone(user));
+            self.events.check(user, Duration::ZERO, || is_online);
+        }
     }
 
     /// Says that all clients have left, because the node stops.
     pub async fn finish(&self) {
-        if let Some(redis) = &self.redis {
-            let delay = self.config.statuses.offline_delay;
-            // Others find out after some time if this fails.
-            let _ = timeout(LEAVE_TIMEOUT, redis.leave(delay)).await;
-        }
+        let finish = async {
+            if let Some(redis) = &self.redis {
+                let delay = self.config.statuses.offline_delay;
+                // Others find out after some time if this fails.
+                let _ = redis.leave(delay).await;
+                return;
+            }
+            if self.webhooks.is_none() {
+                return;
+            }
+            self.statuses.end_all(|user| self.check_user(user, false));
+            self.events.hurry();
+            while self.events.pending() > 0 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let _ = timeout(LEAVE_TIMEOUT, finish).await;
     }
 
     /// Frees the memory of what has expired, again and again. The node needs this once, on any

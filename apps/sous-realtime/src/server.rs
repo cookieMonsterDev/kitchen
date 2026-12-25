@@ -24,6 +24,7 @@ use crate::{
     node::{Node, NodeConfig, ShardIndex},
     shard,
     telemetry::Telemetry,
+    webhooks::Webhooks,
 };
 
 /// Clients that may wait to be accepted. The system may allow fewer.
@@ -49,7 +50,11 @@ pub async fn run(config: Config, telemetry: &Telemetry) -> anyhow::Result<()> {
     };
     let auth = Auth::new(config.tokens)?;
     let backend = Backend::new(config.backend, telemetry)?;
-    let (node, inboxes) = Node::new(node_config, auth, backend, workers);
+    let webhooks = config
+        .webhook
+        .map(|settings| Webhooks::new(settings, telemetry.clone()));
+    let webhooks = webhooks.transpose()?;
+    let (node, inboxes) = Node::new(node_config, auth, backend, webhooks, workers);
     let node = Arc::new(node);
     telemetry.observe(&node);
     let api = Api::new(Arc::clone(&node), config.api_keys, telemetry);
@@ -60,6 +65,8 @@ pub async fn run(config: Config, telemetry: &Telemetry) -> anyhow::Result<()> {
     tasks.spawn(async move { feeding.run_feeds().await });
     let sharing = Arc::clone(&node);
     tasks.spawn(async move { sharing.run_redis().await });
+    let telling = Arc::clone(&node);
+    tasks.spawn(async move { telling.run_webhooks().await });
     let stop = CancellationToken::new();
     let mut shards = JoinSet::new();
     for (index, (listener, inbox)) in (0..).zip(listeners.into_iter().zip(inboxes)) {

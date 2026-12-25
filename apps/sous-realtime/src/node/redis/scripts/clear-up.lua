@@ -1,5 +1,6 @@
 -- Removes a part of what a node has left behind, and tells the others like the node itself. Returns 1
--- while there is more. ARGV: node, statuses as JSON, how long nobody else does it, in milliseconds.
+-- while there is more. ARGV: node, statuses as JSON, 1 or 0 for whether the backend learns who is
+-- online, how long nobody else does it, in milliseconds.
 local node, names = ARGV[1], cjson.decode(ARGV[2])
 local last_sign = tonumber(redis.call('HGET', silent, node) or now())
 
@@ -31,8 +32,10 @@ while left > 0 do
     end
     act(name, node, changes)
   elseif kind == 's' then
-    set_status(name, node, names, '', '', math.floor(last_sign / 1000))
+    set_status(name, node, names, ARGV[3], '', '', math.floor(last_sign / 1000))
+  elseif kind == 'o' then
+    set_occupied(name, node)
   end
 end
-redis.call('ZADD', gone, 'XX', now() + ARGV[3], node)
+redis.call('ZADD', gone, 'XX', now() + ARGV[4], node)
 return 1

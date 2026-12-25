@@ -38,7 +38,8 @@ The [standard variables](https://opentelemetry.io/docs/specs/otel/configuration/
 | `sous_realtime.node.congested` | | `1` while the node [holds back](../../internals/design-decisions/#delivery) whoever brings messages |
 | `sous_realtime.redis.up` | | `1` while the node is connected to Redis. Only with [several nodes](../hosting/#run-several-nodes) |
 | `sous_realtime.redis.interruptions` | | How often it has lost that connection |
-| `sous_realtime.backend.duration` | `method`, `outcome` | Duration of requests to your backend, in seconds, with the time in which they wait for their turn when too many are on their way. `method` is the [question](../authentication/#ask-your-backend), such as `connect`, and `outcome` is `answered` or `failed` |
+| `sous_realtime.backend.duration` | `method`, `outcome` | Duration of requests to your backend, in seconds, with the time in which they wait for their turn when too many are on their way. `method` is the [question](../authentication/#ask-your-backend), such as `connect`, or `webhook`, and `outcome` is `answered` or `failed` |
+| `sous_realtime.webhook.events` | `outcome` | Events for your backend: `delivered`, or `failed` for each [failed try](../webhooks/#answer) |
 | `http.server.request.duration` | `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme` | Duration of requests to the server API, in seconds |
 
 A code that your backend chose counts as `other`. No metric has the name of a channel, a user or a namespace.
@@ -49,11 +50,11 @@ Watch these:
 - `recoveries` with `not_recovered`: the history is too short for the time that your users are away, or they missed more than a client may recover at once.
 - `node.congested`: the node has more to do than its CPUs can handle.
 - `redis.up` with `0`: [clients cannot publish or subscribe](../hosting/#when-something-fails), and messages of other nodes are missing.
-- `backend.duration` with `failed`: your backend does not answer in time, or not as it should.
+- `backend.duration` and `webhook.events` with `failed`: your backend does not answer in time, or not as it should.
 
 ## Traces and logs
 
-There is one span for each request to the server API and one for each question to your backend. Send a [`traceparent`](https://www.w3.org/TR/trace-context/) header with a request to continue your trace. Your backend gets one with each question. Messages to clients have no spans, because there are too many.
+There is one span for each request to the server API, one for each question to your backend, and one for each request with [webhooks](../webhooks/). Send a [`traceparent`](https://www.w3.org/TR/trace-context/) header with a request to continue your trace. Your backend gets one with each question and each webhook. Messages to clients have no spans, because there are too many.
 
 Logs are what sous-realtime itself logs, filtered by `SOUS_REALTIME_LOG`. Messages of the libraries that it uses are only on standard output.
 

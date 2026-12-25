@@ -20,17 +20,19 @@ impl Channels {
         self.0.of(channel).contains_key(channel)
     }
 
-    pub fn join(&self, channel: &str, shard: ShardIndex) -> Arc<str> {
+    /// Returns the shared name, and whether the channel had no shard before.
+    pub fn join(&self, channel: &str, shard: ShardIndex) -> (Arc<str>, bool) {
         let mut stripe = self.0.of(channel);
         let name = match stripe.get_key_value(channel) {
             Some((name, _)) => Arc::clone(name),
             None => Arc::from(channel),
         };
         let shards = stripe.entry(Arc::clone(&name)).or_default();
+        let is_first = shards.is_empty();
         if !shards.contains(&shard) {
             shards.push(shard);
         }
-        name
+        (name, is_first)
     }
 
     /// Returns whether no shard is left.
@@ -73,8 +75,8 @@ mod tests {
     #[test]
     fn knows_the_shards_with_subscribers() {
         let channels = Channels::default();
-        channels.join("news", 0);
-        channels.join("news", 3);
+        assert!(channels.join("news", 0).1);
+        assert!(!channels.join("news", 3).1);
         channels.join("news", 3);
         assert_eq!(shards(&channels, "news"), [0, 3]);
         assert_eq!(channels.names(), [Arc::from("news")]);

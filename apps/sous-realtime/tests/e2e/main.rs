@@ -14,6 +14,7 @@ mod support;
 mod telemetry;
 mod tokens;
 mod transports;
+mod webhooks;
 
 use std::time::Duration;
 

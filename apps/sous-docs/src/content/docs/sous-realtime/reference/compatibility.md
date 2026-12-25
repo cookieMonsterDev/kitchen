@@ -42,7 +42,7 @@ The other official SDKs speak the same protocol and should work, but are not tes
 
 ## Only here
 
-[Activity](../../guides/activity/) and [status](../../guides/status/) are not in the free Centrifugo. They need no SDK of their own, because clients use them with RPC calls and ordinary subscriptions. The server SDKs have no functions for `status` and `status_update` of the server API, so call these with an ordinary HTTP request.
+[Activity](../../guides/activity/), [status](../../guides/status/) and [webhooks](../../guides/webhooks/) are not in the free Centrifugo. The first two need no SDK of their own, because clients use them with RPC calls and ordinary subscriptions. The server SDKs have no functions for `status` and `status_update` of the server API, so call these with an ordinary HTTP request.
 
 ## Channels and access
 

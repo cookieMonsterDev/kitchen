@@ -64,6 +64,7 @@ impl Redis {
         let mut call = CLEAR_UP.call(&[&session.keys.prefix]);
         call.arg(node)
             .arg(&self.status_names)
+            .arg(self.status_webhooks)
             .arg(millis(CLEAR_UP_TIME));
         while session.run(&call).await? {}
         Ok(())

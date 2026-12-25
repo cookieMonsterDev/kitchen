@@ -194,6 +194,9 @@ importers:
       jscent:
         specifier: 1.0.0
         version: 1.0.0
+      standardwebhooks:
+        specifier: 1.4.2
+        version: 1.4.2
       ws:
         specifier: 8.23.4
         version: 8.23.4
@@ -255,6 +258,9 @@ packages:
   protobufjs@7.6.6:
     resolution: {integrity: sha512-dYDWdjSl5RNb7SgPxGQcRU+GtvP7s2fpkrY0r432PcOIaZ0/rBcxEZnQN67iJhFuQiVw754JDoPruPCNdGsbjg==}
     engines: {node: '>=12.0.0'}
+
+  standardwebhooks@1.4.2:
+    resolution: {integrity: sha512-o+vfJtMhDfyEYh9d8qdPcr4OWN7uhru7CARM+sGaGtvc4c8+Sc/tCCFIsixuZK+lGFexM1TRXY4rAKUe7QUHbA==}
 
   undici-types@8.9.0:
     resolution: {integrity: sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg==}
@@ -327,6 +333,8 @@ snapshots:
       '@protobufjs/utf8': 1.1.2
       '@types/node': 26.6.12
       long: 5.3.2
+
+  standardwebhooks@1.4.2: {}
 
   undici-types@8.9.0: {}
 

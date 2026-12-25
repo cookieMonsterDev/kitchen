@@ -96,6 +96,14 @@ impl ServerConfig {
         self
     }
 
+    /// For what only a node does that shares nothing with others.
+    pub fn in_memory(mut self) -> Self {
+        for name in ["REDIS_URL", "REDIS_PREFIX"] {
+            self.variables.remove(&format!("SOUS_REALTIME_{name}"));
+        }
+        self.on_one_node()
+    }
+
     /// Shares this Redis with the servers that get a clone of the configuration.
     pub fn with_redis(self, url: &str) -> Self {
         let prefix = format!("test-{}", Uuid::new_v4().simple());

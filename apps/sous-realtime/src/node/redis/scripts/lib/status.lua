@@ -53,9 +53,11 @@ local function share_hidden(user, is_hidden)
   send('nodes', cjson.encode({ Hidden = { user = user, is_hidden = is_hidden } }), '\n')
 end
 
--- `last_sign` is that of the node when it is gone, in seconds.
-local function set_status(user, node, names, status, last, last_sign)
+-- `has_webhook` is 1 if the backend has to learn whether the user is online. `last_sign` is that of the
+-- node when it is gone, in seconds.
+local function set_status(user, node, names, has_webhook, status, last, last_sign)
   local thing = 's:' .. user
+  local was_there = is_there(thing)
   if status == '' then
     local earlier = unset(thing, node, 'status')
     if last_sign and earlier == names[1] then
@@ -67,6 +69,9 @@ local function set_status(user, node, names, status, last, last_sign)
   local known = tonumber(redis.call('HGET', about(user), 'last') or 0)
   if last ~= '' and tonumber(last) > known then
     redis.call('HSET', about(user), 'last', last)
+  end
+  if has_webhook == '1' and is_there(thing) ~= was_there then
+    check(thing, 0)
   end
   tell(user, names)
 end

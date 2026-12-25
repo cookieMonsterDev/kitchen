@@ -128,6 +128,20 @@ _Avoid_: observe
 To subscribe to the statuses of some users.
 _Avoid_: follow (that is for activity)
 
+## Webhooks
+
+**Webhook**:
+An HTTP request that tells the backend what has happened. Unlike a question, it decides nothing.
+_Avoid_: callback, notification
+
+**Event**:
+What a webhook says about one channel or user: that it is there now, or is not any more.
+_Avoid_: using it for a publication
+
+**Occupied**:
+Said of a channel that has subscribers on any node. The opposite is empty.
+_Avoid_: active, open
+
 ## Protocol
 
 **Command**:

@@ -2206,6 +2206,7 @@ dependencies = [
  "httparse",
  "hyper",
  "hyper-util",
+ "jiff",
  "mio",
  "opentelemetry",
  "opentelemetry-appender-tracing",

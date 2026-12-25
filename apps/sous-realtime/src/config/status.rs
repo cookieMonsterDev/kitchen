@@ -16,6 +16,8 @@ pub struct StatusSettings {
     pub max_watched: NonZeroUsize,
     /// Users that are remembered while they are offline.
     pub max_remembered: NonZeroUsize,
+    /// Whether the backend learns through webhooks who is online.
+    pub webhooks: bool,
 }
 
 /// What the server calls a user without connections.
@@ -57,6 +59,10 @@ impl StatusSettings {
         if watch != Access::Nobody && names.is_empty() {
             env.problem("WATCH_STATUSES", "needs SOUS_REALTIME_STATUSES");
         }
+        let webhooks = env.parsed("STATUS_WEBHOOKS", false);
+        if webhooks && names.is_empty() {
+            env.problem("STATUS_WEBHOOKS", "needs SOUS_REALTIME_STATUSES");
+        }
         let delay = env.parsed("STATUS_OFFLINE_DELAY_SECONDS", 10_u32);
         Self {
             names,
@@ -64,6 +70,7 @@ impl StatusSettings {
             watch,
             max_watched: env.parsed("MAX_WATCHED_STATUSES", size(100)),
             max_remembered: env.parsed("MAX_REMEMBERED_STATUSES", size(250_000)),
+            webhooks,
         }
     }
 }
@@ -111,6 +118,7 @@ mod tests {
             ("WATCH_STATUSES", "subscribers", "must be nobody, users"),
             ("WATCH_STATUSES", "hunter2", "expected nobody"),
             ("WATCH_STATUSES", "everyone", "needs SOUS_REALTIME_STATUSES"),
+            ("STATUS_WEBHOOKS", "true", "needs SOUS_REALTIME_STATUSES"),
         ] {
             let found = read(&[(variable, value)]).unwrap_err();
             assert!(found.contains(problem), "{found}");

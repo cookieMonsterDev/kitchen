@@ -69,6 +69,8 @@ struct Record {
     is_hidden_in_redis: bool,
     /// What the watchers know.
     told: Seen,
+    /// Whether the user was online when somebody was last told about that.
+    was_online: bool,
     /// Whether [`Event::Tell`] is on the agenda.
     is_planned: bool,
     /// Whether [`Event::Leave`] is on the agenda. It may find that the connection came back.
@@ -223,6 +225,18 @@ impl Statuses {
         }
     }
 
+    /// Ends the statuses of all connections at once. Calls `go` with every user who was online.
+    pub fn end_all(&self, go: impl Fn(&Arc<str>)) {
+        for index in 0..Stripes::<()>::COUNT {
+            for (user, record) in &mut self.stripes.at(index).records {
+                if record.is_online() {
+                    record.contributions.clear();
+                    go(user);
+                }
+            }
+        }
+    }
+
     /// Decides whether others may know the status of the user, who need not be online.
     pub fn hide(&self, user: &str, is_hidden: bool) {
         self.change(&Arc::from(user), |record| record.hide(is_hidden));
@@ -284,14 +298,17 @@ impl Statuses {
     }
 
     /// Ends the statuses of connections that do not come back, and calls `tell` with the user, the
-    /// number of the message and the new status. Calls about one user do not overlap. `admit` waits
-    /// while there is too much to tell. The node needs this once.
+    /// number of the message and the new status. `come_or_go` is called with a user who has come online
+    /// or gone offline, also if watchers may not know it, and with whether the user is online. Calls
+    /// about one user do not overlap.
+    /// `admit` waits while there is too much to tell. The node needs this once.
     pub async fn run<A: Future<Output = ()>>(
         &self,
         tell: impl Fn(&Arc<str>, u64, Status),
+        come_or_go: impl Fn(&Arc<str>, bool),
         admit: impl Fn() -> A,
     ) {
-        let visit = |index, now| self.visit(index, now, &tell);
+        let visit = |index, now| self.visit(index, now, &tell, &come_or_go);
         self.clock.run(visit, admit).await;
     }
 
@@ -300,6 +317,7 @@ impl Statuses {
         index: usize,
         now: Instant,
         tell: impl Fn(&Arc<str>, u64, Status),
+        come_or_go: impl Fn(&Arc<str>, bool),
     ) -> Option<Instant> {
         let mut stripe = self.stripes.at(index);
         while let Some((event, user)) = stripe.agenda.take_due(now) {
@@ -319,6 +337,10 @@ impl Statuses {
                         record.told = seen;
                         let number = self.number.fetch_add(1, SeqCst) + 1;
                         tell(&user, number, self.status(seen, record.is_hidden_in_redis));
+                    }
+                    if record.is_online() != record.was_online {
+                        record.was_online = record.is_online();
+                        come_or_go(&user, record.was_online);
                     }
                 }
                 Event::Leave => {
@@ -360,6 +382,10 @@ impl Record {
     /// The one that comes first in the list wins.
     fn status(&self) -> Option<Index> {
         self.contributions.iter().map(|other| other.status).min()
+    }
+
+    fn is_online(&self) -> bool {
+        !self.contributions.is_empty()
     }
 
     /// Whether a connection that has not ended has the first status of the list.
@@ -409,7 +435,7 @@ impl Record {
             self.is_leaving = true;
             agenda.add(time, (Event::Leave, Arc::clone(user)));
         }
-        if !self.contributions.is_empty() {
+        if self.is_online() {
             if let Some(time) = self.offline_since.take() {
                 offline.remove(&(time, Arc::clone(user)));
             }
@@ -418,7 +444,8 @@ impl Record {
             self.offline_since = Some(now);
             offline.insert((now, Arc::clone(user)));
         }
-        if !self.is_planned && self.seen() != self.told {
+        let is_told = self.seen() == self.told && self.is_online() == self.was_online;
+        if !self.is_planned && !is_told {
             self.is_planned = true;
             agenda.add(now + WINDOW, (Event::Tell, Arc::clone(user)));
         }
@@ -458,7 +485,7 @@ mod tests {
                 let message = (user.to_string(), number, status);
                 log.lock().unwrap().push(message);
             };
-            running.run(tell, || ready(())).await;
+            running.run(tell, |_, _| {}, || ready(())).await;
         });
         (statuses, messages)
     }
@@ -731,10 +758,12 @@ mod tests {
         let mut users = users.iter();
         let back = users.find(|user| statuses.current(user).hidden).unwrap();
         statuses.enter(back, id(0), None, None);
+        told(&messages).await;
         assert_eq!(statuses.stripes.sum(left) as usize, MAX - 1);
         // That lasts until the user goes again.
         statuses.leave(back, id(0));
-        sleep(DELAY + PATIENCE).await;
+        sleep(DELAY).await;
+        told(&messages).await;
         assert_eq!(statuses.stripes.sum(left) as usize, MAX);
     }
 

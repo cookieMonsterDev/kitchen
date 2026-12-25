@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use base64::{Engine, prelude::BASE64_STANDARD};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use tokio::{join, select, time::sleep};
@@ -910,4 +911,33 @@ async fn a_node_leaves_nothing_that_nobody_needs() {
     };
     assert_eq!(logs().await, 1);
     wait_until("the message is gone", async || logs().await == 0).await;
+}
+
+/// Otherwise somebody could invent channels faster than the backend learns about them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channels_that_are_empty_again_are_not_kept_for_the_backend() {
+    const COUNT: usize = 100;
+    let Some(redis) = Redis::start().await else {
+        return;
+    };
+    let namespaces = "[default]\nsubscribe = \"everyone\"\nwebhooks = true";
+    let secret = BASE64_STANDARD.encode([7; 32]);
+    let config = config().on_one_node().with_redis(&redis.url());
+    let config = config
+        .set("NAMESPACES", namespaces)
+        .set("WEBHOOK_URL", "http://127.0.0.1:1/")
+        .set("WEBHOOK_SECRETS", format!("whsec_{secret}"));
+    let server = config.start().await;
+    let mut client = Client::connect(server.address()).await;
+    client.subscribe("news").await;
+    for number in 0..COUNT {
+        let channel = format!("other-{number}");
+        client.subscribe(&channel).await;
+        let request = json!({ "channel": channel });
+        client.result("unsubscribe", request).await;
+    }
+    let due: Vec<String> = redis.command("KEYS *:events:due").await;
+    let due: usize = redis.command(&format!("ZCARD {}", due[0])).await;
+    // Besides `news`, a few can have been looked at while the client was there.
+    assert!((1..COUNT / 4).contains(&due), "{due}");
 }

@@ -170,6 +170,16 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Redis never forgets a hidden user to save memory.** Whoever wants to be hidden would be visible with the next connection. A last active time is not worth that much, so it goes after 30 days, or earlier when the memory is full.
 
+## Webhooks
+
+**An event tells a state.** The server compares what is true with what the backend knows, and sends the difference. A list of everything that has happened would grow for as long as the backend is down, and the backend would then have to read old news to find out what is true.
+
+**Nothing is given up, and nothing is sent twice at the same time.** Since the last event about a channel or a user has to be true, the server tries again until the backend has it. It waits for the answer before it says something else about the same one, so an older event cannot arrive after a newer one.
+
+**The backend learns the truth about hidden users.** It was the one that hid them.
+
+**An empty channel waits before it counts as empty.** Otherwise each reload of a page would cause two events.
+
 ## Security
 
 **A server without origins lets no web page in.** Browsers send the cookies of a user with a WebSocket, whatever page opens it. A page from the same host is an exception, which browsers mark in a header that pages cannot set.

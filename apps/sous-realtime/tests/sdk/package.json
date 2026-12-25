@@ -17,6 +17,7 @@
     "centrifuge": "5.8.0",
     "eventsource": "5.1.7",
     "jscent": "1.0.0",
+    "standardwebhooks": "1.4.2",
     "ws": "8.23.4"
   }
 }

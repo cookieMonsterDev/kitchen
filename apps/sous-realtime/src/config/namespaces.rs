@@ -62,6 +62,11 @@ pub struct Namespace {
     /// Whether the backend decides how long a subscription lasts. Clients do it otherwise, with
     /// new tokens.
     pub backend_renews_subscriptions: bool,
+    /// Whether the backend learns when a channel gets subscribers, and when it has none any more.
+    pub webhooks: bool,
+    /// How long a channel can be without subscribers before the backend learns about it.
+    #[serde(deserialize_with = "duration::deserialize")]
+    pub empty_delay: Duration,
 }
 
 impl Default for Namespace {
@@ -84,6 +89,8 @@ impl Default for Namespace {
             max_history_page: 300,
             activity: BTreeMap::new(),
             backend_renews_subscriptions: false,
+            webhooks: false,
+            empty_delay: Duration::from_secs(10),
         }
     }
 }

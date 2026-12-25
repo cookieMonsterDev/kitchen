@@ -199,6 +199,9 @@ export function forSousRealtime(configuration, backendUrl) {
     STATUSES: configuration.statuses?.join(','),
     STATUS_OFFLINE_DELAY_SECONDS: configuration.statuses && 1,
     WATCH_STATUSES: configuration.watchStatuses,
+    STATUS_WEBHOOKS: configuration.webhooks && Boolean(configuration.statuses),
+    WEBHOOK_URL: configuration.webhooks?.url,
+    WEBHOOK_SECRETS: configuration.webhooks?.secrets.join(' '),
     BACKEND: tables(Object.fromEntries(backend)),
   };
 }

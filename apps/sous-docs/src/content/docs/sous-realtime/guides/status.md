@@ -98,6 +98,6 @@ Hiding works at once, while somebody who leaves is `offline` only after a delay.
 
 - **A reconnect is not an absence.** The status of a connection counts for another 10 seconds after it has ended. Only then the user has the status of their other devices, or is `offline`. `SOUS_REALTIME_STATUS_OFFLINE_DELAY_SECONDS` changes that.
 - **Only changes are sent**, and what changes within 100 milliseconds comes in one message.
-- **The server is not a database.** It remembers when somebody was active last for as long as it runs, and [not for everybody](../../reference/configuration/#statuses). Keep it in yours if it has to last.
+- **The server is not a database.** It remembers when somebody was active last for as long as it runs, and [not for everybody](../../reference/configuration/#statuses). Keep it in yours if it has to last. Your backend can learn from [webhooks](../webhooks/) that somebody comes or goes.
 
 While there are statuses, the channel `status` and RPC methods that begin with `status:` belong to the server. Only the server publishes there.

@@ -44,16 +44,20 @@ scripts! {
     NODES = "lib/parts" "nodes";
     LEAVE = "lib/time" "lib/parts" "lib/nodes" "leave";
     RELEASE = "lib/parts" "release";
-    CLEAR_UP = "lib/time" "lib/parts" "lib/presence" "lib/activity" "lib/status" "clear-up";
+    CLEAR_UP = "lib/time" "lib/parts" "lib/presence" "lib/activity" "lib/events" "lib/occupied"
+        "lib/status" "clear-up";
     ENTER = "lib/parts" "lib/presence" "enter";
     EXIT = "lib/parts" "lib/presence" "exit";
     PRESENCE = "lib/parts" "presence";
     PRESENCE_STATS = "lib/parts" "lib/presence" "presence-stats";
     ACT = "lib/parts" "lib/activity" "act";
     FOLLOW = "lib/parts" "follow";
-    SET_STATUS = "lib/parts" "lib/status" "set-status";
-    STATUS = "lib/time" "lib/parts" "lib/status" "status";
-    WATCH = "lib/parts" "lib/status" "watch";
+    SET_STATUS = "lib/time" "lib/parts" "lib/events" "lib/status" "set-status";
+    STATUS = "lib/time" "lib/parts" "lib/events" "lib/status" "status";
+    WATCH = "lib/time" "lib/parts" "lib/events" "lib/status" "watch";
+    OCCUPY = "lib/time" "lib/parts" "lib/events" "lib/occupied" "occupy";
+    TAKE_EVENTS = "lib/time" "lib/parts" "lib/events" "take-events";
+    GIVE_BACK = "lib/time" "lib/parts" "lib/events" "give-back";
     }
 }
 

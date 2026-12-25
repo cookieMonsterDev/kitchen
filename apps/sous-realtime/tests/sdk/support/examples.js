@@ -7,8 +7,10 @@ const DOCS = new URL('../../../../sous-docs/src/content/docs/sous-realtime/', im
 export async function exampleOf(page, name) {
   const text = await readFile(new URL(page, DOCS), 'utf8');
   const examples = [...text.matchAll(/^```js\n(.*?)^```$/gms)].map(([, code]) => code);
-  const code = examples.find((example) => example.startsWith(`export function ${name}(`));
-  assert.ok(code, `${page} shows no function ${name}`);
+  const example = examples.find((example) => new RegExp(`^export (async )?function ${name}\\(`, 'm').test(example));
+  assert.ok(example, `${page} shows no function ${name}`);
+  // The names of packages mean nothing in a module without a file.
+  const code = example.replace(/ from "(.+)"/, (_, name) => ` from "${import.meta.resolve(name)}"`);
   const module = await import(`data:text/javascript,${encodeURIComponent(code)}`);
   return module[name];
 }

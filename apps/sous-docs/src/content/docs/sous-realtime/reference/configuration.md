@@ -43,6 +43,16 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | `SOUS_REALTIME_WATCH_STATUSES` | `nobody` | Who may watch any user without a token: `nobody`, `users`, `everyone`, or `backend` to ask yours with the question `subscribe`. It needs `SOUS_REALTIME_STATUSES` |
 | `SOUS_REALTIME_MAX_WATCHED_STATUSES` | `100` | Users that one connection can watch |
 | `SOUS_REALTIME_MAX_REMEMBERED_STATUSES` | `250000` | Users of whom the node remembers while they are offline when they were active, and whether they are hidden. When there are more, it forgets those that have been offline for the longest time. With [several nodes](#several-nodes), Redis remembers all of them for 30 days instead, unless it needs the memory, and those who are hidden for as long as it runs |
+| `SOUS_REALTIME_STATUS_WEBHOOKS` | `false` | Whether your backend learns through [webhooks](#webhooks) that users come online or go offline |
+
+## Webhooks
+
+[Webhooks](../../guides/webhooks/) explains them. Choose the events with the option `webhooks` of a [namespace](#namespaces) and with `SOUS_REALTIME_STATUS_WEBHOOKS`.
+
+| Variable | Meaning |
+| --- | --- |
+| `SOUS_REALTIME_WEBHOOK_URL` | Where your backend takes events: an address with `http` or `https` |
+| `SOUS_REALTIME_WEBHOOK_SECRETS` | What signs them: `whsec_` and the base64 of 24 to 64 bytes. Several, with spaces between them, sign each request together, so that you can replace one |
 
 ## Several nodes
 
@@ -120,6 +130,8 @@ The name of a namespace has ASCII letters, digits, `-`, `_` and `.`. Durations l
 | `presence` | `false` | Whether the server knows who is in a channel |
 | `join_leave` | `never` | Which subscribers learn that others come and go: `never` anybody, those that ask for it with `requested`, or `always` all. The last two need `presence = true` |
 | `backend_renews_subscriptions` | `false` | Whether your [backend](#backend) decides how long a subscription lasts, instead of new tokens of the client |
+| `webhooks` | `false` | Whether your backend learns through [webhooks](#webhooks) that a channel gets its first subscriber or has none any more |
+| `empty_delay` | `10s` | How long a channel has no subscribers before your backend learns that, so that a reconnect causes no events |
 | `activity` | none | What clients can [say that they are doing](#activity) |
 
 ### Activity
@@ -201,4 +213,4 @@ A node speaks plain HTTP/1.1 and WebSocket. Put a reverse proxy with TLS in fron
 | `/api/` | Your backend |
 | `/health/live`, `/health/ready` | Health checks |
 
-A node trusts the certificates of public authorities when it asks your backend, fetches keys, sends telemetry, or connects to Redis with TLS. To let it trust a private authority, mount a file with its certificate in PEM and name it in the variable `SSL_CERT_FILE`. The public authorities then no longer count, unless the file has them too.
+A node trusts the certificates of public authorities when it asks your backend, fetches keys, sends webhooks or telemetry, or connects to Redis with TLS. To let it trust a private authority, mount a file with its certificate in PEM and name it in the variable `SSL_CERT_FILE`. The public authorities then no longer count, unless the file has them too.

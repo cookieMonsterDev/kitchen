@@ -78,7 +78,7 @@ The result has `num_clients` and `num_users` for a `channel`.
 
 ### `channels`
 
-Lists the channels that have subscribers, each with `num_clients`. `pattern` such as `chat:*` chooses some of them. This looks at every channel, so do not call it for each request of a user.
+Lists the channels that have subscribers, each with `num_clients`. `pattern` such as `chat:*` chooses some of them. This looks at every channel, so do not call it for each request of a user. To learn when a channel gets subscribers or loses them, use [webhooks](../../guides/webhooks/).
 
 ### `info`
 

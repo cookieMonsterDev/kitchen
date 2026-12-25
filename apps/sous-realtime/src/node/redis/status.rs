@@ -60,6 +60,7 @@ impl Redis {
             call.arg(&**user)
                 .arg(&keys.node)
                 .arg(&self.status_names)
+                .arg(self.status_webhooks)
                 .arg(name.unwrap_or_default())
                 .arg(last_active.unwrap_or_default())
                 .arg(status.hidden);

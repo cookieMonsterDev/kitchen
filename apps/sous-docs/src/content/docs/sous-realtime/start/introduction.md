@@ -14,6 +14,7 @@ sous-realtime is a self-hosted server that keeps connections to the users of you
 - **Clients** through WebSocket, HTTP streaming or SSE, with JSON or Protobuf
 - **Authentication** with tokens, or by asking your backend
 - **A server API** to publish, and to control connections
+- **Webhooks** when channels get subscribers, and when users come or go
 - **One node or several**, which share everything through Redis or Valkey
 
 ## How it works
@@ -26,7 +27,7 @@ sous-realtime is a self-hosted server that keeps connections to the users of you
 
 - [Getting started](../getting-started/) runs a server and sends a first message.
 - [Authentication](../../guides/authentication/) and [Channels](../../guides/channels/) explain what most apps need.
-- [Activity](../../guides/activity/) and [Status](../../guides/status/) show what others are doing and who is there.
+- [Activity](../../guides/activity/) and [Status](../../guides/status/) show what others are doing and who is there, and [Webhooks](../../guides/webhooks/) tell your backend.
 - [Hosting](../../guides/hosting/) is about Docker, proxies and several nodes.
 - [Configuration](../../reference/configuration/) has every setting.
 - [Compatibility](../../reference/compatibility/) and [Performance](../../reference/performance/) compare it with Centrifugo.

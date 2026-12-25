@@ -15,6 +15,7 @@ mod rate;
 mod server;
 mod shard;
 mod telemetry;
+mod webhooks;
 mod websocket;
 
 use std::{ffi::OsStr, process::ExitCode};

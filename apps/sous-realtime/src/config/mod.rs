@@ -12,6 +12,7 @@ mod secret;
 mod status;
 mod telemetry;
 mod tokens;
+mod webhook;
 
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -41,6 +42,7 @@ pub use secret::Secret;
 pub use status::{OFFLINE, StatusSettings};
 pub use telemetry::TelemetryConfig;
 pub use tokens::{KeySource, TokenRules, TokenSettings};
+pub use webhook::WebhookSettings;
 
 /// More threads than a computer has cores bring nothing, and each takes memory.
 const MAX_WORKERS: usize = 1024;
@@ -60,6 +62,7 @@ pub struct Config {
     pub personal_namespace: Option<String>,
     pub statuses: StatusSettings,
     pub redis: Option<RedisSettings>,
+    pub webhook: Option<WebhookSettings>,
     pub tokens: TokenSettings,
     pub backend: BackendSettings,
     pub limits: Limits,
@@ -146,6 +149,7 @@ impl Config {
         }
         let statuses = StatusSettings::read(&mut env);
         let redis = redis::read(&mut env);
+        let webhook = webhook::read(&mut env, &namespaces, &statuses);
         let tokens = tokens::read(&mut env);
         let backend: BackendSettings = env.optional_toml("BACKEND").unwrap_or_default();
         if let Err(problem) = backend.check(&namespaces, &statuses) {
@@ -171,6 +175,7 @@ impl Config {
             personal_namespace,
             statuses,
             redis,
+            webhook,
             tokens,
             backend,
             limits,

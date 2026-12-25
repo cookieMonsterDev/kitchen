@@ -15,6 +15,7 @@ use axum::{
 };
 use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
+use jiff::Timestamp;
 use opentelemetry_otlp::{LogExporter, MetricExporter, SpanExporter, WithExportConfig};
 use opentelemetry_proto::tonic::{
     collector::{
@@ -39,8 +40,9 @@ use super::{
 use crate::{
     api::Api,
     codes::{ClientError, Disconnect},
-    config::{self, RedisSettings, Secret, TelemetryConfig},
-    node::{Inbox, Node, PublishOptions, testing},
+    config::{self, RedisSettings, Secret, TelemetryConfig, WebhookSettings},
+    node::{Event, Inbox, Node, PublishOptions, Subject, testing},
+    webhooks::Webhooks,
 };
 
 const TRACE_ID: &str = "0af7651916cd43dd8448eb211c80319c";
@@ -222,12 +224,25 @@ async fn measures_redis_and_the_backend() {
     let collector = Collector::start().await;
     let telemetry = collector.telemetry();
     let nobody = "127.0.0.1:1";
+    let settings = WebhookSettings {
+        url: format!("http://{nobody}/private").parse().unwrap(),
+        keys: vec![vec![1; 32]],
+    };
+    let webhooks = Webhooks::new(settings, telemetry.clone()).unwrap();
     let redis = RedisSettings {
         client: redis::Client::open(format!("redis://{nobody}")).unwrap(),
         prefix: "private".to_owned(),
     };
-    let (node, _inboxes) = testing::node_with(redis);
+    let (node, _inboxes) = testing::node_with(redis, webhooks);
     telemetry.observe(&node);
+    let event = |channel: &str| Event {
+        subject: Subject::Channel(channel.into()),
+        is_there: true,
+        timestamp: Timestamp::now(),
+        last_active: None,
+    };
+    let webhooks = node.webhooks.as_ref().unwrap();
+    webhooks.send(&[event("a"), event("b")]).await.unwrap_err();
     for _ in 0..2 {
         let call = telemetry.record_backend_call("connect", async { Ok::<_, ()>(()) });
         call.await.unwrap();
@@ -240,7 +255,16 @@ async fn measures_redis_and_the_backend() {
             "sous_realtime.backend.duration",
             "s",
             "histogram",
-            &["method=connect outcome=answered 2"][..],
+            &[
+                "method=connect outcome=answered 2",
+                "method=webhook outcome=failed 1",
+            ][..],
+        ),
+        (
+            "sous_realtime.webhook.events",
+            "{event}",
+            "counter",
+            &["outcome=delivered 0", "outcome=failed 2"],
         ),
         (
             "sous_realtime.redis.interruptions",

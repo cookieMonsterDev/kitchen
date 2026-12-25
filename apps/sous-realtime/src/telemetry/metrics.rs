@@ -147,17 +147,36 @@ pub fn observe(meter: &Meter, node: &Arc<Node>) {
             |node, counter| counter.observe(node.redis_interruptions(), &[]),
         );
     }
+    if node.webhooks.is_some() {
+        counter(
+            "sous_realtime.webhook.events",
+            "{event}",
+            "Events that were sent to the backend",
+            |node, counter| {
+                if let Some(webhooks) = &node.webhooks {
+                    observe_outcomes(
+                        counter,
+                        [
+                            ("delivered", webhooks.delivered.get()),
+                            ("failed", webhooks.failed.get()),
+                        ],
+                    );
+                }
+            },
+        );
+    }
     counter(
         "sous_realtime.recoveries",
         "{recovery}",
         "Clients that came back to a channel and asked for what they had missed",
         |node, counter| {
-            for (outcome, count) in [
-                ("recovered", sum(node, |stats| &stats.recovered)),
-                ("not_recovered", sum(node, |stats| &stats.not_recovered)),
-            ] {
-                counter.observe(count, &[KeyValue::new("outcome", outcome)]);
-            }
+            observe_outcomes(
+                counter,
+                [
+                    ("recovered", sum(node, |stats| &stats.recovered)),
+                    ("not_recovered", sum(node, |stats| &stats.not_recovered)),
+                ],
+            );
         },
     );
 }
@@ -165,6 +184,12 @@ pub fn observe(meter: &Meter, node: &Arc<Node>) {
 fn observe_directions(counter: &dyn AsyncInstrument<u64>, received: u64, sent: u64) {
     for (direction, amount) in [("receive", received), ("transmit", sent)] {
         counter.observe(amount, &[KeyValue::new("network.io.direction", direction)]);
+    }
+}
+
+fn observe_outcomes(counter: &dyn AsyncInstrument<u64>, counts: [(&'static str, u64); 2]) {
+    for (outcome, count) in counts {
+        counter.observe(count, &[KeyValue::new("outcome", outcome)]);
     }
 }
 

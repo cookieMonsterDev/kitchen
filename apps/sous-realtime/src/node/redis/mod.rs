@@ -8,6 +8,7 @@
 //! like those of a node that is gone.
 
 mod activity;
+mod events;
 mod keys;
 mod link;
 mod listening;
@@ -94,6 +95,11 @@ pub struct Redis {
     pub activities: Arc<Doings>,
     /// The statuses that users have on this node.
     pub statuses: Outdated<Arc<str>, Status>,
+    /// Whether the backend learns who is online.
+    status_webhooks: bool,
+    /// Channels that may have got their first subscriber on this node, or lost the last one, if the
+    /// backend learns that.
+    occupied: Outdated<Arc<str>, ()>,
     inquiries: Inquiries,
 }
 
@@ -109,6 +115,8 @@ impl Redis {
             presence: Outdated::default(),
             activities: Arc::default(),
             statuses: Outdated::default(),
+            status_webhooks: statuses.webhooks,
+            occupied: Outdated::default(),
             inquiries: Inquiries::default(),
         }
     }
@@ -184,6 +192,7 @@ impl Redis {
         self.presence.open();
         self.activities.open();
         self.statuses.open();
+        self.occupied.open();
     }
 
     /// Forgets what has changed on this node, because everything is written in the next session.
@@ -192,6 +201,7 @@ impl Redis {
         self.presence.close();
         self.activities.close();
         self.statuses.close();
+        self.occupied.close();
     }
 
     /// Waits until Redis knows everything that has changed on this node before.
@@ -200,6 +210,7 @@ impl Redis {
             self.presence.written(),
             self.activities.written(),
             self.statuses.written(),
+            self.occupied.written(),
         )?;
         Ok(())
     }
@@ -212,6 +223,7 @@ impl Redis {
         self.topics.check_all();
         for channel in node.channels.names() {
             self.topics.check(Topic::Channel(&channel));
+            node.check_occupied(&channel);
         }
         for user in node.watched.names() {
             self.topics.check(Topic::User(&user));
@@ -251,6 +263,7 @@ impl Redis {
             self.write_presence(session),
             self.write_activities(session),
             self.write_statuses(session),
+            self.write_occupied(node, session),
             self.beat(node, session),
             self.clear_up_others(session),
             self.leave_former_nodes(session),

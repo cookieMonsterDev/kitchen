@@ -57,7 +57,7 @@ secrets:
 ```
 
 - **Leave the secret files readable.** Compose mounts them with their own permissions, and the image runs as the user `65532`. The folder keeps other users out.
-- **Give it time to stop.** On `SIGTERM`, a node takes no new clients and sends the others away one after the other, so that they do not all come back at once. That takes up to [`SOUS_REALTIME_SHUTDOWN_TIMEOUT_SECONDS`](../../reference/configuration/#server), and up to 10 seconds more to tell the other nodes and to send the last telemetry.
+- **Give it time to stop.** On `SIGTERM`, a node takes no new clients and sends the others away one after the other, so that they do not all come back at once. That takes up to [`SOUS_REALTIME_SHUTDOWN_TIMEOUT_SECONDS`](../../reference/configuration/#server), and up to 10 seconds more to send the last webhooks and telemetry.
 - **Set a limit for connections** with [`SOUS_REALTIME_MAX_CONNECTIONS`](../../reference/configuration/#limits) that fits the memory of the machine. [Performance](../../reference/performance/) says how much a connection needs. Each one is also an open file: the node raises its own limit to what the system allows, which `ulimits` in the Compose file can change.
 
 `GET /health/live` answers while the process runs, and `GET /health/ready` with `200` while the node can do everything. The image has a health check. [Telemetry](../telemetry/) covers logs, traces and metrics.
@@ -148,3 +148,4 @@ A variable that an older version does not know is only logged, so a rollback sta
 
 - **Tokens with HMAC:** put the new secret into `SOUS_REALTIME_TOKEN_HMAC_SECRET` and the old one into `SOUS_REALTIME_TOKEN_HMAC_PREVIOUS_SECRET`, restart every node, and let your backend sign with the new one. Remove the old one when all tokens with it have expired.
 - **API key:** add a second [key](../../reference/configuration/#api-keys), restart every node, switch your backend, and remove the first one.
+- **Webhooks:** see [Rotate the secret](../webhooks/#rotate-the-secret).
