@@ -19,6 +19,12 @@ import { ownSuite, test } from '../support/test.js';
 
 const PAGE = 'guides/activity.md';
 
+/** What a follower learns next about the kind `repair`. */
+async function nextRepairs(feed) {
+  const { data } = await feed.events.next('publication');
+  return data.repair;
+}
+
 ownSuite('activity', () => {
   for (const { transport, encoding } of WIRES) {
     test(`others see what a client does over ${transport} with ${encoding}`, async (t) => {
@@ -84,6 +90,56 @@ ownSuite('activity', () => {
     await seen.until({ scan: ['cleo'] });
     stopOfCleo();
     await seen.until({ scan: [] });
+  });
+
+  test('a user is active while one of their connections is', async (t) => {
+    const channel = channelIn('activity-tests');
+    const [first, second, other] = await Promise.all([connectedAs(t, 'robot'), connectedAs(t, 'robot'), connected(t)]);
+    await Promise.all([first, second, other].map((client) => subscribed(client, channel)));
+    const feed = await subscribed(other, `activity:${channel}`);
+    const repair = { channel, kind: 'repair' };
+    for (const [client, data] of [
+      [first, 1],
+      [second, 2],
+    ]) {
+      await client.rpc('activity:set', { ...repair, data });
+      assert.deepEqual(await nextRepairs(feed), { count: 1, active: [{ id: 'robot', data }], ended: [] });
+    }
+    // That is no news, so the next message is about somebody else.
+    await first.rpc('activity:clear', repair);
+    await other.rpc('activity:set', repair);
+    const anonymous = { id: other.id, anonymous: true };
+    assert.deepEqual(await nextRepairs(feed), { count: 2, active: [anonymous], ended: [] });
+    second.disconnect();
+    assert.deepEqual(await nextRepairs(feed), { count: 1, active: [], ended: ['robot'] });
+  });
+
+  test('a large channel learns how many are active, and the names of some', async (t) => {
+    const channel = channelIn('activity-tests');
+    const [follower, ...actors] = await Promise.all([1, 2, 3, 4].map(() => connected(t)));
+    await Promise.all([follower, ...actors].map((client) => subscribed(client, channel)));
+    const feed = await subscribed(follower, `activity:${channel}`);
+    const repair = { channel, kind: 'repair' };
+    const [first, second, third] = actors.map(({ id }) => ({ id, anonymous: true }));
+    // The namespace names 2.
+    for (const [index, active] of [[first], [second], []].entries()) {
+      await actors[index].rpc('activity:set', repair);
+      assert.deepEqual(await nextRepairs(feed), { count: index + 1, active, ended: [] });
+    }
+    await actors[0].rpc('activity:clear', repair);
+    assert.deepEqual(await nextRepairs(feed), { count: 2, active: [third], ended: [first.id] });
+  });
+
+  test('a client can neither say too much nor too often what it does', async (t) => {
+    const client = await connected(t);
+    const { channel } = await subscribed(client, channelIn('activity-tests'));
+    const set = (data) => client.rpc('activity:set', { channel, kind: 'repair', data });
+    // The limit is 9 bytes, with the quotation marks.
+    assert.equal(await refused(set('a'.repeat(8))), '106 limit exceeded');
+    await set('a'.repeat(7));
+    // One may come early.
+    await set(1);
+    assert.equal(await refused(set(2)), '111 too many requests');
   });
 
   test('errors reach the application', async (t) => {

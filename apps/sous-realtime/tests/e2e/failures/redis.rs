@@ -11,11 +11,12 @@ use serde_json::{Value, json};
 use tokio::{join, select, time::sleep};
 
 use super::{
-    NAMESPACES, Observer, Seen, Visitor, config, error, present, read_each, status, two_nodes,
-    visit, wait_until_ready,
+    GIVE_UP_TIME, NAMESPACES, Observer, Seen, Visitor, config, error, present, read_each, status,
+    two_nodes, visit, wait_until_ready,
 };
 use crate::support::{
-    Client, Event, Message, Proxy, Reader, Redis, Server, publish_numbers, token, wait_until,
+    Client, Event, Proxy, Reader, Redis, Server, WebhookBackend, publish_numbers, token,
+    wait_at_most, wait_until,
 };
 
 /// What Redis still knows when it starts again.
@@ -46,9 +47,6 @@ async fn one_behind_a_proxy(redis: &Redis) -> (Server, Server, Proxy) {
     (first, second, proxy)
 }
 
-/// More time than nodes need to give up one that is away.
-const GIVE_UP_TIME: Duration = Duration::from_secs(40);
-
 /// Repeats what a backend asks for until it succeeds.
 async fn insist(server: &Server, method: &str, request: &Value) {
     let start = Instant::now();
@@ -60,9 +58,7 @@ async fn insist(server: &Server, method: &str, request: &Value) {
 }
 
 async fn restart(data: Data) {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let (first, second) = two_nodes(&redis.url()).await;
     let servers = [&first, &second];
     let mut readers = read_each(servers, "news").await;
@@ -155,33 +151,29 @@ async fn restart(data: Data) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn redis_comes_back_with_its_data() {
     restart(Data::All).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn redis_comes_back_empty() {
     restart(Data::Nothing).await;
 }
 
 /// Offsets would be used twice, and nobody would notice that messages are missing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn redis_comes_back_with_older_data() {
     restart(Data::Older).await;
 }
 
-/// Checks that a client got every message of a channel with a history, without being told anything.
-fn has_everything(reader: &Reader, published: &[Message]) {
-    assert_eq!(reader.messages(), published);
-    assert_eq!(reader.count(&Event::Gap), 0);
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn nothing_is_missing_when_nodes_stop_to_hear_redis() {
     const LAST: u64 = 2000;
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let (first, second) = two_nodes(&redis.url()).await;
     let servers = [&first, &second];
     let mut readers = read_each(servers, "news").await;
@@ -199,7 +191,7 @@ async fn nothing_is_missing_when_nodes_stop_to_hear_redis() {
     );
     for reader in &mut readers {
         reader.read_until(LAST).await;
-        has_everything(reader, &published);
+        reader.assert_has_everything(&published);
     }
     for reader in &mut plain {
         reader.learns_of_gap().await;
@@ -207,10 +199,9 @@ async fn nothing_is_missing_when_nodes_stop_to_hear_redis() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn redis_hangs_for_a_moment() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let (first, second) = two_nodes(&redis.url()).await;
     let servers = [&first, &second];
     let mut readers = read_each(servers, "news").await;
@@ -223,15 +214,14 @@ async fn redis_hangs_for_a_moment() {
     let (published, ()) = join!(publish_numbers(&servers, "news", 1..=1000), hang);
     for reader in &mut readers {
         reader.read_until(1000).await;
-        has_everything(reader, &published);
+        reader.assert_has_everything(&published);
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn redis_hangs_for_long() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let (first, second) = two_nodes(&redis.url()).await;
     let servers = [&first, &second];
     let mut readers = read_each(servers, "news").await;
@@ -263,7 +253,7 @@ async fn redis_hangs_for_long() {
     published.extend(publish_numbers(&servers, "news", 11..=20).await);
     for reader in &mut readers {
         reader.read_until(20).await;
-        has_everything(reader, &published);
+        reader.assert_has_everything(&published);
         assert_eq!(
             reader.count(&Event::Subscribed),
             1,
@@ -279,10 +269,9 @@ async fn redis_hangs_for_long() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn redis_has_no_memory_left() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let (first, second) = two_nodes(&redis.url()).await;
     let servers = [&first, &second];
     let mut readers = read_each(servers, "news").await;
@@ -336,7 +325,7 @@ async fn redis_has_no_memory_left() {
     published.extend(publish_numbers(&servers, "news", 11..=20).await);
     for reader in &mut readers {
         reader.read_until(20).await;
-        has_everything(reader, &published);
+        reader.assert_has_everything(&published);
         assert_eq!(
             reader.count(&Event::Subscribed),
             1,
@@ -348,10 +337,9 @@ async fn redis_has_no_memory_left() {
 /// Newer versions of Redis let nobody listen while the memory is full. When that begins after a node
 /// has connected, only the channels are refused, which the rights of the user can do here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn nodes_hear_everything_after_redis_has_refused_to_let_them_listen() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let (first, second) = two_nodes(&redis.url()).await;
     let servers = [&first, &second];
     let mut readers = read_each(servers, "news").await;
@@ -380,21 +368,17 @@ async fn nodes_hear_everything_after_redis_has_refused_to_let_them_listen() {
         published.extend(publish_numbers(&servers, "news", numbers).await);
         for reader in &mut readers {
             reader.read_until(last).await;
-            has_everything(reader, &published);
+            reader.assert_has_everything(&published);
         }
     }
 }
 
 /// A firewall can forget a connection, and then neither side learns that nothing arrives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn a_node_notices_that_it_hears_nothing_from_redis() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
-    let proxy = Proxy::start(&redis.address()).await;
-    let config = config().on_one_node().with_redis(&redis.url());
-    let behind_proxy = config.clone().set("REDIS_URL", proxy.url());
-    let (first, second): (Server, Server) = join!(behind_proxy.start(), config.start());
+    let redis = Redis::start().await;
+    let (second, first, proxy) = one_behind_a_proxy(&redis).await;
     let mut reader = Reader::start(&[&first], "news").await;
     let mut plain = Reader::start(&[&first], "plain:1").await;
     let mut published = publish_numbers(&[&second], "news", 1..=5).await;
@@ -403,7 +387,7 @@ async fn a_node_notices_that_it_hears_nothing_from_redis() {
     proxy.silence_subscribers();
     published.extend(publish_numbers(&[&second], "news", 6..=10).await);
     reader.read_until(10).await;
-    has_everything(&reader, &published);
+    reader.assert_has_everything(&published);
     plain.learns_of_gap().await;
     // New channels work, too.
     Client::connect(first.address())
@@ -413,10 +397,9 @@ async fn a_node_notices_that_it_hears_nothing_from_redis() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn a_channel_that_was_left_while_redis_was_away_begins_anew() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     // Fewer than are published after the interruption.
     let namespaces = NAMESPACES.replace("max_recovered = 100000", "max_recovered = 5");
     let config = config().on_one_node().with_redis(&redis.url());
@@ -440,10 +423,9 @@ async fn a_channel_that_was_left_while_redis_was_away_begins_anew() {
 
 /// Redis evicts keys when its memory is full, unless it is told not to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn a_history_without_its_position_is_not_used() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let (first, second) = two_nodes(&redis.url()).await;
     let mut reader = Reader::start(&[&first], "news").await;
     let evict = async || {
@@ -474,10 +456,9 @@ async fn a_history_without_its_position_is_not_used() {
 
 /// The server says that it has carried out an order only when every node gets it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn no_order_is_lost_while_a_node_hears_nothing() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let mut nodes = one_behind_a_proxy(&redis).await;
     let (first, second, proxy) = &nodes;
     let user = json!({ "user": "robot" });
@@ -508,10 +489,9 @@ async fn no_order_is_lost_while_a_node_hears_nothing() {
 /// The others do not wait for a node for ever. It cannot know what the order was, so all its clients
 /// connect again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn clients_connect_again_when_their_node_has_missed_an_order() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let (first, second, proxy) = one_behind_a_proxy(&redis).await;
     let mut robot = Client::connect_as(second.address(), "robot").await;
     let mut other = Client::connect(second.address()).await;
@@ -534,10 +514,9 @@ async fn clients_connect_again_when_their_node_has_missed_an_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn clients_stay_when_their_node_was_away_for_long_and_missed_no_order() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let (first, second, proxy) = one_behind_a_proxy(&redis).await;
     let mut robot = Client::connect_as(second.address(), "robot").await;
     robot.subscribe("news").await;
@@ -545,19 +524,11 @@ async fn clients_stay_when_their_node_was_away_for_long_and_missed_no_order() {
     // The node learns with its next sign of life that this one counts.
     sleep(Duration::from_secs(4)).await;
     proxy.cut(true);
-    let start = Instant::now();
-    while first.result("info", json!({})).await["nodes"]
-        .as_array()
-        .unwrap()
-        .len()
-        > 1
-    {
-        assert!(
-            start.elapsed() < GIVE_UP_TIME,
-            "the node is still in the list"
-        );
-        sleep(Duration::from_millis(100)).await;
-    }
+    let is_given_up = async || {
+        let info = first.result("info", json!({})).await;
+        info["nodes"].as_array().unwrap().len() == 1
+    };
+    wait_at_most(GIVE_UP_TIME, "the node is given up", is_given_up).await;
     proxy.cut(false);
     wait_until_ready(&second, true).await;
     // It would be closed at once.
@@ -568,10 +539,9 @@ async fn clients_stay_when_their_node_was_away_for_long_and_missed_no_order() {
 
 /// It lets clients in as soon as it has started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn a_node_notices_that_it_has_missed_an_order_before_it_reached_redis() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let proxy = Proxy::start(&redis.address()).await;
     proxy.cut(true);
     let config = config().on_one_node().with_redis(&redis.url());
@@ -585,10 +555,9 @@ async fn a_node_notices_that_it_has_missed_an_order_before_it_reached_redis() {
 
 /// Redis counts the orders from the beginning then, and has as many as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn a_node_notices_that_it_has_missed_an_order_when_redis_has_lost_its_data() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let (first, second, proxy) = one_behind_a_proxy(&redis).await;
     let mut robot = Client::connect_as(second.address(), "robot").await;
     let mut other = Client::connect(first.address()).await;
@@ -617,10 +586,9 @@ async fn a_node_notices_that_it_has_missed_an_order_when_redis_has_lost_its_data
 
 /// Redis has lost the list of nodes, and one is back before the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn orders_wait_until_all_nodes_are_back() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let (first, second, proxy) = one_behind_a_proxy(&redis).await;
     let mut robot = Client::connect_as(second.address(), "robot").await;
     robot.patience = GIVE_UP_TIME;
@@ -637,10 +605,9 @@ async fn orders_wait_until_all_nodes_are_back() {
 
 /// The other node still knows the last status then, and first has to ask again whether it is over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn who_hides_after_an_interruption_is_offline_at_once() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let (first, second, proxy) = one_behind_a_proxy(&redis).await;
     let _robot = Client::connect_as(second.address(), "robot").await;
     let mut watcher = Client::connect(first.address()).await;
@@ -666,11 +633,10 @@ async fn who_hides_after_an_interruption_is_offline_at_once() {
 
 /// There can be many of them, and none is told much later than the others.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn all_who_went_with_their_node_are_offline_soon() {
     const COUNT: usize = 300;
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let config = config().on_one_node().with_redis(&redis.url());
     let config = config.set("MAX_WATCHED_STATUSES", COUNT);
     let (first, second) = join!(config.clone().start(), config.start());
@@ -706,20 +672,20 @@ async fn all_who_went_with_their_node_are_offline_soon() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn who_is_hidden_stays_so_when_redis_forgets_it() {
     who_is_hidden_stays_so(Data::Nothing).await;
 }
 
 /// The user can have been visible when it was saved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn who_is_hidden_stays_so_when_redis_has_older_data() {
     who_is_hidden_stays_so(Data::Older).await;
 }
 
 async fn who_is_hidden_stays_so(data: Data) {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let (first, second) = two_nodes(&redis.url()).await;
     let ids = ["by-token", "by-app"];
     let _clients = join!(
@@ -772,10 +738,9 @@ async fn who_is_hidden_stays_so(data: Data) {
 
 /// Redis can remove what it remembers only for some time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn who_is_hidden_stays_so_when_redis_needs_memory() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let config = config().on_one_node().with_redis(&redis.url());
     let server = config.start().await;
     let ids = ["hidden", "shown"];
@@ -803,10 +768,9 @@ async fn who_is_hidden_stays_so_when_redis_needs_memory() {
 
 /// Joins are not in the history, so nobody else could tell that some are missing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn whoever_learns_of_joins_learns_that_some_may_be_missing() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let server = config().on_one_node().with_redis(&redis.url());
     let server = server.start().await;
     let mut client = Client::connect(server.address()).await;
@@ -831,11 +795,10 @@ fn with_channels(channels: &[&str]) -> Value {
 
 /// Otherwise each short interruption would bring all of them back at the same time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn clients_stay_in_channels_that_the_server_has_chosen() {
     const COUNT: u64 = 50;
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let (first, second) = two_nodes(&redis.url()).await;
     let connect = with_channels(&["news", "plain:1", "room:1"]);
     let (mut client, result) = Client::connect_with(first.address(), connect).await;
@@ -930,10 +893,9 @@ async fn clients_stay_in_channels_that_the_server_has_chosen() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn all_clients_stay_when_the_history_of_a_chosen_channel_is_lost() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     // They have to wait for each other.
     let config = config().set("MAX_CONNECTS_IN_PROGRESS", 4);
     let server = config.on_one_node().with_redis(&redis.url()).start().await;
@@ -971,10 +933,9 @@ async fn all_clients_stay_when_the_history_of_a_chosen_channel_is_lost() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn a_client_connects_again_when_the_server_cannot_subscribe_it() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let server = config().on_one_node().with_redis(&redis.url());
     let server = server.start().await;
     let connect = with_channels(&["news", "plain:1"]);
@@ -1019,10 +980,9 @@ async fn a_client_connects_again_when_the_server_cannot_subscribe_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn a_node_leaves_nothing_that_nobody_needs() {
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let namespaces = NAMESPACES.replace("history_ttl = \"10m\"", "history_ttl = \"1s\"");
     let config = config().on_one_node().with_redis(&redis.url());
     let server = config.set("NAMESPACES", namespaces).start().await;
@@ -1045,21 +1005,20 @@ async fn a_node_leaves_nothing_that_nobody_needs() {
         let time_left: i64 = redis.command(&format!("PTTL {key}")).await;
         assert!(time_left > 0, "{key} stays for ever");
     }
-    let logs = async || {
-        let logs: Vec<String> = redis.command("KEYS *:history:news").await;
-        logs.len()
+    let histories = async || {
+        let histories: Vec<String> = redis.command("KEYS *:history:news").await;
+        histories.len()
     };
-    assert_eq!(logs().await, 1);
-    wait_until("the message is gone", async || logs().await == 0).await;
+    assert_eq!(histories().await, 1);
+    wait_until("the message is gone", async || histories().await == 0).await;
 }
 
 /// Otherwise somebody could invent channels faster than the backend learns about them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
 async fn channels_that_are_empty_again_are_not_kept_for_the_backend() {
     const COUNT: usize = 100;
-    let Some(redis) = Redis::start().await else {
-        return;
-    };
+    let redis = Redis::start().await;
     let namespaces = "[default]\nsubscribe = \"everyone\"\nwebhooks = true";
     let secret = BASE64_STANDARD.encode([7; 32]);
     let config = config().on_one_node().with_redis(&redis.url());
@@ -1080,4 +1039,37 @@ async fn channels_that_are_empty_again_are_not_kept_for_the_backend() {
     let due: usize = redis.command(&format!("ZCARD {}", due[0])).await;
     // Besides `news`, a few can have been looked at while the client was there.
     assert!((1..COUNT / 4).contains(&due), "{due}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
+async fn the_backend_learns_again_who_is_there_when_redis_has_lost_its_data() {
+    let redis = Redis::start().await;
+    let backend = WebhookBackend::default();
+    let config = backend.start().await.on_one_node();
+    let config = config.with_redis(&redis.url());
+    let (first, second) = join!(config.clone().start(), config.start());
+    // Clients stay in a channel that the server has chosen, without subscribing again.
+    let connect = with_channels(&["room"]);
+    let (mut client, _) = Client::connect_with(first.address(), connect.clone()).await;
+    let _other = Client::connect_with(second.address(), connect).await;
+    client.subscribe("left").await;
+    let (online, occupied) = (&["user.online"][..], &["channel.occupied"][..]);
+    backend
+        .learns(&[("ann", online), ("room", occupied), ("left", occupied)])
+        .await;
+
+    redis.kill().await;
+    wait_until_ready(&first, false).await;
+    let left = json!({ "channel": "left" });
+    client.result("unsubscribe", left).await;
+    redis.start_again().await;
+    // Nobody remembers that `left` was there.
+    backend
+        .learns(&[
+            ("ann", &["user.online", "user.online"]),
+            ("room", &["channel.occupied", "channel.occupied"]),
+            ("left", occupied),
+        ])
+        .await;
 }

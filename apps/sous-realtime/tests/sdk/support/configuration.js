@@ -44,7 +44,13 @@ const namespaces = {
   },
   personal: HISTORY,
   // Centrifugo has nothing like this, and gets the namespace without it.
-  'activity-tests': { subscribe: 'everyone', activity: { scan: { lifetime: '1s' } } },
+  'activity-tests': {
+    subscribe: 'everyone',
+    activity: {
+      scan: { lifetime: '1s' },
+      repair: { lifetime: '60s', min_interval: '30s', max_data_bytes: 9, max_listed: 2 },
+    },
+  },
 };
 
 const QUESTIONS_ABOUT_CHANNELS = {

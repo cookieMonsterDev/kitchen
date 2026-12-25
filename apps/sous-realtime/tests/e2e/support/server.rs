@@ -264,7 +264,7 @@ impl Server {
     /// Sends `SIGTERM`, expects a successful exit and returns the time it took.
     pub fn stop(mut self) -> Duration {
         self.request_stop();
-        let durations = self.nodes.iter_mut().map(Node::terminate);
+        let durations = self.nodes.iter_mut().map(Node::wait_for_exit);
         durations.max().unwrap()
     }
 }
@@ -303,11 +303,12 @@ impl Node {
         }
     }
 
-    /// Sends `SIGTERM`, expects a successful exit and returns the time it took.
-    fn terminate(&mut self) -> Duration {
+    /// Expects a successful exit and returns the time it took. The caller has sent `SIGTERM`, and
+    /// nobody may send more: after a third one, `docker run` would exit and leave its container
+    /// running.
+    fn wait_for_exit(&mut self) -> Duration {
         self.is_stopped = true;
         let started_at = Instant::now();
-        send_signal(&self.process, "TERM");
         let status = loop {
             if let Some(status) = self.process.try_wait().unwrap() {
                 break status;
@@ -386,7 +387,8 @@ impl Drop for Node {
             self.end();
             eprintln!("output of the server {}:\n{}", self.address, self.output());
         } else {
-            self.terminate();
+            send_signal(&self.process, "TERM");
+            self.wait_for_exit();
         }
     }
 }
@@ -428,6 +430,7 @@ fn server_command(port: u16, variables: &BTreeMap<String, String>) -> Command {
     let mut command = Command::new("docker");
     command
         .args(["run", "--rm", "--name", &container_name(port)])
+        .arg(run_label())
         .arg(format!("--publish=127.0.0.1:{port}:8080"))
         .arg("--add-host=host.docker.internal:host-gateway");
     for (name, value) in variables {
@@ -435,6 +438,12 @@ fn server_command(port: u16, variables: &BTreeMap<String, String>) -> Command {
     }
     command.arg(image);
     command
+}
+
+/// An option of `docker run`, with which scripts/test-e2e.sh finds what interrupted tests leave.
+pub fn run_label() -> String {
+    let run = std::env::var("TEST_RUN").unwrap_or_default();
+    format!("--label=sous-realtime-test-run={run}")
 }
 
 fn container_name(port: u16) -> String {

@@ -1,24 +1,17 @@
 #!/bin/sh
-# Installs the official SDKs of Centrifugo from their lock files, and tests the server with them. It
-# is target/debug/sous-realtime, or with --image the Docker image. With --centrifugo it is Centrifugo
-# itself, which shows that the tests expect the right things. Other arguments choose test files.
+# Installs the official SDKs of Centrifugo from their lock files, and runs the tests with them.
+# tests/sdk/README.md explains the options.
 set -eu
 
 cd "$(dirname "$0")/.."
 export SERVER=sous-realtime
 
-case "${1:-}" in
---centrifugo)
+if [ "${1:-}" = --centrifugo ]; then
     export SERVER=centrifugo
     shift
-    ;;
---image)
-    export TEST_IMAGE=sous-realtime:test
-    docker build -f Dockerfile -t "$TEST_IMAGE" ../..
-    shift
-    ;;
-*) cargo build -p sous-realtime ;;
-esac
+elif [ -z "${TEST_IMAGE:-}" ]; then
+    cargo build
+fi
 
 cd tests/sdk
 pnpm install --frozen-lockfile

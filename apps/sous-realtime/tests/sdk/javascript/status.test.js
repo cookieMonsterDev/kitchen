@@ -119,6 +119,24 @@ ownSuite('status', () => {
     assert.deepEqual(await statusNow(), { status: 'ready', hidden: true });
   });
 
+  test('the backend hides a user, and shows them again', async (t) => {
+    const user = uniqueName('robot');
+    const watcher = await connected(t);
+    const subscription = await subscribed(watcher, 'status', { data: { ids: [user] } });
+    const next = async () => names(Object.entries((await subscription.events.next('publication')).data));
+    await connectedAs(t, user);
+    assert.deepEqual(await next(), { [user]: 'ready' });
+    for (const [hidden, status] of [
+      [true, 'offline'],
+      [false, 'ready'],
+    ]) {
+      // No SDK has this method.
+      const response = await requestApi('main', 'status_update', { body: JSON.stringify({ id: user, hidden }) });
+      assert.deepEqual(await response.json(), { result: {} });
+      assert.deepEqual(await next(), { [user]: status });
+    }
+  });
+
   test('errors reach the application', async (t) => {
     const client = await connectedAs(t, uniqueName('user'));
     const set = (status) => client.rpc('status:set', { status });

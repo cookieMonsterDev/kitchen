@@ -11,6 +11,7 @@ mod redis;
 mod server;
 mod stream;
 mod token;
+mod webhooks;
 
 use std::time::{Duration, Instant};
 
@@ -21,11 +22,12 @@ pub use client::Client;
 pub use http::{HttpConnection, serve};
 pub use proxy::Proxy;
 pub use random::Random;
-pub use reader::{Event, Message, Reader, publish_numbers};
+pub use reader::{Event, Reader, publish_numbers};
 pub use redis::Redis;
 pub use server::{API_KEY, Server, ServerConfig, run_to_exit};
 pub use stream::StreamClient;
 pub use token::{TOKEN_SECRET, seconds_from_now, token};
+pub use webhooks::{WebhookBackend, failure};
 
 /// Lets this process have as many connections as the system allows. The usual limit is close to
 /// what some tests need.
@@ -43,7 +45,12 @@ pub const PATIENCE: Duration = Duration::from_secs(20);
 
 /// Waits for something that no message announces.
 pub async fn wait_until(what: &str, is_true: impl AsyncFn() -> bool) {
-    let deadline = Instant::now() + PATIENCE;
+    wait_at_most(PATIENCE, what, is_true).await;
+}
+
+/// Like [`wait_until`], for what takes longer.
+pub async fn wait_at_most(time: Duration, what: &str, is_true: impl AsyncFn() -> bool) {
+    let deadline = Instant::now() + time;
     while !is_true().await {
         assert!(Instant::now() < deadline, "still not: {what}");
         sleep(Duration::from_millis(10)).await;

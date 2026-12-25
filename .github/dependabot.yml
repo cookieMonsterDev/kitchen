@@ -45,6 +45,34 @@ updates:
       release-tools:
         update-types: [minor, patch]
 
+  # The official SDKs of Centrifugo, with which sous-realtime is tested.
+  - package-ecosystem: npm
+    directory: /apps/sous-realtime/tests/sdk
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+      semver-major-days: 14
+    labels: [dependencies]
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      sous-realtime-sdk-tests:
+        update-types: [minor, patch]
+
+  - package-ecosystem: pip
+    directory: /apps/sous-realtime/tests/sdk/python
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+      semver-major-days: 14
+    labels: [dependencies]
+    commit-message:
+      prefix: build
+      include: scope
+
   - package-ecosystem: docker
     directories: [/apps/sous-files, /apps/sous-realtime]
     schedule:

@@ -21,33 +21,20 @@ The source of the documentation is in [`sous-docs`](../sous-docs/src/content/doc
 ## Test it
 
 ```sh
-cargo test -p sous-realtime
+cargo test -p sous-realtime                      # no services needed
+apps/sous-realtime/scripts/test-e2e.sh           # end to end, also with the official SDKs of Centrifugo
+apps/sous-realtime/scripts/test-e2e.sh --image   # the same against the Docker image
+apps/sous-realtime/scripts/test-e2e.sh --redis   # the same with two nodes that share a Redis
+apps/sous-realtime/scripts/test-e2e.sh --valkey  # the same with Valkey
 ```
 
-The same end-to-end tests also run against the Docker image:
+The script needs Node.js, pnpm and Python for the [tests with the SDKs](tests/sdk/README.md), and Docker for its options. It starts the pinned Redis or Valkey of [`compose.test.yaml`](compose.test.yaml) and removes it afterwards.
 
-```sh
-docker build -f apps/sous-realtime/Dockerfile -t sous-realtime:test .
-TEST_IMAGE=sous-realtime:test cargo test -p sous-realtime --test e2e
-```
+The [tests of failures](tests/e2e/failures/mod.rs) stop Redis, nodes and clients. Those that need a Redis to break are ignored, and only `--redis` and `--valkey` run them. Each starts one of its own with Docker, from the image that `TEST_REDIS_IMAGE` names, which the script sets.
 
-They run against several nodes that share a Redis or Valkey, too:
+Other arguments of the script choose tests, as for `cargo test`: `test-e2e.sh --redis failures::nodes -- --nocapture`. The tests with the SDKs always run.
 
-```sh
-TEST_REDIS_URL=redis://127.0.0.1:6379 TEST_NODES=2 cargo test -p sous-realtime --test e2e
-```
-
-The [tests of failures](tests/e2e/failures/mod.rs) stop Redis, nodes and clients. Those that need a Redis start one of their own with Docker, and are skipped unless `TEST_REDIS_URL` or `TEST_REDIS_IMAGE` is set, which names another image:
-
-```sh
-TEST_REDIS_IMAGE=valkey/valkey:9.2.2-alpine cargo test -p sous-realtime --test e2e failures
-```
-
-The tests with the official SDKs of Centrifugo need Node.js, pnpm and Python. [Their README](tests/sdk/README.md) explains them:
-
-```sh
-apps/sous-realtime/scripts/test-sdk.sh
-```
+To test with another number of nodes, name your own Redis: `TEST_REDIS_URL=redis://127.0.0.1:6379 TEST_NODES=3 cargo test -p sous-realtime`.
 
 The [comparison with Centrifugo](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/performance/#how-it-was-measured) needs Docker too. It can also compare a change with an earlier build, to which you have given a tag:
 

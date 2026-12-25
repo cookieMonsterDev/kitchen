@@ -13,9 +13,9 @@ const CENTRIFUGO_IMAGE =
   'centrifugo/centrifugo:v6.10.6@sha256:dd6be8f36884d40c4e71196881b53afd0c10022133facb0d81acff585c4bc0fc';
 const BINARY = fileURLToPath(new URL('../../../../../target/debug/sous-realtime', import.meta.url));
 
-/** On all containers of these tests, with the process that started the run as the value. */
-const LABEL = 'sous-realtime-sdk-tests';
-export const RUN = process.env.SDK_TESTS_RUN ?? String(process.pid);
+/** Names this run of the tests on its containers. scripts/test-e2e.sh chooses it to find them, too. */
+export const RUN = process.env.TEST_RUN ?? String(process.pid);
+const LABEL = `sous-realtime-test-run=${RUN}`;
 
 const START_TIMEOUT_MS = 20_000;
 const STOP_TIMEOUT_MS = 40_000;
@@ -52,8 +52,9 @@ export async function checkRequirements() {
   }
 }
 
-/** Starts nodes that share everything, and waits until they are ready. */
-export async function startNodes(configuration, backendUrl, count) {
+/** Starts as many nodes as `TEST_NODES` says, which share everything, and waits until they are ready. */
+export async function startNodes(configuration, backendUrl) {
+  const count = Number(process.env.TEST_NODES ?? 1);
   const url = SERVER === 'sous-realtime' ? process.env.TEST_REDIS_URL : undefined;
   if (count > 1 && !url) {
     throw new Error('several nodes need TEST_REDIS_URL');
@@ -89,7 +90,7 @@ export async function removeContainers() {
   if (!image) {
     return;
   }
-  const { stdout } = await run('docker', ['ps', '--all', '--quiet', '--filter', `label=${LABEL}=${RUN}`]);
+  const { stdout } = await run('docker', ['ps', '--all', '--quiet', '--filter', `label=${LABEL}`]);
   const containers = stdout.split('\n').filter(Boolean);
   if (containers.length > 0) {
     await run('docker', ['rm', '--force', ...containers]);
@@ -165,7 +166,7 @@ function commandFor(configuration, backendUrl, port, redis) {
 
   const isCentrifugo = SERVER === 'centrifugo';
   const shared = [
-    ...['run', '--rm', '--name', containerName(port), '--label', `${LABEL}=${RUN}`],
+    ...['run', '--rm', '--name', containerName(port), '--label', LABEL],
     ...['--publish', `127.0.0.1:${port}:${isCentrifugo ? 8000 : 8080}`],
     ...['--add-host', 'host.docker.internal:host-gateway'],
   ];

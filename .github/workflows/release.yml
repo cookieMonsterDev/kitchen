@@ -237,7 +237,7 @@ jobs:
         working-directory: release-assets
         run: |
           set -euo pipefail
-          LC_ALL=C sha256sum * > "${RUNNER_TEMP}/checksums.txt"
+          LC_ALL=C sha256sum -- * > "${RUNNER_TEMP}/checksums.txt"
           mv "${RUNNER_TEMP}/checksums.txt" "${{ matrix.app }}_${{ matrix.version }}_checksums.txt"
           cat "${{ matrix.app }}_${{ matrix.version }}_checksums.txt"
       - name: Attest build provenance

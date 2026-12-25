@@ -45,8 +45,7 @@ async fn clients_whose_connections_break_miss_nothing() {
     let (published, ()) = join!(publish, cut);
     for reader in &mut readers {
         reader.read_until(published.len() as u64).await;
-        assert_eq!(reader.messages(), published);
-        assert_eq!(reader.count(&Event::Gap), 0);
+        reader.assert_has_everything(&published);
     }
 }
 

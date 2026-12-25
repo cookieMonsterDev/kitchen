@@ -10,9 +10,6 @@
     "node": ">=24.0.0",
     "pnpm": ">=12"
   },
-  "scripts": {
-    "test": "node run.js"
-  },
   "dependencies": {
     "centrifuge": "5.8.0",
     "eventsource": "5.1.7",

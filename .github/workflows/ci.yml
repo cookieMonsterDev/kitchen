@@ -129,6 +129,13 @@ jobs:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/setup@v3
+        if: matrix.pnpm
+        with:
+          working-directory: ${{ matrix.pnpm }}
+          runtime: node@26
+          cache: true
+          install: false
       - run: ${{ matrix.script }} ${{ matrix.arguments }}
 
   docs:
@@ -167,7 +174,9 @@ jobs:
       - run: |
           docker run --rm -v "${GITHUB_WORKSPACE}:/src:ro" -w /src \
             ghcr.io/google/osv-scanner:v2.7.1@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde \
-            scan source --lockfile=Cargo.lock --lockfile=apps/sous-docs/pnpm-lock.yaml --lockfile=.github/release/pnpm-lock.yaml
+            scan source --lockfile=Cargo.lock --lockfile=apps/sous-docs/pnpm-lock.yaml --lockfile=.github/release/pnpm-lock.yaml \
+            --lockfile=apps/sous-realtime/tests/sdk/pnpm-lock.yaml \
+            --lockfile=apps/sous-realtime/tests/sdk/python/requirements.txt
 
   # The only check that the branch rulesets (`develop` and `master`) require. A new job needs no
   # change in the settings: list it under `needs`. Without `always()` this job would be skipped

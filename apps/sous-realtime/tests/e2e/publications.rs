@@ -69,6 +69,29 @@ async fn a_client_publishes_to_others_and_itself() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_broadcast_reaches_every_channel_that_can_exist() {
+    let server = ServerConfig::new().start().await;
+    let mut clients = Vec::new();
+    for channel in ["news", "weather"] {
+        let mut client = Client::connect(server.address()).await;
+        client.subscribe(channel).await;
+        clients.push((channel, client));
+    }
+    let data = json!({ "text": CONTENT_MARKER });
+    let broadcast = json!({ "channels": ["news", "unknown:1", "weather"], "data": data });
+    let result = server.result("broadcast", broadcast).await;
+    let responses = result["responses"].as_array().unwrap();
+    assert_eq!(responses.len(), 3);
+    assert_eq!(responses[0], json!({ "result": {} }));
+    assert_eq!(responses[1]["error"]["code"], 102, "{result}");
+    assert_eq!(responses[2], json!({ "result": {} }));
+    for (channel, client) in &mut clients {
+        let expected = ((*channel).to_owned(), data.clone());
+        assert_eq!(client.publication().await, expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_arrives_after_unsubscribing() {
     let server = ServerConfig::new().start().await;
     let mut client = Client::connect(server.address()).await;

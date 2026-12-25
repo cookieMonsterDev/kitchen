@@ -1,13 +1,5 @@
-// Runs the tests with the official SDKs against one server:
-//
-//   SERVER=centrifugo node run.js
-//   SERVER=sous-realtime node run.js                               target/debug/sous-realtime
-//   SERVER=sous-realtime TEST_IMAGE=sous-realtime:test node run.js
-//
-// With `TEST_REDIS_URL`, sous-realtime shares everything through this Redis or Valkey, and `TEST_NODES`
-// says how many nodes it has. Clients and requests then get them in turns.
-//
-// Arguments choose test files, such as `javascript/recovery.test.js` or `python/test_api.py`.
+// Runs the tests with the official SDKs against one server. Start it with scripts/test-sdk.sh, as
+// README.md explains.
 
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -19,7 +11,7 @@ import { startBackend } from './support/backend.js';
 import { API_KEY, ASKING, MAIN, STRICT, TOKEN_SECRET } from './support/configuration.js';
 import * as server from './support/server.js';
 
-env.SDK_TESTS_RUN = server.RUN;
+env.TEST_RUN = server.RUN;
 // The SDKs would ask a proxy of the environment even for this host.
 env.NO_PROXY = '127.0.0.1';
 env.no_proxy = env.NO_PROXY;
@@ -44,7 +36,7 @@ async function main() {
 
   const configurations = Object.entries({ main: MAIN, strict: STRICT, asking: ASKING });
   const starts = configurations.map(async ([name, configuration]) => {
-    const started = await server.startNodes(configuration, backendUrl, Number(env.TEST_NODES ?? 1));
+    const started = await server.startNodes(configuration, backendUrl);
     servers.push(...started);
     return [name, started.map((node) => node.address)];
   });
@@ -102,7 +94,7 @@ async function cleanUp() {
   backend?.stop();
 }
 
-for (const signal of ['SIGINT', 'SIGTERM']) {
+for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM']) {
   process.on(signal, async () => {
     await cleanUp();
     exit(1);

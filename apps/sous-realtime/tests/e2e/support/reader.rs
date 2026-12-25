@@ -86,6 +86,13 @@ impl Reader {
         events.iter().filter(|other| *other == event).count()
     }
 
+    /// Checks that the client got every message of a channel with a history, without being told
+    /// anything.
+    pub fn assert_has_everything(&self, published: &[Message]) {
+        assert_eq!(self.messages(), published);
+        assert_eq!(self.count(&Event::Gap), 0);
+    }
+
     /// Waits until the client has learned that it may have missed something.
     pub async fn learns_of_gap(&mut self) {
         let is_told = |events: &[Event]| events.contains(&Event::Gap);

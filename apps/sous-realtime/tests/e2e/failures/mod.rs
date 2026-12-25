@@ -37,6 +37,9 @@ const NAMESPACES: &str = "[default]
     [room.activity.typing]
     lifetime = \"10m\"";
 
+/// More time than nodes need to give up one that is away.
+const GIVE_UP_TIME: Duration = Duration::from_secs(40);
+
 fn config() -> ServerConfig {
     ServerConfig::new()
         .set("NAMESPACES", NAMESPACES)

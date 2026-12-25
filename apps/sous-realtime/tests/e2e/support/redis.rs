@@ -1,19 +1,13 @@
-use std::{
-    io::{Write, stderr},
-    process::{Command, Stdio},
-};
+use std::process::{Command, Stdio};
 
 use redis::{Client, FromRedisValue, aio::MultiplexedConnection};
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
 use super::{
-    server::{free_port, image},
+    server::{free_port, run_label},
     wait_until,
 };
-
-const DEFAULT_IMAGE: &str =
-    "redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2";
 
 /// What Docker says when another container or another process has the port.
 const PORT_IS_TAKEN: [&str; 2] = ["port is already allocated", "address already in use"];
@@ -25,24 +19,10 @@ pub struct Redis {
     port: u16,
 }
 
-/// Says why a test does nothing. The message is not captured like others of a test that passes.
-fn skip(reason: &str) {
-    let _ = writeln!(stderr(), "skipped: {reason}");
-}
-
 impl Redis {
-    /// Returns `None` when the test has to be skipped.
-    pub async fn start() -> Option<Self> {
-        let named = std::env::var("TEST_REDIS_IMAGE");
-        if named.is_err() && std::env::var("TEST_REDIS_URL").is_err() {
-            skip("it breaks a Redis of its own, which needs TEST_REDIS_IMAGE or TEST_REDIS_URL");
-            return None;
-        }
-        if image().is_some() {
-            skip("it needs the processes of the servers, and TEST_IMAGE runs them in containers");
-            return None;
-        }
-        let image = named.unwrap_or_else(|_| DEFAULT_IMAGE.to_owned());
+    pub async fn start() -> Self {
+        let image = std::env::var("TEST_REDIS_IMAGE").expect("TEST_REDIS_IMAGE names an image");
+        let label = run_label();
         let redis = loop {
             let port = free_port();
             let redis = Self {
@@ -51,7 +31,7 @@ impl Redis {
             };
             let publish = format!("--publish=127.0.0.1:{port}:6379");
             let mut run = vec!["run", "--detach", "--name", &redis.container, &publish];
-            run.push(&image);
+            run.extend([label.as_str(), &image]);
             run.extend(["--save", "", "--appendonly", "no"]);
             match try_docker(&run).await {
                 Ok(()) => break redis,
@@ -61,7 +41,7 @@ impl Redis {
             }
         };
         redis.wait_until_up().await;
-        Some(redis)
+        redis
     }
 
     pub fn address(&self) -> String {

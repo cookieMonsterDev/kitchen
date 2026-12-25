@@ -519,7 +519,7 @@ async fn malformed_data_harms_only_the_connection_that_sends_it() {
         misbehave_all(SEED + CLIENTS, 25),
     );
     reader.read_until(500).await;
-    assert_eq!(reader.messages(), published);
+    reader.assert_has_everything(&published);
     assert_eq!(reader.count(&Event::Subscribed), 1);
     wait_until_memory_is_free(&server, before).await;
 

@@ -1,0 +1,25 @@
+# What the nodes under test share. scripts/test-e2e.sh starts and stops one of these.
+name: sous-realtime-test
+
+services:
+  redis:
+    profiles: [redis]
+    image: redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
+    command: --save "" --appendonly no
+    ports:
+      - "127.0.0.1:56379:6379"
+    healthcheck:
+      test: redis-cli ping
+      interval: 1s
+      retries: 30
+
+  valkey:
+    profiles: [valkey]
+    image: valkey/valkey:9.2.2-alpine@sha256:63acba13b60aa26caba528dd1db935fc635607daf043cd49f76162187059784c
+    command: --save "" --appendonly no
+    ports:
+      - "127.0.0.1:56379:6379"
+    healthcheck:
+      test: valkey-cli ping
+      interval: 1s
+      retries: 30
