@@ -8,13 +8,13 @@ use std::{
 use tokio::time::sleep;
 use uuid::Uuid;
 
-use super::{Inbox, Node, NodeConfig, agenda::WINDOW};
+use super::{Inbox, Node, agenda::WINDOW};
 use crate::{
     auth::Auth,
     backend::Backend,
     config::{
-        self, Access, AllowedOrigins, BackendSettings, Limits, RedisSettings, StatusSettings,
-        Timeouts, TokenSettings,
+        self, Access, AllowedOrigins, BackendSettings, Limits, NodeConfig, RedisSettings,
+        StatusSettings, Timeouts, TokenSettings,
     },
     protocol::Publication,
     telemetry::Telemetry,

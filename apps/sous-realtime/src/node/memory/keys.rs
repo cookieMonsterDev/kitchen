@@ -3,10 +3,8 @@ use std::{
     sync::Arc,
 };
 
-use super::Millis;
-
-/// How long a message with the same key is not published again.
-const LIFETIME: Millis = 5 * 60 * 1000;
+use super::{Millis, stream::after};
+use crate::node::history::KEY_LIFETIME;
 
 /// The idempotency keys of the messages to one channel.
 #[derive(Default)]
@@ -30,7 +28,7 @@ impl Keys {
 
     pub fn insert(&mut self, key: &str, offset: u64, now: Millis) {
         let key = Arc::<str>::from(key);
-        let expires_at = now + LIFETIME;
+        let expires_at = after(now, KEY_LIFETIME);
         self.expiries.push_back((expires_at, Arc::clone(&key)));
         self.published.insert(key, Published { offset, expires_at });
     }

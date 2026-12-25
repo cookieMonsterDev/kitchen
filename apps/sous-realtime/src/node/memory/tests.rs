@@ -243,18 +243,16 @@ fn reads_the_history_in_both_directions() {
 #[test]
 fn a_history_request_needs_a_position_that_exists() {
     let memory = memory();
-    let epoch = memory.publish_many(3).epoch;
-    let since = |offset, epoch: &str| StreamPosition {
-        offset,
+    memory.publish_many(3);
+    let since = |epoch: &str| StreamPosition {
+        offset: 1,
         epoch: epoch.to_owned(),
     };
     for limit in [0, -1] {
-        let other = memory.read(limit, Some(&since(1, "other")), false);
+        let other = memory.read(limit, Some(&since("other")), false);
         assert_eq!(other, Err(ClientError::UNRECOVERABLE_POSITION));
-        let before_the_start = memory.read(limit, Some(&since(0, &epoch)), true);
-        assert_eq!(before_the_start, Err(ClientError::BAD_REQUEST));
     }
-    let without_epoch = memory.read(-1, Some(&since(1, "")), false);
+    let without_epoch = memory.read(-1, Some(&since("")), false);
     assert_eq!(without_epoch.unwrap(), [2, 3]);
 }
 

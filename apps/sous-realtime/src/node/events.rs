@@ -185,6 +185,32 @@ impl State {
 }
 
 impl Node {
+    /// Lets the backend learn whether the channel has subscribers, if it wants to.
+    pub(super) fn check_occupied(&self, channel: &str) {
+        let namespace = self.config.namespaces.of(channel);
+        let Some(namespace) = namespace.filter(|namespace| namespace.webhooks) else {
+            return;
+        };
+        if self.feed(channel).is_some() {
+            return;
+        }
+        if let Some(redis) = &self.redis {
+            redis.check_occupied(channel);
+            return;
+        }
+        let subject = Subject::Channel(channel.into());
+        let is_there = || self.channels.contains(channel);
+        self.events.check(subject, namespace.empty_delay, is_there);
+    }
+
+    /// Lets the backend learn that a user has come online or gone offline, if it wants to.
+    pub(super) fn check_user(&self, user: &Arc<str>, is_online: bool) {
+        if self.config.statuses.webhooks {
+            let user = Subject::User(Arc::clone(user));
+            self.events.check(user, Duration::ZERO, || is_online);
+        }
+    }
+
     /// Tells the backend what has changed, again and again. The node needs this once, on any thread.
     pub async fn run_webhooks(&self) {
         if let Some(webhooks) = &self.webhooks {

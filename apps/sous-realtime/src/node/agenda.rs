@@ -27,19 +27,19 @@ impl<T> Default for Agenda<T> {
 
 impl<T: Ord> Agenda<T> {
     /// The [`Clock`] has to be woken after that, unless this is a visit of it.
-    pub fn add(&mut self, due: Instant, event: T) {
-        self.0.insert((due, event));
+    pub fn add(&mut self, due: Instant, chore: T) {
+        self.0.insert((due, chore));
     }
 
-    pub fn remove(&mut self, due: Instant, event: T) {
-        self.0.remove(&(due, event));
+    pub fn remove(&mut self, due: Instant, chore: T) {
+        self.0.remove(&(due, chore));
     }
 
     pub fn take_due(&mut self, now: Instant) -> Option<T> {
         if self.next()? > now {
             return None;
         }
-        self.0.pop_first().map(|(_, event)| event)
+        self.0.pop_first().map(|(_, chore)| chore)
     }
 
     pub fn next(&self) -> Option<Instant> {

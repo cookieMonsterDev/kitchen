@@ -2,11 +2,9 @@
 
 use std::time::Duration;
 
-use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use prost::Message;
 use redis::{Cmd, FromRedisValue, Value};
-use uuid::Uuid;
 
 use super::{
     Down, Redis,
@@ -18,12 +16,12 @@ use super::{
 use crate::{
     codes::ClientError,
     config::Namespace,
-    node::{PublishOptions, Recovery},
+    node::{
+        PublishOptions, Recovery,
+        history::{Epoch, KEY_LIFETIME},
+    },
     protocol::{HistoryRequest, HistoryResult, Publication, StreamPosition},
 };
-
-/// How long a message with the same key is not published again.
-const KEY_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// How long the position of a channel is remembered at least after its last use. The node uses it
 /// again and again while it has subscribers, see [`Redis::keep_positions`].
@@ -51,21 +49,22 @@ impl Redis {
             return Ok(StreamPosition::default());
         }
         let topic = session.keys.topic(Topic::Channel(channel));
-        let (position, log) = (session.keys.position(channel), session.keys.log(channel));
+        let position_key = session.keys.position(channel);
+        let history_key = session.keys.history(channel);
         let once = options.idempotency_key.as_ref();
         let once = once.map(|key| session.keys.once(channel, key));
-        let keys = [&*position, &*log, &*topic].into_iter();
+        let keys = [&*position_key, &*history_key, &*topic].into_iter();
         let keys: Vec<_> = keys.chain(once.as_deref()).collect();
         let mut call = PUBLISH.call(&keys);
         call.arg(message)
-            .arg(new_epoch())
+            .arg(Epoch::new().as_str())
             .arg(history.map_or(0, |namespace| namespace.history_size))
             .arg(history.map_or(0, |namespace| millis(namespace.history_ttl)))
             .arg(history.map_or(0, |namespace| millis(position_ttl(namespace))))
             // As texts of the same length they compare like numbers, which Lua cannot do.
             .arg(format!("{:020}", options.version))
             .arg(&options.version_epoch)
-            .arg(millis(KEY_TTL));
+            .arg(millis(KEY_LIFETIME));
         let (offset, epoch) = session.run(&call).await?;
         Ok(StreamPosition { offset, epoch })
     }
@@ -77,16 +76,12 @@ impl Redis {
         request: &HistoryRequest,
         max_bytes: usize,
     ) -> Result<HistoryResult, ClientError> {
-        let since = request.since.as_ref();
-        if request.reverse && since.is_some_and(|since| since.offset == 0) {
-            return Err(ClientError::BAD_REQUEST);
-        }
         let session = self.link.session()?;
         let mut call = stream_call(&session, &HISTORY, &request.channel, namespace);
         call.arg(request.limit)
             .arg(max_bytes)
             .arg(u8::from(request.reverse));
-        add_position(&mut call, since);
+        add_position(&mut call, request.since.as_ref());
         let result: Vec<Value> = session.run(&call).await?;
         let Ok::<[_; 3], _>([epoch, offset, messages]) = result.try_into() else {
             return Err(ClientError::UNRECOVERABLE_POSITION);
@@ -111,7 +106,7 @@ impl Redis {
     pub async fn remove_history(&self, channel: &str) -> Result<(), Down> {
         let session = self.link.session()?;
         session
-            .run(redis::cmd("UNLINK").arg(session.keys.log(channel)))
+            .run(redis::cmd("UNLINK").arg(session.keys.history(channel)))
             .await
     }
 
@@ -158,8 +153,9 @@ pub fn recovery((epoch, offset, is_complete, messages): Recovered) -> redis::Red
 /// Begins a call with what `recover` and `history` have in common.
 fn stream_call(session: &Session, script: &Script, channel: &str, namespace: &Namespace) -> Cmd {
     let keys = &session.keys;
-    let mut call = script.call(&[&keys.position(channel), &keys.log(channel)]);
-    call.arg(new_epoch())
+    let mut call = script.call(&[&keys.position(channel), &keys.history(channel)]);
+    // Redis takes it if the channel has none.
+    call.arg(Epoch::new().as_str())
         .arg(millis(namespace.history_ttl))
         // Clients can ask for channels with any name, and most of these never get a message.
         .arg(millis(MIN_POSITION_TTL))
@@ -196,11 +192,6 @@ pub fn position_ttl(namespace: &Namespace) -> Duration {
 
 pub fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
-}
-
-/// Eight random letters. Redis takes them if the channel has no epoch.
-fn new_epoch() -> String {
-    BASE64_URL_SAFE_NO_PAD.encode(&Uuid::new_v4().into_bytes()[..6])
 }
 
 #[cfg(test)]

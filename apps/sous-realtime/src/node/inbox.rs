@@ -35,7 +35,7 @@ pub enum ShardMessage {
     Request(SessionId, Bytes, oneshot::Sender<bool>),
     Control(Arc<Control>),
     /// All clients have to connect again.
-    RenewClients,
+    SendClientsAway,
     /// Asks for the channels on the shard whose names fit, and the number of subscribers.
     ListChannels(Arc<ChannelPattern>, mpsc::UnboundedSender<(String, u32)>),
 }

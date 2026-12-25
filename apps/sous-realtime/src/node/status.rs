@@ -16,11 +16,13 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{
+    Node,
     agenda::{Agenda, Clock, WINDOW},
     stripes::Stripes,
 };
 use crate::{
     access::unix_seconds,
+    codes::ClientError,
     config::{OFFLINE, StatusSettings},
 };
 
@@ -39,14 +41,14 @@ pub struct Statuses {
 #[derive(Default)]
 struct Stripe {
     records: HashMap<Arc<str>, Record>,
-    agenda: Agenda<(Event, Arc<str>)>,
+    agenda: Agenda<(Chore, Arc<str>)>,
     /// Those who are offline, from the one who has been for the longest time.
     offline: BTreeSet<(Instant, Arc<str>)>,
 }
 
 /// What is due for a user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Event {
+enum Chore {
     /// The watchers learn what has changed.
     Tell,
     /// The status of a connection that ended no longer counts, unless the connection came back.
@@ -71,9 +73,9 @@ struct Record {
     told: Seen,
     /// Whether the user was online when somebody was last told about that.
     was_online: bool,
-    /// Whether [`Event::Tell`] is on the agenda.
+    /// Whether [`Chore::Tell`] is on the agenda.
     is_planned: bool,
-    /// Whether [`Event::Leave`] is on the agenda. It may find that the connection came back.
+    /// Whether [`Chore::Leave`] is on the agenda. It may find that the connection came back.
     is_leaving: bool,
     /// The place in [`Stripe::offline`].
     offline_since: Option<Instant>,
@@ -320,7 +322,7 @@ impl Statuses {
         come_or_go: impl Fn(&Arc<str>, bool),
     ) -> Option<Instant> {
         let mut stripe = self.stripes.at(index);
-        while let Some((event, user)) = stripe.agenda.take_due(now) {
+        while let Some((chore, user)) = stripe.agenda.take_due(now) {
             let Stripe {
                 records,
                 agenda,
@@ -329,8 +331,8 @@ impl Statuses {
             let Some(record) = records.get_mut(&user) else {
                 continue;
             };
-            match event {
-                Event::Tell => {
+            match chore {
+                Chore::Tell => {
                     record.is_planned = false;
                     let seen = record.seen();
                     if seen != record.told {
@@ -343,7 +345,7 @@ impl Statuses {
                         come_or_go(&user, record.was_online);
                     }
                 }
-                Event::Leave => {
+                Chore::Leave => {
                     record.is_leaving = false;
                     let is_left = |other: &Contribution| other.until.is_none_or(|time| time > now);
                     record.contributions.retain(is_left);
@@ -424,7 +426,7 @@ impl Record {
     fn plan(
         &mut self,
         user: &Arc<str>,
-        agenda: &mut Agenda<(Event, Arc<str>)>,
+        agenda: &mut Agenda<(Chore, Arc<str>)>,
         offline: &mut BTreeSet<(Instant, Arc<str>)>,
         now: Instant,
     ) {
@@ -433,7 +435,7 @@ impl Record {
             && let Some(time) = ends.min()
         {
             self.is_leaving = true;
-            agenda.add(time, (Event::Leave, Arc::clone(user)));
+            agenda.add(time, (Chore::Leave, Arc::clone(user)));
         }
         if self.is_online() {
             if let Some(time) = self.offline_since.take() {
@@ -447,8 +449,58 @@ impl Record {
         let is_told = self.seen() == self.told && self.is_online() == self.was_online;
         if !self.is_planned && !is_told {
             self.is_planned = true;
-            agenda.add(now + WINDOW, (Event::Tell, Arc::clone(user)));
+            agenda.add(now + WINDOW, (Chore::Tell, Arc::clone(user)));
         }
+    }
+}
+
+impl Node {
+    /// Adds a connection to those that decide the status of its user. `is_hidden` changes whether
+    /// others may know the status, if it is there.
+    pub async fn enter_status(
+        &self,
+        user: &Arc<str>,
+        connection: Uuid,
+        is_hidden: Option<bool>,
+    ) -> Result<(), ClientError> {
+        let Some(redis) = self.redis.as_ref().filter(|_| self.statuses.is_enabled()) else {
+            self.statuses.enter(user, connection, is_hidden, None);
+            return Ok(());
+        };
+        let user_only = std::slice::from_ref(user);
+        let elsewhere = match redis.statuses_of(user_only, is_hidden).await {
+            Ok(statuses) => statuses.into_iter().next(),
+            // The others would see somebody who is to be hidden.
+            Err(down) if is_hidden.is_some() => return Err(down.into()),
+            Err(_) => None,
+        };
+        let name = elsewhere.as_ref().map(|status| &*status.status);
+        self.statuses.enter(user, connection, None, name);
+        if let Some(status) = elsewhere {
+            self.statuses.remember_hidden(user, status.hidden);
+        }
+        Ok(())
+    }
+
+    /// What is true about some users, also if it is hidden from others.
+    pub async fn statuses(&self, users: &[Arc<str>]) -> Result<Vec<Status>, ClientError> {
+        if let Some(redis) = &self.redis {
+            return Ok(redis.statuses_of(users, None).await?);
+        }
+        let statuses = users.iter().map(|user| self.statuses.current(user));
+        Ok(statuses.collect())
+    }
+
+    /// Decides whether others may know the status of a user, who need not be online.
+    pub async fn hide(&self, user: &Arc<str>, is_hidden: bool) -> Result<(), ClientError> {
+        match &self.redis {
+            Some(redis) => {
+                let users = std::slice::from_ref(user);
+                redis.statuses_of(users, Some(is_hidden)).await?;
+            }
+            None => self.statuses.hide(user, is_hidden),
+        }
+        Ok(())
     }
 }
 
@@ -587,7 +639,7 @@ mod tests {
         sleep(DELAY * 2).await;
         assert!(told(&messages).await.is_empty());
 
-        // The phone goes for good, and soon after that the laptop has only a short interruption. It
+        // The phone goes for good, and soon after that the laptop is gone only for a moment. It
         // does not take over the status of the phone.
         statuses.leave(&ann, id(6));
         sleep(DELAY / 2).await;

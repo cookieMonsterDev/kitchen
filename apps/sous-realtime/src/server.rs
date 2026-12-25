@@ -21,7 +21,7 @@ use crate::{
     auth::Auth,
     backend::Backend,
     config::Config,
-    node::{Node, NodeConfig, ShardIndex},
+    node::{Node, ShardIndex},
     shard,
     telemetry::Telemetry,
     webhooks::Webhooks,
@@ -37,24 +37,13 @@ pub async fn run(config: Config, telemetry: &Telemetry) -> anyhow::Result<()> {
     let workers = config.workers.get();
     let listeners = listen(config.listen_addr, workers)
         .with_context(|| format!("cannot listen on {}", config.listen_addr))?;
-    let node_config = NodeConfig {
-        name: config.node_name,
-        namespaces: config.namespaces,
-        allow_anonymous: config.allow_anonymous,
-        allowed_origins: config.allowed_origins,
-        personal_namespace: config.personal_namespace,
-        statuses: config.statuses,
-        redis: config.redis,
-        timeouts: config.timeouts,
-        limits: config.limits,
-    };
     let auth = Auth::new(config.tokens)?;
     let backend = Backend::new(config.backend, telemetry)?;
     let webhooks = config
         .webhook
         .map(|settings| Webhooks::new(settings, telemetry.clone()));
     let webhooks = webhooks.transpose()?;
-    let (node, inboxes) = Node::new(node_config, auth, backend, webhooks, workers);
+    let (node, inboxes) = Node::new(config.node, auth, backend, webhooks, workers);
     let node = Arc::new(node);
     telemetry.observe(&node);
     let api = Api::new(Arc::clone(&node), config.api_keys, telemetry);

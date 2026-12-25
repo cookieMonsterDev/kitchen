@@ -4,15 +4,13 @@ use std::{
     time::Duration,
 };
 
-use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use uuid::Uuid;
 
 use super::{Millis, keys::Keys};
 use crate::{
     codes::ClientError,
     config::Namespace,
-    node::{PublishOptions, Recovery},
+    node::{PublishOptions, Recovery, history::Epoch},
     protocol::{ClientInfo, HistoryRequest, HistoryResult, Publication, StreamPosition},
 };
 
@@ -46,24 +44,6 @@ struct Extras {
 struct Version {
     number: u64,
     epoch: String,
-}
-
-/// Eight random letters.
-struct Epoch([u8; 8]);
-
-impl Epoch {
-    fn new() -> Self {
-        let mut letters = [0; 8];
-        let random = &Uuid::new_v4().into_bytes()[..6];
-        BASE64_URL_SAFE_NO_PAD
-            .encode_slice(random, &mut letters)
-            .expect("six bytes are eight letters in base64");
-        Self(letters)
-    }
-
-    fn as_str(&self) -> &str {
-        str::from_utf8(&self.0).expect("base64 is ASCII")
-    }
 }
 
 impl Stream {
@@ -161,9 +141,6 @@ impl Stream {
     ) -> Result<HistoryResult, ClientError> {
         let mut offsets = self.offsets(now);
         if let Some(since) = &request.since {
-            if request.reverse && since.offset == 0 {
-                return Err(ClientError::BAD_REQUEST);
-            }
             if !self.has_epoch(&since.epoch) {
                 return Err(ClientError::UNRECOVERABLE_POSITION);
             }

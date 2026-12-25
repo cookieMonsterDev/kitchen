@@ -24,6 +24,7 @@ use super::{
     schedule::Pace,
     stream::Stream,
     subscribe::Subscription,
+    subscribers::SubscriberKey,
     tasks::Renewer,
 };
 use crate::{
@@ -120,10 +121,10 @@ pub struct Input {
     /// What has to end before the client is heard again.
     job: Option<Job>,
     /// Whether something that was read already has to wait.
-    is_interrupted: bool,
+    is_paused: bool,
     /// The commands of the current message that have to wait.
     commands: Vec<u8>,
-    /// The start of a frame. After an interruption, complete frames can be in front of it.
+    /// The start of a frame. After a pause, complete frames can be in front of it.
     bytes: Vec<u8>,
     /// The payload of the fragments so far, when a message has several.
     fragments: Option<Vec<u8>>,
@@ -200,6 +201,12 @@ impl Connection {
             conn_info: self.conn_info(),
             chan_info: channel_info,
         }
+    }
+
+    /// The key of this connection in a channel where it has this place.
+    pub fn subscriber(&self, place: usize) -> SubscriberKey {
+        let wire = self.wire;
+        SubscriberKey { wire, place }
     }
 
     /// Queues a reply. It is sent with the next [`Self::flush`].
@@ -389,8 +396,8 @@ impl Connection {
                 return Poll::Pending;
             }
             let mut is_busy = false;
-            let was_interrupted = std::mem::take(&mut input.is_interrupted);
-            let result = if was_interrupted {
+            let was_paused = std::mem::take(&mut input.is_paused);
+            let result = if was_paused {
                 self.resume(input, shard, context)
             } else if let Some(reader) = reader {
                 let mut buffer = shard.read_buffer.borrow_mut();
@@ -509,7 +516,7 @@ impl Connection {
         let max_payload_len = shard.node.config.limits.message_bytes.get();
         let mut used = 0;
         while self.is_open()
-            && !input.is_interrupted
+            && !input.is_paused
             && let Some(frame) = websocket::read(&mut data[used..], max_payload_len)?
         {
             let payload = &data[used..][frame.payload.clone()];
@@ -568,7 +575,7 @@ impl Connection {
             }
             if input.job.is_some() || self.has_many_replies() {
                 input.commands.extend_from_slice(message);
-                input.is_interrupted = true;
+                input.is_paused = true;
                 return Ok(());
             }
             if message.is_empty() || !self.is_open() {

@@ -203,10 +203,10 @@ pub struct Push {
     pub publication: Option<Publication>,
     #[prost(message, optional, tag = "5")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub join: Option<Presence>,
+    pub join: Option<JoinOrLeave>,
     #[prost(message, optional, tag = "6")]
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub leave: Option<Presence>,
+    pub leave: Option<JoinOrLeave>,
     #[prost(message, optional, tag = "7")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsubscribe: Option<UnsubscribePush>,
@@ -233,14 +233,14 @@ impl From<Push> for Reply {
 impl Push {
     pub fn join(client: ClientInfo) -> Self {
         Self {
-            join: Some(Presence { info: Some(client) }),
+            join: Some(JoinOrLeave { info: Some(client) }),
             ..Self::default()
         }
     }
 
     pub fn leave(client: ClientInfo) -> Self {
         Self {
-            leave: Some(Presence { info: Some(client) }),
+            leave: Some(JoinOrLeave { info: Some(client) }),
             ..Self::default()
         }
     }
@@ -296,7 +296,7 @@ pub struct ClientInfo {
 
 /// A client that joined or left a channel.
 #[derive(Clone, PartialEq, prost::Message, Serialize)]
-pub struct Presence {
+pub struct JoinOrLeave {
     #[prost(message, optional, tag = "1")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub info: Option<ClientInfo>,
@@ -668,7 +668,7 @@ mod tests {
             expires: true,
             ttl: 60,
         };
-        let presence = Presence {
+        let join_or_leave = JoinOrLeave {
             info: Some(client_info()),
         };
         vec![
@@ -818,7 +818,7 @@ mod tests {
             (
                 push(Push {
                     channel: text("a"),
-                    join: Some(presence.clone()),
+                    join: Some(join_or_leave.clone()),
                     ..Default::default()
                 }),
                 r#"{"push":{"channel":"a","join":{"info":{"user":"42","client":"c1","conn_info":{"name":"Ann"},"chan_info":[1]}}}}"#,
@@ -826,7 +826,7 @@ mod tests {
             (
                 push(Push {
                     channel: text("a"),
-                    leave: Some(presence),
+                    leave: Some(join_or_leave),
                     ..Default::default()
                 }),
                 r#"{"push":{"channel":"a","leave":{"info":{"user":"42","client":"c1","conn_info":{"name":"Ann"},"chan_info":[1]}}}}"#,

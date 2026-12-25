@@ -145,8 +145,11 @@ impl Redis {
             self.begin(node, &session);
             // A node that has just started has missed all of them, but usually nobody is there yet.
             if connected.has_missed_orders && node.connections() > 0 {
-                warn!("orders of the backend are missed, so all clients have to connect again");
-                node.renew_clients();
+                warn!(
+                    "the backend has used a method such as disconnect or unsubscribe while this node \
+                     was without Redis, so all clients connect again, and what they may do is checked"
+                );
+                node.send_clients_away();
             }
             select! {
                 () = session.ended() => {}

@@ -1046,7 +1046,7 @@ async fn a_node_leaves_nothing_that_nobody_needs() {
         assert!(time_left > 0, "{key} stays for ever");
     }
     let logs = async || {
-        let logs: Vec<String> = redis.command("KEYS *:log:news").await;
+        let logs: Vec<String> = redis.command("KEYS *:history:news").await;
         logs.len()
     };
     assert_eq!(logs().await, 1);

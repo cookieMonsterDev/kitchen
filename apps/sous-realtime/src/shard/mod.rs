@@ -62,9 +62,9 @@ const MAX_EXPIRY_TIMER: Duration = Duration::from_mins(5);
 /// Time between the slices of [`Shard::close_all`].
 const CLOSE_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Time in which clients are sent away that have to connect again. All at once would come back at the
-/// same moment.
-const RENEW_TIME: Duration = Duration::from_secs(10);
+/// Time in which [`Shard::send_clients_away`] is done. All clients at once would come back at the same
+/// moment.
+const SEND_AWAY_TIME: Duration = Duration::from_secs(10);
 
 /// Messages that are taken from the inbox at once.
 const INBOX_BATCH: usize = 256;
@@ -312,8 +312,8 @@ impl Shard {
                         let _ = answer.send(self.take_request(session, message));
                     }
                     ShardMessage::Control(control) => self.control(&control),
-                    ShardMessage::RenewClients => {
-                        spawn_local(Rc::clone(&self).renew_clients());
+                    ShardMessage::SendClientsAway => {
+                        spawn_local(Rc::clone(&self).send_clients_away());
                     }
                     ShardMessage::ListChannels(pattern, answers) => {
                         for (channel, subscribers) in self.channels.borrow().iter() {
@@ -438,13 +438,13 @@ impl Shard {
     }
 
     /// Lets the clients connect again that are here now, some at a time.
-    async fn renew_clients(self: Rc<Self>) {
+    async fn send_clients_away(self: Rc<Self>) {
         let connections: Vec<_> = {
             let connections = self.connections.borrow();
             let connections = connections.iter();
             connections.map(|(_, one)| Rc::clone(one)).collect()
         };
-        let slices = (RENEW_TIME.as_millis() / CLOSE_INTERVAL.as_millis()) as usize;
+        let slices = (SEND_AWAY_TIME.as_millis() / CLOSE_INTERVAL.as_millis()) as usize;
         for some in connections.chunks(connections.len().div_ceil(slices).max(1)) {
             for connection in some {
                 connection.close(&Disconnect::INSUFFICIENT_STATE);

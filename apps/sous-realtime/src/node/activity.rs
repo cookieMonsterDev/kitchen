@@ -18,6 +18,7 @@ use uuid::Uuid;
 use super::{
     agenda::{Agenda, Clock, WINDOW},
     redis::Outdated,
+    shared,
     stripes::Stripes,
 };
 use crate::config::ActivityKind;
@@ -47,11 +48,11 @@ pub struct Doing {
 #[derive(Default)]
 struct Stripe {
     channels: HashMap<Arc<str>, Channel>,
-    agenda: Agenda<Event>,
+    agenda: Agenda<Chore>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Event {
+enum Chore {
     /// The followers of the channel learn what has changed.
     Tell(Arc<str>),
     /// The lifetime of an activity is over, unless it was renewed.
@@ -70,7 +71,7 @@ pub enum Actor {
 #[derive(Default)]
 struct Channel {
     kinds: BTreeMap<Arc<str>, Kind>,
-    /// Whether [`Event::Tell`] is on the agenda.
+    /// Whether [`Chore::Tell`] is on the agenda.
     is_planned: bool,
 }
 
@@ -206,7 +207,7 @@ impl Activities {
             actor,
         };
         if is_new && let Some(until) = until {
-            let expiry = Event::Expire {
+            let expiry = Chore::Expire {
                 doing: doing.clone(),
                 connection,
             };
@@ -340,7 +341,7 @@ impl Activities {
                 kind: Arc::clone(kind_name),
                 actor: actor.clone(),
             };
-            let expiry = Event::Expire {
+            let expiry = Chore::Expire {
                 doing: doing.clone(),
                 connection,
             };
@@ -394,11 +395,11 @@ impl Activities {
         tell: impl Fn(&str, u64, &Changes),
     ) -> Option<Instant> {
         let mut stripe = self.stripes.at(index);
-        while let Some(event) = stripe.agenda.take_due(now) {
+        while let Some(chore) = stripe.agenda.take_due(now) {
             let Stripe { channels, agenda } = &mut *stripe;
-            match event {
-                Event::Tell(name) => self.tell(channels, &name, &tell),
-                Event::Expire { doing, connection } => {
+            match chore {
+                Chore::Tell(name) => self.tell(channels, &name, &tell),
+                Chore::Expire { doing, connection } => {
                     let Some(channel) = channels.get_mut(&doing.channel) else {
                         continue;
                     };
@@ -406,7 +407,7 @@ impl Activities {
                         continue;
                     };
                     if let Some(until) = state.renewed_until(&doing.actor, connection, now) {
-                        agenda.add(until, Event::Expire { doing, connection });
+                        agenda.add(until, Chore::Expire { doing, connection });
                     } else if state.clear(&doing.actor, connection).is_some() {
                         self.announce(&mut stripe, doing, now);
                     }
@@ -421,17 +422,12 @@ impl Activities {
     }
 }
 
-/// The name that others already share, or a new one.
-fn shared<V>(found: Option<(&Arc<str>, V)>, name: &str) -> Arc<str> {
-    found.map_or_else(|| Arc::from(name), |(name, _)| Arc::clone(name))
-}
-
 impl Channel {
     /// Lets the followers learn soon what has changed.
-    fn plan(&mut self, name: &Arc<str>, agenda: &mut Agenda<Event>, now: Instant) {
+    fn plan(&mut self, name: &Arc<str>, agenda: &mut Agenda<Chore>, now: Instant) {
         if !self.is_planned {
             self.is_planned = true;
-            agenda.add(now + WINDOW, Event::Tell(Arc::clone(name)));
+            agenda.add(now + WINDOW, Chore::Tell(Arc::clone(name)));
         }
     }
 

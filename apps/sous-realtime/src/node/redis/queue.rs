@@ -9,9 +9,9 @@ use tracing::warn;
 
 use super::Down;
 
-/// Bytes that may wait. The client library would take any number, and Redis itself ends the
+/// Bytes that may wait in the [`Queue`]. The client library would take any number, and Redis itself ends the
 /// connection of a node that is too slow only when it has noticed that.
-const MAX_WAITING_BYTES: usize = 32 * 1024 * 1024;
+const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 
 /// About how much memory a message takes besides its contents.
 const OVERHEAD: usize = 100;
@@ -46,7 +46,7 @@ impl Queue {
     /// Returns `false` when too many wait already.
     fn add(&self, message: Msg) -> bool {
         let size = size(&message);
-        let is_added = self.waiting_bytes.fetch_add(size, Relaxed) + size <= MAX_WAITING_BYTES;
+        let is_added = self.waiting_bytes.fetch_add(size, Relaxed) + size <= MAX_QUEUED_BYTES;
         if is_added {
             let _ = self.sender.send(message);
         }
@@ -79,7 +79,7 @@ mod tests {
         };
         let (queue, mut messages) = Queue::new();
         let added = (0..).take_while(|_| queue.add(message())).count();
-        assert_eq!(added, MAX_WAITING_BYTES / SIZE - 1);
+        assert_eq!(added, MAX_QUEUED_BYTES / SIZE - 1);
 
         let (queue, _) = Queue::new();
         for _ in 0..2 * added {

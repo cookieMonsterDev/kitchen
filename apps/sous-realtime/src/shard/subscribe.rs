@@ -9,7 +9,7 @@ use super::{
     commands::{ORDINARY, Task},
     connection::Connection,
     feeds::{Extra, FEED_READER},
-    subscribers::Interest,
+    subscribers::{Interest, SubscriberKey},
     tasks::{Renewer, expiry},
 };
 use crate::{
@@ -234,7 +234,7 @@ impl Shard {
         let has_token = !is_server_side && !request.token.is_empty();
         let renewer = Renewer::new(namespace.backend_renews_subscriptions, has_token);
         let origin = (is_server_side, renewer);
-        let place = self.add_subscription(connection, channel, &grant, &features, origin);
+        let subscriber = self.add_subscription(connection, channel, &grant, &features, origin);
         let result = async {
             match feed {
                 Some(Feed::Activity(followed)) => {
@@ -243,7 +243,7 @@ impl Shard {
                             subscription.extra = Some(Box::new(Extra::Bound));
                         });
                     }
-                    let state = self.follow_activity(connection, channel, place, followed);
+                    let state = self.follow_activity(channel, subscriber, followed);
                     state.await.map(with_data)
                 }
                 Some(Feed::Status) => {
@@ -260,7 +260,7 @@ impl Shard {
                     }
                     let result = if features.interest.is_positioned {
                         let is_recoverable = features.is_recoverable;
-                        self.catch_up(connection, request, place, is_recoverable, max_bytes)
+                        self.catch_up(request, subscriber, is_recoverable, max_bytes)
                             .await?
                     } else {
                         SubscribeResult::default()
@@ -276,7 +276,6 @@ impl Shard {
         if self.is_to_leave(connection, channel) {
             self.silence_subscription(connection, channel);
         }
-        let subscriber = (connection.wire, place);
         if result.is_err() {
             self.end_subscription(connection, channel).await;
         } else if self
@@ -307,18 +306,18 @@ impl Shard {
         grant: &Grant,
         features: &Features,
         (is_server_side, renewer): (bool, Renewer),
-    ) -> usize {
+    ) -> SubscriberKey {
         let mut channels = self.channels.borrow_mut();
         let name = channels.name(channel);
         let name = name.unwrap_or_else(|| self.node.join(channel, self.index));
-        let place = channels.add(&name, connection, features.interest);
+        let subscriber = channels.add(&name, connection, features.interest);
         self.stats.subscriptions.add(1);
         let mut subscriptions = connection.subscriptions.borrow_mut();
         // Many clients only ever have one or two.
         subscriptions.reserve_exact(1);
         subscriptions.push(Subscription {
             channel: name,
-            place,
+            place: subscriber.place,
             info: grant.info.clone(),
             expire_at: grant.expire_at,
             is_server_side,
@@ -330,15 +329,14 @@ impl Shard {
             may_act: grant.overrides.activity,
             extra: None,
         });
-        place
+        subscriber
     }
 
     /// Finds out where a channel with a history is and what the client missed.
     async fn catch_up(
         &self,
-        connection: &Connection,
         request: &SubscribeRequest,
-        place: usize,
+        subscriber: SubscriberKey,
         is_recoverable: bool,
         max_bytes: usize,
     ) -> Result<SubscribeResult, ClientError> {
@@ -364,7 +362,6 @@ impl Shard {
             }
         }
         let position = recovery.position;
-        let subscriber = (connection.wire, place);
         let mut channels = self.channels.borrow_mut();
         let outdated = channels.set_position(channel, subscriber, position.offset, &position.epoch);
         drop(channels);
@@ -392,12 +389,12 @@ impl Shard {
         channel: &str,
     ) -> Result<Option<SubscribeResult>, ClientError> {
         let found = connection.with_subscription(channel, |subscription| {
-            (subscription.place, subscription.is_recoverable)
+            let subscriber = connection.subscriber(subscription.place);
+            (subscriber, subscription.is_recoverable)
         });
-        let Some((place, is_recoverable)) = found else {
+        let Some((subscriber, is_recoverable)) = found else {
             return Ok(None);
         };
-        let subscriber = (connection.wire, place);
         let interest = || self.channels.borrow().interest(channel, subscriber);
         let Some(Interest { is_positioned, .. }) = interest() else {
             return Ok(None);
@@ -413,7 +410,7 @@ impl Shard {
         self.channels.borrow_mut().close(channel, subscriber);
         let result = match feed {
             Some(Feed::Activity(followed)) => {
-                let state = self.follow_activity(connection, channel, place, followed);
+                let state = self.follow_activity(channel, subscriber, followed);
                 with_data(state.await?)
             }
             Some(Feed::Status) => with_data(self.learn_statuses(connection).await?),
@@ -423,7 +420,7 @@ impl Shard {
                     channel: channel.to_owned(),
                     ..SubscribeRequest::default()
                 };
-                self.catch_up(connection, &request, place, is_recoverable, 0)
+                self.catch_up(&request, subscriber, is_recoverable, 0)
                     .await?
             }
         };
@@ -441,7 +438,7 @@ impl Shard {
     /// Does the same, and returns whether nothing is lost.
     pub fn try_open_subscription(&self, connection: &Connection, channel: &str) -> bool {
         let is_complete = connection.with_subscription(channel, |subscription| {
-            let subscriber = (connection.wire, subscription.place);
+            let subscriber = connection.subscriber(subscription.place);
             let is_complete = self.channels.borrow_mut().open(channel, subscriber);
             is_complete && self.open_watched(connection, subscription)
         });
@@ -453,7 +450,7 @@ impl Shard {
     pub fn silence_subscription(&self, connection: &Connection, channel: &str) {
         let silence = |channel: &str| {
             connection.with_subscription(channel, |subscription| {
-                let subscriber = (connection.wire, subscription.place);
+                let subscriber = connection.subscriber(subscription.place);
                 self.channels.borrow_mut().silence(channel, subscriber);
                 self.silence_watched(connection, subscription);
             });
@@ -555,7 +552,7 @@ impl Shard {
         self.stats.subscriptions.subtract(1);
         let channel = &subscription.channel;
         let mut channels = self.channels.borrow_mut();
-        if channels.remove(channel, connection.wire, subscription.place) {
+        if channels.remove(channel, connection.subscriber(subscription.place)) {
             self.node.leave(channel, self.index);
         }
     }

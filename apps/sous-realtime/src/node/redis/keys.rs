@@ -85,8 +85,8 @@ impl Keys {
     }
 
     /// The publications of a channel.
-    pub fn log(&self, channel: &str) -> String {
-        format!("{}:{}:log:{channel}", self.prefix, self.run)
+    pub fn history(&self, channel: &str) -> String {
+        format!("{}:{}:history:{channel}", self.prefix, self.run)
     }
 
     /// Where the message with an idempotency key is.

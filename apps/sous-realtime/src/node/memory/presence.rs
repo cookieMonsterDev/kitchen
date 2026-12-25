@@ -5,7 +5,10 @@ use std::{
 
 use bytes::Bytes;
 
-use crate::protocol::{ClientInfo, PresenceResult, PresenceStatsResult};
+use crate::{
+    node::shared,
+    protocol::{ClientInfo, PresenceResult, PresenceStatsResult},
+};
 
 /// Who is in a channel.
 #[derive(Default)]
@@ -28,10 +31,8 @@ impl Members {
     /// Adds a client, or replaces what is known about it.
     pub fn enter(&mut self, client: &ClientInfo, announces: bool) {
         self.exit(&client.client);
-        let user = match self.users.get_key_value(client.user.as_str()) {
-            Some((user, _)) => Arc::clone(user),
-            None => Arc::from(client.user.as_str()),
-        };
+        let name = client.user.as_str();
+        let user = shared(self.users.get_key_value(name), name);
         *self.users.entry(Arc::clone(&user)).or_default() += 1;
         let member = Member {
             user,

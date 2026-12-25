@@ -25,7 +25,7 @@ A connection without a user. In some apps that is every connection.
 _Avoid_: guest
 
 **Stranger**:
-An HTTP connection that has neither become a WebSocket or a stream nor brought a request with an API key. One that sends commands of a client becomes a stranger again afterwards, but the newest. When there are too many, the oldest ends.
+An HTTP connection that has not shown yet, or not lately, that it belongs to a client or to the backend.
 _Avoid_: unknown client
 
 **Identity**:
@@ -41,7 +41,7 @@ What tells the server which connection a request belongs to, when a client sends
 _Avoid_: using it for a connection
 
 **Expiry**:
-The end of the time for which a connection or a subscription was allowed. The client can renew it with a new token, or the backend can. Without either, it has to start again.
+The end of the time for which a connection or a subscription is allowed. The client or the backend can renew it before that.
 _Avoid_: timeout
 
 ## Channels
@@ -205,6 +205,10 @@ _Avoid_: overloaded, blocked (that is a client whose connection is full)
 **Server API**:
 The HTTP requests with which the backend controls a node, such as `publish`.
 _Avoid_: HTTP API (clients can use HTTP too)
+
+**Order**:
+What the backend wants to be done to the connections of a user through the server API, such as to disconnect them. It is for all nodes, because any of them can have such connections.
+_Avoid_: command (that is one of a client), instruction
 
 **Question**:
 An HTTP request to the backend about what a client may do.

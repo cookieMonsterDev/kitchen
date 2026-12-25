@@ -52,6 +52,14 @@ struct Subscriber {
     is_over: bool,
 }
 
+/// Tells the subscribers of a channel apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubscriberKey {
+    pub wire: Wire,
+    /// The place among those with the same [`Wire`].
+    pub place: usize,
+}
+
 /// What a subscriber wants to know.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Interest {
@@ -75,34 +83,36 @@ impl Channels {
         Some(Arc::clone(name))
     }
 
-    /// Adds a closed subscriber, and returns its place. A positioned one also needs
+    /// Adds a closed subscriber, and returns its key. A positioned one also needs
     /// [`Self::set_position`] before [`Self::open`].
     pub fn add(
         &mut self,
         channel: &Arc<str>,
         connection: &Rc<Connection>,
         interest: Interest,
-    ) -> usize {
+    ) -> SubscriberKey {
         let channel = self.0.entry(Arc::clone(channel)).or_default();
         if interest.is_positioned {
             channel.keep();
         }
-        channel.group(connection.wire).insert(Subscriber {
+        let wire = connection.wire;
+        let place = channel.group(wire).insert(Subscriber {
             connection: Rc::clone(connection),
             after: interest.first_after(),
             interest,
             is_open: false,
             needs_kept: interest.is_positioned,
             is_over: false,
-        })
+        });
+        SubscriberKey { wire, place }
     }
 
     /// Makes a subscriber that has missed something a closed one again, as after [`Self::add`].
-    pub fn close(&mut self, channel: &str, (wire, place): (Wire, usize)) {
+    pub fn close(&mut self, channel: &str, key: SubscriberKey) {
         let Some(channel) = self.0.get_mut(channel) else {
             return;
         };
-        let subscriber = channel.group(wire).get_mut(place);
+        let subscriber = channel.find(key);
         let Some(subscriber) = subscriber.filter(|subscriber| !subscriber.is_over) else {
             return;
         };
@@ -117,11 +127,11 @@ impl Channels {
 
     /// Lets a subscriber have what arrives from now on, and what has arrived since its position.
     /// Returns whether that was everything. The client has to know before that it is subscribed.
-    pub fn open(&mut self, channel: &str, (wire, place): (Wire, usize)) -> bool {
+    pub fn open(&mut self, channel: &str, key: SubscriberKey) -> bool {
         let Some(channel) = self.0.get_mut(channel) else {
             return true;
         };
-        let Some(subscriber) = channel.group(wire).get_mut(place) else {
+        let Some(subscriber) = channel.find(key) else {
             return true;
         };
         subscriber.is_open = true;
@@ -139,7 +149,7 @@ impl Channels {
             }
             channel.release();
         }
-        if !is_complete && let Some(subscriber) = channel.group(wire).get_mut(place) {
+        if !is_complete && let Some(subscriber) = channel.find(key) {
             // Later messages would hide from the client that others are missing.
             subscriber.after = NONE;
         }
@@ -147,31 +157,31 @@ impl Channels {
     }
 
     /// Lets a subscriber have nothing more, before [`Self::remove`] can be called.
-    pub fn silence(&mut self, channel: &str, (wire, place): (Wire, usize)) {
+    pub fn silence(&mut self, channel: &str, key: SubscriberKey) {
         let channel = self.0.get_mut(channel);
-        if let Some(subscriber) = channel.and_then(|channel| channel.group(wire).get_mut(place)) {
+        if let Some(subscriber) = channel.and_then(|channel| channel.find(key)) {
             subscriber.after = NONE;
             subscriber.is_over = true;
         }
     }
 
     /// What a subscriber wants to know, or `None` if it was [silenced](Self::silence).
-    pub fn interest(&self, channel: &str, (wire, place): (Wire, usize)) -> Option<Interest> {
+    pub fn interest(&self, channel: &str, key: SubscriberKey) -> Option<Interest> {
         let mut groups = self.0.get(channel)?.groups.iter();
-        let group = groups.find(|group| group.wire == wire)?;
-        let subscriber = group.subscribers.get(place)?;
+        let group = groups.find(|group| group.wire == key.wire)?;
+        let subscriber = group.subscribers.get(key.place)?;
         (!subscriber.is_over).then_some(subscriber.interest)
     }
 
     /// Returns whether this was the last subscriber of the channel.
-    pub fn remove(&mut self, channel: &str, wire: Wire, place: usize) -> bool {
+    pub fn remove(&mut self, channel: &str, key: SubscriberKey) -> bool {
         let Some(subscribers) = self.0.get_mut(channel) else {
             return false;
         };
-        let group = subscribers.group(wire);
-        let subscriber = group.remove(place);
+        let group = subscribers.group(key.wire);
+        let subscriber = group.remove(key.place);
         if group.is_empty() {
-            subscribers.groups.retain(|group| group.wire != wire);
+            subscribers.groups.retain(|group| group.wire != key.wire);
         }
         if subscriber.needs_kept {
             subscribers.release();
@@ -188,7 +198,7 @@ impl Channels {
     pub fn set_position(
         &mut self,
         channel: &str,
-        (wire, place): (Wire, usize),
+        key: SubscriberKey,
         offset: u64,
         epoch: &str,
     ) -> Vec<Rc<Connection>> {
@@ -196,7 +206,7 @@ impl Channels {
             return Vec::new();
         };
         let outdated = channel.set_epoch(epoch);
-        if let Some(subscriber) = channel.group(wire).get_mut(place)
+        if let Some(subscriber) = channel.find(key)
             && !subscriber.is_over
         {
             subscriber.after = offset;
@@ -348,6 +358,10 @@ impl Channel {
         })
     }
 
+    fn find(&mut self, key: SubscriberKey) -> Option<&mut Subscriber> {
+        self.group(key.wire).get_mut(key.place)
+    }
+
     fn group(&mut self, wire: Wire) -> &mut Slab<Subscriber> {
         let position = self.groups.iter().position(|group| group.wire == wire);
         let position = position.unwrap_or_else(|| {
@@ -425,10 +439,14 @@ mod tests {
     }
 
     /// Adds an open subscriber.
-    fn add(channels: &mut Channels, connection: &Rc<Connection>, interest: Interest) -> usize {
-        let place = channels.add(&Arc::from(CHANNEL), connection, interest);
-        assert!(channels.open(CHANNEL, (connection.wire, place)));
-        place
+    fn add(
+        channels: &mut Channels,
+        connection: &Rc<Connection>,
+        interest: Interest,
+    ) -> SubscriberKey {
+        let key = channels.add(&Arc::from(CHANNEL), connection, interest);
+        assert!(channels.open(CHANNEL, key));
+        key
     }
 
     const POSITIONED: Interest = Interest {
@@ -450,9 +468,8 @@ mod tests {
         run_on_a_shard(async {
             let mut channels = Channels::default();
             let (closed, other) = (connection(1).await, connection(2).await);
-            let subscriber = |place| (Wire::WebSocketJson, place);
             let name = Arc::from(CHANNEL);
-            let place = channels.add(&name, &closed, POSITIONED);
+            let key = channels.add(&name, &closed, POSITIONED);
             add(&mut channels, &other, Interest::default());
             let queued = || closed.stats.sent_messages.get();
 
@@ -461,10 +478,10 @@ mod tests {
                 assert_eq!(result, (vec![2], vec![]));
             }
             // The reply to the client has everything up to here.
-            channels.set_position(CHANNEL, subscriber(place), 4, "a");
+            channels.set_position(CHANNEL, key, 4, "a");
             broadcast(&mut channels, &publication(7, "a"));
             assert_eq!(queued(), 0);
-            assert!(channels.open(CHANNEL, subscriber(place)));
+            assert!(channels.open(CHANNEL, key));
             assert_eq!(queued(), 3);
             assert!(channels.0[CHANNEL].kept.is_none());
             let result = broadcast(&mut channels, &publication(8, "a"));
@@ -473,31 +490,31 @@ mod tests {
             // What cannot be kept, or belongs to another history, is lost.
             let large = Bytes::from(vec![b'1'; MAX_KEPT_BYTES]);
             for lost in [with_data(large, 9, "a"), publication(1, "b")] {
-                let place = channels.add(&name, &closed, POSITIONED);
+                let key = channels.add(&name, &closed, POSITIONED);
                 broadcast(&mut channels, &lost);
-                channels.set_position(CHANNEL, subscriber(place), 0, "a");
-                assert!(!channels.open(CHANNEL, subscriber(place)));
-                channels.remove(CHANNEL, Wire::WebSocketJson, place);
+                channels.set_position(CHANNEL, key, 0, "a");
+                assert!(!channels.open(CHANNEL, key));
+                channels.remove(CHANNEL, key);
             }
 
             // Its subscription has ended before it has begun.
-            let place = channels.add(&name, &closed, POSITIONED);
-            channels.silence(CHANNEL, subscriber(place));
-            channels.set_position(CHANNEL, subscriber(place), 1, "c");
+            let key = channels.add(&name, &closed, POSITIONED);
+            channels.silence(CHANNEL, key);
+            channels.set_position(CHANNEL, key, 1, "c");
             let result = broadcast(&mut channels, &publication(2, "c"));
             assert_eq!(result, (vec![2], vec![]));
             let queued_before = queued();
-            assert!(channels.open(CHANNEL, subscriber(place)));
+            assert!(channels.open(CHANNEL, key));
             let result = broadcast(&mut channels, &publication(3, "c"));
             assert_eq!((result, queued()), ((vec![2], vec![]), queued_before));
-            channels.remove(CHANNEL, Wire::WebSocketJson, place);
+            channels.remove(CHANNEL, key);
 
             // Somebody who gives up does not need it either.
             let first = channels.add(&name, &closed, POSITIONED);
             let second = channels.add(&name, &closed, POSITIONED);
-            channels.remove(CHANNEL, Wire::WebSocketJson, first);
+            channels.remove(CHANNEL, first);
             assert!(channels.0[CHANNEL].kept.is_some());
-            channels.remove(CHANNEL, Wire::WebSocketJson, second);
+            channels.remove(CHANNEL, second);
             assert!(channels.0[CHANNEL].kept.is_none());
         });
     }
@@ -507,11 +524,10 @@ mod tests {
     fn a_subscriber_that_begins_anew_does_not_need_what_was_lost_before() {
         run_on_a_shard(async {
             let mut channels = Channels::default();
-            let subscriber = |place| (Wire::WebSocketJson, place);
             let (first, second) = (connection(1).await, connection(2).await);
-            let place = subscriber(add(&mut channels, &first, POSITIONED));
-            channels.set_position(CHANNEL, place, 1, "a");
-            let closed = subscriber(channels.add(&Arc::from(CHANNEL), &second, POSITIONED));
+            let key = add(&mut channels, &first, POSITIONED);
+            channels.set_position(CHANNEL, key, 1, "a");
+            let closed = channels.add(&Arc::from(CHANNEL), &second, POSITIONED);
             let lose = |channels: &mut Channels| {
                 let outdated = channels.lose(CHANNEL, Loss::Everything);
                 let outdated = outdated.iter().map(|connection| connection.place);
@@ -522,10 +538,10 @@ mod tests {
             let result = broadcast(&mut channels, &publication(3, "a"));
             assert_eq!(result, (vec![], vec![]));
 
-            channels.close(CHANNEL, place);
+            channels.close(CHANNEL, key);
             broadcast(&mut channels, &publication(4, "a"));
-            channels.set_position(CHANNEL, place, 3, "a");
-            assert!(channels.open(CHANNEL, place));
+            channels.set_position(CHANNEL, key, 3, "a");
+            assert!(channels.open(CHANNEL, key));
             assert_eq!(first.stats.sent_messages.get(), 1);
             channels.set_position(CHANNEL, closed, 1, "a");
             assert!(!channels.open(CHANNEL, closed));
@@ -535,13 +551,13 @@ mod tests {
 
             // Its subscription ends while it begins anew, or before.
             assert_eq!(lose(&mut channels), [1]);
-            channels.close(CHANNEL, place);
-            assert!(channels.interest(CHANNEL, place).is_some());
-            channels.silence(CHANNEL, place);
-            assert!(channels.interest(CHANNEL, place).is_none());
-            channels.close(CHANNEL, place);
-            channels.set_position(CHANNEL, place, 5, "a");
-            assert!(channels.open(CHANNEL, place));
+            channels.close(CHANNEL, key);
+            assert!(channels.interest(CHANNEL, key).is_some());
+            channels.silence(CHANNEL, key);
+            assert!(channels.interest(CHANNEL, key).is_none());
+            channels.close(CHANNEL, key);
+            channels.set_position(CHANNEL, key, 5, "a");
+            assert!(channels.open(CHANNEL, key));
             let result = broadcast(&mut channels, &publication(6, "a"));
             assert_eq!(result, (vec![], vec![]));
             assert!(channels.0[CHANNEL].kept.is_none());
@@ -553,13 +569,12 @@ mod tests {
         run_on_a_shard(async {
             let mut channels = Channels::default();
             let name = Arc::from(CHANNEL);
-            let place = channels.add(&name, &connection(1).await, POSITIONED);
+            let subscriber = channels.add(&name, &connection(1).await, POSITIONED);
             add(&mut channels, &connection(2).await, Interest::default());
 
             // It has not read the history yet, which will have this one.
             let result = broadcast(&mut channels, &publication(4, "a"));
             assert_eq!(result, (vec![2], vec![]));
-            let subscriber = (Wire::WebSocketJson, place);
             let outdated = channels.set_position(CHANNEL, subscriber, 5, "a");
             assert!(outdated.is_empty());
             assert!(channels.open(CHANNEL, subscriber));
@@ -584,7 +599,7 @@ mod tests {
         run_on_a_shard(async {
             let mut channels = Channels::default();
             let first = add(&mut channels, &connection(1).await, POSITIONED);
-            channels.set_position(CHANNEL, (Wire::WebSocketJson, first), 7, "a");
+            channels.set_position(CHANNEL, first, 7, "a");
             add(&mut channels, &connection(2).await, Interest::default());
 
             let result = broadcast(&mut channels, &publication(1, "b"));
@@ -595,10 +610,9 @@ mod tests {
 
             // A new subscriber can be the first to see the epoch, too.
             let third = add(&mut channels, &connection(3).await, POSITIONED);
-            channels.set_position(CHANNEL, (Wire::WebSocketJson, third), 2, "b");
+            channels.set_position(CHANNEL, third, 2, "b");
             let fourth = add(&mut channels, &connection(4).await, POSITIONED);
-            let subscriber = (Wire::WebSocketJson, fourth);
-            let outdated = channels.set_position(CHANNEL, subscriber, 1, "c");
+            let outdated = channels.set_position(CHANNEL, fourth, 1, "c");
             let outdated: Vec<_> = outdated.iter().map(|connection| connection.place).collect();
             assert_eq!(outdated, [3]);
             let result = broadcast(&mut channels, &publication(2, "c"));

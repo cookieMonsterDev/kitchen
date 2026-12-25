@@ -47,11 +47,24 @@ const MAX_WORKERS: usize = 1024;
 
 pub struct Config {
     pub listen_addr: SocketAddr,
-    /// What the server API calls this node, next to an ID that no other node has.
-    pub node_name: String,
     /// Threads that serve connections.
     pub workers: NonZeroUsize,
+    pub node: NodeConfig,
     pub api_keys: ApiKeys,
+    pub webhook: Option<WebhookSettings>,
+    pub tokens: TokenSettings,
+    pub backend: BackendSettings,
+    pub log_filter: EnvFilter,
+    /// Set when telemetry is exported.
+    pub telemetry: Option<TelemetryConfig>,
+    /// Variables with the app's prefix that no setting uses, reported once logging works.
+    pub unknown_variables: Vec<String>,
+}
+
+/// What a node needs as long as it runs.
+pub struct NodeConfig {
+    /// What the server API calls this node, next to an ID that no other node has.
+    pub name: String,
     pub namespaces: Namespaces,
     /// Whether clients may connect without a token.
     pub allow_anonymous: bool,
@@ -59,17 +72,10 @@ pub struct Config {
     /// The namespace of the channels that each user has for themselves, if there are any.
     pub personal_namespace: Option<String>,
     pub statuses: StatusSettings,
+    /// How the node reaches what it shares with others, if there are others.
     pub redis: Option<RedisSettings>,
-    pub webhook: Option<WebhookSettings>,
-    pub tokens: TokenSettings,
-    pub backend: BackendSettings,
-    pub limits: Limits,
-    pub log_filter: EnvFilter,
-    /// Set when telemetry is exported.
-    pub telemetry: Option<TelemetryConfig>,
     pub timeouts: Timeouts,
-    /// Variables with the app's prefix that no setting uses, reported once logging works.
-    pub unknown_variables: Vec<String>,
+    pub limits: Limits,
 }
 
 /// How long the server waits for a client.
@@ -112,7 +118,7 @@ impl Config {
 
     fn read(mut env: EnvReader) -> Result<Self, ConfigError> {
         let listen_addr = listen_addr(&mut env);
-        let node_name = env
+        let name = env
             .optional("NODE_NAME")
             .unwrap_or_else(|| uname().nodename().to_string_lossy().into_owned());
         let workers = env.parsed(
@@ -164,22 +170,24 @@ impl Config {
         }
         Ok(Self {
             listen_addr,
-            node_name,
             workers,
+            node: NodeConfig {
+                name,
+                namespaces,
+                allow_anonymous,
+                allowed_origins,
+                personal_namespace,
+                statuses,
+                redis,
+                timeouts,
+                limits,
+            },
             api_keys,
-            namespaces,
-            allow_anonymous,
-            allowed_origins,
-            personal_namespace,
-            statuses,
-            redis,
             webhook,
             tokens,
             backend,
-            limits,
             log_filter,
             telemetry,
-            timeouts,
             unknown_variables,
         })
     }
@@ -228,11 +236,11 @@ mod tests {
     fn applies_defaults() {
         let config = load(&[]).unwrap();
         assert_eq!(config.listen_addr.port(), 8080);
-        assert!(!config.node_name.is_empty());
-        assert!(!config.allow_anonymous);
+        assert!(!config.node.name.is_empty());
+        assert!(!config.node.allow_anonymous);
         assert!(config.api_keys.is_empty());
-        assert_eq!(config.limits.api_request_bytes.get(), 32 * 1024 * 1024);
-        assert!(config.namespaces.of("news").is_none());
+        assert_eq!(config.node.limits.api_request_bytes.get(), 32 * 1024 * 1024);
+        assert!(config.node.namespaces.of("news").is_none());
     }
 
     #[test]

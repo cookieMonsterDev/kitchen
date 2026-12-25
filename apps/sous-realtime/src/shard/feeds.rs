@@ -6,7 +6,12 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::{RawValue, to_raw_value};
 
-use super::{Shard, connection::Connection, subscribe::Subscription, subscribers::Interest};
+use super::{
+    Shard,
+    connection::Connection,
+    subscribe::Subscription,
+    subscribers::{Interest, SubscriberKey},
+};
 use crate::{
     access::{Grant, payload},
     codes::{ClientError, Refusal},
@@ -177,14 +182,12 @@ impl Shard {
     /// returns what goes on there.
     pub async fn follow_activity(
         &self,
-        connection: &Connection,
         feed: &str,
-        place: usize,
+        subscriber: SubscriberKey,
         channel: &str,
     ) -> Result<Bytes, ClientError> {
         self.node.joined(feed).await?;
         let (state, number) = self.node.activity(channel);
-        let subscriber = (connection.wire, place);
         let mut channels = self.channels.borrow_mut();
         channels.set_position(feed, subscriber, number, "");
         Ok(state)
@@ -224,8 +227,8 @@ impl Shard {
             for id in ids {
                 let name = watched.name(&id);
                 let name = name.unwrap_or_else(|| self.node.watched.join(&id, self.index).0);
-                let place = watched.add(&name, connection, FEED_READER);
-                users.push((name, place));
+                let watcher = watched.add(&name, connection, FEED_READER);
+                users.push((name, watcher.place));
             }
         }
         connection.with_subscription(STATUS_CHANNEL, |subscription| {
@@ -240,7 +243,7 @@ impl Shard {
         let users = connection.with_subscription(STATUS_CHANNEL, |subscription| {
             let mut watched = self.watched.borrow_mut();
             for (user, place) in subscription.watched() {
-                watched.close(user, (connection.wire, *place));
+                watched.close(user, connection.subscriber(*place));
             }
             subscription.watched().to_vec()
         });
@@ -250,7 +253,7 @@ impl Shard {
         let mut watched = self.watched.borrow_mut();
         let statuses = users.iter().zip(&statuses).map(|((user, place), found)| {
             let (status, number) = found;
-            watched.set_position(user, (connection.wire, *place), *number, "");
+            watched.set_position(user, connection.subscriber(*place), *number, "");
             (&**user, status)
         });
         Ok(status_json(statuses))
@@ -282,7 +285,7 @@ impl Shard {
         let mut results = subscription
             .watched()
             .iter()
-            .map(|(user, place)| watched.open(user, (connection.wire, *place)));
+            .map(|(user, place)| watched.open(user, connection.subscriber(*place)));
         results.all(|is_complete| is_complete)
     }
 
@@ -290,7 +293,7 @@ impl Shard {
     pub fn silence_watched(&self, connection: &Connection, subscription: &Subscription) {
         let mut watched = self.watched.borrow_mut();
         for (user, place) in subscription.watched() {
-            watched.silence(user, (connection.wire, *place));
+            watched.silence(user, connection.subscriber(*place));
         }
     }
 
@@ -298,7 +301,7 @@ impl Shard {
     pub fn unwatch(&self, connection: &Connection, subscription: &Subscription) {
         let mut watched = self.watched.borrow_mut();
         for (user, place) in subscription.watched() {
-            if watched.remove(user, connection.wire, *place) {
+            if watched.remove(user, connection.subscriber(*place)) {
                 self.node.unwatch(user, self.index);
             }
         }

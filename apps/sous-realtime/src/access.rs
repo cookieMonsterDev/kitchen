@@ -20,7 +20,8 @@ pub struct Admission {
     pub subscriptions: Vec<(String, Grant)>,
 }
 
-/// Who is behind a connection.
+/// What a token or the backend says about a client that wants to connect. The connection gets its
+/// identity from it when `connect` is accepted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Credentials {
     /// Empty for an anonymous connection.
