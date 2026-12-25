@@ -16,7 +16,7 @@ use crate::support::{Client, PATIENCE, Server, ServerConfig, StreamClient, wait_
 async fn a_client_can_do_without_websocket() {
     let server = ServerConfig::new().start().await;
     for is_sse in [false, true] {
-        let mut client = StreamClient::connect(&server.address, is_sse).await;
+        let mut client = StreamClient::connect(server.address(), is_sse).await;
         let news = json!({ "channel": "news" });
         let reply = client.call(2, "subscribe", news.clone()).await;
         assert_eq!(reply, json!({ "id": 2, "subscribe": {} }));
@@ -25,7 +25,7 @@ async fn a_client_can_do_without_websocket() {
         server.publish("news", text).await;
         let push = json!({ "push": { "channel": "news", "pub": { "data": text } } });
         assert_eq!(client.next().await, push);
-        let mut other = Client::connect(&server.address).await;
+        let mut other = Client::connect(server.address()).await;
         other.subscribe("news").await;
         for number in 0..100 {
             server.publish("news", number).await;
@@ -50,7 +50,7 @@ async fn a_client_can_do_without_websocket() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stream_starts_with_connect() {
     let server = ServerConfig::new().start().await;
-    let url = format!("http://{}/connection/http_stream", server.address);
+    let url = format!("http://{}/connection/http_stream", server.address());
     let http = reqwest::Client::new();
     let response = http.post(&url).body(r#"{"id":1,"rpc":{}}"#).send().await;
     let response = response.unwrap();
@@ -78,17 +78,18 @@ async fn a_stream_starts_with_connect() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refuses_requests_that_fit_no_connection() {
     let server = ServerConfig::new()
+        .on_one_node()
         .set("MAX_MESSAGE_BYTES", 1000)
         .start()
         .await;
-    let client = StreamClient::connect(&server.address, false).await;
+    let client = StreamClient::connect(server.address(), false).await;
     let command = json!({ "id": 2, "rpc": {} });
-    let mut stranger = StreamClient::connect(&server.address, false).await;
+    let mut stranger = StreamClient::connect(server.address(), false).await;
     stranger.pretend_to_be(&client);
     assert_eq!(stranger.send(&command).await, 404);
 
     let status = async |method: Method, path: &str, body: String| {
-        let url = format!("http://{}{path}", server.address);
+        let url = format!("http://{}{path}", server.address());
         let request = reqwest::Client::new().request(method, url).body(body);
         request.send().await.unwrap().status().as_u16()
     };
@@ -117,6 +118,7 @@ async fn refuses_requests_that_fit_no_connection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_does_not_read_is_cut_off() {
     let server = ServerConfig::new()
+        .on_one_node()
         .set("PING_INTERVAL_SECONDS", 2)
         .set("PONG_TIMEOUT_SECONDS", 1)
         .set("MAX_WAITING_BYTES", 20_000_000)
@@ -124,7 +126,7 @@ async fn a_client_that_does_not_read_is_cut_off() {
         .await;
     let socket = TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(4096).unwrap();
-    let address = server.address.parse().unwrap();
+    let address = server.address().parse().unwrap();
     let mut client = socket.connect(address).await.unwrap();
     let body = "{\"id\":1,\"connect\":{}}\n{\"id\":2,\"subscribe\":{\"channel\":\"news\"}}";
     let request = format!(
@@ -169,7 +171,7 @@ async fn a_client_must_read_its_pings() {
     for _ in 0..20 {
         server.publish("news", "a".repeat(500_000)).await;
     }
-    let client = StreamClient::connect(&server.address, false).await;
+    let client = StreamClient::connect(server.address(), false).await;
     let everything = json!({ "channel": "news", "limit": -1 });
     for id in 2..4 {
         let history = json!({ "id": id, "history": everything });
@@ -185,7 +187,10 @@ async fn a_client_must_read_its_pings() {
 
 async fn connections(server: &Server) -> u64 {
     let info = server.result("info", json!({})).await;
-    info["nodes"][0]["num_clients"].as_u64().unwrap()
+    let nodes = info["nodes"].as_array().unwrap().iter();
+    nodes
+        .map(|node| node["num_clients"].as_u64().unwrap())
+        .sum()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -193,9 +198,10 @@ async fn notices_that_a_client_is_gone() {
     let server = ServerConfig::new().start().await;
     let mut clients = Vec::new();
     for number in 0..10 {
-        clients.push(StreamClient::connect(&server.address, number % 2 == 0).await);
+        clients.push(StreamClient::connect(server.address(), number % 2 == 0).await);
     }
-    assert_eq!(connections(&server).await, 10);
+    // Each node knows the numbers of the others with a delay.
+    wait_until("connected", async || connections(&server).await == 10).await;
     drop(clients);
     let start = Instant::now();
     wait_until("gone", async || connections(&server).await == 0).await;
@@ -211,7 +217,7 @@ async fn only_known_origins_may_connect() {
         .start()
         .await;
     let http = reqwest::Client::new();
-    let url = |path: &str| format!("http://{}{path}", server.address);
+    let url = |path: &str| format!("http://{}{path}", server.address());
     let connect = json!({ "id": 1, "connect": {} }).to_string();
     for (origin, is_allowed) in [
         ("https://app.example", true),
@@ -264,5 +270,19 @@ async fn only_known_origins_may_connect() {
         }
     }
     // Only browsers send an origin.
-    Client::connect(&server.address).await;
+    Client::connect(server.address()).await;
+}
+
+/// A proxy need not know which of several nodes has the connection of a client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commands_reach_a_connection_through_any_node() {
+    let server = ServerConfig::new().start().await;
+    let mut client = StreamClient::connect(server.address(), false).await;
+    for id in 2..6 {
+        client.send_to(server.address());
+        let channel = json!({ "channel": format!("room{id}") });
+        let reply = client.call(id, "subscribe", channel).await;
+        assert_eq!(reply["id"], id, "{reply}");
+        assert!(reply["subscribe"].is_object(), "{reply}");
+    }
 }

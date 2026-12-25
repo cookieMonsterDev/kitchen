@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createServer } from 'node:net';
 import process, { platform } from 'node:process';
@@ -51,10 +52,26 @@ export async function checkRequirements() {
   }
 }
 
-/** Starts one node and waits until it is ready. */
-export async function startServer(configuration, backendUrl) {
+/** Starts nodes that share everything, and waits until they are ready. */
+export async function startNodes(configuration, backendUrl, count) {
+  const url = SERVER === 'sous-realtime' ? process.env.TEST_REDIS_URL : undefined;
+  if (count > 1 && !url) {
+    throw new Error('several nodes need TEST_REDIS_URL');
+  }
+  // So that servers with other configurations do not meet.
+  const redis = url && { REDIS_URL: url, REDIS_PREFIX: `sdk-tests-${randomUUID()}` };
+  return Promise.all(Array.from({ length: count }, () => start(configuration, backendUrl, redis)));
+}
+
+/** Starts one node and waits until it is ready. It shares nothing with others, even if it has a Redis. */
+export async function startServer(configuration, backendUrl, redisUrl) {
+  const redis = redisUrl && { REDIS_URL: redisUrl, REDIS_PREFIX: `sdk-tests-${randomUUID()}` };
+  return start(configuration, backendUrl, redis);
+}
+
+async function start(configuration, backendUrl, redis) {
   const port = await freePort();
-  const command = commandFor(configuration, backendUrl, port);
+  const command = commandFor(configuration, backendUrl, port, redis);
   const child = spawn(command.program, command.args, { env: command.env, stdio: ['ignore', 'pipe', 'pipe'] });
   children.add(child);
   const server = new Server(child, `127.0.0.1:${port}`, containerName(port));
@@ -134,9 +151,10 @@ class Server {
   }
 }
 
-function commandFor(configuration, backendUrl, port) {
+function commandFor(configuration, backendUrl, port, redis) {
   const variables = {};
-  for (const [name, value] of Object.entries(forSousRealtime(configuration, backendUrl))) {
+  const settings = { ...forSousRealtime(configuration, backendUrl), ...redis };
+  for (const [name, value] of Object.entries(settings)) {
     if (value !== undefined) {
       variables[`SOUS_REALTIME_${name}`] = String(value);
     }

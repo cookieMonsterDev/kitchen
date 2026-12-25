@@ -4,7 +4,7 @@ use std::{
     fs::{self, File},
     net::TcpListener,
     process::{Child, Command, Output, Stdio},
-    sync::atomic::{AtomicU16, Ordering},
+    sync::atomic::{AtomicU16, AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::time::sleep;
+use uuid::Uuid;
 
 use super::{CONTENT_MARKER, PATIENCE, TOKEN_SECRET};
 
@@ -36,18 +37,34 @@ pub fn image() -> Option<String> {
     std::env::var("TEST_IMAGE").ok()
 }
 
+/// The Redis or Valkey that the servers under test share, if they do.
+fn redis_url() -> Option<String> {
+    std::env::var("TEST_REDIS_URL").ok()
+}
+
+/// How many nodes a server under test has. More than one need `TEST_REDIS_URL`.
+fn usual_nodes() -> usize {
+    std::env::var("TEST_NODES").map_or(1, |nodes| nodes.parse().unwrap())
+}
+
 /// A configuration in which everything but the changes of a test is usual.
 #[derive(Clone)]
 pub struct ServerConfig {
     variables: BTreeMap<String, String>,
+    nodes: usize,
 }
 
 impl ServerConfig {
     pub fn new() -> Self {
         let secret_sha256 = hex::encode(Sha256::digest(API_KEY));
-        let config = Self {
+        let mut config = Self {
             variables: BTreeMap::new(),
+            nodes: usual_nodes(),
         };
+        if let Some(url) = redis_url() {
+            // Its prefix is a new one, so that tests that run at the same time do not meet.
+            config = config.with_redis(&url);
+        }
         config
             // The most detailed level, because the output is searched for secrets.
             .set("LOG", "trace")
@@ -73,44 +90,53 @@ impl ServerConfig {
         self
     }
 
+    /// For what each node does on its own.
+    pub fn on_one_node(mut self) -> Self {
+        self.nodes = 1;
+        self
+    }
+
+    /// Shares this Redis with the servers that get a clone of the configuration.
+    pub fn with_redis(self, url: &str) -> Self {
+        let prefix = format!("test-{}", Uuid::new_v4().simple());
+        self.set("REDIS_URL", url).set("REDIS_PREFIX", prefix)
+    }
+
     pub async fn start(self) -> Server {
-        let port = free_port();
-        let output = tempfile::tempdir().unwrap();
-        let process = server_command(port, &self.variables)
-            .stdout(File::create(output.path().join("stdout")).unwrap())
-            .stderr(File::create(output.path().join("stderr")).unwrap())
-            .spawn()
-            .unwrap();
-        let mut server = Server {
-            process,
-            address: format!("127.0.0.1:{port}"),
-            container: container_name(port),
-            output,
-            is_stopped: false,
+        let mut nodes: Vec<_> = (0..self.nodes)
+            .map(|_| Node::start(&self.variables))
+            .collect();
+        for node in &mut nodes {
+            while !node.wait_until_ready().await {
+                *node = Node::start(&self.variables);
+            }
+        }
+        Server {
+            nodes,
+            turn: AtomicUsize::new(0),
             http: reqwest::Client::new(),
-        };
-        server.wait_until_ready().await;
-        server
+        }
     }
 }
 
-/// A running server. When it ends, its output is searched for secrets.
+/// A running server of one or several nodes. Clients and requests get them in turns, so that a test
+/// that passes with one node also shows what crosses between several.
 pub struct Server {
-    process: Child,
-    pub address: String,
-    container: String,
-    output: TempDir,
-    is_stopped: bool,
+    nodes: Vec<Node>,
+    turn: AtomicUsize,
     http: reqwest::Client,
 }
 
 impl Server {
+    /// The address of the node whose turn it is.
+    pub fn address(&self) -> &str {
+        let turn = self.turn.fetch_add(1, Ordering::Relaxed);
+        &self.nodes[turn % self.nodes.len()].address
+    }
+
     /// The status of a `GET` without an API key, or `None` when nothing answers.
     pub async fn status(&self, path: &str) -> Option<u16> {
-        let url = format!("http://{}{path}", self.address);
-        // On a new connection. The server may drop one that has never brought an API key.
-        let response = reqwest::get(url).await.ok()?;
-        Some(response.status().as_u16())
+        status(self.address(), path).await
     }
 
     /// Calls a method of the server API and returns the whole answer.
@@ -119,6 +145,13 @@ impl Server {
         let response = response.send().await.unwrap();
         assert_eq!(response.status(), 200, "{method}");
         response.json().await.unwrap()
+    }
+
+    /// Like [`Self::call`], but `None` when the node does not answer.
+    pub async fn try_call(&self, method: &str, request: Value) -> Option<Value> {
+        let request = self.request(method, request).header("X-API-Key", API_KEY);
+        let response = request.timeout(PATIENCE).send().await.ok()?;
+        response.json().await.ok()
     }
 
     /// Calls a method of the server API that must work, and returns its result.
@@ -135,39 +168,121 @@ impl Server {
 
     /// A request to the server API that has no key yet.
     pub fn request(&self, method: &str, request: Value) -> reqwest::RequestBuilder {
-        let url = format!("http://{}/api/{method}", self.address);
+        let url = format!("http://{}/api/{method}", self.address());
         self.http.post(url).json(&request)
     }
 
-    /// Runs another process of the same program next to this server, with the same address.
+    /// Runs another process of the same program next to the first node, with the same address.
     pub fn run_beside(&self, command: &str) -> Output {
+        let node = &self.nodes[0];
         if image().is_some() {
             let mut exec = Command::new("docker");
-            exec.args(["exec", &self.container, "sous-realtime", command]);
+            exec.args(["exec", &node.container, "sous-realtime", command]);
             return output_of(exec);
         }
         let mut process = Command::new(env!("CARGO_BIN_EXE_sous-realtime"));
         process
             .arg(command)
             .env_clear()
-            .env("SOUS_REALTIME_LISTEN_ADDR", &self.address);
+            .env("SOUS_REALTIME_LISTEN_ADDR", &node.address);
         output_of(process)
     }
 
     /// Sends `SIGTERM` without waiting for the exit.
     pub fn request_stop(&self) {
-        send_sigterm(&self.process);
+        self.signal("TERM");
+    }
+
+    /// Ends the server without giving it a chance to do anything.
+    pub fn kill(mut self) {
+        for node in &mut self.nodes {
+            node.is_stopped = true;
+            node.end();
+            node.check_output();
+        }
+    }
+
+    /// Lets the server do nothing until [`Self::resume`].
+    pub fn pause(&self) {
+        self.signal("STOP");
+    }
+
+    pub fn resume(&self) {
+        self.signal("CONT");
+    }
+
+    fn signal(&self, name: &str) {
+        for node in &self.nodes {
+            send_signal(&node.process, name);
+        }
+    }
+
+    /// The memory that the first node uses now, in bytes.
+    pub fn memory(&self) -> u64 {
+        let node = &self.nodes[0];
+        let process = node.process.id().to_string();
+        let output = if image().is_some() {
+            let mut command = Command::new("docker");
+            command
+                .args(["top", &node.container, "-o", "pid,rss"])
+                .output()
+        } else {
+            let mut command = Command::new("ps");
+            command.args(["-o", "pid,rss", "-p", &process]).output()
+        };
+        // The numbers come after the names of the columns.
+        let table = String::from_utf8(output.unwrap().stdout).unwrap();
+        let kilobytes = table.split_whitespace().last().unwrap();
+        kilobytes.parse::<u64>().unwrap() * 1024
     }
 
     /// Sends `SIGTERM`, expects a successful exit and returns the time it took.
     pub fn stop(mut self) -> Duration {
-        self.terminate()
+        self.request_stop();
+        let durations = self.nodes.iter_mut().map(Node::terminate);
+        durations.max().unwrap()
+    }
+}
+
+/// The status of a `GET`, or `None` when nothing answers.
+async fn status(address: &str, path: &str) -> Option<u16> {
+    // On a new connection. The server may drop one that has never brought an API key.
+    let response = reqwest::get(format!("http://{address}{path}")).await.ok()?;
+    Some(response.status().as_u16())
+}
+
+/// One process of the server. When it ends, its output is searched for secrets.
+struct Node {
+    process: Child,
+    address: String,
+    container: String,
+    output: TempDir,
+    is_stopped: bool,
+}
+
+impl Node {
+    fn start(variables: &BTreeMap<String, String>) -> Self {
+        let port = free_port();
+        let output = tempfile::tempdir().unwrap();
+        let process = server_command(port, variables)
+            .stdout(File::create(output.path().join("stdout")).unwrap())
+            .stderr(File::create(output.path().join("stderr")).unwrap())
+            .spawn()
+            .unwrap();
+        Self {
+            process,
+            address: format!("127.0.0.1:{port}"),
+            container: container_name(port),
+            output,
+            is_stopped: false,
+        }
     }
 
+    /// Sends `SIGTERM`, expects a successful exit and returns the time it took.
     fn terminate(&mut self) -> Duration {
         self.is_stopped = true;
         let started_at = Instant::now();
-        send_sigterm(&self.process);
+        send_signal(&self.process, "TERM");
         let status = loop {
             if let Some(status) = self.process.try_wait().unwrap() {
                 break status;
@@ -184,16 +299,22 @@ impl Server {
         duration
     }
 
-    async fn wait_until_ready(&mut self) {
+    /// Returns whether it is ready, or else its port was taken by something else in the meantime.
+    async fn wait_until_ready(&mut self) -> bool {
         let deadline = Instant::now() + PATIENCE;
-        while self.status("/health/ready").await != Some(200) {
+        while status(&self.address, "/health/ready").await != Some(200) {
             if let Some(status) = self.process.try_wait().unwrap() {
                 self.is_stopped = true;
-                panic!("the server did not start, {status}:\n{}", self.output());
+                let output = self.output();
+                if output.contains("Address already in use") {
+                    return false;
+                }
+                panic!("the server did not start, {status}:\n{output}");
             }
             assert!(Instant::now() < deadline, "the server did not become ready");
             sleep(Duration::from_millis(20)).await;
         }
+        true
     }
 
     fn output(&self) -> String {
@@ -209,6 +330,7 @@ impl Server {
             assert!(entry.is_ok(), "not a JSON log line: {line}");
         }
         for line in self.output().lines() {
+            assert!(!line.contains("panicked at"), "{line}");
             let leak = [API_KEY, TOKEN_SECRET, CONTENT_MARKER]
                 .into_iter()
                 .find(|text| line.contains(text));
@@ -229,7 +351,7 @@ impl Server {
     }
 }
 
-impl Drop for Server {
+impl Drop for Node {
     fn drop(&mut self) {
         if self.is_stopped {
             return;
@@ -295,12 +417,13 @@ fn container_name(port: u16) -> String {
 
 /// A port that no other test of this process gets. Ports that the system assigns to outgoing
 /// connections start above this range.
-fn free_port() -> u16 {
+pub fn free_port() -> u16 {
     const FIRST: u16 = 10_000;
     const COUNT: u16 = 20_000;
     static USED: AtomicU16 = AtomicU16::new(0);
-    // Test runs at the same time start at different ports.
-    let offset = (std::process::id() % 200) as u16 * 100;
+    // Test runs at the same time start at different ports, which are far apart even when the IDs of
+    // their processes follow each other.
+    let offset = (std::process::id().wrapping_mul(7919) % u32::from(COUNT)) as u16;
     loop {
         let number = USED.fetch_add(1, Ordering::Relaxed);
         let port = FIRST + (offset + number) % COUNT;
@@ -310,9 +433,9 @@ fn free_port() -> u16 {
     }
 }
 
-fn send_sigterm(process: &Child) {
+fn send_signal(process: &Child, name: &str) {
     let sent = Command::new("kill")
-        .args(["-TERM", &process.id().to_string()])
+        .args([&format!("-{name}"), &process.id().to_string()])
         .status()
         .unwrap();
     assert!(sent.success());

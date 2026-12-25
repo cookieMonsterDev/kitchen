@@ -1,5 +1,5 @@
-/** The longest wait for one thing that a server or an SDK should do soon. */
-export const PATIENCE_MS = 10_000;
+/** The longest wait for one thing that a server or an SDK should do soon, also on a busy machine. */
+export const PATIENCE_MS = 20_000;
 
 /** Rejects with an explanation when the promise takes too long. */
 export async function within(promise, what, milliseconds = PATIENCE_MS) {

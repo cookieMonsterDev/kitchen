@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -13,6 +13,8 @@ use super::{PATIENCE, token};
 /// A client that speaks JSON over WebSocket and shows exactly what the server sends.
 pub struct Client {
     pub stream: WebSocketStream<TcpStream>,
+    /// How long it waits for a message that should come.
+    pub patience: Duration,
     received: VecDeque<Value>,
     last_id: u32,
 }
@@ -29,6 +31,7 @@ impl Client {
         let (stream, _) = client_async(url, stream).await.unwrap();
         Self {
             stream,
+            patience: PATIENCE,
             received: VecDeque::new(),
             last_id: 0,
         }
@@ -161,7 +164,7 @@ impl Client {
     }
 
     async fn next_frame(&mut self) -> Message {
-        let frame = timeout(PATIENCE, self.stream.next()).await;
+        let frame = timeout(self.patience, self.stream.next()).await;
         let frame = frame.expect("the server sends something");
         frame.expect("the connection is open").unwrap()
     }

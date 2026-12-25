@@ -7,6 +7,7 @@ mod env;
 mod limits;
 mod namespaces;
 mod origins;
+mod redis;
 mod secret;
 mod status;
 mod telemetry;
@@ -35,10 +36,14 @@ pub use namespaces::{
     personal_channel, split,
 };
 pub use origins::AllowedOrigins;
+pub use redis::RedisSettings;
 pub use secret::Secret;
 pub use status::{OFFLINE, StatusSettings};
 pub use telemetry::TelemetryConfig;
 pub use tokens::{KeySource, TokenRules, TokenSettings};
+
+/// More threads than a computer has cores bring nothing, and each takes memory.
+const MAX_WORKERS: usize = 1024;
 
 pub struct Config {
     pub listen_addr: SocketAddr,
@@ -54,6 +59,7 @@ pub struct Config {
     /// The namespace of the channels that each user has for themselves, if there are any.
     pub personal_namespace: Option<String>,
     pub statuses: StatusSettings,
+    pub redis: Option<RedisSettings>,
     pub tokens: TokenSettings,
     pub backend: BackendSettings,
     pub limits: Limits,
@@ -112,6 +118,9 @@ impl Config {
             "WORKERS",
             available_parallelism().unwrap_or(NonZeroUsize::MIN),
         );
+        if workers.get() > MAX_WORKERS {
+            env.problem("WORKERS", format!("must be at most {MAX_WORKERS}"));
+        }
         let namespaces = env
             .optional_toml("NAMESPACES")
             .and_then(|entries| resolved(&mut env, "NAMESPACES", namespaces::resolve(entries)))
@@ -136,6 +145,7 @@ impl Config {
             }
         }
         let statuses = StatusSettings::read(&mut env);
+        let redis = redis::read(&mut env);
         let tokens = tokens::read(&mut env);
         let backend: BackendSettings = env.optional_toml("BACKEND").unwrap_or_default();
         if let Err(problem) = backend.check(&namespaces, &statuses) {
@@ -160,6 +170,7 @@ impl Config {
             allowed_origins,
             personal_namespace,
             statuses,
+            redis,
             tokens,
             backend,
             limits,
@@ -224,7 +235,7 @@ mod tests {
     #[test]
     fn lists_all_problems_at_once_without_values() {
         let changes = [
-            ("WORKERS", "0"),
+            ("WORKERS", "1025"),
             ("PONG_TIMEOUT_SECONDS", "25"),
             ("ALLOW_ANONYMOUS", "hunter2"),
             ("LOG", "sous_realtime=loud"),

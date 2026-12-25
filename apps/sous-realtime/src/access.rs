@@ -7,7 +7,7 @@ use std::{
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 /// Lets a client connect.
@@ -38,8 +38,8 @@ pub struct Credentials {
 /// Lets a client subscribe to a channel. The JSON is that of subscription tokens and of the answers
 /// of the backend. The server API has the same fields, but reads names in it without regard to
 /// their case, so it does that by itself.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "GrantFields")]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "GrantFields", into = "GrantFields")]
 pub struct Grant {
     /// What other clients in the channel see of this one, in publications and presence.
     pub info: Bytes,
@@ -53,26 +53,26 @@ pub struct Grant {
 }
 
 /// Replaces settings of the namespace for one subscription.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Overrides {
-    #[serde(deserialize_with = "bool_value")]
+    #[serde(with = "bool_value")]
     pub presence: Option<bool>,
-    #[serde(deserialize_with = "bool_value")]
+    #[serde(with = "bool_value")]
     pub join_leave: Option<bool>,
-    #[serde(deserialize_with = "bool_value")]
+    #[serde(with = "bool_value")]
     pub force_push_join_leave: Option<bool>,
-    #[serde(deserialize_with = "bool_value")]
+    #[serde(with = "bool_value")]
     pub force_positioning: Option<bool>,
-    #[serde(deserialize_with = "bool_value")]
+    #[serde(with = "bool_value")]
     pub force_recovery: Option<bool>,
     /// Whether the client may say what it does in the channel.
-    #[serde(deserialize_with = "bool_value")]
+    #[serde(with = "bool_value")]
     pub activity: Option<bool>,
 }
 
 /// New credentials for a connection, or a longer time for a subscription.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Extension {
     pub expire_at: Option<u64>,
     /// Replaces the earlier one.
@@ -83,7 +83,7 @@ pub struct Extension {
     pub is_hidden: Option<bool>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct GrantFields {
     info: Option<Box<RawValue>>,
@@ -106,6 +106,24 @@ impl TryFrom<GrantFields> for Grant {
             ids: fields.ids,
             overrides: fields.r#override.unwrap_or_default(),
         })
+    }
+}
+
+impl From<Grant> for GrantFields {
+    fn from(grant: Grant) -> Self {
+        let base64 = |payload: &Bytes| {
+            let text = || BASE64_STANDARD.encode(payload);
+            (!payload.is_empty()).then(text)
+        };
+        Self {
+            info: None,
+            b64info: base64(&grant.info),
+            data: None,
+            b64data: base64(&grant.data),
+            expire_at: grant.expire_at,
+            ids: grant.ids,
+            r#override: Some(grant.overrides),
+        }
     }
 }
 
@@ -152,14 +170,30 @@ pub fn end(expire_at: Option<u64>) -> Option<u64> {
     expire_at.filter(|time| *time > 0)
 }
 
-fn bool_value<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
-    #[derive(Deserialize)]
+/// `null`, or an object with a boolean.
+mod bool_value {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
     struct BoolValue {
         #[serde(default)]
         value: bool,
     }
-    let value = Option::<BoolValue>::deserialize(deserializer)?;
-    Ok(value.map(|value| value.value))
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<bool>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let value = value.map(|value| BoolValue { value });
+        value.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<bool>, D::Error> {
+        let value = Option::<BoolValue>::deserialize(deserializer)?;
+        Ok(value.map(|value| value.value))
+    }
 }
 
 #[cfg(test)]
@@ -195,6 +229,9 @@ mod tests {
             },
         };
         assert_eq!(grant, expected);
+        // Nodes tell each other about it.
+        let copy = serde_json::to_string(&grant).unwrap();
+        assert_eq!(serde_json::from_str::<Grant>(&copy).unwrap(), expected);
     }
 
     #[test]

@@ -49,7 +49,10 @@ impl EnvReader {
         let path = self.take(&format!("{name}{FILE_SUFFIX}"));
         match (value, path) {
             (Some(_), Some(_)) => {
-                self.problem(name, format!("is set together with {name}{FILE_SUFFIX}"));
+                self.problem(
+                    name,
+                    format!("is set together with {PREFIX}{name}{FILE_SUFFIX}"),
+                );
                 None
             }
             (Some(value), None) => Some(value),
@@ -130,6 +133,12 @@ pub fn safe_hint(message: &str) -> Option<String> {
         return Some(message.to_owned());
     }
     let (_, expected) = message.rsplit_once(", expected ")?;
+    // The names of types help nobody who does not know Rust.
+    let expected = match expected {
+        "u8" | "u16" | "u32" | "u64" | "usize" => "a whole number that is not negative",
+        "a nonzero u32" | "a nonzero u64" | "a nonzero usize" => "a whole number above zero",
+        expected => expected,
+    };
     Some(format!("expected {expected}"))
 }
 
@@ -153,7 +162,7 @@ mod tests {
         env.optional("TOKEN");
         assert_eq!(
             env.finish().0,
-            ["SOUS_REALTIME_TOKEN is set together with TOKEN_FILE"]
+            ["SOUS_REALTIME_TOKEN is set together with SOUS_REALTIME_TOKEN_FILE"]
         );
     }
 
@@ -182,7 +191,10 @@ mod tests {
             ("a = 'hunter2'", "line 1: expected struct Entry"),
             ("a = 'x, expected hunter2'", "line 1: expected struct Entry"),
             ("[a]\nhunter2 = 1", "line 2: expected `digest` or `size`"),
-            ("[a]\ndigest = ''\nsize = 'hunter2'", "line 3: expected u8"),
+            (
+                "[a]\ndigest = ''\nsize = 'hunter2'",
+                "line 3: expected a whole number",
+            ),
             ("[a]", "line 1: missing field `digest`"),
             ("[a]\nhunter2", "line 2: "),
             ("a = hunter2", "line 1: "),

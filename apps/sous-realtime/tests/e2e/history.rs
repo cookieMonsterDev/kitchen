@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 
 use crate::support::{Client, Server, ServerConfig};
 
@@ -14,13 +14,18 @@ const WITH_HISTORY: &str = "[default]
     history_ttl = \"60s\"
     [short]
     subscribe = \"everyone\"
-    history_size = 5
+    history_size = 100
     history_ttl = \"1s\"
     [long]
     subscribe = \"everyone\"
     history_size = 10000
     history_ttl = \"60s\"
     max_recovered = 10000
+    [few]
+    subscribe = \"everyone\"
+    history_size = 100
+    history_ttl = \"60s\"
+    max_recovered = 2
     [none]
     subscribe = \"everyone\"
     [unrecoverable]
@@ -48,6 +53,11 @@ fn publications(result: &Value) -> Vec<(Value, u64)> {
         .collect()
 }
 
+fn offsets(result: &Value) -> Vec<u64> {
+    let publications = publications(result).into_iter();
+    publications.map(|(_, offset)| offset).collect()
+}
+
 fn numbers(range: std::ops::RangeInclusive<u64>) -> Vec<(Value, u64)> {
     range.map(|number| (json!(number), number)).collect()
 }
@@ -62,7 +72,7 @@ fn recovery(channel: &str, offset: u64, epoch: &Value) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_reads_the_history() {
     let server = start().await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     for number in 1..=7 {
         server.publish("news", number).await;
     }
@@ -78,6 +88,11 @@ async fn a_client_reads_the_history() {
         (json!({ "limit": 2 }), numbers(3..=4)),
         (json!({ "limit": 2, "since": since(4) }), numbers(5..=6)),
         (json!({ "limit": 9, "since": since(7) }), vec![]),
+        (json!({ "limit": 9, "since": since(u64::MAX) }), vec![]),
+        (
+            json!({ "limit": 1, "since": since(u64::MAX), "reverse": true }),
+            numbers(7..=7),
+        ),
         (
             json!({ "limit": 2, "reverse": true }),
             vec![(json!(7), 7), (json!(6), 6)],
@@ -110,7 +125,7 @@ async fn a_client_reads_the_history() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_comes_back_gets_what_it_missed() {
     let server = start().await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     server.publish("news", 1).await;
     let result = client
         .result("subscribe", json!({ "channel": "news" }))
@@ -130,7 +145,7 @@ async fn a_client_that_comes_back_gets_what_it_missed() {
         server.publish("news", number).await;
     }
 
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     let result = client.result("subscribe", recovery("news", 2, epoch)).await;
     assert_eq!(publications(&result), numbers(3..=6));
     assert_eq!(result["recovered"], true);
@@ -140,14 +155,14 @@ async fn a_client_that_comes_back_gets_what_it_missed() {
 
     // Offset 2 is not there any more, and nobody knows the other epoch.
     for request in [recovery("news", 1, epoch), recovery("news", 7, &json!("x"))] {
-        let mut client = Client::connect(&server.address).await;
+        let mut client = Client::connect(server.address()).await;
         let result = client.result("subscribe", request.clone()).await;
         assert_eq!(result["recovered"], Value::Null, "{result}");
         assert_eq!(result["was_recovering"], true);
         assert_eq!((&result["offset"], &result["epoch"]), (&json!(7), epoch));
         assert!(publications(&result).is_empty());
 
-        let mut client = Client::connect(&server.address).await;
+        let mut client = Client::connect(server.address()).await;
         let mut request = request;
         // Some clients would rather start again than have a gap.
         request["flag"] = json!(2);
@@ -157,11 +172,99 @@ async fn a_client_that_comes_back_gets_what_it_missed() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_missed_too_much_cannot_recover() {
+    let server = start().await;
+    for number in 1..=5 {
+        server.publish("few:1", number).await;
+    }
+    for (offset, is_recovered) in [(2, None), (3, Some(true))] {
+        let mut client = Client::connect(server.address()).await;
+        let request = recovery("few:1", offset, &json!(""));
+        let result = client.result("subscribe", request).await;
+        assert_eq!(result["recovered"].as_bool(), is_recovered, "{result}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_missed_too_many_bytes_cannot_recover() {
+    let config = ServerConfig::new().set("NAMESPACES", WITH_HISTORY);
+    let server = config.set("MAX_WAITING_BYTES", 2000).start().await;
+    for size in [1000, 1000, 500, 500, 2500] {
+        server.publish("news", "x".repeat(size)).await;
+        let offset = server.result("history", json!({ "channel": "news" })).await["offset"].take();
+        let mut client = Client::connect(server.address()).await;
+        let request = recovery(
+            "news",
+            offset.as_u64().unwrap().saturating_sub(2),
+            &json!(""),
+        );
+        let result = client.result("subscribe", request).await;
+        // It has missed the last two, or one when there is only one.
+        let is_recovered = match offset.as_u64() {
+            Some(1 | 3 | 4) => Some(true),
+            _ => None,
+        };
+        assert_eq!(result["recovered"].as_bool(), is_recovered, "{result}");
+    }
+}
+
+/// Redis reads messages in batches, whose size follows from the messages before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_messages_can_follow_small_ones() {
+    const SMALL: usize = 10;
+    const LARGE: usize = 5000;
+    let namespaces = "[default]
+        subscribe = \"everyone\"
+        read_history = \"everyone\"
+        history_size = 100
+        history_ttl = \"60s\"";
+    let config = ServerConfig::new().set("NAMESPACES", namespaces);
+    // Three large messages fit, with all small ones or without them.
+    let server = config.set("MAX_WAITING_BYTES", 18_000).start().await;
+    let publish = async |sizes: &[usize]| {
+        for size in sizes {
+            server.publish("news", "x".repeat(*size)).await;
+        }
+    };
+    let recover = async |offset: u64| {
+        let mut client = Client::connect(server.address()).await;
+        let request = recovery("news", offset, &json!(""));
+        let result = client.result("subscribe", request).await;
+        (result["recovered"] == true, offsets(&result))
+    };
+    let mut client = Client::connect(server.address()).await;
+    let mut read = async |since: u64, is_reverse: bool| {
+        let since = json!({ "offset": since, "epoch": "" });
+        let request =
+            json!({ "channel": "news", "limit": -1, "since": since, "reverse": is_reverse });
+        offsets(&client.result("history", request).await)
+    };
+
+    publish(&[SMALL; 30]).await;
+    publish(&[LARGE; 3]).await;
+    let all: Vec<_> = (1..=33).collect();
+    assert_eq!(recover(0).await, (true, all.clone()));
+    assert_eq!(read(0, false).await, all);
+
+    publish(&[LARGE; 7]).await;
+    assert_eq!(recover(0).await, (false, vec![]));
+    assert_eq!(recover(37).await, (true, vec![38, 39, 40]));
+    assert_eq!(read(0, false).await, all);
+    assert_eq!(read(33, false).await, [34, 35, 36]);
+    assert_eq!(read(41, true).await, [40, 39, 38]);
+
+    // This one alone is too large, but a client gets at least one.
+    publish(&[20_000, SMALL]).await;
+    assert_eq!(read(40, false).await, [41]);
+    assert_eq!(recover(40).await, (false, vec![]));
+}
+
 /// Whatever the client asks for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_namespace_can_have_a_history_without_recovery() {
     let server = start().await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     let request = recovery("unrecoverable:1", 0, &json!(""));
     assert_eq!(client.result("subscribe", request).await, json!({}));
 }
@@ -169,25 +272,68 @@ async fn a_namespace_can_have_a_history_without_recovery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_learns_that_the_history_was_too_short() {
     let server = start().await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     let request = json!({ "channel": "short:1" });
     let epoch = client.result("subscribe", request).await["epoch"].take();
     server.publish("short:1", 1).await;
     drop(client);
     sleep(Duration::from_millis(1100)).await;
 
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     let result = client
         .result("subscribe", recovery("short:1", 0, &epoch))
         .await;
     assert_eq!(result["recovered"], Value::Null, "{result}");
     assert_eq!((&result["offset"], &result["epoch"]), (&json!(1), &epoch));
     // This one has missed nothing.
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     let result = client
         .result("subscribe", recovery("short:1", 1, &epoch))
         .await;
     assert_eq!(result["recovered"], true, "{result}");
+}
+
+/// Messages are too old one after the other, while new ones come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_history_keeps_no_old_publications() {
+    const COUNT: u64 = 15;
+    let server = start().await;
+    let started_at = Instant::now();
+    let mut published = Vec::new();
+    for number in 1..=COUNT {
+        published.push(started_at.elapsed());
+        server.publish("short:1", number).await;
+        server.publish("short:2", number).await;
+        sleep(Duration::from_millis(100)).await;
+    }
+    // Nobody has looked at this history before.
+    let mut client = Client::connect(server.address()).await;
+    let request = recovery("short:2", 1, &json!(""));
+    let result = client.result("subscribe", request).await;
+    assert_eq!(result["recovered"], Value::Null, "{result}");
+
+    let before = started_at.elapsed();
+    let request = json!({ "channel": "short:1", "limit": -1 });
+    let history = server.result("history", request).await;
+    let after = started_at.elapsed();
+    let found = publications(&history);
+    let first = found.first().unwrap().1;
+    assert_eq!(found, numbers(first..=COUNT));
+    // Each was published after its time here, and before that of the next one.
+    let ttl = Duration::from_secs(1);
+    let index = first as usize - 1;
+    assert!(published[index + 1] + ttl > before, "{first} is too old");
+    assert!(
+        published[index - 1] + ttl < after,
+        "{first} is not the first"
+    );
+
+    for (offset, is_recovered) in [(first - 2, None), (COUNT - 1, Some(true))] {
+        let mut client = Client::connect(server.address()).await;
+        let request = recovery("short:1", offset, &history["epoch"]);
+        let result = client.result("subscribe", request).await;
+        assert_eq!(result["recovered"].as_bool(), is_recovered, "{result}");
+    }
 }
 
 /// Publications come while a client catches up, and each must arrive once and in order.
@@ -212,7 +358,7 @@ async fn catching_up_leaves_no_gap_while_others_publish() {
         let mut turns = 0;
         while offset < LAST {
             turns += 1;
-            let mut client = Client::connect(&server.address).await;
+            let mut client = Client::connect(server.address()).await;
             let result = client
                 .result("subscribe", recovery("long:1", offset, &epoch))
                 .await;
@@ -246,7 +392,7 @@ fn received(result: &Value) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_same_publication_is_accepted_once() {
     let server = start().await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     client.subscribe("news").await;
     let publish = |data: u64, options: Value| {
         let mut request = options;

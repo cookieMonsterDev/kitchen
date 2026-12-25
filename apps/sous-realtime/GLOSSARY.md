@@ -168,6 +168,22 @@ _Avoid_: instance, server (in documentation about several)
 A thread of a node with a part of its connections.
 _Avoid_: worker (except in the setting for their number)
 
+**Redis**:
+The server through which several nodes share what they know. It can also be Valkey.
+_Avoid_: broker, store
+
+**Interruption**:
+The time in which a node is not connected to Redis.
+_Avoid_: outage, disconnect (that is about a client)
+
+**Redis session**:
+The time between two interruptions, in which a node has one ID for the others.
+_Avoid_: session alone (that is about a client), except in the code that talks to Redis
+
+**Topic**:
+What a node listens to in Redis, such as the messages of one channel.
+_Avoid_: channel (as Redis calls it)
+
 **Congested**:
 Said of a node when messages arrive faster than one of its shards passes them on. It then holds back whoever brings more.
 _Avoid_: overloaded, blocked (that is a client whose connection is full)

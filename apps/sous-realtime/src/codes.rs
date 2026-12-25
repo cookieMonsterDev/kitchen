@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::protocol::ErrorReply;
 
@@ -75,7 +75,7 @@ impl From<ClientError> for ErrorReply {
 
 /// Why the server ends a connection. Clients reconnect after codes below 3500, except 1009, and
 /// between 4000 and 4499.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "DisconnectFields")]
 pub struct Disconnect {
     pub code: u16,

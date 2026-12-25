@@ -21,11 +21,12 @@ struct Member {
     user: Arc<str>,
     conn_info: Bytes,
     chan_info: Bytes,
+    announces: bool,
 }
 
 impl Members {
     /// Adds a client, or replaces what is known about it.
-    pub fn enter(&mut self, client: &ClientInfo) {
+    pub fn enter(&mut self, client: &ClientInfo, announces: bool) {
         self.exit(&client.client);
         let user = match self.users.get_key_value(client.user.as_str()) {
             Some((user, _)) => Arc::clone(user),
@@ -36,6 +37,7 @@ impl Members {
             user,
             conn_info: client.conn_info.clone(),
             chan_info: client.chan_info.clone(),
+            announces,
         };
         let id = client.client.as_str().into();
         self.clients.insert(id, Box::new(member));
@@ -57,16 +59,23 @@ impl Members {
         self.clients.is_empty()
     }
 
-    pub fn all(&self) -> PresenceResult {
-        let clients = self.clients.iter().map(|(id, member)| {
+    /// The clients, each with whether it announces itself.
+    pub fn iter(&self) -> impl Iterator<Item = (ClientInfo, bool)> {
+        self.clients.iter().map(|(id, member)| {
             let client = ClientInfo {
                 user: member.user.as_ref().to_owned(),
                 client: id.as_ref().to_owned(),
                 conn_info: member.conn_info.clone(),
                 chan_info: member.chan_info.clone(),
             };
-            (client.client.clone(), client)
-        });
+            (client, member.announces)
+        })
+    }
+
+    pub fn all(&self) -> PresenceResult {
+        let clients = self
+            .iter()
+            .map(|(client, _)| (client.client.clone(), client));
         PresenceResult {
             presence: clients.collect(),
         }

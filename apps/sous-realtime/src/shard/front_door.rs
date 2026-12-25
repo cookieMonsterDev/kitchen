@@ -3,7 +3,6 @@
 use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
-    collections::BTreeMap,
     pin::pin,
     rc::Rc,
     time::Duration,
@@ -46,6 +45,7 @@ use tracing::warn;
 use super::{
     Shard,
     connection::Connection,
+    strangers::Strangers,
     stream::{Answer, SessionId, Stream},
 };
 use crate::{
@@ -67,10 +67,6 @@ const CONNECT_PARAMETER: &str = "cf_connect";
 
 const PROTOBUF_TYPE: &str = "application/octet-stream";
 
-/// Strangers that a shard keeps. New clients and the backend need only a moment to stop being one,
-/// so when there are more, the one that did nothing useful for longest is dropped.
-const MAX_STRANGERS: usize = 1024;
-
 const MAX_HEAD_BYTES: usize = 8 * 1024;
 
 /// Time to send the head of a request. It includes the time a connection is idle, and proxies
@@ -79,34 +75,6 @@ const HEAD_TIMEOUT: Duration = Duration::from_secs(75);
 
 /// Time for others to free the resource, usually file descriptors, that accepting lacked.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
-
-/// The HTTP connections of strangers.
-#[derive(Default)]
-struct Strangers {
-    /// Ends the tasks that serve them, from the oldest to the newest.
-    tasks: RefCell<BTreeMap<u64, AbortHandle>>,
-    last_number: Cell<u64>,
-}
-
-impl Strangers {
-    /// Adds the newest one, and returns its number.
-    fn add(&self, task: AbortHandle) -> u64 {
-        let number = self.last_number.get() + 1;
-        self.last_number.set(number);
-        let mut tasks = self.tasks.borrow_mut();
-        tasks.insert(number, task);
-        if tasks.len() > MAX_STRANGERS
-            && let Some((_, oldest)) = tasks.pop_first()
-        {
-            oldest.abort();
-        }
-        number
-    }
-
-    fn remove(&self, number: u64) {
-        self.tasks.borrow_mut().remove(&number);
-    }
-}
 
 /// Accepts clients until `stop`. The tasks that answer them are in `tasks`.
 pub async fn serve(
@@ -117,7 +85,11 @@ pub async fn serve(
     tasks: &TaskTracker,
 ) {
     let strangers = Rc::new(Strangers::default());
-    while let Some(accepted) = stop.run_until_cancelled(listener.accept()).await {
+    let accept = async || {
+        strangers.make_room().await;
+        listener.accept().await
+    };
+    while let Some(accepted) = stop.run_until_cancelled(accept()).await {
         let stream = match accepted {
             Ok((stream, _)) => stream,
             Err(error) => {
@@ -376,10 +348,13 @@ impl Shard {
         let Ok(session) = session.parse::<SessionId>() else {
             return StatusCode::NOT_FOUND;
         };
-        if node == self.node.id.to_string() && self.node.pass_on(session, data).await {
-            StatusCode::NO_CONTENT
-        } else {
-            StatusCode::NOT_FOUND
+        let Ok(node) = node.parse() else {
+            return StatusCode::NOT_FOUND;
+        };
+        match self.node.pass_on(node, session, data).await {
+            Ok(true) => StatusCode::NO_CONTENT,
+            Ok(false) => StatusCode::NOT_FOUND,
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 

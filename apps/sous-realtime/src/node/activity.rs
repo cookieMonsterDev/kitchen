@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use super::{
     agenda::{Agenda, Clock, WINDOW},
+    redis::Outdated,
     stripes::Stripes,
 };
 use crate::config::ActivityKind;
@@ -28,6 +29,19 @@ pub struct Activities {
     /// The number of the last message, whatever its channel is.
     number: AtomicU64,
     clock: Clock,
+    /// Learns what every actor does, instead of the followers. These are on several nodes then.
+    nodes: Option<Arc<Doings>>,
+}
+
+/// What actors do now, for other nodes. `None` when they have stopped.
+pub type Doings = Outdated<Doing, Option<Arc<Entry>>>;
+
+/// Who does what where.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Doing {
+    pub channel: Arc<str>,
+    pub kind: Arc<str>,
+    pub actor: Actor,
 }
 
 #[derive(Default)]
@@ -41,12 +55,7 @@ enum Event {
     /// The followers of the channel learn what has changed.
     Tell(Arc<str>),
     /// The lifetime of an activity is over, unless it was renewed.
-    Expire {
-        channel: Arc<str>,
-        kind: Arc<str>,
-        actor: Actor,
-        connection: Uuid,
-    },
+    Expire { doing: Doing, connection: Uuid },
 }
 
 /// Who is active. Connections with the same user count as one.
@@ -92,9 +101,10 @@ struct Activity {
 struct Contribution {
     connection: Uuid,
     entry: Arc<Entry>,
-    until: Instant,
+    /// `None` when somebody else knows when it ends.
+    until: Option<Instant>,
     /// When it is on the agenda. Renewals do not move it.
-    due: Instant,
+    due: Option<Instant>,
 }
 
 /// What followers see of an activity.
@@ -133,8 +143,17 @@ impl Entry {
         Arc::new(Self { actor, json })
     }
 
+    /// Takes the [`Self::json`] of an entry on another node.
+    pub fn from_json(actor: Actor, json: Box<RawValue>) -> Arc<Self> {
+        Arc::new(Self { actor, json })
+    }
+
+    pub fn json(&self) -> &str {
+        self.json.get()
+    }
+
     fn is_same(&self, other: &Self) -> bool {
-        self.json.get() == other.json.get()
+        self.json() == other.json()
     }
 }
 
@@ -152,6 +171,14 @@ struct Change {
 }
 
 impl Activities {
+    /// Tells other nodes what happens, and not the followers.
+    pub fn for_nodes(nodes: Arc<Doings>) -> Self {
+        Self {
+            nodes: Some(nodes),
+            ..Self::default()
+        }
+    }
+
     /// Begins, renews or changes what a connection does in a channel.
     pub fn set(
         &self,
@@ -162,7 +189,7 @@ impl Activities {
     ) {
         let now = Instant::now();
         let (kind, settings) = kind;
-        let until = now + settings.lifetime;
+        let until = now.checked_add(settings.lifetime);
         let mut stripe = self.stripes.of(channel);
         let Stripe { channels, agenda } = &mut *stripe;
         let name = shared(channels.get_key_value(channel), channel);
@@ -173,21 +200,120 @@ impl Activities {
 
         let actor = entry.actor.clone();
         let (is_new, is_changed) = kind.set(connection, entry, until);
-        if is_new {
+        let doing = Doing {
+            channel: name,
+            kind: kind_name,
+            actor,
+        };
+        if is_new && let Some(until) = until {
             let expiry = Event::Expire {
-                channel: Arc::clone(&name),
-                kind: kind_name,
-                actor,
+                doing: doing.clone(),
                 connection,
             };
             agenda.add(until, expiry);
         }
         if is_changed {
-            channel.plan(&name, agenda, now);
+            self.announce(&mut stripe, doing, now);
         }
         if is_new || is_changed {
             self.clock.wake();
         }
+    }
+
+    /// Lets others learn soon what an actor does after a change.
+    fn announce(&self, stripe: &mut Stripe, doing: Doing, now: Instant) {
+        let mut channel = stripe.channels.get_mut(&doing.channel);
+        let Some(nodes) = &self.nodes else {
+            if let Some(channel) = channel {
+                channel.plan(&doing.channel, &mut stripe.agenda, now);
+            }
+            return;
+        };
+        let latest = channel.as_ref().and_then(|channel| channel.latest(&doing));
+        if let Some(channel) = &mut channel {
+            channel.kinds.retain(|_, kind| !kind.actors.is_empty());
+            if channel.kinds.is_empty() {
+                stripe.channels.remove(&doing.channel);
+            }
+        }
+        nodes.add(doing, latest);
+    }
+
+    /// Tells other nodes what every actor does.
+    pub fn tell_all(&self) {
+        let Some(nodes) = &self.nodes else {
+            return;
+        };
+        for index in 0..Stripes::<()>::COUNT {
+            // They learn what changes after that in the right order, because of the lock.
+            for (name, channel) in &self.stripes.at(index).channels {
+                for doing in channel.doings(name) {
+                    let latest = channel.latest(&doing);
+                    nodes.add(doing, latest);
+                }
+            }
+        }
+    }
+
+    /// What goes on in a channel, with those who said it.
+    pub fn all_in(&self, channel: &str) -> Vec<(Doing, Uuid)> {
+        let stripe = self.stripes.of(channel);
+        let Some((name, channel)) = stripe.channels.get_key_value(channel) else {
+            return Vec::new();
+        };
+        let all = channel.doings(name).flat_map(|doing| {
+            let activity = channel.kinds.get(&doing.kind);
+            let activity = activity.and_then(|kind| kind.actors.get(&doing.actor));
+            let connections = activity.map_or(&[][..], |activity| &activity.connections);
+            let connections = connections.iter().map(|other| other.connection);
+            connections.map(move |connection| (doing.clone(), connection))
+        });
+        all.collect()
+    }
+
+    /// Ends everything, and tells the followers.
+    pub fn end_all(&self) {
+        for index in 0..Stripes::<()>::COUNT {
+            let mut stripe = self.stripes.at(index);
+            let Stripe { channels, agenda } = &mut *stripe;
+            for (name, channel) in channels {
+                for kind in channel.kinds.values_mut() {
+                    kind.actors.clear();
+                    kind.order.clear();
+                }
+                channel.plan(name, agenda, Instant::now());
+            }
+        }
+        self.clock.wake();
+    }
+
+    /// Tells the followers of a channel at once what has changed, so that [`Self::state`] is what is
+    /// true now. `tell` is the one of [`Self::run`], and must not run at the same time.
+    pub fn tell_now(&self, channel: &str, tell: impl Fn(&str, u64, &Changes)) {
+        self.tell(&mut self.stripes.of(channel).channels, channel, tell);
+    }
+
+    fn tell(
+        &self,
+        channels: &mut HashMap<Arc<str>, Channel>,
+        name: &str,
+        tell: impl Fn(&str, u64, &Changes),
+    ) {
+        let Some(channel) = channels.get_mut(name) else {
+            return;
+        };
+        let changes = channel.changes();
+        if !changes.0.is_empty() {
+            tell(name, self.number.fetch_add(1, SeqCst) + 1, &changes);
+        }
+        if channel.kinds.is_empty() {
+            channels.remove(name);
+        }
+    }
+
+    /// Forgets a channel that has no followers.
+    pub fn forget(&self, channel: &str) {
+        self.stripes.of(channel).channels.remove(channel);
     }
 
     /// Ends what a connection does in a channel: one kind, or everything.
@@ -201,25 +327,30 @@ impl Activities {
         let Some(channel) = channels.get_mut(&name) else {
             return;
         };
-        let mut has_ended = false;
+        let mut ended = Vec::new();
         for (kind_name, state) in &mut channel.kinds {
             if kind.is_some_and(|kind| *kind != **kind_name) {
                 continue;
             }
-            let Some(due) = state.clear(actor, connection) else {
+            let Some(contribution) = state.clear(actor, connection) else {
                 continue;
             };
-            let expiry = Event::Expire {
+            let doing = Doing {
                 channel: Arc::clone(&name),
                 kind: Arc::clone(kind_name),
                 actor: actor.clone(),
+            };
+            let expiry = Event::Expire {
+                doing: doing.clone(),
                 connection,
             };
-            agenda.remove(due, expiry);
-            has_ended = true;
+            if let Some(due) = contribution.due {
+                agenda.remove(due, expiry);
+            }
+            ended.push(doing);
         }
-        if has_ended {
-            channel.plan(&name, agenda, Instant::now());
+        for doing in ended {
+            self.announce(&mut stripe, doing, Instant::now());
             self.clock.wake();
         }
     }
@@ -263,47 +394,26 @@ impl Activities {
         tell: impl Fn(&str, u64, &Changes),
     ) -> Option<Instant> {
         let mut stripe = self.stripes.at(index);
-        let Stripe { channels, agenda } = &mut *stripe;
-        while let Some(event) = agenda.take_due(now) {
+        while let Some(event) = stripe.agenda.take_due(now) {
+            let Stripe { channels, agenda } = &mut *stripe;
             match event {
-                Event::Tell(name) => {
-                    let Some(channel) = channels.get_mut(&name) else {
+                Event::Tell(name) => self.tell(channels, &name, &tell),
+                Event::Expire { doing, connection } => {
+                    let Some(channel) = channels.get_mut(&doing.channel) else {
                         continue;
                     };
-                    let changes = channel.changes();
-                    if !changes.0.is_empty() {
-                        tell(&name, self.number.fetch_add(1, SeqCst) + 1, &changes);
-                    }
-                    if channel.kinds.is_empty() {
-                        channels.remove(&name);
-                    }
-                }
-                Event::Expire {
-                    channel: name,
-                    kind,
-                    actor,
-                    connection,
-                } => {
-                    let Some(channel) = channels.get_mut(&name) else {
+                    let Some(state) = channel.kinds.get_mut(&doing.kind) else {
                         continue;
                     };
-                    let Some(state) = channel.kinds.get_mut(&kind) else {
-                        continue;
-                    };
-                    if let Some(until) = state.renewed_until(&actor, connection, now) {
-                        let expiry = Event::Expire {
-                            channel: name,
-                            kind,
-                            actor,
-                            connection,
-                        };
-                        agenda.add(until, expiry);
-                    } else if state.clear(&actor, connection).is_some() {
-                        channel.plan(&name, agenda, now);
+                    if let Some(until) = state.renewed_until(&doing.actor, connection, now) {
+                        agenda.add(until, Event::Expire { doing, connection });
+                    } else if state.clear(&doing.actor, connection).is_some() {
+                        self.announce(&mut stripe, doing, now);
                     }
                 }
             }
         }
+        let Stripe { channels, agenda } = &mut *stripe;
         if channels.len() < channels.capacity() / 4 {
             channels.shrink_to(channels.len() * 2);
         }
@@ -323,6 +433,23 @@ impl Channel {
             self.is_planned = true;
             agenda.add(now + WINDOW, Event::Tell(Arc::clone(name)));
         }
+    }
+
+    fn doings<'a>(&'a self, name: &'a Arc<str>) -> impl Iterator<Item = Doing> + 'a {
+        self.kinds.iter().flat_map(move |(kind_name, kind)| {
+            kind.actors.keys().map(move |actor| Doing {
+                channel: Arc::clone(name),
+                kind: Arc::clone(kind_name),
+                actor: actor.clone(),
+            })
+        })
+    }
+
+    /// The newest that the connections of an actor have said.
+    fn latest(&self, doing: &Doing) -> Option<Arc<Entry>> {
+        let activity = self.kinds.get(&doing.kind)?.actors.get(&doing.actor)?;
+        let latest = activity.connections.last()?;
+        Some(Arc::clone(&latest.entry))
     }
 
     /// What the followers do not know yet. They count as told afterwards.
@@ -349,7 +476,7 @@ impl Kind {
     }
 
     /// Returns whether the connection has just begun, and whether others may see a difference.
-    fn set(&mut self, connection: Uuid, entry: Arc<Entry>, until: Instant) -> (bool, bool) {
+    fn set(&mut self, connection: Uuid, entry: Arc<Entry>, until: Option<Instant>) -> (bool, bool) {
         let activity = self.actors.entry(entry.actor.clone());
         let activity = activity.or_insert_with(|| {
             let last = self.order.last_key_value();
@@ -384,8 +511,8 @@ impl Kind {
         (earlier.is_none(), is_changed)
     }
 
-    /// Returns when the contribution was on the agenda, if there was one.
-    fn clear(&mut self, actor: &Actor, connection: Uuid) -> Option<Instant> {
+    /// Returns the contribution, if there was one.
+    fn clear(&mut self, actor: &Actor, connection: Uuid) -> Option<Contribution> {
         let activity = self.actors.get_mut(actor)?;
         let connections = &mut activity.connections;
         let index = connections
@@ -396,7 +523,7 @@ impl Kind {
             self.order.remove(&activity.place);
             self.actors.remove(actor);
         }
-        Some(contribution.due)
+        Some(contribution)
     }
 
     /// Returns until when the contribution lasts, if it is still there and not over.
@@ -404,11 +531,9 @@ impl Kind {
         let connections = &mut self.actors.get_mut(actor)?.connections;
         let mut connections = connections.iter_mut();
         let contribution = connections.find(|other| other.connection == connection)?;
-        if contribution.until <= now {
-            return None;
-        }
-        contribution.due = contribution.until;
-        Some(contribution.until)
+        let until = contribution.until.filter(|until| *until > now)?;
+        contribution.due = Some(until);
+        Some(until)
     }
 
     /// What the followers do not know yet. They count as told afterwards.
@@ -468,7 +593,11 @@ mod tests {
     type Messages = testing::Messages<(u64, Value)>;
 
     fn start() -> (Arc<Activities>, Messages, AbortHandle) {
-        let activities = Arc::new(Activities::default());
+        run(Activities::default())
+    }
+
+    fn run(activities: Activities) -> (Arc<Activities>, Messages, AbortHandle) {
+        let activities = Arc::new(activities);
         let messages = Messages::default();
         let (running, log) = (Arc::clone(&activities), Arc::clone(&messages));
         let run = async move {
@@ -577,6 +706,65 @@ mod tests {
         sleep(Duration::from_secs(3600)).await;
         assert!(told(&messages).await[0]["look"]["ended"][0] == own_id);
         assert!(activities.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_nodes_learn_what_begins_and_ends() {
+        async fn changes(doings: &Doings) -> BTreeMap<(String, Actor), Option<String>> {
+            let changes = doings.take().await.entries.into_iter();
+            let changes = changes.map(|(doing, entry)| {
+                let data = entry.map(|entry| value_of(&entry)["data"].to_string());
+                ((doing.kind.to_string(), doing.actor), data)
+            });
+            changes.collect()
+        }
+        fn value_of(entry: &Entry) -> Value {
+            serde_json::from_str(entry.json()).unwrap()
+        }
+
+        let doings = Arc::new(Doings::default());
+        doings.open();
+        let (activities, messages, _) = run(Activities::for_nodes(Arc::clone(&doings)));
+        let (short, long) = (kind(2, 10), kind(3600, 10));
+        let (ann, visitor) = (user("ann"), Actor::Connection(id(3)));
+        let set = |settings: (&str, &_), number, actor: &Actor, data: &str| {
+            activities.set(CHANNEL, settings, id(number), entry(actor, data));
+        };
+        set(("draw", &short), 1, &ann, "1");
+        set(("draw", &short), 2, &ann, "2");
+        set(("look", &long), 1, &ann, "3");
+        set(("look", &long), 3, &visitor, "4");
+        let of = |kind: &str, actor: &Actor, data: Option<&str>| {
+            ((kind.to_owned(), actor.clone()), data.map(str::to_owned))
+        };
+        let everything = BTreeMap::from([
+            of("draw", &ann, Some("2")),
+            of("look", &ann, Some("3")),
+            of("look", &visitor, Some("4")),
+        ]);
+        assert_eq!(changes(&doings).await, everything);
+        activities.tell_all();
+        assert_eq!(changes(&doings).await, everything);
+
+        // What the other connection says is true again.
+        activities.clear(CHANNEL, None, &ann, id(2));
+        let expected = BTreeMap::from([of("draw", &ann, Some("1"))]);
+        assert_eq!(changes(&doings).await, expected);
+        sleep(Duration::from_secs(3)).await;
+        let expected = BTreeMap::from([of("draw", &ann, None)]);
+        assert_eq!(changes(&doings).await, expected);
+
+        set(("draw", &long), 3, &visitor, "5");
+        activities.clear(CHANNEL, None, &ann, id(1));
+        activities.clear(CHANNEL, None, &visitor, id(3));
+        let expected = BTreeMap::from([
+            of("draw", &visitor, None),
+            of("look", &visitor, None),
+            of("look", &ann, None),
+        ]);
+        assert_eq!(changes(&doings).await, expected);
+        assert!(activities.is_empty());
+        assert!(messages.lock().unwrap().is_empty());
     }
 
     #[tokio::test(start_paused = true)]

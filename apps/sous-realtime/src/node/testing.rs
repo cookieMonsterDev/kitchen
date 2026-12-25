@@ -13,17 +13,16 @@ use crate::{
     auth::Auth,
     backend::Backend,
     config::{
-        self, Access, AllowedOrigins, BackendSettings, Limits, StatusSettings, Timeouts,
-        TokenSettings,
+        self, Access, AllowedOrigins, BackendSettings, Limits, RedisSettings, StatusSettings,
+        Timeouts, TokenSettings,
     },
     protocol::Publication,
     telemetry::Telemetry,
 };
 
-/// A node with namespaces from TOML and with two statuses that everybody may watch, and the inboxes
-/// of its shards.
-pub fn node(namespaces: &str, shards: usize) -> (Arc<Node>, Vec<Inbox>) {
-    let config = NodeConfig {
+/// Namespaces from TOML, and two statuses that everybody may watch.
+fn config(namespaces: &str) -> NodeConfig {
+    NodeConfig {
         name: "node".to_owned(),
         namespaces: config::namespaces(namespaces),
         allow_anonymous: true,
@@ -34,6 +33,7 @@ pub fn node(namespaces: &str, shards: usize) -> (Arc<Node>, Vec<Inbox>) {
             watch: Access::Everyone,
             ..StatusSettings::default()
         },
+        redis: None,
         timeouts: Timeouts {
             connect: Duration::from_secs(10),
             ping_interval: Duration::from_secs(25),
@@ -41,7 +41,24 @@ pub fn node(namespaces: &str, shards: usize) -> (Arc<Node>, Vec<Inbox>) {
             shutdown: Duration::from_secs(30),
         },
         limits: Limits::default(),
+    }
+}
+
+/// A node, and the inboxes of its shards.
+pub fn node(namespaces: &str, shards: usize) -> (Arc<Node>, Vec<Inbox>) {
+    start(config(namespaces), shards)
+}
+
+/// A node that has settings for Redis, but no connection to it.
+pub fn node_with(redis: RedisSettings) -> (Arc<Node>, Vec<Inbox>) {
+    let config = NodeConfig {
+        redis: Some(redis),
+        ..config("[default]")
     };
+    start(config, 1)
+}
+
+fn start(config: NodeConfig, shards: usize) -> (Arc<Node>, Vec<Inbox>) {
     let auth = Auth::new(TokenSettings::default()).unwrap();
     let telemetry = Telemetry::default();
     let backend = Backend::new(BackendSettings::default(), &telemetry).unwrap();

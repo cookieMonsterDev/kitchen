@@ -38,7 +38,7 @@ async fn exports_of(variables: &[(&str, &str)]) -> BTreeMap<String, String> {
         .set_standard("OTEL_EXPORTER_OTLP_ENDPOINT", format!("{collector}/otlp"));
     let set = |config: ServerConfig, (name, value): &(&str, &str)| config.set_standard(name, value);
     let server = variables.iter().fold(config, set).start().await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     client.subscribe("news").await;
     let publication = json!({ "channel": "news", "data": CONTENT_MARKER });
     server.call("publish", publication).await;

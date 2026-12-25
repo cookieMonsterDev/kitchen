@@ -68,7 +68,10 @@ impl BackendSettings {
     /// Finds something that is left to the backend, but that no endpoint answers.
     pub fn check(&self, namespaces: &Namespaces, statuses: &StatusSettings) -> Result<(), String> {
         if statuses.watch == Access::Backend && self.subscribe.is_none() {
-            return Err("has no endpoint for subscribe, which WATCH_STATUSES needs".to_owned());
+            return Err(
+                "has no endpoint for subscribe, which SOUS_REALTIME_WATCH_STATUSES needs"
+                    .to_owned(),
+            );
         }
         for (name, namespace) in namespaces.iter() {
             for (question, is_asked, endpoint) in [
@@ -232,7 +235,7 @@ mod tests {
             ),
             (
                 &format!("{endpoint}\nmax_requests_in_progress = 0"),
-                "line 3: expected a nonzero",
+                "line 3: expected a whole number above zero",
             ),
             (
                 &format!("{endpoint}\ntimeout = \"hunter2\""),

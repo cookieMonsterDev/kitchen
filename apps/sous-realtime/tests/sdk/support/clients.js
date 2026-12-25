@@ -54,6 +54,7 @@ export function newClient(t, server = 'main', options = {}) {
     websocket: WebSocket,
     eventsource: EventSource,
     emulationEndpoint: `http://${address}/emulation`,
+    timeout: PATIENCE_MS,
     minReconnectDelay: 20,
     maxReconnectDelay: 200,
     ...others,

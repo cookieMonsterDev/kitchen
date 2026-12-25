@@ -4,6 +4,9 @@
 //   SERVER=sous-realtime node run.js                               target/debug/sous-realtime
 //   SERVER=sous-realtime TEST_IMAGE=sous-realtime:test node run.js
 //
+// With `TEST_REDIS_URL`, sous-realtime shares everything through this Redis or Valkey, and `TEST_NODES`
+// says how many nodes it has. Clients and requests then get them in turns.
+//
 // Arguments choose test files, such as `javascript/recovery.test.js` or `python/test_api.py`.
 
 import { spawn } from 'node:child_process';
@@ -41,9 +44,9 @@ async function main() {
 
   const configurations = Object.entries({ main: MAIN, strict: STRICT, asking: ASKING });
   const starts = configurations.map(async ([name, configuration]) => {
-    const started = await server.startServer(configuration, backendUrl);
-    servers.push(started);
-    return [name, [started.address]];
+    const started = await server.startNodes(configuration, backendUrl, Number(env.TEST_NODES ?? 1));
+    servers.push(...started);
+    return [name, started.map((node) => node.address)];
   });
   env.SDK_TESTS = JSON.stringify({
     nodes: Object.fromEntries(await Promise.all(starts)),

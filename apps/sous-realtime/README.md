@@ -8,7 +8,7 @@ A self-hosted server that keeps connections to the users of your app and deliver
 
 > **Status:** in development.
 
-**[Documentation](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/start/introduction/)** · [Glossary](GLOSSARY.md)
+**[Documentation](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/start/introduction/)** · [Getting started](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/start/getting-started/) · [Hosting](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/hosting/) · [API](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/api/) · [Glossary](GLOSSARY.md)
 
 ## In this folder
 
@@ -29,6 +29,18 @@ The same end-to-end tests also run against the Docker image:
 ```sh
 docker build -f apps/sous-realtime/Dockerfile -t sous-realtime:test .
 TEST_IMAGE=sous-realtime:test cargo test -p sous-realtime --test e2e
+```
+
+They run against several nodes that share a Redis or Valkey, too:
+
+```sh
+TEST_REDIS_URL=redis://127.0.0.1:6379 TEST_NODES=2 cargo test -p sous-realtime --test e2e
+```
+
+The [tests of failures](tests/e2e/failures/mod.rs) stop Redis, nodes and clients. Those that need a Redis start one of their own with Docker, and are skipped unless `TEST_REDIS_URL` or `TEST_REDIS_IMAGE` is set, which names another image:
+
+```sh
+TEST_REDIS_IMAGE=valkey/valkey:9.2.2-alpine cargo test -p sous-realtime --test e2e failures
 ```
 
 The tests with the official SDKs of Centrifugo need Node.js, pnpm and Python. [Their README](tests/sdk/README.md) explains them:

@@ -1,6 +1,6 @@
 # Tests with the official SDKs
 
-These tests use the server as applications do: with the unmodified client and server SDKs of Centrifugo. They also run against Centrifugo itself, which shows that they expect the right things. Only what it does not have is skipped there: activity, status, and channels in a token that end before it.
+These tests use the server as applications do: with the unmodified client and server SDKs of Centrifugo. They also run against several nodes, and against Centrifugo itself, which shows that they expect the right things. Only what it does not have is skipped there: activity, status, and channels in a token that end before it.
 
 | SDK                 | Language   | What it tests                                                                      |
 | ------------------- | ---------- | ---------------------------------------------------------------------------------- |
@@ -18,13 +18,14 @@ apps/sous-realtime/scripts/test-sdk.sh                 # target/debug/sous-realt
 apps/sous-realtime/scripts/test-sdk.sh --image         # the Docker image
 apps/sous-realtime/scripts/test-sdk.sh --centrifugo    # Centrifugo
 apps/sous-realtime/scripts/test-sdk.sh javascript/recovery.test.js python/test_api.py
+TEST_REDIS_URL=redis://127.0.0.1:6379 TEST_NODES=2 apps/sous-realtime/scripts/test-sdk.sh
 ```
 
 A run takes about 35 seconds. Most of it is the time that a server gives a client to refresh its token.
 
 ## How it works
 
-- `run.js` starts three servers with different configurations and a small backend, runs all tests against them, and stops everything. A test starts a server of its own only to restart it.
+- `run.js` starts three servers with different configurations and a small backend, runs all tests against them, and stops everything. A test starts a server of its own only to restart it, or to cut it off from Redis.
 - `support/configuration.js` describes each configuration once, with the settings of sous-realtime, and translates it for Centrifugo.
 - `support/backend.js` is the backend that the servers ask. The clients say in their data what it answers them.
 - `support/link.js` is a network that a test can cut, or make silent.

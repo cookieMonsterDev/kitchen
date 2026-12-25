@@ -129,7 +129,7 @@ A client may follow a channel to which it is subscribed, and stops when that sub
 
 - **Connections with the same user count once.** Somebody is typing while at least one of their devices is. Others see the data that changed last.
 - **Only changes are sent.** Renewals are not, and what changes within 100 milliseconds comes in one message. So others may never see what ends right after it began.
-- **Large channels stay quiet.** A message names at most `max_listed` of those who are active, 10 by default, from the one who began first. The others are only in the `count`, and move up when one of the first ends.
+- **Large channels stay quiet.** A message names at most `max_listed` of those who are active, 10 by default, from the one who began first. The others are only in the `count`, and move up when one of the first ends. With several nodes, the names can differ from one node to another, but not the `count`.
 - **It is never stored.** Activity is not in the history. A client that comes back gets what is going on then.
 - **A client also sees its own activity.** Compare the `id` to leave it out.
 - **It is not a message that must arrive.** What matters later belongs in a publication.

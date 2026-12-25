@@ -39,7 +39,7 @@ use super::{
 use crate::{
     api::Api,
     codes::{ClientError, Disconnect},
-    config::{self, Secret, TelemetryConfig},
+    config::{self, RedisSettings, Secret, TelemetryConfig},
     node::{Inbox, Node, PublishOptions, testing},
 };
 
@@ -215,6 +215,45 @@ async fn exports_the_numbers_of_all_shards_with_few_attributes() {
         })
         .collect();
     assert_eq!(metrics, expected);
+}
+
+#[tokio::test]
+async fn measures_redis_and_the_backend() {
+    let collector = Collector::start().await;
+    let telemetry = collector.telemetry();
+    let nobody = "127.0.0.1:1";
+    let redis = RedisSettings {
+        client: redis::Client::open(format!("redis://{nobody}")).unwrap(),
+        prefix: "private".to_owned(),
+    };
+    let (node, _inboxes) = testing::node_with(redis);
+    telemetry.observe(&node);
+    for _ in 0..2 {
+        let call = telemetry.record_backend_call("connect", async { Ok::<_, ()>(()) });
+        call.await.unwrap();
+    }
+    telemetry.shutdown().await;
+
+    let metrics = collector.metrics();
+    for (name, unit, kind, series) in [
+        (
+            "sous_realtime.backend.duration",
+            "s",
+            "histogram",
+            &["method=connect outcome=answered 2"][..],
+        ),
+        (
+            "sous_realtime.redis.interruptions",
+            "{interruption}",
+            "counter",
+            &["0"],
+        ),
+        ("sous_realtime.redis.up", "1", "gauge", &["0"]),
+    ] {
+        let metric = &metrics[name];
+        assert_eq!((metric.unit.as_str(), metric.kind), (unit, kind), "{name}");
+        assert!(metric.series.iter().eq(series), "{:?}", metric.series);
+    }
 }
 
 #[tokio::test]

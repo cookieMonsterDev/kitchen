@@ -64,6 +64,9 @@ struct Record {
     last_active: Option<u64>,
     /// What others see instead of the truth, while they may not know it.
     hidden: Option<Seen>,
+    /// Whether others may not know the status, when Redis decides what they see. The node only says it
+    /// again after Redis has lost it.
+    is_hidden_in_redis: bool,
     /// What the watchers know.
     told: Seen,
     /// Whether [`Event::Tell`] is on the agenda.
@@ -131,9 +134,16 @@ impl Statuses {
 
     /// Adds a connection of the user. It takes the place of the last one that ended, if that was a
     /// moment ago, so that a reconnect changes nothing. If there is none, it has the status that the
-    /// user has already, or else the first one. `is_hidden` changes whether others may know about
-    /// it, if it is there.
-    pub fn enter(&self, user: &Arc<str>, connection: Uuid, is_hidden: Option<bool>) {
+    /// user has already, here and `elsewhere`, or else the first one. `is_hidden` changes whether
+    /// others may know about it, if it is there.
+    pub fn enter(
+        &self,
+        user: &Arc<str>,
+        connection: Uuid,
+        is_hidden: Option<bool>,
+        elsewhere: Option<&str>,
+    ) {
+        let elsewhere = elsewhere.and_then(|name| self.index_of(name));
         self.change(user, |record| {
             // This comes first, so that others cannot see that a hidden user has just come.
             if let Some(is_hidden) = is_hidden {
@@ -145,7 +155,8 @@ impl Statuses {
                 ended.connection = connection;
                 ended.taken = ended.until.take();
             } else {
-                let status = record.status().unwrap_or_default();
+                let known = record.status().into_iter().chain(elsewhere);
+                let status = known.min().unwrap_or_default();
                 // Most users have one connection.
                 record.contributions.reserve_exact(1);
                 record.contributions.push(Contribution {
@@ -170,23 +181,22 @@ impl Statuses {
 
     /// Gives a connection of the user another status. Returns whether there is one with this name.
     pub fn set(&self, user: &Arc<str>, connection: Uuid, name: &str) -> bool {
-        let Some(status) = (0..).zip(&self.names).find(|(_, other)| *other == name) else {
+        let Some(status) = self.index_of(name) else {
             return false;
         };
         self.change(user, |record| {
             let Some(own) = record.contribution(connection) else {
                 return;
             };
-            let earlier = std::mem::replace(&mut own.status, status.0);
+            let earlier = std::mem::replace(&mut own.status, status);
             let taken = own.taken.take().filter(|until| *until > Instant::now());
             // When several devices reconnect, one can have taken the place of another. What it says
             // then shows which place was its own, and the other device still finds the right one.
             if let Some(until) = taken
-                && earlier != status.0
+                && earlier != status
             {
                 let others = record.contributions.iter_mut();
-                let places =
-                    others.filter(|other| other.until.is_some() && other.status == status.0);
+                let places = others.filter(|other| other.until.is_some() && other.status == status);
                 if let Some(own_place) = places.max_by_key(|other| other.until) {
                     own_place.status = earlier;
                     own_place.until = Some(until);
@@ -196,9 +206,33 @@ impl Statuses {
         true
     }
 
+    fn index_of(&self, name: &str) -> Option<Index> {
+        let names = (0..).zip(&self.names);
+        let mut found = names.filter(|(_, other)| *other == name);
+        found.next().map(|(index, _)| index)
+    }
+
+    /// Calls `tell` with every user and status, as if nobody knew anything about them.
+    pub fn tell_all(&self, tell: impl Fn(&Arc<str>, Status)) {
+        for index in 0..Stripes::<()>::COUNT {
+            // What changes after that is told in the right order, because of the lock.
+            for (user, record) in &mut self.stripes.at(index).records {
+                record.told = record.seen();
+                tell(user, self.status(record.told, record.is_hidden_in_redis));
+            }
+        }
+    }
+
     /// Decides whether others may know the status of the user, who need not be online.
     pub fn hide(&self, user: &str, is_hidden: bool) {
         self.change(&Arc::from(user), |record| record.hide(is_hidden));
+    }
+
+    /// Remembers what others have decided about a user, if the user has a status here.
+    pub fn remember_hidden(&self, user: &str, is_hidden: bool) {
+        if let Some(record) = self.stripes.of(user).records.get_mut(user) {
+            record.is_hidden_in_redis = is_hidden;
+        }
     }
 
     fn change(&self, user: &Arc<str>, change: impl FnOnce(&mut Record)) {
@@ -254,7 +288,7 @@ impl Statuses {
     /// while there is too much to tell. The node needs this once.
     pub async fn run<A: Future<Output = ()>>(
         &self,
-        tell: impl Fn(&str, u64, &Status),
+        tell: impl Fn(&Arc<str>, u64, Status),
         admit: impl Fn() -> A,
     ) {
         let visit = |index, now| self.visit(index, now, &tell);
@@ -265,7 +299,7 @@ impl Statuses {
         &self,
         index: usize,
         now: Instant,
-        tell: impl Fn(&str, u64, &Status),
+        tell: impl Fn(&Arc<str>, u64, Status),
     ) -> Option<Instant> {
         let mut stripe = self.stripes.at(index);
         while let Some((event, user)) = stripe.agenda.take_due(now) {
@@ -284,7 +318,7 @@ impl Statuses {
                     if seen != record.told {
                         record.told = seen;
                         let number = self.number.fetch_add(1, SeqCst) + 1;
-                        tell(&user, number, &self.status(seen, false));
+                        tell(&user, number, self.status(seen, record.is_hidden_in_redis));
                     }
                 }
                 Event::Leave => {
@@ -420,8 +454,8 @@ mod tests {
         let messages = Messages::default();
         let (running, log) = (Arc::clone(&statuses), Arc::clone(&messages));
         tokio::spawn(async move {
-            let tell = |user: &str, number, status: &Status| {
-                let message = (user.to_owned(), number, status.clone());
+            let tell = |user: &Arc<str>, number, status: Status| {
+                let message = (user.to_string(), number, status);
                 log.lock().unwrap().push(message);
             };
             running.run(tell, || ready(())).await;
@@ -440,8 +474,8 @@ mod tests {
         let (statuses, messages) = start(1000);
         let robot = Arc::from("robot");
         assert_eq!(statuses.current("robot").status, "offline");
-        statuses.enter(&robot, id(1), None);
-        statuses.enter(&robot, id(2), None);
+        statuses.enter(&robot, id(1), None, None);
+        statuses.enter(&robot, id(2), None, None);
         assert_eq!(told(&messages).await, ["ready"]);
 
         assert!(statuses.set(&robot, id(1), "asleep"));
@@ -464,14 +498,14 @@ mod tests {
     async fn a_short_absence_is_no_news() {
         let (statuses, messages) = start(1000);
         let ann = Arc::from("ann");
-        statuses.enter(&ann, id(1), None);
+        statuses.enter(&ann, id(1), None, None);
         assert_eq!(told(&messages).await, ["ready"]);
         assert_eq!(statuses.current("ann").last_active, None);
         for number in 1..5 {
             statuses.leave(&ann, id(number));
             sleep(DELAY - PATIENCE).await;
             assert_eq!(statuses.current("ann").status, "ready");
-            statuses.enter(&ann, id(number + 1), None);
+            statuses.enter(&ann, id(number + 1), None, None);
             sleep(Duration::from_secs(5)).await;
         }
         assert!(told(&messages).await.is_empty());
@@ -481,8 +515,8 @@ mod tests {
         assert_eq!(told(&messages).await, ["busy"]);
         let last_active = statuses.current("ann").last_active;
         statuses.leave(&ann, id(5));
-        statuses.enter(&ann, id(6), None);
-        statuses.enter(&ann, id(7), None);
+        statuses.enter(&ann, id(6), None, None);
+        statuses.enter(&ann, id(7), None, None);
         statuses.leave(&ann, id(6));
         assert!(told(&messages).await.is_empty());
         assert_eq!(statuses.current("ann").last_active, last_active);
@@ -504,24 +538,24 @@ mod tests {
         let (statuses, messages) = start(1000);
         let ann = Arc::from("ann");
         let (phone, laptop) = (id(1), id(2));
-        statuses.enter(&ann, phone, None);
-        statuses.enter(&ann, laptop, None);
+        statuses.enter(&ann, phone, None, None);
+        statuses.enter(&ann, laptop, None, None);
         statuses.set(&ann, laptop, "asleep");
         assert_eq!(told(&messages).await, ["ready"]);
 
         // Others see what comes first in the list, whichever of them comes back.
         statuses.leave(&ann, phone);
         sleep(DELAY / 2).await;
-        statuses.enter(&ann, id(3), None);
+        statuses.enter(&ann, id(3), None, None);
         statuses.leave(&ann, laptop);
         sleep(DELAY / 2).await;
-        statuses.enter(&ann, id(4), None);
+        statuses.enter(&ann, id(4), None, None);
         statuses.leave(&ann, id(3));
         statuses.leave(&ann, id(4));
         sleep(DELAY / 2).await;
         let before = unix_seconds();
-        statuses.enter(&ann, id(5), None);
-        statuses.enter(&ann, id(6), None);
+        statuses.enter(&ann, id(5), None, None);
+        statuses.enter(&ann, id(6), None, None);
         assert!(statuses.stripes.sum(|stripe| stripe.agenda.len()) <= 1);
         sleep(DELAY * 2).await;
         assert!(told(&messages).await.is_empty());
@@ -531,14 +565,14 @@ mod tests {
         statuses.leave(&ann, id(6));
         sleep(DELAY / 2).await;
         statuses.leave(&ann, id(5));
-        statuses.enter(&ann, id(5), None);
+        statuses.enter(&ann, id(5), None, None);
         sleep(DELAY / 2 - PATIENCE).await;
         assert_eq!(statuses.current("ann").status, "ready");
         assert_eq!(told(&messages).await, ["asleep"]);
         let last_active = statuses.current("ann").last_active;
         assert!(last_active >= Some(before));
         // Another device that comes later does not change it.
-        statuses.enter(&ann, id(7), None);
+        statuses.enter(&ann, id(7), None, None);
         statuses.leave(&ann, id(5));
         statuses.leave(&ann, id(7));
         assert!(told(&messages).await.is_empty());
@@ -563,7 +597,7 @@ mod tests {
                         *absence -= 1;
                         if *absence == 0 {
                             *connection = Uuid::new_v4();
-                            statuses.enter(&user, *connection, None);
+                            statuses.enter(&user, *connection, None, None);
                             statuses.set(&user, *connection, status);
                         }
                     } else if random.below(5) == 0 {
@@ -583,12 +617,12 @@ mod tests {
 
         // What a client says is true at once if it has not reconnected, or did so long ago.
         for user in ["ann", "bob"].map(Arc::from) {
-            statuses.enter(&user, id(0), None);
+            statuses.enter(&user, id(0), None, None);
             if *user == *"bob" {
                 statuses.leave(&user, id(0));
-                statuses.enter(&user, id(0), None);
+                statuses.enter(&user, id(0), None, None);
             }
-            statuses.enter(&user, id(1), None);
+            statuses.enter(&user, id(1), None, None);
             statuses.set(&user, id(1), "busy");
             assert_eq!(told(&messages).await, ["ready"]);
             sleep(DELAY).await;
@@ -602,7 +636,7 @@ mod tests {
     async fn combines_changes_within_a_moment() {
         let (statuses, messages) = start(1000);
         let ann = Arc::from("ann");
-        statuses.enter(&ann, id(1), None);
+        statuses.enter(&ann, id(1), None, None);
         statuses.set(&ann, id(1), "asleep");
         statuses.set(&ann, id(1), "busy");
         assert_eq!(told(&messages).await, ["busy"]);
@@ -622,7 +656,7 @@ mod tests {
     async fn nobody_sees_who_is_hidden() {
         let (statuses, messages) = start(1000);
         let ann = Arc::from("ann");
-        statuses.enter(&ann, id(1), Some(true));
+        statuses.enter(&ann, id(1), Some(true), None);
         assert!(told(&messages).await.is_empty());
         assert_eq!(statuses.told("ann").0.status, "offline");
         let expected = Status {
@@ -634,7 +668,7 @@ mod tests {
 
         // Neither saying it again nor a connection that says nothing about it reveals the user.
         statuses.hide("ann", true);
-        statuses.enter(&ann, id(2), None);
+        statuses.enter(&ann, id(2), None, None);
         assert!(told(&messages).await.is_empty());
         statuses.hide("ann", false);
         assert_eq!(told(&messages).await, ["ready"]);
@@ -662,7 +696,7 @@ mod tests {
         statuses.hide("bob", false);
         assert_eq!(statuses.current("bob").last_active, None);
         statuses.hide("bob", true);
-        statuses.enter(&Arc::from("bob"), id(3), None);
+        statuses.enter(&Arc::from("bob"), id(3), None, None);
         assert!(told(&messages).await.is_empty());
     }
 
@@ -672,7 +706,7 @@ mod tests {
         let (statuses, messages) = start(MAX);
         let users: Vec<Arc<str>> = (0..10 * MAX).map(|n| n.to_string().into()).collect();
         for (number, user) in users.iter().enumerate() {
-            statuses.enter(user, id(number), None);
+            statuses.enter(user, id(number), None, None);
         }
         assert_eq!(told(&messages).await.len(), users.len());
         let count = |statuses: &Statuses| statuses.stripes.sum(|stripe| stripe.records.len());
@@ -696,7 +730,7 @@ mod tests {
         // Somebody who comes back is not forgotten.
         let mut users = users.iter();
         let back = users.find(|user| statuses.current(user).hidden).unwrap();
-        statuses.enter(back, id(0), None);
+        statuses.enter(back, id(0), None, None);
         assert_eq!(statuses.stripes.sum(left) as usize, MAX - 1);
         // That lasts until the user goes again.
         statuses.leave(back, id(0));
@@ -716,7 +750,7 @@ mod tests {
             let is_connected = &mut connected[number];
             let connection = id(number);
             if !*is_connected {
-                statuses.enter(&ann, connection, None);
+                statuses.enter(&ann, connection, None, None);
                 *is_connected = true;
             } else if random.below(3) == 0 {
                 statuses.leave(&ann, connection);

@@ -24,13 +24,13 @@ use crate::support::{API_KEY, Client, PATIENCE, ServerConfig, StreamClient, allo
 async fn a_connection_starts_with_connect() {
     let server = ServerConfig::new().start().await;
 
-    let mut client = Client::open(&server.address).await;
+    let mut client = Client::open(server.address()).await;
     client
         .send(json!({ "id": 1, "subscribe": { "channel": "news" } }))
         .await;
     assert_eq!(client.closed().await, (3501, "bad request".to_owned()));
 
-    let mut client = Client::open(&server.address).await;
+    let mut client = Client::open(server.address()).await;
     let reply = client.call("connect", json!({})).await;
     assert_eq!(reply["connect"]["ping"], 25);
     assert_eq!(reply["connect"]["pong"], true);
@@ -46,16 +46,16 @@ async fn nothing_can_come_in_the_same_command_as_connect() {
         publish = \"everyone\"";
     let config = ServerConfig::new().set("NAMESPACES", namespaces);
     let server = config.set("ALLOW_ANONYMOUS", false).start().await;
-    let mut reader = Client::connect_as(&server.address, "42").await;
+    let mut reader = Client::connect_as(server.address(), "42").await;
     reader.subscribe("news").await;
     let publication = json!({ "channel": "news", "data": "forged" });
     let command = json!({ "id": 1, "connect": {}, "publish": publication });
-    let mut stranger = Client::open(&server.address).await;
+    let mut stranger = Client::open(server.address()).await;
     stranger.send(command.clone()).await;
     assert_eq!(stranger.closed().await, (3501, "bad request".to_owned()));
 
     // Anybody can make a browser open this with the cookies of the user.
-    let url = format!("http://{}/connection/sse", server.address);
+    let url = format!("http://{}/connection/sse", server.address());
     let url = Url::parse_with_params(&url, [("cf_connect", command.to_string())]).unwrap();
     let answer = reqwest::get(url).await.unwrap().text().await.unwrap();
     assert!(answer.contains("3501"), "{answer}");
@@ -75,13 +75,13 @@ async fn a_message_that_cannot_be_read_ends_the_connection() {
         "{\"id\":\"one\",\"connect\":{}}",
         "{\"id\":1,\"unsubscribe\":{\"channel\":\"news\"},\"rpc\":{}}",
     ] {
-        let mut client = Client::connect(&server.address).await;
+        let mut client = Client::connect(server.address()).await;
         client.send_text(text).await;
         let expected = (3501, "bad request".to_owned());
         assert_eq!(client.closed().await, expected, "{text}");
     }
 
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     client.send_text("x".repeat(64 * 1024 + 1)).await;
     assert_eq!(client.closed().await.0, 1009);
 }
@@ -93,9 +93,9 @@ async fn only_clients_that_answer_stay_connected() {
         .set("PING_INTERVAL_SECONDS", 2)
         .set("PONG_TIMEOUT_SECONDS", 1);
     let server = config.start().await;
-    let mut silent = Client::open(&server.address).await;
-    let mut ignoring = Client::connect(&server.address).await;
-    let mut answering = Client::connect(&server.address).await;
+    let mut silent = Client::open(server.address()).await;
+    let mut ignoring = Client::connect(server.address()).await;
+    let mut answering = Client::connect(server.address()).await;
 
     let start = Instant::now();
     assert_eq!(answering.next().await, json!({}));
@@ -114,7 +114,7 @@ async fn only_clients_that_answer_stay_connected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_may_come_in_fragments_with_a_ping_between_them() {
     let server = ServerConfig::new().start().await;
-    let mut client = Client::open(&server.address).await;
+    let mut client = Client::open(server.address()).await;
     let part = |text: &'static str, op_code, is_final| {
         Message::Frame(Frame::message(text, OpCode::Data(op_code), is_final))
     };
@@ -135,7 +135,7 @@ async fn a_message_may_come_in_fragments_with_a_ping_between_them() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_is_read_from_a_client_that_does_not_read() {
     let server = ServerConfig::new().start().await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     let unknown = r#"{"id":9,"subscribe":{"channel":"unknown:1"}}"#;
     let commands = vec![unknown; 1000].join("\n");
     let send_forever = async {
@@ -147,7 +147,7 @@ async fn nothing_is_read_from_a_client_that_does_not_read() {
         timeout(Duration::from_secs(1), send_forever).await.is_err(),
         "the server reads without end"
     );
-    Client::connect(&server.address).await;
+    Client::connect(server.address()).await;
 }
 
 /// The server reads nothing while the connection is full, and so not the answer to its ping.
@@ -159,8 +159,8 @@ async fn a_client_that_reads_a_large_message_slowly_is_not_disconnected() {
     let server = config.start().await;
     let socket = TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(8 * 1024).unwrap();
-    let stream = socket.connect(server.address.parse().unwrap()).await;
-    let mut client = Client::open_on(stream.unwrap(), &server.address).await;
+    let stream = socket.connect(server.address().parse().unwrap()).await;
+    let mut client = Client::open_on(stream.unwrap(), server.address()).await;
     client.call("connect", json!({})).await;
     client.subscribe("news").await;
 
@@ -181,8 +181,8 @@ async fn a_client_that_reads_a_large_message_slowly_is_not_disconnected() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_sends_without_a_pause_does_not_delay_others() {
     let server = ServerConfig::new().set("WORKERS", 1).start().await;
-    let mut other = Client::connect(&server.address).await;
-    let mut busy = Client::connect(&server.address).await;
+    let mut other = Client::connect(server.address()).await;
+    let mut busy = Client::connect(server.address()).await;
     // The server ignores these, so nothing slows down the client that sends them.
     let commands = vec![r#"{"send":{}}"#; 5000].join("\n");
     let flood = tokio::spawn(async move {
@@ -206,7 +206,11 @@ async fn a_client_that_sends_without_a_pause_does_not_delay_others() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn strangers_do_not_keep_others_out() {
     allow_open_files();
-    let server = ServerConfig::new().set("WORKERS", 1).start().await;
+    let server = ServerConfig::new()
+        .on_one_node()
+        .set("WORKERS", 1)
+        .start()
+        .await;
     let body = r#"{"channel":"news","data":1}"#;
     let publication = format!(
         "POST /api/publish HTTP/1.1\r\nHost: test\r\nX-API-Key: {API_KEY}\r\n\
@@ -214,11 +218,11 @@ async fn strangers_do_not_keep_others_out() {
         body.len(),
     );
     let (start, rest) = publication.split_at(publication.len() - 5);
-    let mut backend = TcpStream::connect(&server.address).await.unwrap();
+    let mut backend = TcpStream::connect(server.address()).await.unwrap();
     backend.write_all(start.as_bytes()).await.unwrap();
     let mut strangers = Vec::new();
     for number in 0..1100 {
-        let mut stream = TcpStream::connect(&server.address).await.unwrap();
+        let mut stream = TcpStream::connect(server.address()).await.unwrap();
         // Some send nothing, and some a request for which nobody has to be known.
         if number % 2 == 0 {
             let request = b"GET /health/live HTTP/1.1\r\nHost: test\r\n\r\n";
@@ -227,7 +231,7 @@ async fn strangers_do_not_keep_others_out() {
         strangers.push(stream);
     }
     assert_eq!(server.status("/health/live").await, Some(200));
-    Client::connect(&server.address).await;
+    Client::connect(server.address()).await;
     // The first ones had to make room.
     for stranger in &mut strangers[..2] {
         let mut answer = Vec::new();
@@ -246,8 +250,12 @@ async fn strangers_do_not_keep_others_out() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_cannot_keep_any_number_of_connections_for_requests() {
     allow_open_files();
-    let server = ServerConfig::new().set("WORKERS", 1).start().await;
-    let client = StreamClient::connect(&server.address, false).await;
+    let server = ServerConfig::new()
+        .on_one_node()
+        .set("WORKERS", 1)
+        .start()
+        .await;
+    let client = StreamClient::connect(server.address(), false).await;
     let pong = client.message(&json!({}));
     let request = format!(
         "POST /emulation HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\n\r\n{pong}",
@@ -255,7 +263,7 @@ async fn a_client_cannot_keep_any_number_of_connections_for_requests() {
     );
     let mut streams = Vec::new();
     for _ in 0..1100 {
-        let mut stream = TcpStream::connect(&server.address).await.unwrap();
+        let mut stream = TcpStream::connect(server.address()).await.unwrap();
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut answer = [0; 1024];
         let len = stream.read(&mut answer).await.unwrap();
@@ -275,7 +283,7 @@ async fn a_client_cannot_keep_any_number_of_connections_for_requests() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_websocket_may_start_on_a_connection_with_earlier_requests() {
     let server = ServerConfig::new().start().await;
-    let mut stream = TcpStream::connect(&server.address).await.unwrap();
+    let mut stream = TcpStream::connect(server.address()).await.unwrap();
     let not_a_handshake = "GET /connection/websocket HTTP/1.1\r\nHost: test\r\n\r\n";
     for (request, status) in [
         ("GET /health/live HTTP/1.1\r\nHost: test\r\n\r\n", "200"),
@@ -290,7 +298,7 @@ async fn a_websocket_may_start_on_a_connection_with_earlier_requests() {
             "{answer}"
         );
     }
-    let mut client = Client::open_on(stream, &server.address).await;
+    let mut client = Client::open_on(stream, server.address()).await;
     let reply = client.call("connect", json!({})).await;
     assert!(reply["connect"].is_object(), "{reply}");
 }
@@ -298,11 +306,11 @@ async fn a_websocket_may_start_on_a_connection_with_earlier_requests() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_without_a_ping_means_nothing_except_before_connect() {
     let server = ServerConfig::new().start().await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     client.send(json!({})).await;
     client.subscribe("news").await;
 
-    let mut client = Client::open(&server.address).await;
+    let mut client = Client::open(server.address()).await;
     client.send(json!({})).await;
     assert_eq!(client.closed().await, (3501, "bad request".to_owned()));
 }
@@ -310,7 +318,7 @@ async fn an_answer_without_a_ping_means_nothing_except_before_connect() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_shutdown_tells_clients_to_come_back() {
     let server = ServerConfig::new().start().await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     let stopped = tokio::task::spawn_blocking(move || server.stop());
     assert_eq!(client.closed().await, (3001, "shutdown".to_owned()));
     drop(client);

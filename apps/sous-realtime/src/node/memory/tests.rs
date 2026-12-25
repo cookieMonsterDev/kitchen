@@ -733,9 +733,9 @@ fn presence_counts_clients_and_users() {
         client("", "c2", ""),
     ];
     for client in &clients {
-        memory.enter(CHANNEL, client);
+        memory.enter(CHANNEL, client, true);
     }
-    memory.enter("other", &clients[0]);
+    memory.enter("other", &clients[0], true);
     let all = clients
         .clone()
         .map(|client| (client.client.clone(), client));
@@ -755,19 +755,19 @@ fn presence_counts_clients_and_users() {
 #[test]
 fn entering_again_replaces_the_client() {
     let memory = memory();
-    memory.enter(CHANNEL, &client("ann", "a1", "1"));
-    memory.enter(CHANNEL, &client("ann", "a1", "2"));
+    memory.enter(CHANNEL, &client("ann", "a1", "1"), true);
+    memory.enter(CHANNEL, &client("ann", "a1", "2"), true);
     assert_eq!(stats(&memory), (1, 1));
     let presence = memory.presence(CHANNEL).presence;
     assert_eq!(presence["a1"], client("ann", "a1", "2"));
-    memory.enter(CHANNEL, &client("bob", "a1", ""));
+    memory.enter(CHANNEL, &client("bob", "a1", ""), true);
     assert_eq!(stats(&memory), (1, 1));
 }
 
 #[test]
 fn an_empty_channel_takes_no_memory_for_presence() {
     let memory = memory();
-    memory.enter(CHANNEL, &client("ann", "a1", ""));
+    memory.enter(CHANNEL, &client("ann", "a1", ""), true);
     memory.exit(CHANNEL, "a1");
     assert_eq!(stats(&memory), (0, 0));
     assert!(memory.presence(CHANNEL).presence.is_empty());

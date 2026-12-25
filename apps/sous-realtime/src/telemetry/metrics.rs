@@ -51,13 +51,30 @@ pub fn observe(meter: &Meter, node: &Arc<Node>) {
         "Messages that shards have not passed on yet",
         |node| node.waiting_bytes() as i64,
     );
-    let own_node = Arc::clone(node);
-    meter
-        .u64_observable_gauge("sous_realtime.node.congested")
-        .with_unit("1")
-        .with_description("1 while the node holds back whoever brings messages, else 0")
-        .with_callback(move |gauge| gauge.observe(own_node.is_congested().into(), &[]))
-        .build();
+
+    let gauge = |name, unit, description, read: fn(&Node) -> u64| {
+        let node = Arc::clone(node);
+        meter
+            .u64_observable_gauge(name)
+            .with_unit(unit)
+            .with_description(description)
+            .with_callback(move |gauge| gauge.observe(read(&node), &[]))
+            .build();
+    };
+    gauge(
+        "sous_realtime.node.congested",
+        "1",
+        "1 while the node holds back whoever brings messages, else 0",
+        |node| node.is_congested().into(),
+    );
+    if node.config.redis.is_some() {
+        gauge(
+            "sous_realtime.redis.up",
+            "1",
+            "1 while the node is connected to Redis, else 0",
+            |node| node.is_ready().into(),
+        );
+    }
 
     let counter = |name, unit, description, read: fn(&Node, &dyn AsyncInstrument<u64>)| {
         let node = Arc::clone(node);
@@ -122,6 +139,14 @@ pub fn observe(meter: &Meter, node: &Arc<Node>) {
             }
         },
     );
+    if node.config.redis.is_some() {
+        counter(
+            "sous_realtime.redis.interruptions",
+            "{interruption}",
+            "Connections to Redis that were interrupted",
+            |node, counter| counter.observe(node.redis_interruptions(), &[]),
+        );
+    }
     counter(
         "sous_realtime.recoveries",
         "{recovery}",

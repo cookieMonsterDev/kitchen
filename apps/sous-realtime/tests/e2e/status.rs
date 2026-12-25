@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 
-use crate::support::{Client, Server, ServerConfig, seconds_from_now, serve, token};
+use crate::support::{Client, Server, ServerConfig, seconds_from_now, serve, token, wait_until};
 
 /// The names are those of an app with machines.
 fn config() -> ServerConfig {
@@ -24,7 +24,7 @@ fn watch(ids: &[&str]) -> Value {
 
 /// A client that watches the robot, and its status now.
 async fn watcher(server: &Server) -> (Client, Value) {
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     let mut result = client.result("subscribe", watch(&["robot"])).await;
     (client, result["data"]["robot"].take())
 }
@@ -68,7 +68,7 @@ async fn watchers_learn_the_status_from_all_connections() {
     let server = open_server().await;
     let (mut early, status) = watcher(&server).await;
     assert_eq!(status, offline());
-    let connect = || Client::connect_as(&server.address, "robot");
+    let connect = || Client::connect_as(server.address(), "robot");
     let ready = json!({ "status": "ready" });
     let busy = json!({ "status": "busy" });
 
@@ -111,12 +111,45 @@ async fn watchers_learn_the_status_from_all_connections() {
     assert_eq!(without_time(status), offline());
 }
 
+/// It does not matter which connection has it, or on which node that is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_status_that_comes_first_in_the_list_counts() {
+    let server = open_server().await;
+    let mut devices = [
+        Client::connect_as(server.address(), "robot").await,
+        Client::connect_as(server.address(), "robot").await,
+    ];
+    for device in &mut devices {
+        set(device, "charging").await.unwrap();
+    }
+    let is_charging = async || {
+        let result = server.result("status", json!({ "ids": ["robot"] })).await;
+        result["statuses"]["robot"]["status"] == "charging"
+    };
+    wait_until("the robot is charging", is_charging).await;
+    let (mut watcher, _) = watcher(&server).await;
+    for (device, status, expected) in [
+        (0, "busy", Some("busy")),
+        (1, "ready", Some("ready")),
+        (0, "charging", None),
+        (0, "ready", None),
+        (1, "charging", None),
+        (0, "busy", Some("busy")),
+    ] {
+        set(&mut devices[device], status).await.unwrap();
+        match expected {
+            Some(expected) => assert_eq!(news(&mut watcher).await["status"], expected),
+            None => hears_nothing(&mut watcher).await,
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_is_not_let_in_is_not_there() {
     let server = open_server().await;
     let (mut watcher, _) = watcher(&server).await;
     let claims = json!({ "sub": "robot", "subs": { "news": { "expire_at": 1 } } });
-    let mut client = Client::open(&server.address).await;
+    let mut client = Client::open(server.address()).await;
     let connect = json!({ "token": token(&claims) });
     assert_eq!(client.error("connect", connect).await, 109);
     drop(client);
@@ -133,13 +166,16 @@ async fn nobody_learns_about_a_hidden_user() {
         let claims = json!({ "sub": "robot", "hidden": hidden });
         json!({ "token": token(&claims) })
     };
-    let (mut robot, _) = Client::connect_with(&server.address, with_token(true)).await;
+    let (mut robot, _) = Client::connect_with(server.address(), with_token(true)).await;
     set(&mut robot, "busy").await.unwrap();
-    // The app knows it anyway.
-    let request = json!({ "ids": ["robot"] });
-    let mut result = server.result("status", request).await;
-    let status = without_time(result["statuses"]["robot"].take());
-    assert_eq!(status, json!({ "status": "busy", "hidden": true }));
+    // The app knows it anyway, after a moment when it asks another node.
+    let status = async || {
+        let request = json!({ "ids": ["robot"] });
+        server.result("status", request).await["statuses"]["robot"].take()
+    };
+    wait_until("busy", async || status().await["status"] == "busy").await;
+    let expected = json!({ "status": "busy", "hidden": true });
+    assert_eq!(without_time(status().await), expected);
 
     let update = |hidden| json!({ "id": "robot", "hidden": hidden });
     server.result("status_update", update(false)).await;
@@ -150,7 +186,7 @@ async fn nobody_learns_about_a_hidden_user() {
     assert_eq!(without_time(news(&mut watcher).await), offline());
 
     // Who connects may have a token from before that, and only a new one can say something else.
-    let _second = Client::connect_with(&server.address, with_token(false)).await;
+    let _second = Client::connect_with(server.address(), with_token(false)).await;
     hears_nothing(&mut watcher).await;
     for (hidden, status) in [(false, "busy"), (true, "offline")] {
         robot.result("refresh", with_token(hidden)).await;
@@ -170,7 +206,7 @@ async fn nobody_learns_about_a_hidden_user() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_names_whom_a_client_may_watch() {
     let server = config().set("MAX_WATCHED_STATUSES", 2).start().await;
-    let mut client = Client::connect_as(&server.address, "42").await;
+    let mut client = Client::connect_as(server.address(), "42").await;
     assert_eq!(client.error("subscribe", watch(&["a"])).await, 103);
     let token_for = |ids: &[&str]| {
         let claims = json!({
@@ -206,7 +242,7 @@ async fn a_token_names_whom_a_client_may_watch() {
         .await;
     let refresh = |ids| json!({ "channel": "status", "token": token_for(ids) });
     client.result("sub_refresh", refresh(&["b", "a"])).await;
-    let _a = Client::connect_as(&server.address, "a").await;
+    let _a = Client::connect_as(server.address(), "a").await;
     let news = json!({ "a": { "status": "ready" } });
     assert_eq!(client.publication().await.1, news);
     client.result("sub_refresh", refresh(&["b"])).await;
@@ -218,14 +254,14 @@ async fn a_token_names_whom_a_client_may_watch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_is_only_needed_where_not_everybody_may_watch() {
     let server = open_server().await;
-    let mut client = Client::connect_as(&server.address, "42").await;
+    let mut client = Client::connect_as(server.address(), "42").await;
     let token = token(&json!({ "sub": "42", "channel": "status" }));
     let mut request = watch(&["robot"]);
     request["token"] = json!(token);
     client.result("subscribe", request).await;
     let renewal = json!({ "channel": "status", "token": token });
     client.result("sub_refresh", renewal).await;
-    let _robot = Client::connect_as(&server.address, "robot").await;
+    let _robot = Client::connect_as(server.address(), "robot").await;
     assert_eq!(news(&mut client).await, json!({ "status": "ready" }));
 }
 
@@ -252,7 +288,7 @@ async fn the_backend_says_whom_a_client_may_watch() {
         ["connect", "subscribe"].map(|event| format!("[{event}]\nurl = \"{backend}/{event}\"\n"));
     let config = config().set("WATCH_STATUSES", "backend");
     let server = config.set("BACKEND", endpoints.concat()).start().await;
-    let connect = |user: &str| Client::connect_with(&server.address, json!({ "data": user }));
+    let connect = |user: &str| Client::connect_with(server.address(), json!({ "data": user }));
     let _ghost = connect("ghost").await;
     // The answer is newer than what was said before.
     let update = json!({ "id": "robot", "hidden": true });
@@ -276,12 +312,12 @@ async fn the_backend_says_whom_a_client_may_watch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refuses_what_makes_no_sense() {
     let server = config().set("WATCH_STATUSES", "users").start().await;
-    let mut anonymous = Client::connect(&server.address).await;
+    let mut anonymous = Client::connect(server.address()).await;
     assert_eq!(anonymous.error("subscribe", watch(&["a"])).await, 103);
     // Nobody could ask for it.
     assert_eq!(set(&mut anonymous, "busy").await, Err(103));
 
-    let mut client = Client::connect_as(&server.address, "42").await;
+    let mut client = Client::connect_as(server.address(), "42").await;
     let nobody = json!({ "channel": "status" });
     assert_eq!(client.error("subscribe", nobody).await, 107);
     for status in ["offline", "Ready", "online", ""] {

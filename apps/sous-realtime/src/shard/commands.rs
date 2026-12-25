@@ -25,8 +25,8 @@ pub type Job = Pin<Box<dyn Future<Output = Result<(), Disconnect>>>>;
 /// What the server does to a connection by itself.
 pub enum Task {
     Control(Arc<Control>),
-    /// Ends the subscription to a channel.
-    Unsubscribe(Arc<str>, Unsubscribe),
+    /// Lets the client begin anew in a channel, because it has missed something there.
+    Resynchronize(Arc<str>),
     /// Ends or refreshes what has expired.
     CheckExpiry,
 }
@@ -258,7 +258,7 @@ impl Shard {
         connection: &Connection,
         request: &RpcRequest,
     ) -> Result<RpcResult, Refusal> {
-        let data = match self.call_own_method(connection, request).await {
+        let data = match self.call_own_method(connection, request) {
             Some(result) => result?,
             None => self.node.backend.rpc(&connection.caller(), request).await?,
         };

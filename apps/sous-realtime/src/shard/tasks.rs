@@ -1,6 +1,6 @@
 //! What the server does to connections by itself: orders of the backend, and expiry.
 
-use std::{rc::Rc, sync::Arc, time::Duration};
+use std::{mem, rc::Rc, sync::Arc, time::Duration};
 
 use futures_util::{StreamExt, stream};
 
@@ -14,7 +14,10 @@ use crate::{
     backend::Renewal,
     codes::{Disconnect, Unsubscribe},
     node::{Control, Order},
-    protocol::{Expiry, Push, StreamPosition, SubscribePush, SubscribeRequest, UnsubscribePush},
+    protocol::{
+        Expiry, Push, StreamPosition, SubscribePush, SubscribeRequest, SubscribeResult,
+        UnsubscribePush,
+    },
 };
 
 /// Seconds after which what has expired ends. Clients refresh it only when the time is over.
@@ -56,7 +59,14 @@ impl Shard {
                     connection.close(reason);
                 }
             }
-            _ => connection.add_task(Task::Control(Arc::clone(control))),
+            order => {
+                if let Order::Unsubscribe { channel } = order {
+                    // The rest waits for its turn, but what is published from now on must not reach
+                    // the client any more.
+                    self.silence_subscription(connection, channel);
+                }
+                connection.add_task(Task::Control(Arc::clone(control)));
+            }
         };
         if control.target.user.is_empty() {
             // Anonymous connections have nothing by which they could be found faster.
@@ -73,12 +83,10 @@ impl Shard {
             .for_each(pass_on);
     }
 
-    /// Ends the subscriptions of clients whose position in the channel is no longer valid. They
-    /// subscribe again, and learn whether they can recover.
+    /// Lets clients begin anew whose position in the channel is no longer valid.
     pub fn resynchronize(&self, channel: &str, connections: &[Rc<Connection>]) {
         for connection in connections {
-            let task = Task::Unsubscribe(channel.into(), Unsubscribe::INSUFFICIENT_STATE);
-            connection.add_task(task);
+            connection.add_task(Task::Resynchronize(channel.into()));
         }
     }
 
@@ -87,11 +95,7 @@ impl Shard {
         Box::pin(async move {
             match task {
                 Task::Control(control) => shard.obey(&connection, &control.order).await,
-                Task::Unsubscribe(channel, reason) => {
-                    shard
-                        .unsubscribe_client(&connection, &channel, &reason)
-                        .await
-                }
+                Task::Resynchronize(channel) => shard.begin_anew(&connection, &channel).await,
                 Task::CheckExpiry => shard.check_expiry(&connection).await,
             }
         })
@@ -105,15 +109,18 @@ impl Shard {
                 since,
             } => {
                 self.subscribe_client(connection, channel, grant, since.as_ref())
+                    .await
+            }
+            Order::Unsubscribe { channel } => {
+                self.end_and_tell(connection, channel, &Unsubscribe::SERVER)
                     .await;
                 Ok(())
             }
-            Order::Unsubscribe { channel, reason } => {
-                self.unsubscribe_client(connection, channel, reason).await
-            }
             Order::Disconnect { reason, .. } => Err(reason.clone()),
             Order::Refresh(extension) => {
-                self.extend_connection(connection, extension.clone()).await;
+                let extended = self.extend_connection(connection, extension.clone());
+                // It does not say whether the user is hidden, so nothing can fail.
+                let _ = extended.await;
                 connection.push(Push {
                     refresh: Some(expiry(extension.expire_at, connection.renewer())),
                     ..Push::default()
@@ -131,7 +138,7 @@ impl Shard {
         channel: &str,
         grant: &Grant,
         since: Option<&StreamPosition>,
-    ) {
+    ) -> Result<(), Disconnect> {
         let position = since.cloned().unwrap_or_default();
         let request = SubscribeRequest {
             channel: channel.to_owned(),
@@ -142,8 +149,8 @@ impl Shard {
         };
         let max_bytes = self.node.config.limits.waiting_bytes.get();
         let result = self.start_subscription(connection, &request, grant.clone(), true, max_bytes);
-        let Ok(result) = result.await else {
-            return;
+        let Ok(mut result) = result.await else {
+            return Ok(());
         };
         // Each of them comes in a message of its own. A client that cannot have had the time to read
         // them must not count as too slow.
@@ -153,56 +160,62 @@ impl Shard {
             .map(|publication| publication.size() + channel.len() + PUSH_BYTES);
         let is_too_much = sizes.sum::<usize>() > max_bytes;
         let has_lost = result.was_recovering && (!result.recovered || is_too_much);
-        connection.push(Push {
-            channel: channel.to_owned(),
-            subscribe: Some(SubscribePush {
-                recoverable: result.recoverable,
-                epoch: result.epoch,
-                offset: result.offset,
-                positioned: result.positioned,
-                data: result.data,
-            }),
-            ..Push::default()
-        });
+        let publications = mem::take(&mut result.publications);
+        connection.push_subscribe(channel, result);
         if has_lost {
             // The client could not tell from the news about the subscription that messages are missing.
-            let reason = &Unsubscribe::INSUFFICIENT_STATE;
-            return self.end_and_tell(connection, channel, reason).await;
-        }
-        for publication in result.publications {
-            connection.push(Push {
-                channel: channel.to_owned(),
-                ..publication.into()
-            });
+            self.begin_anew(connection, channel).await?;
+        } else {
+            for publication in publications {
+                connection.push(Push {
+                    channel: channel.to_owned(),
+                    ..publication.into()
+                });
+            }
+            self.open_subscription(connection, channel);
         }
         self.announce(connection, channel).await;
-    }
-
-    /// Ends a subscription and tells the client why. A client cannot subscribe again to what the
-    /// server had chosen, so there it has to connect again when it is to recover.
-    async fn unsubscribe_client(
-        &self,
-        connection: &Connection,
-        channel: &str,
-        reason: &Unsubscribe,
-    ) -> Result<(), Disconnect> {
-        let is_server_side =
-            connection.with_subscription(channel, |subscription| subscription.is_server_side);
-        let Some(is_server_side) = is_server_side else {
-            return Ok(());
-        };
-        if is_server_side && *reason == Unsubscribe::INSUFFICIENT_STATE {
-            return Err(Disconnect::INSUFFICIENT_STATE);
-        }
-        if is_server_side && *reason == Unsubscribe::EXPIRED {
-            return Err(Disconnect::SUBSCRIPTION_EXPIRED);
-        }
-        self.end_and_tell(connection, channel, reason).await;
         Ok(())
     }
 
+    /// Tells a client that it has missed something in a channel, and lets it go on from now on. It
+    /// subscribes again, and learns whether it can recover. It cannot do that where the server has
+    /// subscribed it, so there the server does. If that fails, the client has to connect again.
+    async fn begin_anew(&self, connection: &Connection, channel: &str) -> Result<(), Disconnect> {
+        let reason = &Unsubscribe::INSUFFICIENT_STATE;
+        if !connection.is_server_side(channel) {
+            self.end_and_tell(connection, channel, reason).await;
+            return Ok(());
+        }
+        // The client learns nothing before this has worked. Otherwise it would forget its position,
+        // and could not recover what is still there when it comes back.
+        let result = self.restart_subscription(connection, channel).await;
+        let result = result.map_err(|_| Disconnect::INSUFFICIENT_STATE)?;
+        let Some(result) = result else {
+            return Ok(());
+        };
+        connection.push_unsubscribe(channel, reason);
+        connection.push_subscribe(channel, result);
+        if self.try_open_subscription(connection, channel) {
+            Ok(())
+        } else {
+            // Once more could go on without an end.
+            Err(Disconnect::INSUFFICIENT_STATE)
+        }
+    }
+
+    /// Ends a subscription, if there is one, and tells the client why.
     async fn end_and_tell(&self, connection: &Connection, channel: &str, reason: &Unsubscribe) {
+        if !connection.is_subscribed(channel) {
+            return;
+        }
         self.end_subscription(connection, channel).await;
+        // With another reason, the client would subscribe again to what the backend has ended.
+        let reason = if connection.is_to_leave(channel) {
+            &Unsubscribe::SERVER
+        } else {
+            reason
+        };
         connection.push_unsubscribe(channel, reason);
         self.end_bound_feed(connection, channel, reason).await;
     }
@@ -235,7 +248,12 @@ impl Shard {
             }
             let renewal = self.node.backend.refresh(&connection.caller()).await;
             let extension = extension(renewal).ok_or(Disconnect::EXPIRED)?;
-            self.extend_connection(connection, extension).await;
+            let extended = self.extend_connection(connection, extension).await;
+            if extended.is_err()
+                && let Some(identity) = connection.identity.get()
+            {
+                identity.expire_at.set(Some(unix_seconds() + RESPITE));
+            }
         }
 
         let due: Vec<_> = {
@@ -265,9 +283,12 @@ impl Shard {
             if let Some(extension) = extension {
                 self.extend_subscription(connection, &channel, extension)
                     .await;
+            } else if connection.is_server_side(&channel) {
+                // The client cannot subscribe to it again, so it has to connect again.
+                return Err(Disconnect::SUBSCRIPTION_EXPIRED);
             } else {
-                self.unsubscribe_client(connection, &channel, &Unsubscribe::EXPIRED)
-                    .await?;
+                self.end_and_tell(connection, &channel, &Unsubscribe::EXPIRED)
+                    .await;
             }
         }
         self.schedule_expiry(connection);
@@ -279,6 +300,26 @@ impl Connection {
     fn renewer(&self) -> Renewer {
         let identity = self.identity.get();
         identity.map_or(Renewer::Nobody, |identity| identity.renewer.get())
+    }
+
+    /// Whether the server has subscribed the client to the channel.
+    fn is_server_side(&self, channel: &str) -> bool {
+        self.with_subscription(channel, |subscription| subscription.is_server_side) == Some(true)
+    }
+
+    /// Tells the client that the server has subscribed it, and where it is in the channel.
+    fn push_subscribe(&self, channel: &str, result: SubscribeResult) {
+        self.push(Push {
+            channel: channel.to_owned(),
+            subscribe: Some(SubscribePush {
+                recoverable: result.recoverable,
+                epoch: result.epoch,
+                offset: result.offset,
+                positioned: result.positioned,
+                data: result.data,
+            }),
+            ..Push::default()
+        });
     }
 
     /// Tells the client that a subscription has ended.

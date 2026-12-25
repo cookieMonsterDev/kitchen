@@ -230,6 +230,22 @@ impl From<Push> for Reply {
     }
 }
 
+impl Push {
+    pub fn join(client: ClientInfo) -> Self {
+        Self {
+            join: Some(Presence { info: Some(client) }),
+            ..Self::default()
+        }
+    }
+
+    pub fn leave(client: ClientInfo) -> Self {
+        Self {
+            leave: Some(Presence { info: Some(client) }),
+            ..Self::default()
+        }
+    }
+}
+
 impl From<Publication> for Push {
     fn from(publication: Publication) -> Self {
         Self {
@@ -257,7 +273,7 @@ pub struct Publication {
 }
 
 impl Publication {
-    /// About how many bytes it takes in a reply.
+    /// About how many bytes it takes in a reply. Scripts for Redis count alike, in `read`.
     pub fn size(&self) -> usize {
         // The rest is for the names of the fields in JSON.
         prost::Message::encoded_len(self) + 32
@@ -488,7 +504,7 @@ pub struct PresenceStatsResult {
 
 /// A place in the history of a channel. Offsets of different epochs have nothing to do with each
 /// other.
-#[derive(Clone, PartialEq, Eq, prost::Message, Deserialize)]
+#[derive(Clone, PartialEq, Eq, prost::Message, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StreamPosition {
     #[prost(uint64, tag = "1")]

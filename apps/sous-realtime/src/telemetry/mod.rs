@@ -53,7 +53,7 @@ use export::Exporters;
 
 const CRATE: &str = env!("CARGO_CRATE_NAME");
 
-/// Seconds, as the semantic conventions ask for `http.server.request.duration`.
+/// Seconds, as the semantic conventions ask for the duration of HTTP requests.
 const REQUEST_BUCKETS: [f64; 14] = [
     0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0,
 ];
@@ -84,6 +84,7 @@ struct Pipeline {
     /// `None` when traces are not exported. The trace of the caller then passes through.
     tracer: Option<SdkTracer>,
     request_duration: Histogram<f64>,
+    backend_duration: Histogram<f64>,
 }
 
 impl Telemetry {
@@ -104,16 +105,25 @@ impl Telemetry {
         }
         let (traces, metrics, logs) = (traces.build(), metrics.build(), logs.build());
 
-        let request_duration = metrics
-            .meter(CRATE)
-            .f64_histogram("http.server.request.duration")
-            .with_description("Duration of requests to the server API")
-            .with_unit("s")
-            .with_boundaries(REQUEST_BUCKETS.to_vec())
-            .build();
+        let meter = metrics.meter(CRATE);
+        let duration = |name, description| {
+            meter
+                .f64_histogram(name)
+                .with_description(description)
+                .with_unit("s")
+                .with_boundaries(REQUEST_BUCKETS.to_vec())
+                .build()
+        };
         Self(Some(Arc::new(Pipeline {
             tracer: exports_traces.then(|| traces.tracer(CRATE)),
-            request_duration,
+            request_duration: duration(
+                "http.server.request.duration",
+                "Duration of requests to the server API",
+            ),
+            backend_duration: duration(
+                "sous_realtime.backend.duration",
+                "Duration of requests to the backend",
+            ),
             traces,
             metrics,
             logs,
@@ -140,10 +150,10 @@ impl Telemetry {
         }
     }
 
-    /// Runs a call to the backend in a span. During the call, [`current_traceparent`] returns what
-    /// the backend needs to continue the trace.
+    /// Runs a call to the backend in a span, and records how long it took. During the call,
+    /// [`current_traceparent`] returns what the backend needs to continue the trace.
     ///
-    /// `Err` marks the span as failed, so it should not stand for a decision of the backend.
+    /// `Err` counts as a failure, so it should not stand for a decision of the backend.
     pub async fn record_backend_call<T, E>(
         &self,
         method: &'static str,
@@ -154,10 +164,20 @@ impl Telemetry {
         };
         let span = SpanBuilder::from_name(format!("backend {method}")).with_kind(SpanKind::Client);
         let context = pipeline.start_span(span, &Context::current());
+        let started_at = Instant::now();
         let result = call.with_context(context.clone()).await;
+        let mut outcome = "answered";
         if result.is_err() {
             context.span().set_status(Status::error(""));
+            outcome = "failed";
         }
+        let attributes = [
+            KeyValue::new("method", method),
+            KeyValue::new("outcome", outcome),
+        ];
+        pipeline
+            .backend_duration
+            .record(started_at.elapsed().as_secs_f64(), &attributes);
         result
     }
 

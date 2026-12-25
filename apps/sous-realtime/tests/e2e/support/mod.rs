@@ -4,6 +4,10 @@
 
 mod client;
 mod http;
+mod proxy;
+mod random;
+mod reader;
+mod redis;
 mod server;
 mod stream;
 mod token;
@@ -15,6 +19,10 @@ use tokio::time::sleep;
 
 pub use client::Client;
 pub use http::{HttpConnection, serve};
+pub use proxy::Proxy;
+pub use random::Random;
+pub use reader::{Event, Message, Reader, publish_numbers};
+pub use redis::Redis;
 pub use server::{API_KEY, Server, ServerConfig, run_to_exit};
 pub use stream::StreamClient;
 pub use token::{TOKEN_SECRET, seconds_from_now, token};

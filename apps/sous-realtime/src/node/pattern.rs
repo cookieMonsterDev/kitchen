@@ -5,9 +5,43 @@
 use std::str::Chars;
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+/// Chooses channels by their names. An empty one fits all.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ChannelPattern {
+    text: String,
+    regex: Option<Regex>,
+}
+
+impl ChannelPattern {
+    pub fn fits(&self, channel: &str) -> bool {
+        let regex = self.regex.as_ref();
+        regex.is_none_or(|regex| regex.is_match(channel))
+    }
+}
+
+impl TryFrom<String> for ChannelPattern {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let regex = match text.as_str() {
+            "" => None,
+            pattern => Some(compile(pattern).ok_or("invalid pattern")?),
+        };
+        Ok(Self { text, regex })
+    }
+}
+
+impl From<ChannelPattern> for String {
+    fn from(pattern: ChannelPattern) -> Self {
+        pattern.text
+    }
+}
 
 /// Returns an expression that matches the same names. `None` when the pattern is invalid.
-pub fn compile(pattern: &str) -> Option<Regex> {
+fn compile(pattern: &str) -> Option<Regex> {
     let mut regex = String::from("^(?s:");
     let mut open_groups = 0;
     let mut characters = pattern.chars();

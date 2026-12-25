@@ -12,7 +12,7 @@ async-trait.workspace = true
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 axum = { workspace = true, features = ["json", "matched-path"] }
 base64.workspace = true
-bytes.workspace = true
+bytes = { workspace = true, features = ["serde"] }
 form_urlencoded = "1.2.3"
 futures-util.workspace = true
 hex.workspace = true
@@ -25,6 +25,7 @@ opentelemetry-otlp = { workspace = true, features = ["http-proto", "logs"] }
 opentelemetry_sdk = { workspace = true, features = ["trace", "metrics", "logs"] }
 percent-encoding.workspace = true
 prost.workspace = true
+redis = { version = "1.8.5", default-features = false, features = ["aio", "tokio-rustls-comp", "script"] }
 regex = "1.13.2"
 reqwest = { workspace = true, features = ["json", "rustls"] }
 rustix = { workspace = true, features = ["process", "system", "thread"] }

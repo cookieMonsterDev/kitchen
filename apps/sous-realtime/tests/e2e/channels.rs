@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use crate::support::{Client, ServerConfig, token};
+use crate::support::{Client, ServerConfig, token, wait_until};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_channel_can_be_for_certain_users() {
@@ -19,7 +19,7 @@ async fn a_channel_can_be_for_certain_users() {
     let server = config.start().await;
 
     let connect = json!({ "token": token(&json!({ "sub": "42" })) });
-    let (mut client, result) = Client::connect_with(&server.address, connect).await;
+    let (mut client, result) = Client::connect_with(server.address(), connect).await;
     assert_eq!(result["subs"], json!({ "me:#42": {} }));
     server.publish("me:#42", "personal").await;
     assert_eq!(client.publication().await.1, "personal");
@@ -37,7 +37,7 @@ async fn a_channel_can_be_for_certain_users() {
         assert_eq!(client.error("subscribe", request).await, code, "{channel}");
     }
 
-    let (mut anonymous, result) = Client::connect_with(&server.address, json!({})).await;
+    let (mut anonymous, result) = Client::connect_with(server.address(), json!({})).await;
     assert_eq!(result["subs"], Value::Null);
     for channel in ["dialog#", "numbers:1"] {
         let request = json!({ "channel": channel });
@@ -59,7 +59,7 @@ async fn a_client_sees_who_else_is_in_a_channel() {
     let server = config.start().await;
     let connect = |user: &str| {
         let token = token(&json!({ "sub": user, "info": { "name": user } }));
-        Client::connect_with(&server.address, json!({ "token": token }))
+        Client::connect_with(server.address(), json!({ "token": token }))
     };
     let room = json!({ "channel": "room" });
     let (mut ann, ann_result) = connect("ann").await;
@@ -114,13 +114,15 @@ async fn a_namespace_decides_who_learns_that_others_join() {
         subscribe = \"users\"
         [requested]
         subscribe = \"users\"
+        presence = true
         join_leave = \"requested\"
         [always]
         subscribe = \"users\"
+        presence = true
         join_leave = \"always\"";
     let config = ServerConfig::new().set("NAMESPACES", namespaces);
     let server = config.start().await;
-    let mut client = Client::connect_as(&server.address, "42").await;
+    let mut client = Client::connect_as(server.address(), "42").await;
     for (channel, is_requested, expected) in [
         ("never:1", true, 0),
         ("requested:1", false, 0),
@@ -129,17 +131,17 @@ async fn a_namespace_decides_who_learns_that_others_join() {
     ] {
         let request = json!({ "channel": channel, "join_leave": is_requested });
         client.result("subscribe", request).await;
-        server.publish(channel, "end").await;
-        let mut joins = 0;
-        while client.push().await["join"].is_object() {
-            joins += 1;
+        // What another node publishes can be faster than the join.
+        for _ in 0..expected {
+            assert!(client.push().await["join"].is_object(), "{channel}");
         }
-        assert_eq!(joins, expected, "{channel}");
+        server.publish(channel, "end").await;
+        assert!(client.push().await["pub"].is_object(), "{channel}");
     }
 
     // A token can say otherwise: whether others learn about this client, and whether it learns
     // about others.
-    let mut other = Client::connect_as(&server.address, "7").await;
+    let mut other = Client::connect_as(server.address(), "7").await;
     other.subscribe("always:2").await;
     assert!(other.push().await["join"].is_object());
     let with_token = |channel: &str, overrides: Value| {
@@ -155,7 +157,7 @@ async fn a_namespace_decides_who_learns_that_others_join() {
         .result("subscribe", with_token("requested:3", curious))
         .await;
     assert_eq!(client.push().await["join"]["info"]["user"], "42");
-    let mut third = Client::connect_as(&server.address, "third").await;
+    let mut third = Client::connect_as(server.address(), "third").await;
     for channel in ["always:2", "requested:3"] {
         third.subscribe(channel).await;
         let join = client.push().await;
@@ -163,6 +165,62 @@ async fn a_namespace_decides_who_learns_that_others_join() {
         assert_eq!(join["join"]["info"]["user"], "third");
     }
     assert_eq!(other.push().await["join"]["info"]["user"], "third");
+}
+
+/// Nobody could tell that such a client left when its node is gone, so nobody hears that it came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn others_only_learn_about_clients_that_are_in_the_presence() {
+    let namespaces = "[without]
+        subscribe = \"users\"
+        [with]
+        subscribe = \"users\"
+        presence = true
+        join_leave = \"always\"";
+    let config = ServerConfig::new().set("NAMESPACES", namespaces);
+    let server = config.start().await;
+    let mut observer = Client::connect_as(server.address(), "observer").await;
+    observer.subscribe("with:1").await;
+    assert_eq!(
+        observer.push().await["join"]["info"]["user"],
+        "observer",
+        "its own join"
+    );
+    let request = json!({ "channel": "without:1", "join_leave": true });
+    observer.result("subscribe", request).await;
+
+    let on = json!({ "value": true });
+    let off = json!({ "value": false });
+    for (channel, overrides, is_announced) in [
+        ("with:1", json!({ "presence": off }), false),
+        (
+            "with:1",
+            json!({ "presence": off, "join_leave": on }),
+            false,
+        ),
+        ("without:1", json!({ "join_leave": on }), false),
+        ("without:1", json!({ "presence": on }), false),
+        (
+            "without:1",
+            json!({ "presence": on, "join_leave": on }),
+            true,
+        ),
+    ] {
+        let mut client = Client::connect_as(server.address(), "42").await;
+        let claims = json!({ "sub": "42", "channel": channel, "override": overrides });
+        let request = json!({ "channel": channel, "token": token(&claims) });
+        client.result("subscribe", request).await;
+        let unsubscribe = json!({ "channel": channel });
+        client.result("unsubscribe", unsubscribe).await;
+        if is_announced {
+            for kind in ["join", "leave"] {
+                let push = observer.push().await;
+                assert_eq!(push[kind]["info"]["user"], "42", "{overrides}: {push}");
+            }
+        }
+        server.publish(channel, "end").await;
+        let push = observer.push().await;
+        assert!(push["pub"].is_object(), "{overrides}: {push}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -175,8 +233,8 @@ async fn a_namespace_can_be_for_users_subscribers_or_everyone() {
         publish = \"everyone\"";
     let config = ServerConfig::new().set("NAMESPACES", namespaces);
     let server = config.start().await;
-    let mut known = Client::connect_as(&server.address, "42").await;
-    let mut anonymous = Client::connect(&server.address).await;
+    let mut known = Client::connect_as(server.address(), "42").await;
+    let mut anonymous = Client::connect(server.address()).await;
     let publication = |channel: &str| json!({ "channel": channel, "data": 1 });
     assert_eq!(known.error("publish", publication("a:1")).await, 103);
     known.subscribe("a:1").await;
@@ -205,8 +263,29 @@ async fn every_user_has_a_channel_if_its_name_is_possible() {
         ("a-very-long-name", json!(null)),
     ] {
         let connect = json!({ "token": token(&json!({ "sub": user })) });
-        let (_, result) = Client::connect_with(&server.address, connect).await;
+        let (_, result) = Client::connect_with(server.address(), connect).await;
         assert_eq!(result["subs"], expected, "{user}");
+    }
+}
+
+/// The names from another node take more than one message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_list_of_channels_can_be_long() {
+    const COUNT: usize = 1500;
+    let server = ServerConfig::new()
+        .set("MAX_SUBSCRIPTIONS", COUNT)
+        .set("MAX_COMMANDS_PER_SECOND", 100_000)
+        .start()
+        .await;
+    let mut client = Client::connect(server.address()).await;
+    let names: BTreeSet<_> = (0..COUNT).map(|number| format!("{number:0>200}")).collect();
+    for name in &names {
+        client.subscribe(name).await;
+    }
+    for _ in 0..2 {
+        let result = server.result("channels", json!({})).await;
+        let channels = result["channels"].as_object().unwrap();
+        assert!(channels.keys().eq(&names));
     }
 }
 
@@ -215,7 +294,7 @@ async fn the_backend_lists_channels_with_subscribers() {
     let server = ServerConfig::new().start().await;
     let mut clients = Vec::new();
     for number in 0..6 {
-        let mut client = Client::connect(&server.address).await;
+        let mut client = Client::connect(server.address()).await;
         client.subscribe("all").await;
         client.subscribe(&format!("half:{}", number % 2)).await;
         clients.push(client);
@@ -233,9 +312,19 @@ async fn the_backend_lists_channels_with_subscribers() {
     let names: BTreeSet<_> = result["channels"].as_object().unwrap().keys().collect();
     assert_eq!(names.len(), 2);
 
-    let info = server.result("info", json!({})).await;
-    let node = &info["nodes"][0];
-    assert_eq!(node["num_clients"], 6);
-    assert_eq!(node["num_subs"], 12);
-    assert_eq!(node["num_channels"], 3);
+    let numbers = async || {
+        let info = server.result("info", json!({})).await;
+        let nodes = info["nodes"].as_array().unwrap();
+        ["num_clients", "num_subs", "num_channels"].map(|name| {
+            let numbers = nodes.iter().map(|node| node[name].as_u64().unwrap());
+            numbers.sum::<u64>()
+        })
+    };
+    // Each node knows the numbers of the others with a delay. The last one is higher when a channel
+    // has subscribers on several nodes.
+    wait_until("counted", async || {
+        let [clients, subscriptions, channels] = numbers().await;
+        (clients, subscriptions) == (6, 12) && (3..=9).contains(&channels)
+    })
+    .await;
 }

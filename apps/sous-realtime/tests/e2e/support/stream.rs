@@ -71,9 +71,13 @@ impl StreamClient {
 
     /// Sends a command, and returns the status of the answer.
     pub async fn send(&self, command: &Value) -> u16 {
-        let request = self.http.post(format!("http://{}/emulation", self.address));
+        let request = self.http.post(self.url("/emulation"));
         let response = request.body(self.message(command)).send().await.unwrap();
         response.status().as_u16()
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.address)
     }
 
     /// The body of a request with this command.
@@ -82,6 +86,11 @@ impl StreamClient {
             "node": self.node, "session": self.session, "data": command.to_string(),
         });
         message.to_string()
+    }
+
+    /// Sends the next commands to another node.
+    pub fn send_to(&mut self, address: &str) {
+        address.clone_into(&mut self.address);
     }
 
     /// Uses the session of another client, but with another secret.

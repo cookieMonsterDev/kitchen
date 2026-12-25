@@ -65,7 +65,7 @@ struct Watch {
 
 impl Shard {
     /// Calls a method that the server has itself. `None` when it is one of the backend.
-    pub async fn call_own_method(
+    pub fn call_own_method(
         &self,
         connection: &Connection,
         request: &RpcRequest,
@@ -73,8 +73,8 @@ impl Shard {
         let has_activity = || self.node.config.namespaces.have_activity();
         let result = match request.method.split_once(':')? {
             ("activity", method) if has_activity() => match method {
-                "set" => self.set_activity(connection, &request.data).await,
-                "clear" => self.clear_activity(connection, &request.data).await,
+                "set" => self.set_activity(connection, &request.data),
+                "clear" => self.clear_activity(connection, &request.data),
                 _ => Err(ClientError::METHOD_NOT_FOUND),
             },
             ("status", method) if self.node.statuses.is_enabled() => match method {
@@ -86,11 +86,7 @@ impl Shard {
         Some(result.map_err(Refusal::from))
     }
 
-    async fn set_activity(
-        &self,
-        connection: &Connection,
-        request: &[u8],
-    ) -> Result<Bytes, ClientError> {
+    fn set_activity(&self, connection: &Connection, request: &[u8]) -> Result<Bytes, ClientError> {
         let request: SetActivity = read(request)?;
         let namespace = self.node.namespace(&request.channel)?;
         let kind = namespace.activity.get(&request.kind);
@@ -113,20 +109,16 @@ impl Shard {
         let chan_info = chan_info.ok_or(ClientError::PERMISSION_DENIED)??;
         let conn_info = connection.conn_info();
         let entry = Entry::new(connection.actor(), &conn_info, &chan_info, &data);
-        let set = self.node.set_activity(
-            &request.channel,
-            (&request.kind, kind),
-            connection.id,
-            entry,
-        );
-        set.await?;
+        let channel = &request.channel;
+        let set = (&*request.kind, kind);
+        self.node.activities.set(channel, set, connection.id, entry);
         Ok(json(&ActivityTimes {
             lifetime_ms: kind.lifetime.as_millis() as u64,
             min_interval_ms: kind.min_interval.as_millis() as u64,
         }))
     }
 
-    async fn clear_activity(
+    fn clear_activity(
         &self,
         connection: &Connection,
         request: &[u8],
@@ -137,25 +129,24 @@ impl Shard {
             return Err(ClientError::NOT_AVAILABLE);
         }
         // There is nothing to end for a client that is not subscribed.
+        let (actor, id) = (connection.actor(), connection.id);
         self.node
-            .clear_activity(&channel, Some(&kind), &connection.actor(), connection.id)
-            .await?;
+            .activities
+            .clear(&channel, Some(&kind), &actor, id);
         Ok(Bytes::from_static(b"{}"))
     }
 
     /// Ends what the client does in the channel of a subscription that has ended.
-    pub async fn end_activities(&self, connection: &Connection, subscription: &Subscription) {
+    pub fn end_activities(&self, connection: &Connection, subscription: &Subscription) {
         if matches!(subscription.extra.as_deref(), Some(Extra::Used(_))) {
             let channel = &subscription.channel;
-            let _ = self
-                .node
-                .clear_activity(channel, None, &connection.actor(), connection.id)
-                .await;
+            let (actor, id) = (connection.actor(), connection.id);
+            self.node.activities.clear(channel, None, &actor, id);
         }
     }
 
     /// Ends what the client does in the channel although it no longer may.
-    pub async fn end_forbidden_activities(
+    pub fn end_forbidden_activities(
         &self,
         connection: &Connection,
         channel: &str,
@@ -167,10 +158,8 @@ impl Shard {
                     && !connection.may_act(subscription, kind)
             });
             if is_forbidden == Some(true) {
-                let _ = self
-                    .node
-                    .clear_activity(channel, Some(name), &connection.actor(), connection.id)
-                    .await;
+                let (actor, id) = (connection.actor(), connection.id);
+                self.node.activities.clear(channel, Some(name), &actor, id);
             }
         }
     }
@@ -193,7 +182,8 @@ impl Shard {
         place: usize,
         channel: &str,
     ) -> Result<Bytes, ClientError> {
-        let (state, number) = self.node.activity(channel).await?;
+        self.node.joined(feed).await?;
+        let (state, number) = self.node.activity(channel);
         let subscriber = (connection.wire, place);
         let mut channels = self.channels.borrow_mut();
         channels.set_position(feed, subscriber, number, "");
@@ -202,7 +192,7 @@ impl Shard {
 
     /// Lets a client that has just subscribed to the statuses have the messages about the users for
     /// whom it asks, and returns their statuses now.
-    pub fn watch(
+    pub async fn watch(
         &self,
         connection: &Rc<Connection>,
         request: &SubscribeRequest,
@@ -228,23 +218,41 @@ impl Shard {
             return Err(ClientError::LIMIT_EXCEEDED);
         }
 
-        let mut watched = self.watched.borrow_mut();
-        let mut places = Vec::with_capacity(ids.len());
-        let mut statuses = Vec::with_capacity(ids.len());
-        for id in ids {
-            let name = watched.name(&id);
-            let name = name.unwrap_or_else(|| self.node.watched.join(&id, self.index));
-            let place = watched.add(&name, connection, FEED_READER);
-            let (status, number) = self.node.statuses.told(&id);
-            watched.set_position(&name, (connection.wire, place), number, "");
-            places.push((name, place));
-            statuses.push((id, status));
+        let mut users = Vec::with_capacity(ids.len());
+        {
+            let mut watched = self.watched.borrow_mut();
+            for id in ids {
+                let name = watched.name(&id);
+                let name = name.unwrap_or_else(|| self.node.watched.join(&id, self.index));
+                let place = watched.add(&name, connection, FEED_READER);
+                users.push((name, place));
+            }
         }
-        drop(watched);
         connection.with_subscription(STATUS_CHANNEL, |subscription| {
-            subscription.extra = Some(Box::new(Extra::Watched(places)));
+            subscription.extra = Some(Box::new(Extra::Watched(users)));
         });
-        let statuses = statuses.iter().map(|(id, status)| (&**id, status));
+        self.learn_statuses(connection).await
+    }
+
+    /// Returns the statuses of those whom the client watches now, and says that it needs what comes
+    /// after them, whether it watches them for the first time or has missed something.
+    pub async fn learn_statuses(&self, connection: &Connection) -> Result<Bytes, ClientError> {
+        let users = connection.with_subscription(STATUS_CHANNEL, |subscription| {
+            let mut watched = self.watched.borrow_mut();
+            for (user, place) in subscription.watched() {
+                watched.close(user, (connection.wire, *place));
+            }
+            subscription.watched().to_vec()
+        });
+        let users = users.unwrap_or_default();
+        let names: Vec<_> = users.iter().map(|(name, _)| Arc::clone(name)).collect();
+        let statuses = self.node.watch(&names).await?;
+        let mut watched = self.watched.borrow_mut();
+        let statuses = users.iter().zip(&statuses).map(|((user, place), found)| {
+            let (status, number) = found;
+            watched.set_position(user, (connection.wire, *place), *number, "");
+            (&**user, status)
+        });
         Ok(status_json(statuses))
     }
 
@@ -260,25 +268,49 @@ impl Shard {
             return self.sees_everybody(connection);
         };
         let may_watch = connection.with_subscription(STATUS_CHANNEL, |subscription| {
-            let Some(Extra::Watched(users)) = subscription.extra.as_deref() else {
-                return true;
-            };
             let is_allowed = |user: &str| allowed.iter().any(|id| id == user);
-            users.iter().all(|(user, _)| is_allowed(user))
+            let mut users = subscription.watched().iter();
+            users.all(|(user, _)| is_allowed(user))
         });
         may_watch != Some(false)
     }
 
+    /// Lets the client have the messages about those whom it watches. Returns whether it gets
+    /// everything that came after the statuses that it knows.
+    pub fn open_watched(&self, connection: &Connection, subscription: &Subscription) -> bool {
+        let mut watched = self.watched.borrow_mut();
+        let mut results = subscription
+            .watched()
+            .iter()
+            .map(|(user, place)| watched.open(user, (connection.wire, *place)));
+        results.all(|is_complete| is_complete)
+    }
+
+    /// Lets the client have no more messages about those whom it watches.
+    pub fn silence_watched(&self, connection: &Connection, subscription: &Subscription) {
+        let mut watched = self.watched.borrow_mut();
+        for (user, place) in subscription.watched() {
+            watched.silence(user, (connection.wire, *place));
+        }
+    }
+
     /// Ends what [`Self::watch`] started.
     pub fn unwatch(&self, connection: &Connection, subscription: &Subscription) {
-        let Some(Extra::Watched(users)) = subscription.extra.as_deref() else {
-            return;
-        };
         let mut watched = self.watched.borrow_mut();
-        for (user, place) in users {
+        for (user, place) in subscription.watched() {
             if watched.remove(user, connection.wire, *place) {
-                self.node.watched.leave(user, self.index);
+                self.node.unwatch(user, self.index);
             }
+        }
+    }
+}
+
+impl Subscription {
+    /// The users whom the client watches with it, each with the place among their watchers.
+    fn watched(&self) -> &[(Arc<str>, usize)] {
+        match self.extra.as_deref() {
+            Some(Extra::Watched(users)) => users,
+            _ => &[],
         }
     }
 }

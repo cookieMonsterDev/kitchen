@@ -9,7 +9,8 @@ pub struct Limits {
     pub connections: Option<NonZeroU32>,
     /// Connections of one user.
     pub user_connections: Option<NonZeroU32>,
-    /// Clients whose `connect` is handled at the same time. Others wait for their turn.
+    /// Clients whose `connect` is handled at the same time, or whom the server subscribes again
+    /// because a history is lost. Others wait for their turn.
     pub connects_in_progress: NonZeroUsize,
     /// Channels to which one connection may subscribe.
     pub subscriptions: NonZeroUsize,

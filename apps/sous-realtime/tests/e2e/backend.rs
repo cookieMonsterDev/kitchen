@@ -116,7 +116,7 @@ async fn a_few_questions_about_subscriptions_that_expire_go_out_at_once() {
         backend_renews_subscriptions = true";
     let config = ServerConfig::new().set("NAMESPACES", namespaces);
     let server = config.set("BACKEND", endpoints.concat()).start().await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     for number in 0..COUNT {
         client.subscribe(&format!("news{number}")).await;
     }
@@ -159,7 +159,7 @@ async fn the_backend_decides_what_clients_may_do() {
         _ => StatusCode::NOT_FOUND.into_response(),
     })
     .await;
-    let (mut client, result) = Client::connect_with(&server.address, connect()).await;
+    let (mut client, result) = Client::connect_with(server.address(), connect()).await;
     assert_eq!(result["data"], json!({ "theme": "dark" }));
     assert_eq!(result["subs"], json!({ "server:1": {} }));
 
@@ -215,7 +215,7 @@ async fn commands_are_answered_in_order_while_the_backend_thinks() {
         _ => slow(),
     })
     .await;
-    let mut client = Client::open(&server.address).await;
+    let mut client = Client::open(server.address()).await;
     let commands = [
         json!({ "id": 1, "connect": connect() }),
         json!({ "id": 2, "subscribe": { "channel": "news" } }),
@@ -253,7 +253,7 @@ async fn the_backend_decides_how_long_clients_stay() {
         }
     })
     .await;
-    let (mut client, result) = Client::connect_with(&server.address, connect()).await;
+    let (mut client, result) = Client::connect_with(server.address(), connect()).await;
     // The client has nothing to refresh.
     assert_eq!(result["expires"], Value::Null, "{result}");
     client.subscribe("short:1").await;
@@ -291,7 +291,7 @@ async fn what_was_allowed_for_a_time_has_to_start_again() {
     })
     .await;
     // This one got a token since, so it has time to bring the next one.
-    let (mut with_token, _) = Client::connect_with(&server.address, connect()).await;
+    let (mut with_token, _) = Client::connect_with(server.address(), connect()).await;
     with_token.subscribe("news").await;
     let mut claims = json!({ "sub": "42", "exp": seconds_from_now(1) });
     let request = json!({ "token": token(&claims) });
@@ -300,7 +300,7 @@ async fn what_was_allowed_for_a_time_has_to_start_again() {
     let request = json!({ "channel": "news", "token": token(&claims) });
     with_token.result("sub_refresh", request).await;
 
-    let (mut client, result) = Client::connect_with(&server.address, connect()).await;
+    let (mut client, result) = Client::connect_with(server.address(), connect()).await;
     let start = Instant::now();
     assert_eq!(result["expires"], Value::Null, "{result}");
     let news = json!({ "channel": "news" });
@@ -325,7 +325,7 @@ async fn a_backend_that_is_down_ends_nothing() {
         }
     })
     .await;
-    let (mut client, _) = Client::connect_with(&server.address, connect()).await;
+    let (mut client, _) = Client::connect_with(server.address(), connect()).await;
     client.subscribe("short:1").await;
     let has_asked = |name: &str| {
         let questions = questions.lock().unwrap();

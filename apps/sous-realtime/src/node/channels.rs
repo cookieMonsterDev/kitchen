@@ -47,6 +47,14 @@ impl Channels {
         is_empty
     }
 
+    pub fn names(&self) -> Vec<Arc<str>> {
+        let mut names = Vec::new();
+        for index in 0..Stripes::<()>::COUNT {
+            names.extend(self.0.at(index).keys().cloned());
+        }
+        names
+    }
+
     pub fn len(&self) -> u32 {
         self.0.sum(HashMap::len)
     }
@@ -69,6 +77,7 @@ mod tests {
         channels.join("news", 3);
         channels.join("news", 3);
         assert_eq!(shards(&channels, "news"), [0, 3]);
+        assert_eq!(channels.names(), [Arc::from("news")]);
 
         assert!(!channels.leave("news", 0));
         assert_eq!(shards(&channels, "news"), [3]);

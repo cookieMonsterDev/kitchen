@@ -42,7 +42,16 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | `SOUS_REALTIME_STATUS_OFFLINE_DELAY_SECONDS` | `10` | Time for which the status of a connection still counts after it has ended, so that others do not notice a reconnect. Without another connection, the user is `offline` then |
 | `SOUS_REALTIME_WATCH_STATUSES` | `nobody` | Who may watch any user without a token: `nobody`, `users`, `everyone`, or `backend` to ask yours with the question `subscribe`. It needs `SOUS_REALTIME_STATUSES` |
 | `SOUS_REALTIME_MAX_WATCHED_STATUSES` | `100` | Users that one connection can watch |
-| `SOUS_REALTIME_MAX_REMEMBERED_STATUSES` | `250000` | Users of whom the node remembers while they are offline when they were active, and whether they are hidden. When there are more, it forgets those that have been offline for the longest time |
+| `SOUS_REALTIME_MAX_REMEMBERED_STATUSES` | `250000` | Users of whom the node remembers while they are offline when they were active, and whether they are hidden. When there are more, it forgets those that have been offline for the longest time. With [several nodes](#several-nodes), Redis remembers all of them for 30 days instead, unless it needs the memory, and those who are hidden for as long as it runs |
+
+## Several nodes
+
+[Hosting](../../guides/hosting/#run-several-nodes) explains how nodes share what they know. Without an address, a node is alone.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SOUS_REALTIME_REDIS_URL` | none | The address of the server with Redis or Valkey: `redis://user:password@host:6379`, or `rediss://` with TLS |
+| `SOUS_REALTIME_REDIS_PREFIX` | `sous-realtime` | What the names of all keys and topics there begin with. Nodes with the same one belong together |
 
 ## Limits
 
@@ -50,14 +59,14 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | --- | --- | --- |
 | `SOUS_REALTIME_MAX_CONNECTIONS` | none | Connections of the node, from their first request on. More get the status `503`. Let your reverse proxy limit how many one address can open, or a single one could use them all |
 | `SOUS_REALTIME_MAX_CONNECTIONS_PER_USER` | none | Connections of one user on this node |
-| `SOUS_REALTIME_MAX_CONNECTS_IN_PROGRESS` | `256` | Clients that are let in at the same time. Others wait up to 3 seconds for their turn, and are then told to come back later |
+| `SOUS_REALTIME_MAX_CONNECTS_IN_PROGRESS` | `256` | Clients that are let in at the same time. Others wait up to 3 seconds for their turn, and are then told to come back later. Clients that the server [subscribes again](../../guides/channels/#channels-that-the-server-chooses) because a history is lost need a turn too, but wait as long as it takes |
 | `SOUS_REALTIME_MAX_SUBSCRIPTIONS` | `128` | Channels to which one connection can subscribe |
 | `SOUS_REALTIME_MAX_COMMANDS_PER_SECOND` | `1000` | Commands of one connection. More get the error `111`, and a client that goes on is disconnected |
 | `SOUS_REALTIME_MAX_USER_COMMANDS_PER_SECOND` | `5000` | Commands of all connections of one user |
 | `SOUS_REALTIME_MAX_MESSAGE_BYTES` | `65536` | A message of a client, which can have several commands |
 | `SOUS_REALTIME_MAX_CHANNEL_NAME_BYTES` | `255` | The name of a channel, which must be ASCII |
 | `SOUS_REALTIME_MAX_WAITING_BYTES` | `1048576` | What may wait for a client that does not read fast enough. Then it is disconnected with the code `3008`, and the SDKs come back. For clients without WebSocket, four times as much may wait. A reply with messages from the history has at most about this much data too, but at least one message |
-| `SOUS_REALTIME_MAX_IDLE_CHANNELS` | `250000` | Channels without subscribers and messages whose position the node remembers. When there are more, it forgets those that were idle for the longest time, and clients that come back there cannot recover |
+| `SOUS_REALTIME_MAX_IDLE_CHANNELS` | `250000` | Channels without subscribers and messages whose position the node remembers. When there are more, it forgets those that were idle for the longest time, and clients that come back there cannot recover. With [several nodes](#several-nodes) there is no limit, because Redis remembers them |
 | `SOUS_REALTIME_MAX_API_REQUEST_BYTES` | `33554432` | A request to the server API. When the replies to a batch have reached it, the other calls of the batch are not made. There are [more limits](../api/#requests) |
 
 ## Server
@@ -66,11 +75,11 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | --- | --- | --- |
 | `SOUS_REALTIME_LISTEN_ADDR` | `0.0.0.0:8080` | Address for clients and the server API |
 | `SOUS_REALTIME_NODE_NAME` | the name of the host | What [`info`](../api/#info) calls this node |
-| `SOUS_REALTIME_WORKERS` | the number of CPUs | Threads that serve connections. More than the CPUs that the server may use make it slower |
+| `SOUS_REALTIME_WORKERS` | the number of CPUs | Threads that serve connections. More than the CPUs that the server may use make it slower, and there can be at most 1024 |
 | `SOUS_REALTIME_CONNECT_TIMEOUT_SECONDS` | `10` | Time for a client to send `connect` |
 | `SOUS_REALTIME_PING_INTERVAL_SECONDS` | `25` | Time between two pings to a client |
 | `SOUS_REALTIME_PONG_TIMEOUT_SECONDS` | `8` | Time for a client to answer a ping. It must be shorter than the interval |
-| `SOUS_REALTIME_SHUTDOWN_TIMEOUT_SECONDS` | `30` | Time for all clients to leave after `SIGTERM`. They are sent away evenly over the first half |
+| `SOUS_REALTIME_SHUTDOWN_TIMEOUT_SECONDS` | `30` | Time for all clients to leave after `SIGTERM`. They are sent away evenly over the first half. The node then needs up to 10 seconds more to finish its other work |
 | `SOUS_REALTIME_LOG` | `info` | [Log filter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/filter/struct.EnvFilter.html), such as `info,sous_realtime=debug` |
 | `SOUS_REALTIME_OTEL_ENABLED` | `false` | Whether to export [telemetry](../../guides/telemetry/) |
 | `SOUS_REALTIME_OTEL_HEADERS` | none | Headers for the collector, such as `authorization=Bearer%20abc` |
@@ -104,12 +113,12 @@ The name of a namespace has ASCII letters, digits, `-`, `_` and `.`. Durations l
 | `data_format` | `json` | What the data of a message is: `json`, or `binary` for anything. A client that uses JSON is disconnected when it would get data that is not JSON |
 | `history_size` | `0` | Messages that a channel keeps |
 | `history_ttl` | none | How long it keeps them. `history_size` and `history_ttl` need each other |
-| `position_ttl` | `720h` | How long the position of a channel is known after it was last used. Before its first message, it is only `history_ttl` |
+| `position_ttl` | `720h` | How long the position of a channel is known after it was last used. Before its first message, it is only `history_ttl`. With [several nodes](#several-nodes), both are at least an hour |
 | `max_history_page` | `300` | The most messages that a client gets with one request for the history. It gets fewer when they are larger than [`SOUS_REALTIME_MAX_WAITING_BYTES`](#limits) |
 | `recovery` | `true` | Whether clients that come back get what they missed, if there is a history. [Every subscriber can use it](../../guides/channels/#history-and-recovery) to get earlier messages |
 | `max_recovered` | `300` | The most messages that a client can recover. Together, they can also not be larger than [`SOUS_REALTIME_MAX_WAITING_BYTES`](#limits) |
 | `presence` | `false` | Whether the server knows who is in a channel |
-| `join_leave` | `never` | Which subscribers learn that others come and go: `never` anybody, those that ask for it with `requested`, or `always` all |
+| `join_leave` | `never` | Which subscribers learn that others come and go: `never` anybody, those that ask for it with `requested`, or `always` all. The last two need `presence = true` |
 | `backend_renews_subscriptions` | `false` | Whether your [backend](#backend) decides how long a subscription lasts, instead of new tokens of the client |
 | `activity` | none | What clients can [say that they are doing](#activity) |
 
@@ -191,3 +200,5 @@ A node speaks plain HTTP/1.1 and WebSocket. Put a reverse proxy with TLS in fron
 | `/connection/http_stream`, `/connection/sse`, `/emulation` | Clients without it |
 | `/api/` | Your backend |
 | `/health/live`, `/health/ready` | Health checks |
+
+A node trusts the certificates of public authorities when it asks your backend, fetches keys, sends telemetry, or connects to Redis with TLS. To let it trust a private authority, mount a file with its certificate in PEM and name it in the variable `SSL_CERT_FILE`. The public authorities then no longer count, unless the file has them too.

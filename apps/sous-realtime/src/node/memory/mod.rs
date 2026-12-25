@@ -152,11 +152,24 @@ impl Memory {
         }
     }
 
-    pub fn enter(&self, channel: &str, client: &ClientInfo) {
+    pub fn enter(&self, channel: &str, client: &ClientInfo, announces: bool) {
         let mut presence = self.presence.of(channel);
-        match presence.get_mut(channel) {
-            Some(members) => members.enter(client),
-            None => presence.entry(channel.into()).or_default().enter(client),
+        if let Some(members) = presence.get_mut(channel) {
+            return members.enter(client, announces);
+        }
+        let members = presence.entry(channel.into()).or_default();
+        members.enter(client, announces);
+    }
+
+    /// Calls `use_it` with every client that is present, its channel, and whether it announces
+    /// itself. No client enters or exits the same channel meanwhile.
+    pub fn for_each_present(&self, mut use_it: impl FnMut(&str, ClientInfo, bool)) {
+        for index in 0..Stripes::<()>::COUNT {
+            for (channel, members) in &*self.presence.at(index) {
+                for (client, announces) in members.iter() {
+                    use_it(channel, client, announces);
+                }
+            }
         }
     }
 

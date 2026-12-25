@@ -1,17 +1,18 @@
 //! Sends requests to the router, as the front door does. The answers to those that Centrifugo takes
 //! too are those of Centrifugo 6.10.6, except where a comment says otherwise.
 
-use std::{num::NonZeroUsize, pin::pin, time::Duration};
+use std::{cell::Cell, num::NonZeroUsize, pin::pin, time::Duration};
 
 use axum::body::{Body, to_bytes};
 use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
 use serde_json::{Value, json};
+use tokio::task::yield_now;
 
 use super::*;
 use crate::{
     access::{Extension, Grant, Overrides},
-    codes::{Disconnect, Unsubscribe},
+    codes::Disconnect,
     config,
     frame::Wire,
     node::{
@@ -79,6 +80,18 @@ impl Server {
         let (status, answer) = self.post(method, body.to_string()).await;
         assert_eq!(status, 200, "{method} {body}: {answer}");
         serde_json::from_str(&answer).unwrap()
+    }
+
+    /// Publishes so much that later publications wait.
+    async fn congest(&self) {
+        let namespace = self.node.namespace("a").unwrap();
+        self.node.join("a", 0);
+        while !self.node.is_congested() {
+            let data = message(vec![b'1'; 1024 * 1024]);
+            let options = PublishOptions::default();
+            let result = self.node.publish("a", namespace, data, options);
+            result.await.unwrap();
+        }
     }
 
     fn received(&mut self) -> Vec<ShardMessage> {
@@ -235,16 +248,19 @@ async fn refuses_what_is_not_the_json_of_a_request() {
         br#"{"channel":"a","data":{"a":}}"#,
         br#"{"channel":"a","data":1,"tags":{"a":1}}"#,
         br#"{"channel":"a","data":1,"version":-1}"#,
-        br#"{"channel":"a","data":1,"version":"7"}"#,
+        br#"{"channel":"a","data":1,"version":"hunter2"}"#,
         br#"{"channel":"a","data":1,"skip_history":"x"}"#,
         b"{\"channel\":\"a\",\"data\":\"\xff\"}",
     ] {
-        let answer = server.post("publish", body).await;
-        assert_eq!(answer, (400, String::new()), "{}", body.escape_ascii());
+        let (status, reason) = server.post("publish", body).await;
+        assert_eq!(status, 400, "{}", body.escape_ascii());
+        assert!(reason.contains("line 1, column"), "{reason}");
+        assert!(!reason.contains("hunter2"), "{reason}");
     }
     assert_eq!(server.post("batch", "{").await.0, 400);
     let body = r#"{"commands":[{"publish":{"channel":"a","data":1}},{"publish":1}]}"#;
-    assert_eq!(server.post("batch", body).await.0, 400);
+    let reason = "the method does not take this value, or not as many: line 1, column 62";
+    assert_eq!(server.post("batch", body).await, (400, reason.to_owned()));
     assert_eq!(server.post("nope", "{}").await.0, 404);
     assert_eq!(server.post("Publish", "{}").await.0, 404);
     assert!(server.received().is_empty());
@@ -287,7 +303,8 @@ async fn needs_a_valid_key() {
     ] {
         let (found, answer) = server.send(request("publish", header, body)).await;
         assert_eq!(found, status, "{header:?}");
-        assert_eq!(answer.is_empty(), status == 401, "{header:?}");
+        let is_refused = answer == "the API key is missing or unknown";
+        assert_eq!(is_refused, status == 401, "{header:?}");
         assert_eq!(server.received().len(), usize::from(status == 200));
     }
     let batch = request("batch", ("x-api-key", "other"), "{}");
@@ -445,14 +462,7 @@ async fn a_call_that_was_made_is_never_reported_as_failed() {
 #[tokio::test]
 async fn a_publication_waits_while_the_node_is_congested() {
     let mut server = Server::new("");
-    let node = Arc::clone(&server.node);
-    let namespace = node.namespace("a").unwrap();
-    node.join("a", 0);
-    while !node.is_congested() {
-        let data = message(vec![b'1'; 1024 * 1024]);
-        let result = node.publish("a", namespace, data, PublishOptions::default());
-        result.await.unwrap();
-    }
+    server.congest().await;
     let waiting = server.received().len();
     {
         let body = json!({"commands": [{"publish": {"channel": "a", "data": 1}}]});
@@ -464,6 +474,48 @@ async fn a_publication_waits_while_the_node_is_congested() {
     }
     assert!(waiting > 0);
     assert_eq!(server.received().len(), 1);
+}
+
+#[tokio::test]
+async fn few_calls_are_made_at_once_and_answered_in_order() {
+    const COUNT: usize = 50;
+    for at_once in [1, MAX_CALLS_AT_ONCE] {
+        let in_progress = Cell::new(0);
+        let most = Cell::new(0);
+        let calls = (0..COUNT).map(async |index| {
+            in_progress.set(in_progress.get() + 1);
+            most.set(most.get().max(in_progress.get()));
+            // Of those that begin together, the last one is done first.
+            for _ in index..COUNT {
+                yield_now().await;
+            }
+            in_progress.set(in_progress.get() - 1);
+            index
+        });
+        let results = run_calls(calls, at_once).await;
+        assert_eq!(results, Vec::from_iter(0..COUNT));
+        assert_eq!(most.get(), at_once);
+    }
+}
+
+#[tokio::test]
+async fn a_call_of_a_batch_waits_for_those_before_it_unless_they_are_parallel_and_few() {
+    let mut server = Server::new("");
+    server.congest().await;
+    server.received();
+    for (parallel, waiting, is_made) in [
+        (false, 1, false),
+        (true, MAX_CALLS_AT_ONCE - 1, true),
+        (true, MAX_CALLS_AT_ONCE, false),
+    ] {
+        let mut commands = vec![json!({"publish": {"channel": "a", "data": 1}}); waiting];
+        commands.push(json!({"disconnect": {"user": "42"}}));
+        let call = server.call("batch", json!({"parallel": parallel, "commands": commands}));
+        let short = Duration::from_millis(20);
+        assert!(tokio::time::timeout(short, call).await.is_err());
+        let orders = server.orders().len();
+        assert_eq!(orders, usize::from(is_made), "{parallel} {waiting}");
+    }
 }
 
 #[tokio::test]
@@ -535,7 +587,6 @@ async fn controls_the_connections_of_a_user() {
             user(),
             Order::Unsubscribe {
                 channel: "chat:1".to_owned(),
-                reason: Unsubscribe::SERVER,
             },
         ),
         ("disconnect", json!({"user": "42"}), user(), forced()),
@@ -710,11 +761,11 @@ async fn history_needs_a_namespace_that_has_one() {
 async fn list_channels(inbox: &mut Inbox, channels: &[(&str, u32)]) {
     let mut messages = Vec::new();
     inbox.receive(&mut messages, 1).await;
-    let Some(ShardMessage::ListChannels(filter, answers)) = messages.pop() else {
+    let Some(ShardMessage::ListChannels(pattern, answers)) = messages.pop() else {
         panic!("not a question for channels");
     };
     for (channel, clients) in channels {
-        if filter(channel) {
+        if pattern.fits(channel) {
             answers.send(((*channel).to_owned(), *clients)).unwrap();
         }
     }

@@ -9,6 +9,10 @@ use std::{
 
 use reqwest::{Client, ClientBuilder, Response, Url, redirect::Policy};
 use tokio::time::Instant;
+use uuid::Uuid;
+
+/// What the server calls itself.
+const SENDER: &str = concat!("sous-realtime/", env!("CARGO_PKG_VERSION"));
 
 /// The largest answer that is read.
 const MAX_ANSWER_BYTES: usize = 1024 * 1024;
@@ -31,7 +35,9 @@ impl From<reqwest::Error> for RequestError {
 /// Starts to build a client that stays with the configured host, which the headers and the contents
 /// of the requests are for.
 pub fn client() -> ClientBuilder {
-    Client::builder().redirect(Policy::none())
+    Client::builder()
+        .user_agent(SENDER)
+        .redirect(Policy::none())
 }
 
 pub fn is_http(url: &Url) -> bool {
@@ -52,6 +58,13 @@ pub async fn read_body(mut response: Response) -> Result<Vec<u8>, RequestError> 
 /// Names all causes of an error, but not the URL, which can contain a secret.
 pub fn describe(error: reqwest::Error) -> String {
     format!("{:#}", anyhow::Error::new(error.without_url()))
+}
+
+/// Returns half to one and a half times the duration, so that nodes that had to wait for the same do not
+/// all try again at the same moment.
+pub fn vary(duration: Duration) -> Duration {
+    let part = f32::from(Uuid::new_v4().as_bytes()[0]) / f32::from(u8::MAX);
+    duration.mul_f32(0.5 + part)
 }
 
 /// Lets something be logged only once in a while. A host that is down fails for every request.

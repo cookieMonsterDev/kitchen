@@ -1,18 +1,20 @@
+use serde::{Deserialize, Serialize};
+
 use crate::{
     access::{Extension, Grant},
-    codes::{Disconnect, Unsubscribe},
+    codes::Disconnect,
     protocol::StreamPosition,
 };
 
 /// Something that the backend wants to be done to the connections of a user.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Control {
     pub target: Target,
     pub order: Order,
 }
 
 /// All connections of a user, or one of them.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
     /// Empty for the anonymous connections.
     pub user: String,
@@ -22,7 +24,7 @@ pub struct Target {
     pub session: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Order {
     Subscribe {
         channel: String,
@@ -32,7 +34,6 @@ pub enum Order {
     },
     Unsubscribe {
         channel: String,
-        reason: Unsubscribe,
     },
     Disconnect {
         reason: Disconnect,

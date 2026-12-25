@@ -28,7 +28,7 @@ The status is `200` when the server understood the request, whether it worked or
 { "error": { "code": 102, "message": "unknown channel" } }
 ```
 
-`400` means that the body is not valid or has more than 10,000 calls, 100,000 channels or 10,000 IDs of users, `401` that the key is missing or unknown, and `413` that the body is larger than [allowed](../configuration/#limits). With the header `X-Centrifugo-Error-Mode: transport`, errors have a status of their own instead of `200`.
+`400` means that the body is not valid or has more than 10,000 calls, 100,000 channels or 10,000 IDs of users, `401` that the key is missing or unknown, and `413` that the body is larger than [allowed](../configuration/#limits). These answers say what is wrong in a line of text. With the header `X-Centrifugo-Error-Mode: transport`, errors have a status of their own instead of `200`.
 
 ## Publish and read
 
@@ -86,7 +86,7 @@ Returns `nodes`, each with `uid`, [`name`](../configuration/#server), `version`,
 
 ## Control connections
 
-These methods do something to all connections of a `user`. `client`, the ID of a connection, limits them to one, and so does `session`, which clients without WebSocket get when they connect. An empty `user` stands for the anonymous connections. A user who is not connected is no error, and the methods do not wait until it is done.
+These methods do something to all connections of a `user`. `client`, the ID of a connection, limits them to one, and so does `session`, which clients without WebSocket get when they connect. Without a `user`, or with an empty one, they do it to **all** anonymous connections, so check the value before you send it. A user who is not connected is no error, and the methods do not wait until it is done. With several nodes, the error `100` means that [one of them may not have heard it](../../guides/hosting/#when-something-fails).
 
 ### `subscribe`
 
@@ -95,14 +95,14 @@ Subscribes the connections to a `channel`, without asking the client. It is not 
 | Field | Meaning |
 | --- | --- |
 | `info`, `b64info` | What others in the channel see of the user |
-| `data`, `b64data` | For the client, with the news about the subscription |
+| `data`, `b64data` | For the client, with the news about the subscription. Use it for a first message, because one that you publish right after this can come too early |
 | `expire_at` | The Unix time at which the subscription ends. The whole connection then ends with `3006`, because clients cannot renew a subscription that the server has made. With `backend_renews_subscriptions` in the namespace, your backend is asked first and can give it more time |
-| `recover_since` | A position as in `history`. The client also gets the messages after it, even if the namespace has `recovery = false`. If they are not all there any more, or [too many](../../guides/channels/#history-and-recovery), the client is unsubscribed right after it was subscribed, with the code `2500`, and has to load the state from your backend. The JavaScript SDK reports this with its event `unsubscribed`, which has no code. Without a history in the channel it has no effect. Do not let one client recover much in many channels with one batch, because it can then count as too slow and be disconnected with `3008` |
-| `override` | Changes options of the namespace for this subscription: `{"presence": {"value": true}}`. `presence` is the option of that name. `join_leave` is whether others learn that this client comes and goes, and `force_push_join_leave` whether it learns that of others without asking. `force_recovery` is the option `recovery`, and `force_positioning` only tells the client when it missed something. `activity` is whether the client may [say what it does](../../guides/activity/#say-what-a-client-does) in the channel |
+| `recover_since` | A position as in `history`. The client also gets the messages after it, even if the namespace has `recovery = false`. If they are not all there any more, or [too many](../../guides/channels/#history-and-recovery), the client is unsubscribed right after it was subscribed, with the code `2500`, and subscribed again. It gets what comes from then on, and has to load the rest from your backend. Without a history in the channel it has no effect. Do not let one client recover much in many channels with one batch, because it can then count as too slow and be disconnected with `3008` |
+| `override` | Changes options of the namespace for this subscription: `{"presence": {"value": true}}`. `presence` is the option of that name. `join_leave` is whether others learn that this client comes and goes, which they never do about a client without `presence`. `force_push_join_leave` is whether it learns that of others without asking. `force_recovery` is the option `recovery`, and `force_positioning` only tells the client when it missed something. `activity` is whether the client may [say what it does](../../guides/activity/#say-what-a-client-does) in the channel |
 
 ### `unsubscribe`
 
-Ends the subscription to a `channel`.
+Ends the subscription to a `channel`. What you publish there after the answer does not reach the client any more, and neither does the [activity](../../guides/activity/#follow-what-others-do) that it followed with this subscription. After the end of `status`, it gets no more statuses.
 
 ### `disconnect`
 
@@ -179,7 +179,7 @@ Clients get the same codes as the backend. After a temporary error, the same com
 
 | Code | Meaning |
 | --- | --- |
-| `100` | Internal error, for example because your backend or your identity provider did not answer. Temporary |
+| `100` | Internal error, for example because your backend, your identity provider or [Redis](../../guides/hosting/#when-something-fails) did not answer. Temporary |
 | `102` | The namespace of the channel is not configured |
 | `103` | Not allowed. For the backend: the API key does not have this method or namespace. Temporary when a client follows the [activity](../../guides/activity/) of a channel before it is subscribed there |
 | `104` | A batch has a method that does not exist, or a client calls one that begins with `activity:` or `status:` and does not exist |
@@ -201,7 +201,7 @@ Clients get the same codes as the backend. After a temporary error, the same com
 | `3001` | The server stops | yes |
 | `3005`, `3006` | The connection or a subscription has expired | yes |
 | `3008` | The client was too slow | yes |
-| `3010` | A channel that the server chose lost its position. The client recovers | yes |
+| `3010` | Messages may be missing in a channel that the server chose, and it could not subscribe the client again, for example because Redis is gone again. The client recovers if it can | yes |
 | `3012` | The client did not answer a ping, or one without WebSocket did not read it | yes |
 | `3013` | Too many commands, or too many clients connected at once | yes |
 | `3500` | The token is not valid, or is for another user or channel | no |
@@ -214,13 +214,13 @@ Clients get the same codes as the backend. After a temporary error, the same com
 
 Your backend can choose its own from 4000 to 4999. SDKs come back after those from 4000 to 4499.
 
-The end of a subscription has a code too. `2000` is one by the backend, or that of a feed of [activity](../../guides/activity/#follow-what-others-do) whose channel the client has left, and SDKs do not subscribe again. They do after `2500`, when the position in the history was lost or a client may no longer watch all of the same users, and after `2501`, when the subscription has expired, but only to channels to which the client has subscribed itself.
+The end of a subscription has a code too. `2000` is one by the backend, or that of a feed of [activity](../../guides/activity/#follow-what-others-do) whose channel the client has left, and SDKs do not subscribe again. They do after `2500`, when messages may be missing or a client may no longer watch all of the same users, and after `2501`, when the subscription has expired, but only to channels to which the client has subscribed itself. In [those that the server chose](../../guides/channels/#channels-that-the-server-chooses), the server subscribes the client again right after `2500`, and the end of the time closes the connection with `3006`.
 
 ## Health
 
 | Endpoint | Answer |
 | --- | --- |
 | `GET /health/live` | `200` while the process runs |
-| `GET /health/ready` | `200` while the node takes clients |
+| `GET /health/ready` | `200` while the node can do everything, and `503` while it [cannot reach Redis](../../guides/hosting/#when-something-fails) |
 
 Neither needs an API key.

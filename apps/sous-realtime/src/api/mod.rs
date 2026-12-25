@@ -1,7 +1,6 @@
 //! The server API, with the paths, fields and codes of Centrifugo's HTTP API.
 
 mod calls;
-mod pattern;
 mod requests;
 #[cfg(test)]
 mod tests;
@@ -19,9 +18,9 @@ use axum::{
     routing::{get, post},
 };
 use bytes::Bytes;
-use futures_util::future::join_all;
+use futures_util::{StreamExt, stream::FuturesOrdered};
 use serde::Serialize;
-use serde_json::value::RawValue;
+use serde_json::{error::Category, value::RawValue};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -55,7 +54,7 @@ impl Api {
         let router = telemetry
             .record_requests(server_api)
             .route("/health/live", get(async || StatusCode::OK))
-            .route("/health/ready", get(async || StatusCode::OK))
+            .route("/health/ready", get(is_ready))
             .with_state(node);
         Self {
             router,
@@ -74,6 +73,13 @@ impl Api {
             request.extensions_mut().insert(Arc::clone(key));
         }
         key.is_some()
+    }
+}
+
+async fn is_ready(State(node): State<Arc<Node>>) -> StatusCode {
+    match node.is_ready() {
+        true => StatusCode::OK,
+        false => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
@@ -96,10 +102,12 @@ struct Caller {
 
 /// Refuses a request that [`Api::authorize`] did not mark, before its body is read.
 impl<S: Sync> FromRequestParts<S> for Caller {
-    type Rejection = StatusCode;
+    type Rejection = (StatusCode, &'static str);
 
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, StatusCode> {
-        let key = parts.extensions.remove().ok_or(StatusCode::UNAUTHORIZED)?;
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let reason = "the API key is missing or unknown";
+        let key = parts.extensions.remove();
+        let key = key.ok_or((StatusCode::UNAUTHORIZED, reason))?;
         let mode = parts.headers.get("x-centrifugo-error-mode");
         Ok(Self {
             key,
@@ -108,14 +116,26 @@ impl<S: Sync> FromRequestParts<S> for Caller {
     }
 }
 
+/// Says where the problem is. The text of the error itself can quote the request.
+fn refuse(error: &serde_json::Error) -> Response {
+    let problem = match error.classify() {
+        Category::Data => "the method does not take this value, or not as many",
+        Category::Io | Category::Syntax | Category::Eof => "the body is not valid JSON",
+    };
+    let (line, column) = (error.line(), error.column());
+    let reason = format!("{problem}: line {line}, column {column}");
+    (StatusCode::BAD_REQUEST, reason).into_response()
+}
+
 async fn answer(
     method: ApiMethod,
     State(node): State<Arc<Node>>,
     caller: Caller,
     body: Bytes,
 ) -> Response {
-    let Ok(call) = requests::read(method, &body) else {
-        return StatusCode::BAD_REQUEST.into_response();
+    let call = match requests::read(method, &body) {
+        Ok(call) => call,
+        Err(error) => return refuse(&error),
     };
     let keyed = KeyedNode {
         node: &node,
@@ -166,12 +186,14 @@ struct BatchResult {
 }
 
 async fn batch(State(node): State<Arc<Node>>, caller: Caller, body: Bytes) -> Response {
-    let Ok(request) = serde_json::from_slice::<BatchRequest>(&body) else {
-        return StatusCode::BAD_REQUEST.into_response();
+    let request: BatchRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(error) => return refuse(&error),
     };
     let commands = request.commands.map_or_else(Vec::new, |list| list.0);
     if commands.iter().map(Command::channels).sum::<usize>() > MAX_CHANNELS {
-        return StatusCode::BAD_REQUEST.into_response();
+        let reason = format!("the commands have more than {MAX_CHANNELS} channels");
+        return (StatusCode::BAD_REQUEST, reason).into_response();
     }
     let keyed = KeyedNode {
         node: &node,
@@ -181,7 +203,7 @@ async fn batch(State(node): State<Arc<Node>>, caller: Caller, body: Bytes) -> Re
     // An answer that exceeds the limit stays, because its call was made.
     let used_bytes = AtomicUsize::new(0);
     let max_bytes = node.config.limits.api_request_bytes.get();
-    let mut calls = commands
+    let calls = commands
         .into_iter()
         .map(async |Command(command)| match command {
             Some((method, _)) if used_bytes.load(Relaxed) >= max_bytes => Answer {
@@ -204,9 +226,22 @@ async fn batch(State(node): State<Arc<Node>>, caller: Caller, body: Bytes) -> Re
         Some(true) => MAX_CALLS_AT_ONCE,
         _ => 1,
     };
-    let mut replies = Vec::with_capacity(calls.len());
-    while calls.len() > 0 {
-        replies.extend(join_all(calls.by_ref().take(at_once)).await);
-    }
+    let replies = run_calls(calls, at_once).await;
     Json(BatchResult { replies }).into_response()
+}
+
+/// Makes the calls, at most `at_once` of them at the same time. The results are in the order of the
+/// calls.
+async fn run_calls<C: Future>(
+    mut calls: impl Iterator<Item = C>,
+    at_once: usize,
+) -> Vec<C::Output> {
+    // `StreamExt::buffered` does the same, but the compiler then cannot see that `batch` is `Send`.
+    let mut running: FuturesOrdered<_> = calls.by_ref().take(at_once).collect();
+    let mut results = Vec::with_capacity(running.len() + calls.size_hint().0);
+    while let Some(result) = running.next().await {
+        results.push(result);
+        running.extend(calls.next());
+    }
+    results
 }

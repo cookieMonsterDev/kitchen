@@ -5,6 +5,7 @@ mod backend;
 mod channels;
 mod connections;
 mod control;
+mod failures;
 mod history;
 mod limits;
 mod publications;
@@ -31,7 +32,7 @@ async fn answers_health_checks_and_stops_on_sigterm() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_http_connection_does_not_delay_the_shutdown() {
     let server = ServerConfig::new().start().await;
-    let mut idle = HttpConnection::open(&server.address).await;
+    let mut idle = HttpConnection::open(server.address()).await;
     assert_eq!(idle.status("/health/ready").await, 200);
     let stopped = tokio::task::spawn_blocking(move || server.stop());
     assert!(stopped.await.unwrap() < Duration::from_secs(2));

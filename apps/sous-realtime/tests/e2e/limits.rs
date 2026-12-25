@@ -33,12 +33,13 @@ async fn flood(client: &mut Client, count: usize) -> (Vec<u64>, Option<u16>) {
 async fn a_client_may_send_a_number_of_commands_per_second() {
     let config = ServerConfig::new().set("MAX_COMMANDS_PER_SECOND", 100);
     let server = config.start().await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
+    let start = Instant::now();
     let (codes, end) = flood(&mut client, 150).await;
     assert_eq!(end, None);
-    let refused = codes.iter().filter(|code| **code == 111).count();
-    // Some more are allowed while the others are handled.
-    assert!((40..=51).contains(&refused), "{refused}");
+    let accepted = codes.iter().filter(|code| **code != 111).count();
+    let most = 101 + allowed_since(start);
+    assert!((99..=most).contains(&accepted), "{accepted} of {most}");
     assert_eq!(codes[..90], [0; 90]);
     client
         .result("unsubscribe", json!({ "channel": "a" }))
@@ -47,38 +48,49 @@ async fn a_client_may_send_a_number_of_commands_per_second() {
     sleep(Duration::from_millis(1600)).await;
     assert_eq!(flood(&mut client, 90).await, (vec![0; 90], None));
     // This one does not listen.
+    let start = Instant::now();
     let (codes, end) = flood(&mut client, 1000).await;
     assert_eq!(end, Some(3013));
-    assert!(codes.len() < 250, "{}", codes.len());
+    let most = 250 + allowed_since(start);
+    assert!(codes.len() < most, "{} of {most}", codes.len());
+}
+
+/// How many commands more a limit of 100 per second allows while others are handled.
+fn allowed_since(start: Instant) -> usize {
+    (start.elapsed().as_secs_f64() * 100.0) as usize
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_connections_of_a_user_share_a_limit() {
-    let config = ServerConfig::new().set("MAX_USER_COMMANDS_PER_SECOND", 100);
+    let config = ServerConfig::new()
+        .on_one_node()
+        .set("MAX_USER_COMMANDS_PER_SECOND", 100);
     let server = config.start().await;
-    let mut other = Client::connect_as(&server.address, "7").await;
+    let mut other = Client::connect_as(server.address(), "7").await;
     let mut clients = Vec::new();
     for _ in 0..3 {
-        clients.push(Client::connect_as(&server.address, "42").await);
+        clients.push(Client::connect_as(server.address(), "42").await);
     }
+    let start = Instant::now();
     let results = join_all(clients.iter_mut().map(|client| flood(client, 60))).await;
+    let most = 101 + allowed_since(start);
     let codes: Vec<_> = results.iter().flat_map(|(codes, _)| codes).collect();
     let accepted = codes.iter().filter(|code| ***code == 0).count();
-    assert!((95..=130).contains(&accepted), "{accepted} of {codes:?}");
+    assert!((95..=most).contains(&accepted), "{accepted} of {most}");
     assert_eq!(flood(&mut other, 60).await, (vec![0; 60], None));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn limits_the_number_of_connections() {
-    let config = ServerConfig::new().set("MAX_CONNECTIONS", 3);
+    let config = ServerConfig::new().on_one_node().set("MAX_CONNECTIONS", 3);
     let server = config.set("MAX_CONNECTIONS_PER_USER", 2).start().await;
-    let first = Client::connect_as(&server.address, "42").await;
-    let _second = Client::connect_as(&server.address, "42").await;
+    let first = Client::connect_as(server.address(), "42").await;
+    let _second = Client::connect_as(server.address(), "42").await;
     let connect = |user: &str| {
         let token = crate::support::token(&json!({ "sub": user }));
         json!({ "id": 1, "connect": { "token": token } })
     };
-    let mut third = Client::open(&server.address).await;
+    let mut third = Client::open(server.address()).await;
     third.send(connect("42")).await;
     let reason = (3504, "connection limit".to_owned());
     assert_eq!(third.closed().await, reason);
@@ -90,14 +102,14 @@ async fn limits_the_number_of_connections() {
     };
     wait_until("a free place", has_free_place).await;
 
-    let _other = Client::connect_as(&server.address, "7").await;
-    let url = format!("http://{}/connection/http_stream", server.address);
+    let _other = Client::connect_as(server.address(), "7").await;
+    let url = format!("http://{}/connection/http_stream", server.address());
     let request = reqwest::Client::new().post(url);
     let response = request.body(connect("8").to_string()).send().await;
     assert_eq!(response.unwrap().status(), 503);
     drop(first);
     wait_until("a free place", has_free_place).await;
-    Client::connect_as(&server.address, "42").await;
+    Client::connect_as(server.address(), "42").await;
 }
 
 /// Who comes when too many others connect is told soon to come back later.
@@ -112,11 +124,11 @@ async fn few_clients_connect_at_the_same_time() {
     );
     let backend = serve(router).await;
     let endpoint = format!("[connect]\nurl = \"{backend}/connect\"\ntimeout = \"9s\"");
-    let config = ServerConfig::new().set("BACKEND", endpoint);
+    let config = ServerConfig::new().on_one_node().set("BACKEND", endpoint);
     let server = config.set("MAX_CONNECTS_IN_PROGRESS", 2).start().await;
     let connect = async || {
         let start = Instant::now();
-        let mut client = Client::open(&server.address).await;
+        let mut client = Client::open(server.address()).await;
         client.send(json!({ "id": 1, "connect": {} })).await;
         let result = client.next_or_closed().await;
         let is_connected = result.map_err(|(code, _)| assert_eq!(code, 3013)).is_ok();
@@ -133,11 +145,13 @@ async fn few_clients_connect_at_the_same_time() {
 /// The other nodes would otherwise get all clients of this one at the same moment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clients_leave_a_server_that_stops_one_after_the_other() {
-    let config = ServerConfig::new().set("SHUTDOWN_TIMEOUT_SECONDS", 2);
+    let config = ServerConfig::new()
+        .on_one_node()
+        .set("SHUTDOWN_TIMEOUT_SECONDS", 2);
     let server = config.start().await;
     let mut clients = Vec::new();
     for _ in 0..60 {
-        clients.push(Client::connect(&server.address).await);
+        clients.push(Client::connect(server.address()).await);
     }
     clients[59].subscribe("news").await;
     let start = Instant::now();
@@ -162,11 +176,11 @@ async fn clients_without_websocket_leave_first() {
     let server = config.set("WORKERS", 1).start().await;
     let mut clients = Vec::new();
     for _ in 0..20 {
-        clients.push(Client::connect(&server.address).await);
+        clients.push(Client::connect(server.address()).await);
     }
     let mut streams = Vec::new();
     for is_sse in [false, true] {
-        streams.push(StreamClient::connect(&server.address, is_sse).await);
+        streams.push(StreamClient::connect(server.address(), is_sse).await);
     }
     let start = Instant::now();
     server.request_stop();
@@ -209,7 +223,7 @@ async fn a_reply_does_not_get_larger_than_what_may_wait() {
     let history = server.result("history", everything.clone()).await;
     assert_eq!(count(&history), Some(5));
 
-    let mut client = Client::connect_as(&server.address, "42").await;
+    let mut client = Client::connect_as(server.address(), "42").await;
     let result = client.result("history", everything).await;
     assert_eq!(count(&result), Some(3));
     // It asks for the rest with the position of the last one.
@@ -218,7 +232,7 @@ async fn a_reply_does_not_get_larger_than_what_may_wait() {
     assert_eq!(count(&client.result("history", rest).await), Some(2));
 
     for (offset, is_recovered) in [(1, false), (2, true)] {
-        let mut client = Client::connect_as(&server.address, "42").await;
+        let mut client = Client::connect_as(server.address(), "42").await;
         let request = json!({
             "channel": "news",
             "recover": true, "offset": offset, "epoch": history["epoch"],
@@ -243,7 +257,7 @@ async fn a_client_cannot_send_many_or_large_headers_for_the_backend() {
         (headers(50, 1), true),
         (headers(51, 1), false),
     ] {
-        let mut client = Client::open(&server.address).await;
+        let mut client = Client::open(server.address()).await;
         client
             .send(json!({ "id": 1, "connect": { "headers": headers } }))
             .await;
@@ -258,9 +272,9 @@ async fn a_client_cannot_send_many_or_large_headers_for_the_backend() {
 async fn a_client_that_does_not_read_does_not_hold_up_others() {
     let config = ServerConfig::new().set("MAX_WAITING_BYTES", 100_000);
     let server = config.set("WORKERS", 1).start().await;
-    let mut slow = Client::connect(&server.address).await;
+    let mut slow = Client::connect(server.address()).await;
     slow.subscribe("news").await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     client.subscribe("news").await;
     let data = Value::from("a".repeat(50_000));
     for _ in 0..200 {

@@ -1,6 +1,6 @@
 use reqwest::Url;
 
-use super::env::EnvReader;
+use super::env::{EnvReader, PREFIX};
 use crate::{auth::Key, outgoing};
 
 /// The shortest secret for HMAC. Everybody who has a token can try secrets on it as fast as their
@@ -48,6 +48,7 @@ pub fn read(env: &mut EnvReader) -> TokenSettings {
 /// Reads the variables that start with the prefix. Returns `None` when there are none.
 fn rules(env: &mut EnvReader, prefix: &str) -> Option<TokenRules> {
     let name = |suffix| format!("{prefix}_{suffix}");
+    let full_name = |suffix| format!("{PREFIX}{prefix}_{suffix}");
     let secret = env.optional(&name("HMAC_SECRET"));
     let previous_secret = env.optional(&name("HMAC_PREVIOUS_SECRET"));
     let public_key = env.optional(&name("PUBLIC_KEY"));
@@ -61,17 +62,18 @@ fn rules(env: &mut EnvReader, prefix: &str) -> Option<TokenRules> {
         return None;
     }
     if previous_secret.is_some() && secret.is_none() {
-        let problem = format!("needs {}", name("HMAC_SECRET"));
+        let problem = format!("needs {}", full_name("HMAC_SECRET"));
         env.problem(&name("HMAC_PREVIOUS_SECRET"), problem);
     }
     if jwks_url.is_some() && has_fixed_key {
-        let (secret, public_key) = (name("HMAC_SECRET"), name("PUBLIC_KEY"));
+        let (secret, public_key) = (full_name("HMAC_SECRET"), full_name("PUBLIC_KEY"));
         let problem = format!("cannot be used together with {secret} or {public_key}");
         env.problem(&name("JWKS_URL"), problem);
     }
     for (suffix, value) in [("AUDIENCE", &audience), ("ISSUER", &issuer)] {
         if value.is_some() && !has_key {
-            let [secret, public_key, url] = ["HMAC_SECRET", "PUBLIC_KEY", "JWKS_URL"].map(name);
+            let [secret, public_key, url] =
+                ["HMAC_SECRET", "PUBLIC_KEY", "JWKS_URL"].map(full_name);
             let problem = format!("needs a key: {secret}, {public_key} or {url}");
             env.problem(&name(suffix), problem);
         }
@@ -121,7 +123,7 @@ fn http_url(text: &str) -> Option<Url> {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::env::PREFIX, *};
+    use super::*;
     use crate::auth::testing::{FIXTURES, SECRET};
 
     fn load(variables: &[(&str, &str)]) -> (TokenSettings, Vec<String>) {
@@ -187,7 +189,7 @@ mod tests {
             ),
             (
                 vec![("TOKEN_HMAC_PREVIOUS_SECRET", SECRET)],
-                "TOKEN_HMAC_PREVIOUS_SECRET needs TOKEN_HMAC_SECRET",
+                "TOKEN_HMAC_PREVIOUS_SECRET needs SOUS_REALTIME_TOKEN_HMAC_SECRET",
             ),
             (
                 vec![("TOKEN_PUBLIC_KEY", "hunter2")],
@@ -210,11 +212,11 @@ mod tests {
                     ("TOKEN_JWKS_URL", "https://hunter2/keys"),
                     ("TOKEN_HMAC_SECRET", SECRET),
                 ],
-                "TOKEN_JWKS_URL cannot be used together with TOKEN_HMAC_SECRET",
+                "TOKEN_JWKS_URL cannot be used together with SOUS_REALTIME_TOKEN_HMAC_SECRET",
             ),
             (
                 vec![("SUBSCRIPTION_TOKEN_AUDIENCE", "hunter2")],
-                "SUBSCRIPTION_TOKEN_AUDIENCE needs a key: SUBSCRIPTION_TOKEN_HMAC_SECRET",
+                "SUBSCRIPTION_TOKEN_AUDIENCE needs a key: SOUS_REALTIME_SUBSCRIPTION_TOKEN_HMAC_SECRET",
             ),
             (
                 vec![("TOKEN_ISSUER", "hunter2")],

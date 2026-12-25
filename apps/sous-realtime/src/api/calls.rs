@@ -5,16 +5,13 @@ use std::{collections::BTreeMap, sync::Arc};
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::value::{RawValue, to_raw_value};
 
-use super::{
-    pattern,
-    requests::{
-        Call, ChannelRequest, ChannelsRequest, ControlRequest, Outgoing, PublishRequest,
-        StatusRequest, StatusUpdateRequest, payload,
-    },
+use super::requests::{
+    Call, ChannelRequest, ChannelsRequest, ControlRequest, Outgoing, PublishRequest, StatusRequest,
+    StatusUpdateRequest, payload,
 };
 use crate::{
     access::{self, Extension, Grant, Overrides, is_over},
-    codes::{ClientError, Disconnect, Unsubscribe},
+    codes::{ClientError, Disconnect},
     config::{ApiKey, ApiMethod, Namespace},
     node::{Feed, Node, Order, Status},
     protocol::{
@@ -209,10 +206,7 @@ impl KeyedNode<'_> {
     async fn unsubscribe(&self, mut request: ControlRequest) -> Result<Empty, ClientError> {
         let channel = request.channel.take().unwrap_or_default();
         self.namespace(&channel)?;
-        let order = Order::Unsubscribe {
-            channel,
-            reason: Unsubscribe::SERVER,
-        };
+        let order = Order::Unsubscribe { channel };
         self.node.control(request.take_target()?, order).await?;
         Ok(Empty {})
     }
@@ -305,17 +299,10 @@ impl KeyedNode<'_> {
 
     /// Lists the channels of the namespaces that the key allows.
     async fn channels(&self, request: ChannelsRequest) -> Result<ChannelsResult, ClientError> {
-        let pattern = request.pattern.unwrap_or_default();
-        let regex = match pattern.as_str() {
-            "" => None,
-            pattern => Some(pattern::compile(pattern).ok_or(ClientError::BAD_REQUEST)?),
-        };
-        let (node, key) = (Arc::clone(self.node), Arc::clone(self.key));
-        let filter = move |channel: &str| {
-            let is_wanted = regex.as_ref().is_none_or(|regex| regex.is_match(channel));
-            is_wanted && allows_channel(&node, &key, channel)
-        };
-        let channels = self.node.channels(Arc::new(filter)).await?;
+        let pattern = request.pattern.unwrap_or_default().try_into();
+        let pattern = pattern.map_err(|_| ClientError::BAD_REQUEST)?;
+        let mut channels = self.node.channels(pattern).await?;
+        channels.retain(|channel, _| allows_channel(self.node, self.key, channel));
         let info = |(channel, num_clients)| (channel, ChannelInfo { num_clients });
         Ok(ChannelsResult {
             channels: channels.into_iter().map(info).collect(),
@@ -344,12 +331,10 @@ impl KeyedNode<'_> {
     async fn status(&self, request: StatusRequest) -> Result<StatusResult, ClientError> {
         self.require_statuses()?;
         let ids = request.ids.unwrap_or_default().0;
-        let statuses = ids.into_iter().map(|id| {
-            let status = self.node.statuses.current(&id);
-            (id, status)
-        });
+        let users: Vec<_> = ids.iter().map(|id| Arc::from(id.as_str())).collect();
+        let statuses = self.node.statuses(&users).await?;
         Ok(StatusResult {
-            statuses: statuses.collect(),
+            statuses: ids.into_iter().zip(statuses).collect(),
         })
     }
 
@@ -359,7 +344,7 @@ impl KeyedNode<'_> {
         let (Some(id), Some(is_hidden)) = (id, request.hidden) else {
             return Err(ClientError::BAD_REQUEST);
         };
-        self.node.statuses.hide(&id, is_hidden);
+        self.node.hide(&id.into(), is_hidden).await?;
         Ok(Empty {})
     }
 

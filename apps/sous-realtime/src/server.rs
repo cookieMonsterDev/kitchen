@@ -1,6 +1,6 @@
 //! Starts the shards of a node, and stops them.
 
-use std::{io, net::SocketAddr, sync::Arc, thread};
+use std::{future::pending, io, net::SocketAddr, sync::Arc, thread};
 
 use anyhow::{Context, bail};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
@@ -10,7 +10,7 @@ use tokio::{
     runtime::{Builder, LocalOptions},
     signal::unix::{SignalKind, signal},
     sync::oneshot,
-    task::JoinSet,
+    task::{JoinError, JoinSet},
     time::timeout,
 };
 use tokio_util::sync::CancellationToken;
@@ -43,6 +43,7 @@ pub async fn run(config: Config, telemetry: &Telemetry) -> anyhow::Result<()> {
         allowed_origins: config.allowed_origins,
         personal_namespace: config.personal_namespace,
         statuses: config.statuses,
+        redis: config.redis,
         timeouts: config.timeouts,
         limits: config.limits,
     };
@@ -52,10 +53,13 @@ pub async fn run(config: Config, telemetry: &Telemetry) -> anyhow::Result<()> {
     let node = Arc::new(node);
     telemetry.observe(&node);
     let api = Api::new(Arc::clone(&node), config.api_keys, telemetry);
+    let mut tasks = JoinSet::new();
     let cleaned = Arc::clone(&node);
-    tokio::spawn(async move { cleaned.clean_up().await });
+    tasks.spawn(async move { cleaned.clean_up().await });
     let feeding = Arc::clone(&node);
-    tokio::spawn(async move { feeding.run_feeds().await });
+    tasks.spawn(async move { feeding.run_feeds().await });
+    let sharing = Arc::clone(&node);
+    tasks.spawn(async move { sharing.run_redis().await });
     let stop = CancellationToken::new();
     let mut shards = JoinSet::new();
     for (index, (listener, inbox)) in (0..).zip(listeners.into_iter().zip(inboxes)) {
@@ -81,6 +85,7 @@ pub async fn run(config: Config, telemetry: &Telemetry) -> anyhow::Result<()> {
 
     tokio::select! {
         Some(result) = shards.join_next() => bail!("a shard stopped unexpectedly: {result:?}"),
+        error = first_panic(&mut tasks) => bail!("a part of the node stopped unexpectedly: {error}"),
         () = termination => {}
     }
     info!("stopping");
@@ -91,8 +96,19 @@ pub async fn run(config: Config, telemetry: &Telemetry) -> anyhow::Result<()> {
     {
         warn!("some clients did not leave in time");
     }
+    node.finish().await;
     info!("stopped");
     Ok(())
+}
+
+/// Waits until one of the tasks panics. One that has nothing to do on this node just ends.
+async fn first_panic(tasks: &mut JoinSet<()>) -> JoinError {
+    while let Some(result) = tasks.join_next().await {
+        if let Err(error) = result {
+            return error;
+        }
+    }
+    pending().await
 }
 
 /// Keeps the thread of a shard on a CPU, if there are as many shards as CPUs that the process may
@@ -178,4 +194,23 @@ fn termination_signal() -> anyhow::Result<impl Future<Output = ()>> {
             _ = interrupt.recv() => {}
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn notices_a_panic_and_nothing_else() {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async {});
+        let hour = Duration::from_hours(1);
+        assert!(timeout(hour, first_panic(&mut tasks)).await.is_err());
+        tasks.spawn(async {});
+        tasks.spawn(pending());
+        tasks.spawn(async { panic!("expected by a test") });
+        assert!(first_panic(&mut tasks).await.is_panic());
+    }
 }

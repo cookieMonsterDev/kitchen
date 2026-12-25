@@ -54,8 +54,12 @@ impl Shard {
                     connect: Some(result),
                     ..Reply::default()
                 });
-                for channel in connection.channels() {
-                    self.announce(connection, &channel).await;
+                let channels = connection.channels();
+                for channel in &channels {
+                    self.open_subscription(connection, channel);
+                }
+                for channel in &channels {
+                    self.announce(connection, channel).await;
                 }
                 Ok(())
             }
@@ -96,9 +100,8 @@ impl Shard {
         let subs = subs.await?;
         // Only now it is sure that the client gets in.
         if let Some(user) = connection.user() {
-            self.node
-                .statuses
-                .enter(&user.name, connection.id, is_hidden);
+            let entered = self.node.enter_status(&user.name, connection.id, is_hidden);
+            entered.await?;
         }
         let mut result = ConnectResult {
             client: connection.id.to_string(),
@@ -252,7 +255,7 @@ impl Shard {
         if let Some(identity) = connection.identity.get() {
             identity.renewer.set(renewer);
         }
-        self.extend_connection(connection, extension).await;
+        self.extend_connection(connection, extension).await?;
         let expiry = expiry(expire_at, renewer);
         Ok(RefreshResult {
             expires: expiry.expires,
@@ -260,26 +263,34 @@ impl Shard {
         })
     }
 
-    pub async fn extend_connection(&self, connection: &Connection, extension: Extension) {
+    /// Gives a connection new credentials. It fails, and changes nothing, when the user cannot be
+    /// hidden or shown now.
+    pub async fn extend_connection(
+        &self,
+        connection: &Connection,
+        extension: Extension,
+    ) -> Result<(), ClientError> {
         let Some(identity) = connection.identity.get() else {
-            return;
+            return Ok(());
         };
-        identity.expire_at.set(extension.expire_at);
-        if let Some(meta) = extension.meta {
-            identity.meta.replace(meta);
-        }
         if let Some(is_hidden) = extension.is_hidden
             && let Some(user) = &identity.user
         {
-            self.node.statuses.hide(&user.name, is_hidden);
+            self.node.hide(&user.name, is_hidden).await?;
+        }
+        identity.expire_at.set(extension.expire_at);
+        if let Some(meta) = extension.meta {
+            identity.meta.replace(meta);
         }
         if let Some(info) = extension.info
             && identity.info.replace(info.clone()) != info
         {
             for channel in connection.channels() {
-                self.update_presence(connection, &channel).await;
+                // When Redis fails, it gets everything again later.
+                let _ = self.update_presence(connection, &channel).await;
             }
         }
         self.schedule_expiry(connection);
+        Ok(())
     }
 }

@@ -8,6 +8,7 @@ mod feeds;
 mod front_door;
 mod output;
 mod schedule;
+mod strangers;
 mod stream;
 mod subscribe;
 mod subscribers;
@@ -295,14 +296,18 @@ impl Shard {
             for message in messages.drain(..) {
                 match message {
                     ShardMessage::Broadcast(broadcast) => self.broadcast(&broadcast, now),
+                    ShardMessage::Lost(channel, loss) => {
+                        let outdated = self.channels.borrow_mut().lose(&channel, loss);
+                        self.resynchronize(&channel, &outdated);
+                    }
                     ShardMessage::Arrival(arrival) => self.take_over(*arrival),
                     ShardMessage::Request(session, message, answer) => {
                         let _ = answer.send(self.take_request(session, message));
                     }
                     ShardMessage::Control(control) => self.control(&control),
-                    ShardMessage::ListChannels(filter, answers) => {
+                    ShardMessage::ListChannels(pattern, answers) => {
                         for (channel, subscribers) in self.channels.borrow().iter() {
-                            if filter(channel) {
+                            if pattern.fits(channel) {
                                 let _ = answers.send((channel.to_owned(), subscribers));
                             }
                         }
@@ -334,7 +339,7 @@ impl Shard {
         connection.is_some_and(|connection| connection.take_request(session, message, max_bytes))
     }
 
-    fn broadcast(&self, broadcast: &Broadcast, now: Moment) {
+    fn broadcast(&self, broadcast: &Arc<Broadcast>, now: Moment) {
         let mut schedule = self.schedule.borrow_mut();
         let (channels, name) = match broadcast.user() {
             Some(user) => (&self.watched, user),
@@ -458,7 +463,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::node::{PublishOptions, testing};
+    use crate::{
+        access::Grant,
+        node::{Control, Order, PublishOptions, Target, testing},
+    };
 
     pub fn run_on_a_shard(test: impl Future<Output = ()>) {
         let runtime = Builder::new_current_thread()
@@ -467,8 +475,13 @@ mod tests {
         runtime.unwrap().block_on(test);
     }
 
+    const NAMESPACES: &str = "[default]
+        subscribe = \"everyone\"
+        [default.activity.typing]
+        lifetime = \"1m\"";
+
     fn shards(count: usize) -> (Vec<Rc<Shard>>, Vec<Inbox>) {
-        let (mut node, inboxes) = testing::node("[default]", count);
+        let (mut node, inboxes) = testing::node(NAMESPACES, count);
         let limits = &mut Arc::get_mut(&mut node).unwrap().config.limits;
         limits.commands_per_second = NonZeroU32::MAX;
         let shards = (0..count as ShardIndex).map(|index| Shard::new(Arc::clone(&node), index));
@@ -502,6 +515,22 @@ mod tests {
         let mut output = [0; 1024];
         let read = timeout(Duration::from_millis(200), client.read(&mut output)).await;
         read.is_ok_and(|len| len.unwrap() > 0)
+    }
+
+    /// Reads until this text arrives, and returns everything up to it.
+    async fn read_until(client: &mut TcpStream, text: &str) -> String {
+        let mut output = Vec::new();
+        let read = async {
+            loop {
+                assert!(client.read_buf(&mut output).await.unwrap() > 0, "closed");
+                let output = String::from_utf8_lossy(&output);
+                if output.contains(text) {
+                    return output.into_owned();
+                }
+            }
+        };
+        let output = timeout(Duration::from_secs(5), read).await;
+        output.unwrap_or_else(|_| panic!("{text} does not come"))
     }
 
     const CONNECT: &str = r#"{"id":1,"connect":{}}"#;
@@ -629,6 +658,55 @@ mod tests {
                 }
             };
             assert!(timeout(Duration::from_secs(5), is_over).await.is_ok());
+        });
+    }
+
+    /// Too much can happen in a feed before the client knows its state.
+    #[test]
+    fn a_client_begins_anew_in_feeds_that_the_server_has_chosen() {
+        run_on_a_shard(async {
+            let (shards, mut inboxes) = shards(1);
+            let shard = &shards[0];
+            spawn_local(Rc::clone(shard).deliver(inboxes.remove(0)));
+            let node = Arc::clone(&shard.node);
+            spawn_local(async move { node.run_feeds().await });
+            let (mut client, stream) = sockets().await;
+            shard.place(arrival(stream));
+            assert!(gets_a_reply(&mut client, CONNECT).await);
+            let connection = Rc::clone(&shard.connections.borrow()[0]);
+
+            let states = [
+                ("status", r#""data":{"robot":{"status":"offline"}}"#),
+                ("activity:news", r#""data":{}"#),
+            ];
+            for (feed, state) in states {
+                let grant = Grant {
+                    ids: Some(vec!["robot".to_owned()]),
+                    ..Grant::default()
+                };
+                let channel = feed.to_owned();
+                let order = Order::Subscribe {
+                    channel,
+                    grant,
+                    since: None,
+                };
+                let target = Target::default();
+                shard.control(&Arc::new(Control { target, order }));
+                read_until(&mut client, state).await;
+                shard.resynchronize(feed, &[Rc::clone(&connection)]);
+                let output = read_until(&mut client, state).await;
+                assert!(output.contains(r#""unsubscribe":{"code":2500"#), "{output}");
+                assert!(output.contains(r#""subscribe":{"#), "{output}");
+            }
+
+            let (robot, its_connection) = (Arc::from("robot"), testing::id(1));
+            let entered = shard.node.enter_status(&robot, its_connection, None);
+            entered.await.unwrap();
+            read_until(&mut client, r#""robot":{"status":"ready""#).await;
+            assert!(gets_a_reply(&mut client, r#"{"id":2,"subscribe":{"channel":"news"}}"#).await);
+            let set = r#"{"id":3,"rpc":{"method":"activity:set","data":{"channel":"news","kind":"typing"}}}"#;
+            assert!(gets_a_reply(&mut client, set).await);
+            read_until(&mut client, r#""typing":"#).await;
         });
     }
 

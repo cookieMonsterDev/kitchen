@@ -18,11 +18,11 @@ async fn subscribers_get_every_publication_in_order() {
     let server = ServerConfig::new().start().await;
     let mut subscribers = Vec::new();
     for _ in 0..12 {
-        let mut client = Client::connect(&server.address).await;
+        let mut client = Client::connect(server.address()).await;
         client.subscribe("news").await;
         subscribers.push(client);
     }
-    let mut other = Client::connect(&server.address).await;
+    let mut other = Client::connect(server.address()).await;
     other.subscribe("weather").await;
 
     for number in 0..COUNT {
@@ -52,9 +52,9 @@ async fn subscribers_get_every_publication_in_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_publishes_to_others_and_itself() {
     let server = ServerConfig::new().start().await;
-    let mut sender = Client::open(&server.address).await;
+    let mut sender = Client::open(server.address()).await;
     let reply = sender.call("connect", json!({})).await;
-    let mut receiver = Client::connect(&server.address).await;
+    let mut receiver = Client::connect(server.address()).await;
     sender.subscribe("chat").await;
     receiver.subscribe("chat").await;
 
@@ -71,7 +71,7 @@ async fn a_client_publishes_to_others_and_itself() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_arrives_after_unsubscribing() {
     let server = ServerConfig::new().start().await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     client.subscribe("news").await;
     let reply = client.call("subscribe", json!({ "channel": "news" })).await;
     assert_eq!(reply["error"]["code"], 105, "{reply}");
@@ -91,7 +91,7 @@ async fn nothing_arrives_after_unsubscribing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_namespace_decides_who_may_do_what() {
     let server = ServerConfig::new().start().await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     for (method, channel, code) in [
         ("subscribe", "closed:1", 103),
         ("publish", "closed:1", 103),
@@ -114,7 +114,7 @@ async fn a_namespace_decides_who_may_do_what() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_gets_a_limited_number_of_ordinary_subscriptions() {
     let server = ServerConfig::new().start().await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     // The protocol has other types, for features that do not exist here.
     let other_type = json!({ "channel": "news", "type": 1, "data": 1 });
     for method in ["subscribe", "publish"] {
@@ -153,7 +153,7 @@ async fn the_api_needs_a_key() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn protobuf_and_json_clients_share_a_channel() {
     let server = ServerConfig::new().start().await;
-    let url = format!("ws://{}/connection/websocket", server.address);
+    let url = format!("ws://{}/connection/websocket", server.address());
     let mut request = url.into_client_request().unwrap();
     let protocol = "centrifuge-protobuf".parse().unwrap();
     request
@@ -170,7 +170,7 @@ async fn protobuf_and_json_clients_share_a_channel() {
     let commands = Message::binary(commands.to_vec());
     binary.send(commands).await.unwrap();
 
-    let mut text = Client::connect(&server.address).await;
+    let mut text = Client::connect(server.address()).await;
     text.subscribe("news").await;
     // `{ id: 2, subscribe: {} }` arrives before a publication.
     let mut received = Vec::new();
@@ -205,19 +205,27 @@ async fn protobuf_and_json_clients_share_a_channel() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_client_is_told_to_reconnect_and_delays_nobody() {
     let server = ServerConfig::new().start().await;
-    let mut slow = Client::connect(&server.address).await;
+    let mut slow = Client::connect(server.address()).await;
     slow.subscribe("news").await;
-    let mut quick = Client::connect(&server.address).await;
+    let mut quick = Client::connect(server.address()).await;
     quick.subscribe("news").await;
 
-    // More than the buffers of the connection and the limit of the server together.
+    // First the buffers of the connection get full, and then the queue of the server.
     let text = "x".repeat(50_000);
-    for number in 0..400 {
+    let subscribers = async || {
+        let result = server.result("channels", json!({})).await;
+        result["channels"]["news"]["num_clients"].clone()
+    };
+    let mut number = 0;
+    while subscribers().await == 2 {
+        assert!(number < 1000, "the slow client still gets everything");
         let data = json!({ "number": number, "text": text });
         let publication = json!({ "channel": "news", "data": data });
         server.call("publish", publication).await;
         assert_eq!(quick.publication().await.1["number"], number);
+        number += 1;
     }
+    // It reads now, because the server does not wait for long until it has read the reason.
     assert_eq!(slow.closed().await, (3008, "slow".to_owned()));
 }
 
@@ -226,11 +234,11 @@ async fn clients_that_read_get_more_at_once_than_may_wait_for_them() {
     /// A little more than 1 MiB together with their size.
     const COUNT: usize = 18;
     let server = ServerConfig::new().start().await;
-    let mut reader = Client::connect(&server.address).await;
+    let mut reader = Client::connect(server.address()).await;
     reader.subscribe("news").await;
     let mut senders = Vec::new();
     for _ in 0..COUNT {
-        senders.push(Client::connect(&server.address).await);
+        senders.push(Client::connect(server.address()).await);
     }
     let text = "x".repeat(60_000);
     let publication = json!({ "channel": "news", "data": text });

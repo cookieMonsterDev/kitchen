@@ -16,7 +16,7 @@ async fn closed_server() -> Server {
 
 /// How the server answers a `connect` with this token: with an error, or with its last words.
 async fn refusal(server: &Server, token: &str) -> u64 {
-    let mut client = Client::open(&server.address).await;
+    let mut client = Client::open(server.address()).await;
     let connect = json!({ "id": 1, "connect": { "token": token } });
     client.send(connect).await;
     match client.next_or_closed().await {
@@ -36,7 +36,7 @@ async fn a_token_says_who_a_client_is_and_what_it_gets() {
         "exp": seconds_from_now(100),
     });
     let connect = json!({ "token": token(&claims) });
-    let (mut client, result) = Client::connect_with(&server.address, connect).await;
+    let (mut client, result) = Client::connect_with(server.address(), connect).await;
     assert_eq!(result["expires"], true, "{result}");
     assert!((98..=100).contains(&result["ttl"].as_u64().unwrap()));
     assert_eq!(result["subs"], json!({ "news": {} }));
@@ -89,7 +89,7 @@ async fn a_new_token_extends_a_connection() {
         json!({ "token": token(&claims) })
     };
     let soon = Some(seconds_from_now(50));
-    let (mut client, _) = Client::connect_with(&server.address, of("42", soon)).await;
+    let (mut client, _) = Client::connect_with(server.address(), of("42", soon)).await;
     let result = client
         .result("refresh", of("42", Some(seconds_from_now(200))))
         .await;
@@ -99,7 +99,7 @@ async fn a_new_token_extends_a_connection() {
     let empty = json!({ "token": "" });
     let expired = of("42", Some(seconds_from_now(-1)));
     for (request, code) in [(of("7", None), 3500), (expired, 3005), (empty, 3501)] {
-        let (mut client, _) = Client::connect_with(&server.address, of("42", soon)).await;
+        let (mut client, _) = Client::connect_with(server.address(), of("42", soon)).await;
         client.send(json!({ "id": 2, "refresh": request })).await;
         assert_eq!(client.closed().await.0, code, "{request}");
     }
@@ -116,7 +116,7 @@ fn channel_token(channel: &str, claims: Value) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_opens_a_channel() {
     let server = closed_server().await;
-    let mut client = Client::connect_as(&server.address, "42").await;
+    let mut client = Client::connect_as(server.address(), "42").await;
     let channel = json!({ "channel": "chat:1" });
     assert_eq!(client.error("subscribe", channel).await, 103);
 
@@ -159,7 +159,7 @@ async fn a_new_token_changes_what_others_see() {
         (info["conn_info"].clone(), info["chan_info"].clone())
     };
     let named = |name: &str| json!({ "token": token(&json!({ "sub": "42", "info": name })) });
-    let (mut client, _) = Client::connect_with(&server.address, named("Ann")).await;
+    let (mut client, _) = Client::connect_with(server.address(), named("Ann")).await;
     let request = channel_token("news", json!({ "info": "reader" }));
     client.result("subscribe", request).await;
     assert_eq!(info().await, (json!("Ann"), json!("reader")));
@@ -189,7 +189,7 @@ async fn a_token_for_something_else_ends_the_connection() {
         ),
         ("sub_refresh", channel_token("news", expired), 3006),
     ] {
-        let mut client = Client::connect_as(&server.address, "42").await;
+        let mut client = Client::connect_as(server.address(), "42").await;
         if method == "sub_refresh" {
             client
                 .result("subscribe", channel_token("news", json!({})))
@@ -207,8 +207,8 @@ async fn what_is_not_refreshed_ends() {
     let soon = json!({ "exp": seconds_from_now(1) });
     let claims = json!({ "sub": "42", "exp": seconds_from_now(1) });
     let connect = json!({ "token": token(&claims) });
-    let (mut expiring, _) = Client::connect_with(&server.address, connect).await;
-    let mut client = Client::connect_as(&server.address, "42").await;
+    let (mut expiring, _) = Client::connect_with(server.address(), connect).await;
+    let mut client = Client::connect_as(server.address(), "42").await;
     client
         .result("subscribe", channel_token("news", soon))
         .await;

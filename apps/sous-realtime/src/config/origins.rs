@@ -21,7 +21,7 @@ pub fn read(env: &mut EnvReader) -> AllowedOrigins {
             continue;
         }
         let has_only_an_origin = pattern.split_once("://").is_some_and(|(scheme, host)| {
-            !scheme.is_empty() && !host.is_empty() && !host.contains('/')
+            !scheme.is_empty() && !host.is_empty() && !host.contains(['/', ','])
         });
         let regex = regex::escape(pattern).replace("\\*", "[^/]*");
         match Regex::new(&format!("(?i)^{regex}$")) {
@@ -133,7 +133,7 @@ mod tests {
             "https://",
             "https://example.com/",
             "://a",
-            "a,b",
+            "https://a.com, https://b.com",
         ] {
             assert_eq!(load(text).1.len(), 1, "{text}");
         }

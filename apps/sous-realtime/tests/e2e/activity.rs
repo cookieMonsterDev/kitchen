@@ -1,6 +1,9 @@
 //! What clients do in channels, and who learns about it.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 use serde_json::{Value, json};
 use tokio::time::sleep;
@@ -37,7 +40,7 @@ async fn start() -> Server {
 
 /// A client without a user in the channel `room`, and its ID.
 async fn visitor(server: &Server) -> (Client, String) {
-    let (mut client, result) = Client::connect_with(&server.address, json!({})).await;
+    let (mut client, result) = Client::connect_with(server.address(), json!({})).await;
     client.subscribe("room").await;
     let id = result["client"].as_str().unwrap().to_owned();
     (client, id)
@@ -75,7 +78,7 @@ async fn followers_learn_what_others_do_and_nothing_twice() {
     for _ in 0..2 {
         let token = token(&json!({ "sub": "ann", "info": { "name": "Ann" } }));
         let connect = json!({ "token": token });
-        let (mut client, _) = Client::connect_with(&server.address, connect).await;
+        let (mut client, _) = Client::connect_with(server.address(), connect).await;
         client.subscribe("room").await;
         devices.push(client);
     }
@@ -121,7 +124,7 @@ async fn an_activity_ends_without_a_word_of_its_client() {
     let server = start().await;
     let (mut follower, _) = follower(&server).await;
     for way in ["unsubscribe", "close", "unsubscribed", "disconnected"] {
-        let mut client = Client::connect_as(&server.address, way).await;
+        let mut client = Client::connect_as(server.address(), way).await;
         client.subscribe("room").await;
         client.rpc(SET, of("aim")).await.unwrap();
         client.rpc(SET, of("repair")).await.unwrap();
@@ -142,8 +145,14 @@ async fn an_activity_ends_without_a_word_of_its_client() {
             }
         }
         let ended = json!({ "count": 0, "active": [], "ended": [way] });
-        let expected = json!({ "aim": ended, "repair": ended });
-        assert_eq!(change(&mut follower).await, expected);
+        // From another node they can come one after the other.
+        let mut left = BTreeSet::from(["aim", "repair"].map(str::to_owned));
+        while !left.is_empty() {
+            for (kind, change) in change(&mut follower).await.as_object().unwrap() {
+                assert_eq!(*change, ended);
+                assert!(left.remove(kind), "{kind}");
+            }
+        }
     }
 
     // This one falls silent after it has renewed what it does.
@@ -205,7 +214,7 @@ async fn the_settings_and_the_token_decide_who_does_what() {
     client.rpc(SET, aim(&long[1..])).await.unwrap();
 
     // Stopping is always possible, but does not make the next start come sooner.
-    let mut user = Client::connect_as(&server.address, "42").await;
+    let mut user = Client::connect_as(server.address(), "42").await;
     user.subscribe("room").await;
     for expected in [Ok(()), Ok(()), Err(111), Err(111)] {
         let result = user.rpc(SET, of("repair")).await;
@@ -214,7 +223,7 @@ async fn the_settings_and_the_token_decide_who_does_what() {
     }
 
     for (is_allowed, kind, expected) in [(true, "record", Ok(())), (false, "aim", Err(103))] {
-        let mut client = Client::connect_as(&server.address, "42").await;
+        let mut client = Client::connect_as(server.address(), "42").await;
         let claims = json!({
             "sub": "42", "channel": "room", "override": { "activity": { "value": is_allowed } },
         });
@@ -229,7 +238,7 @@ async fn who_leaves_a_channel_no_longer_follows_it() {
     let server = start().await;
     let feed = json!({ "channel": "activity:room" });
     let room = json!({ "channel": "room" });
-    let mut client = Client::connect_as(&server.address, "42").await;
+    let mut client = Client::connect_as(server.address(), "42").await;
     // SDKs try again, because the subscription to the channel may be on its way.
     let error = &client.call("subscribe", feed.clone()).await["error"];
     let expected = json!({ "code": 103, "message": "permission denied", "temporary": true });
@@ -259,7 +268,7 @@ async fn who_leaves_a_channel_no_longer_follows_it() {
     let with_token = json!({ "channel": "activity:room", "token": token(&claims) });
     client.result("subscribe", with_token).await;
     let connect = json!({ "token": token(&json!({ "sub": "7", "channels": ["activity:room"] })) });
-    let (mut other, result) = Client::connect_with(&server.address, connect).await;
+    let (mut other, result) = Client::connect_with(server.address(), connect).await;
     assert_eq!(result["subs"]["activity:room"]["data"], json!({}));
     client.subscribe("room").await;
     client.rpc(SET, of("aim")).await.unwrap();
@@ -276,7 +285,7 @@ async fn who_leaves_a_channel_no_longer_follows_it() {
 async fn a_new_token_changes_what_a_client_may_do() {
     let server = start().await;
     let (mut follower, _) = follower(&server).await;
-    let mut client = Client::connect_as(&server.address, "42").await;
+    let mut client = Client::connect_as(server.address(), "42").await;
     let with_token = |overrides: Value| {
         let claims = json!({ "sub": "42", "channel": "room", "override": overrides });
         json!({ "channel": "room", "token": token(&claims) })
@@ -329,7 +338,7 @@ async fn the_names_are_free_while_nothing_uses_them() {
     let namespaces = "[default]\nsubscribe = \"everyone\"\n[activity]\nsubscribe = \"everyone\"";
     let config = ServerConfig::new().set("NAMESPACES", namespaces);
     let server = config.start().await;
-    let mut client = Client::connect(&server.address).await;
+    let mut client = Client::connect(server.address()).await;
     for channel in ["activity:1", "status"] {
         client.subscribe(channel).await;
         server.publish(channel, 1).await;

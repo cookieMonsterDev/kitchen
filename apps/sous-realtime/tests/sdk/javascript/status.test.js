@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import {
   WIRES,
@@ -16,6 +17,7 @@ import {
 import { Latest } from '../support/events.js';
 import { exampleOf } from '../support/examples.js';
 import { ownSuite, test } from '../support/test.js';
+import { PATIENCE_MS } from '../support/time.js';
 
 const PAGE = 'guides/status.md';
 
@@ -104,9 +106,17 @@ ownSuite('status', () => {
     const watcher = await connected(t);
     const { start } = await subscribed(watcher, 'status', { data: { ids: [user] } });
     assert.deepEqual(start.data, { [user]: { status: 'offline' } });
-    const response = await requestApi('main', 'status', { body: JSON.stringify({ ids: [user] }) });
-    const { result } = await response.json();
-    assert.deepEqual(result, { statuses: { [user]: { status: 'ready', hidden: true } } });
+    const statusNow = async () => {
+      const response = await requestApi('main', 'status', { body: JSON.stringify({ ids: [user] }) });
+      const { result } = await response.json();
+      return result.statuses[user];
+    };
+    // Another node learns it a moment later.
+    const deadline = Date.now() + PATIENCE_MS;
+    while ((await statusNow()).status !== 'ready' && Date.now() < deadline) {
+      await sleep(20);
+    }
+    assert.deepEqual(await statusNow(), { status: 'ready', hidden: true });
   });
 
   test('errors reach the application', async (t) => {

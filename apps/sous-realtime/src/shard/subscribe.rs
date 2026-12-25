@@ -42,6 +42,8 @@ pub struct Subscription {
     announces_joins: bool,
     /// Whether they learned that it joined.
     has_joined: bool,
+    /// Whether the client may recover what it misses.
+    is_recoverable: bool,
     /// Whether the grant allows or forbids activities, whatever the settings of a kind say.
     pub may_act: Option<bool>,
     /// In a box, because most subscriptions have none and should not need the memory.
@@ -64,13 +66,16 @@ impl Features {
         let is_recoverable = has_history && overrides.force_recovery.unwrap_or(namespace.recovery);
         let is_positioned = has_history && overrides.force_positioning == Some(true);
 
+        let has_presence = overrides.presence.unwrap_or(namespace.presence);
         let announces_joins = overrides.join_leave;
         let announces_joins = announces_joins.unwrap_or(namespace.join_leave != JoinLeave::Never);
         let pushes_joins = overrides.force_push_join_leave;
         let pushes_joins = pushes_joins.unwrap_or(namespace.join_leave == JoinLeave::Always);
         Self {
-            has_presence: overrides.presence.unwrap_or(namespace.presence),
-            announces_joins,
+            has_presence,
+            // Only the presence remembers a client whose node is gone, so that others learn that it
+            // left.
+            announces_joins: has_presence && announces_joins,
             is_recoverable,
             interest: Interest {
                 takes_joins: pushes_joins || request.join_leave,
@@ -136,6 +141,7 @@ impl Shard {
                     subscribe: Some(result),
                     ..Reply::default()
                 });
+                self.open_subscription(connection, &request.channel);
                 self.announce(connection, &request.channel).await;
                 Ok(())
             }
@@ -196,9 +202,9 @@ impl Shard {
         grant_if(connection.may(channel, namespace.subscribe))
     }
 
-    /// Subscribes a client, whoever wanted it. The caller then tells the client, and calls
-    /// [`Self::announce`]. What the client missed counts as lost when it takes more than
-    /// `max_bytes`.
+    /// Subscribes a client, whoever wanted it. The caller then tells the client, at once calls
+    /// [`Self::open_subscription`], and then [`Self::announce`]. What the client missed counts as
+    /// lost when it takes more than `max_bytes`.
     pub async fn start_subscription(
         &self,
         connection: &Rc<Connection>,
@@ -229,35 +235,59 @@ impl Shard {
         let renewer = Renewer::new(namespace.backend_renews_subscriptions, has_token);
         let origin = (is_server_side, renewer);
         let place = self.add_subscription(connection, channel, &grant, &features, origin);
-        let with = |data| SubscribeResult {
-            data,
-            ..SubscribeResult::default()
-        };
-        let result = match feed {
-            Some(Feed::Activity(followed)) => {
-                if !is_server_side && !has_token {
-                    connection.with_subscription(channel, |subscription| {
-                        subscription.extra = Some(Box::new(Extra::Bound));
-                    });
+        let result = async {
+            match feed {
+                Some(Feed::Activity(followed)) => {
+                    if !is_server_side && !has_token {
+                        connection.with_subscription(channel, |subscription| {
+                            subscription.extra = Some(Box::new(Extra::Bound));
+                        });
+                    }
+                    let state = self.follow_activity(connection, channel, place, followed);
+                    state.await.map(with_data)
                 }
-                let result = self.follow_activity(connection, channel, place, followed);
-                result.await.map(with)
-            }
-            Some(Feed::Status) => self.watch(connection, request, &grant).map(with),
-            None => {
-                let result =
-                    self.catch_up(connection, namespace, request, place, &features, max_bytes);
-                result.await.map(|result| SubscribeResult {
-                    data: grant.data,
-                    ..result
-                })
+                Some(Feed::Status) => {
+                    let statuses = self.watch(connection, request, &grant);
+                    statuses.await.map(with_data)
+                }
+                None => {
+                    self.node.joined(channel).await?;
+                    if features.has_presence {
+                        connection.with_subscription(channel, |subscription| {
+                            subscription.is_present = true;
+                        });
+                        self.update_presence(connection, channel).await?;
+                    }
+                    let result = if features.interest.is_positioned {
+                        let is_recoverable = features.is_recoverable;
+                        self.catch_up(connection, request, place, is_recoverable, max_bytes)
+                            .await?
+                    } else {
+                        SubscribeResult::default()
+                    };
+                    Ok(SubscribeResult {
+                        data: grant.data.clone(),
+                        ..result
+                    })
+                }
             }
         };
+        let mut result = result.await;
+        if connection.is_to_leave(channel) {
+            self.silence_subscription(connection, channel);
+        }
+        let subscriber = (connection.wire, place);
         if result.is_err() {
             self.end_subscription(connection, channel).await;
-        } else if features.has_presence {
-            connection.with_subscription(channel, |subscription| subscription.is_present = true);
-            self.update_presence(connection, channel).await;
+        } else if self
+            .channels
+            .borrow()
+            .interest(channel, subscriber)
+            .is_none()
+        {
+            // The backend has ended the subscription meanwhile, and the client learns that next. It
+            // must not get here what is newer than that order.
+            result = Ok(SubscribeResult::default());
         }
         if grant.expire_at.is_some() {
             self.schedule_expiry(connection);
@@ -296,33 +326,32 @@ impl Shard {
             is_present: false,
             announces_joins: features.announces_joins,
             has_joined: false,
+            is_recoverable: features.is_recoverable,
             may_act: grant.overrides.activity,
             extra: None,
         });
         place
     }
 
-    /// Finds out where the channel is and what the client missed.
+    /// Finds out where a channel with a history is and what the client missed.
     async fn catch_up(
         &self,
         connection: &Connection,
-        namespace: &Namespace,
         request: &SubscribeRequest,
         place: usize,
-        features: &Features,
+        is_recoverable: bool,
         max_bytes: usize,
     ) -> Result<SubscribeResult, ClientError> {
-        if !features.interest.is_positioned {
-            return Ok(SubscribeResult::default());
-        }
-        let is_recovering = request.recover && features.is_recoverable;
+        let channel = &*request.channel;
+        let namespace = self.node.namespace(channel)?;
+        let is_recovering = request.recover && is_recoverable;
         let since = is_recovering.then(|| StreamPosition {
             offset: request.offset,
             epoch: request.epoch.clone(),
         });
         let recovery = self
             .node
-            .recover(&request.channel, namespace, since.as_ref(), max_bytes);
+            .recover(channel, namespace, since.as_ref(), max_bytes);
         let recovery = recovery.await?;
         if is_recovering {
             if recovery.is_complete {
@@ -337,16 +366,11 @@ impl Shard {
         let position = recovery.position;
         let subscriber = (connection.wire, place);
         let mut channels = self.channels.borrow_mut();
-        let outdated = channels.set_position(
-            &request.channel,
-            subscriber,
-            position.offset,
-            &position.epoch,
-        );
+        let outdated = channels.set_position(channel, subscriber, position.offset, &position.epoch);
         drop(channels);
-        self.resynchronize(&request.channel, &outdated);
+        self.resynchronize(channel, &outdated);
         Ok(SubscribeResult {
-            recoverable: features.is_recoverable,
+            recoverable: is_recoverable,
             positioned: true,
             epoch: position.epoch,
             // Clients move on from here with each publication.
@@ -358,10 +382,93 @@ impl Shard {
         })
     }
 
+    /// Lets a client that has missed something begin anew in a channel that the server has chosen.
+    /// Only its position changes, so nobody else notices it, and what the client does there goes on.
+    /// The caller then tells the client, and at once calls [`Self::try_open_subscription`]. Returns
+    /// `None` when the backend has ended the subscription.
+    pub async fn restart_subscription(
+        &self,
+        connection: &Connection,
+        channel: &str,
+    ) -> Result<Option<SubscribeResult>, ClientError> {
+        let found = connection.with_subscription(channel, |subscription| {
+            (subscription.place, subscription.is_recoverable)
+        });
+        let Some((place, is_recoverable)) = found else {
+            return Ok(None);
+        };
+        let subscriber = (connection.wire, place);
+        let interest = || self.channels.borrow().interest(channel, subscriber);
+        let Some(Interest { is_positioned, .. }) = interest() else {
+            return Ok(None);
+        };
+        let feed = self.node.feed(channel);
+        if feed.is_none() && !is_positioned {
+            // It gets what comes from now on. If Redis is gone again, it learns that later.
+            self.channels.borrow_mut().close(channel, subscriber);
+            return Ok(Some(SubscribeResult::default()));
+        }
+        // When a history is lost, this happens to all subscribers of the channel at once.
+        let _turn = self.node.connects.acquire().await;
+        self.channels.borrow_mut().close(channel, subscriber);
+        let result = match feed {
+            Some(Feed::Activity(followed)) => {
+                let state = self.follow_activity(connection, channel, place, followed);
+                with_data(state.await?)
+            }
+            Some(Feed::Status) => with_data(self.learn_statuses(connection).await?),
+            None => {
+                self.node.joined(channel).await?;
+                let request = SubscribeRequest {
+                    channel: channel.to_owned(),
+                    ..SubscribeRequest::default()
+                };
+                self.catch_up(connection, &request, place, is_recoverable, 0)
+                    .await?
+            }
+        };
+        Ok(interest().map(|_| result))
+    }
+
+    /// Lets the client have the messages of the channel, now that it knows its position there. If
+    /// some of them are lost already, it soon learns that.
+    pub fn open_subscription(&self, connection: &Connection, channel: &str) {
+        if !self.try_open_subscription(connection, channel) {
+            connection.add_task(Task::Resynchronize(channel.into()));
+        }
+    }
+
+    /// Does the same, and returns whether nothing is lost.
+    pub fn try_open_subscription(&self, connection: &Connection, channel: &str) -> bool {
+        let is_complete = connection.with_subscription(channel, |subscription| {
+            let subscriber = (connection.wire, subscription.place);
+            let is_complete = self.channels.borrow_mut().open(channel, subscriber);
+            is_complete && self.open_watched(connection, subscription)
+        });
+        is_complete != Some(false)
+    }
+
+    /// Lets the client have nothing more of the channel, and of the feed that ends with it. The
+    /// caller ends the subscription later.
+    pub fn silence_subscription(&self, connection: &Connection, channel: &str) {
+        let silence = |channel: &str| {
+            connection.with_subscription(channel, |subscription| {
+                let subscriber = (connection.wire, subscription.place);
+                self.channels.borrow_mut().silence(channel, subscriber);
+                self.silence_watched(connection, subscription);
+            });
+        };
+        silence(channel);
+        if let Some(feed) = self.bound_feed(connection, channel) {
+            silence(&feed);
+        }
+    }
+
     /// Tells the others in the channel that a client has joined, if they are to know it.
     pub async fn announce(&self, connection: &Connection, channel: &str) {
         let info = connection.with_subscription(channel, |subscription| {
-            subscription.has_joined = subscription.announces_joins;
+            // Feeds have no presence, whatever a grant says.
+            subscription.has_joined = subscription.announces_joins && subscription.is_present;
             subscription.has_joined.then(|| subscription.info.clone())
         });
         if let Some(info) = info.flatten() {
@@ -373,13 +480,20 @@ impl Shard {
 
     /// Lets others see the current information about a client in the presence of the channel, if it
     /// is there.
-    pub async fn update_presence(&self, connection: &Connection, channel: &str) {
-        let info = connection.with_subscription(channel, |subscription| {
-            subscription.is_present.then(|| subscription.info.clone())
+    pub async fn update_presence(
+        &self,
+        connection: &Connection,
+        channel: &str,
+    ) -> Result<(), ClientError> {
+        let present = connection.with_subscription(channel, |subscription| {
+            let info = subscription.is_present.then(|| subscription.info.clone())?;
+            Some((info, subscription.announces_joins))
         });
-        if let Some(info) = info.flatten() {
-            let _ = self.node.enter(channel, &connection.info(info)).await;
-        }
+        let Some((info, announces)) = present.flatten() else {
+            return Ok(());
+        };
+        let client = connection.info(info);
+        self.node.enter(channel, &client, announces).await
     }
 
     /// Gives a subscription more time.
@@ -395,7 +509,8 @@ impl Shard {
             info.map(|info| subscription.info = info).is_some()
         });
         if has_new_info == Some(true) {
-            self.update_presence(connection, channel).await;
+            // When Redis fails, it gets everything again later.
+            let _ = self.update_presence(connection, channel).await;
         }
         self.schedule_expiry(connection);
     }
@@ -417,17 +532,22 @@ impl Shard {
         channel: &str,
         reason: &Unsubscribe,
     ) {
+        if let Some(feed) = self.bound_feed(connection, channel) {
+            self.end_subscription(connection, &feed).await;
+            connection.push_unsubscribe(&feed, reason);
+        }
+    }
+
+    /// The feed that the client follows only because it is subscribed to the channel.
+    fn bound_feed(&self, connection: &Connection, channel: &str) -> Option<String> {
         if !self.node.config.namespaces.have_activity() {
-            return;
+            return None;
         }
         let feed = activity_channel(channel);
         let is_bound = connection.with_subscription(&feed, |subscription| {
             matches!(subscription.extra.as_deref(), Some(Extra::Bound))
         });
-        if is_bound == Some(true) {
-            self.end_subscription(connection, &feed).await;
-            connection.push_unsubscribe(&feed, reason);
-        }
+        (is_bound == Some(true)).then_some(feed)
     }
 
     pub fn remove_subscriber(&self, connection: &Connection, subscription: &Subscription) {
@@ -443,10 +563,10 @@ impl Shard {
     /// Removes a client from the presence of a channel and ends what it does there, and tells the
     /// others.
     pub async fn leave(&self, connection: &Connection, subscription: Subscription) {
-        self.end_activities(connection, &subscription).await;
+        self.end_activities(connection, &subscription);
         let channel = &subscription.channel;
         if subscription.is_present {
-            let _ = self.node.exit(channel, &connection.id.to_string()).await;
+            self.node.exit(channel, &connection.id.to_string());
         }
         if subscription.has_joined {
             let info = connection.info(subscription.info);
@@ -483,22 +603,23 @@ impl Shard {
         };
         let namespace = self.node.namespace(channel)?;
         let renewer = Renewer::new(namespace.backend_renews_subscriptions, true);
-        connection.with_subscription(channel, |subscription| {
+        let is_server_side = connection.with_subscription(channel, |subscription| {
             subscription.may_act = grant.overrides.activity;
             subscription.renewer = renewer;
+            subscription.is_server_side
         });
-        self.end_forbidden_activities(connection, channel, namespace)
-            .await;
+        self.end_forbidden_activities(connection, channel, namespace);
         self.extend_subscription(connection, channel, extension)
             .await;
         if self.node.feed(channel) == Some(Feed::Status)
             && !self.may_still_watch(connection, grant.ids.as_deref())
         {
-            // The client subscribes again, and then only gets those whom it may still watch.
-            connection.add_task(Task::Unsubscribe(
-                channel.as_str().into(),
-                Unsubscribe::INSUFFICIENT_STATE,
-            ));
+            // The client subscribes again, and then only gets those whom it may still watch. Where
+            // the server has done that, it would again choose those of the first grant.
+            if is_server_side == Some(true) {
+                return Err(Disconnect::INSUFFICIENT_STATE.into());
+            }
+            connection.add_task(Task::Resynchronize(channel.as_str().into()));
         }
         Ok(expiry(grant.expire_at, renewer))
     }
@@ -521,6 +642,14 @@ fn grant_if(is_allowed: bool) -> Result<Grant, Refusal> {
         Ok(Grant::default())
     } else {
         Err(ClientError::PERMISSION_DENIED.into())
+    }
+}
+
+/// What a client gets that subscribes to a feed, which has no history.
+fn with_data(data: Bytes) -> SubscribeResult {
+    SubscribeResult {
+        data,
+        ..SubscribeResult::default()
     }
 }
 

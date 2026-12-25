@@ -9,6 +9,8 @@ mod control;
 mod feed;
 mod inbox;
 mod memory;
+mod pattern;
+mod redis;
 mod stats;
 mod status;
 mod stripes;
@@ -18,6 +20,8 @@ mod users;
 
 use std::{
     collections::BTreeMap,
+    future::ready,
+    num::NonZeroUsize,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -26,9 +30,11 @@ use std::{
 };
 
 use bytes::Bytes;
+use futures_util::future::try_join_all;
+use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Notify, Semaphore, mpsc, oneshot},
-    time::sleep,
+    time::{sleep, timeout},
 };
 use uuid::Uuid;
 
@@ -37,10 +43,10 @@ use crate::{
     backend::Backend,
     codes::ClientError,
     config::{
-        ActivityKind, AllowedOrigins, Limits, Namespace, Namespaces, StatusSettings, Timeouts,
+        AllowedOrigins, Limits, Namespace, Namespaces, RedisSettings, StatusSettings, Timeouts,
     },
     protocol::{
-        ClientInfo, HistoryRequest, HistoryResult, Presence, PresenceResult, PresenceStatsResult,
+        ClientInfo, HistoryRequest, HistoryResult, PresenceResult, PresenceStatsResult,
         Publication, Push, StreamPosition,
     },
     shard::SessionId,
@@ -52,8 +58,10 @@ use channels::Channels;
 pub use control::{Control, Order, Target};
 pub use feed::{Feed, STATUS_CHANNEL, activity_channel};
 use inbox::Outbox;
-pub use inbox::{Arrival, ChannelFilter, Inbox, ShardMessage};
+pub use inbox::{Arrival, Inbox, Loss, ShardMessage};
 use memory::Memory;
+pub use pattern::ChannelPattern;
+use redis::{Present, Redis};
 pub use stats::{Counter, CountersBy, Stats};
 pub use status::{Status, Statuses, to_json as status_json};
 pub use users::User;
@@ -65,6 +73,13 @@ const MAX_WAITING_BYTES: usize = 4 * 1024 * 1024;
 /// Connections that a shard may always have more than another before it hands one over. A smaller
 /// number would move connections back and forth while there are few.
 const TOLERATED_CONNECTIONS: u32 = 16;
+
+/// Users that are remembered here while they are offline, when Redis remembers all of them. That is
+/// enough for what changes at the moment of an interruption.
+const MAX_OFFLINE_WITH_REDIS: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
+
+/// Time to write down the last changes when the node stops.
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// About how long what has expired stays in the memory.
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
@@ -79,6 +94,8 @@ pub struct NodeConfig {
     pub allowed_origins: AllowedOrigins,
     pub personal_namespace: Option<String>,
     pub statuses: StatusSettings,
+    /// What the node shares with others, if there are others.
+    pub redis: Option<RedisSettings>,
     pub timeouts: Timeouts,
     pub limits: Limits,
 }
@@ -108,7 +125,7 @@ pub struct Recovery {
 }
 
 /// What the server API tells about a node.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeInfo {
     pub id: Uuid,
     pub name: String,
@@ -119,8 +136,8 @@ pub struct NodeInfo {
     pub uptime_seconds: u32,
 }
 
-/// The methods for channels are `async` and can fail, although nothing in this memory waits or
-/// fails, because other nodes will share the channels.
+/// Without Redis, the node keeps everything in its own memory, and nothing waits or fails. With it,
+/// several nodes work like one. The methods for channels and users then answer for all of them.
 pub struct Node {
     pub config: NodeConfig,
     pub auth: Auth,
@@ -130,11 +147,16 @@ pub struct Node {
     /// Has a permit for each client whose `connect` may be handled at the same time.
     pub connects: Semaphore,
     started_at: Instant,
+    redis: Option<Redis>,
+    /// With Redis it only knows who is present on this node.
     memory: Memory,
+    /// Those with subscribers on this node.
     pub channels: Channels,
-    activities: Activities,
+    /// What the clients of this node do.
+    pub activities: Activities,
+    /// Those that the clients of this node have.
     pub statuses: Statuses,
-    /// The users whose statuses somebody watches, as if they were channels.
+    /// The users whose statuses somebody on this node watches, as if they were channels.
     pub watched: Channels,
     /// The settings of all [`Feed::Activity`].
     activity_feed: Namespace,
@@ -155,12 +177,22 @@ impl Node {
         shards: usize,
     ) -> (Self, Vec<Inbox>) {
         let (shards, inboxes) = (0..shards).map(|_| inbox::channel()).unzip();
+        let mut statuses = config.statuses.clone();
+        let redis = config.redis.as_ref();
+        let redis = redis.map(|settings| Redis::new(settings, &statuses));
+        if redis.is_some() {
+            statuses.max_remembered = statuses.max_remembered.min(MAX_OFFLINE_WITH_REDIS);
+        }
+        let at_once = config.limits.connects_in_progress.get();
         let node = Self {
             users: Users::default(),
-            connects: Semaphore::new(config.limits.connects_in_progress.get()),
+            connects: Semaphore::new(at_once.min(Semaphore::MAX_PERMITS)),
             memory: Memory::new(config.limits.idle_channels),
-            activities: Activities::default(),
-            statuses: Statuses::new(&config.statuses),
+            activities: redis.as_ref().map_or_else(Activities::default, |redis| {
+                Activities::for_nodes(Arc::clone(&redis.activities))
+            }),
+            statuses: Statuses::new(&statuses),
+            redis,
             watched: Channels::default(),
             activity_feed: Namespace::default(),
             status_feed: Namespace {
@@ -227,6 +259,11 @@ impl Node {
             return Err(ClientError::NOT_AVAILABLE);
         }
         let has_history = namespace.has_history() && !options.skip_history;
+        if let Some(redis) = &self.redis {
+            let history = has_history.then_some(namespace);
+            let published = redis.publish(channel, history, &publication, &options);
+            return Ok(published.await?);
+        }
         if !has_history && options.idempotency_key.is_none() {
             self.broadcast(channel, publication.into(), StreamPosition::default());
             return Ok(StreamPosition::default());
@@ -252,18 +289,24 @@ impl Node {
         request: &HistoryRequest,
         max_bytes: usize,
     ) -> Result<HistoryResult, ClientError> {
-        self.memory.history(namespace, request, max_bytes)
+        match &self.redis {
+            Some(redis) => redis.history(namespace, request, max_bytes).await,
+            None => self.memory.history(namespace, request, max_bytes),
+        }
     }
 
     /// Takes the publications of the channel away. Its position stays.
     pub async fn remove_history(&self, channel: &str) -> Result<(), ClientError> {
-        self.memory.remove_history(channel);
+        match &self.redis {
+            Some(redis) => redis.remove_history(channel).await?,
+            None => self.memory.remove_history(channel),
+        }
         Ok(())
     }
 
-    /// Returns where the channel is, and what was published after `since`. The shard has to
-    /// [`Self::join`] the channel before that, so that nothing is lost in between. Nothing is
-    /// recovered if it would take more than `max_bytes`. The caller checks that there is a history.
+    /// Returns where the channel is, and what was published after `since`. The caller waits for
+    /// [`Self::joined`] before that, so that nothing is lost in between. Nothing is recovered if it
+    /// would take more than `max_bytes`. The caller checks that there is a history.
     pub async fn recover(
         &self,
         channel: &str,
@@ -271,79 +314,130 @@ impl Node {
         since: Option<&StreamPosition>,
         max_bytes: usize,
     ) -> Result<Recovery, ClientError> {
-        Ok(self.memory.recover(channel, namespace, since, max_bytes))
+        match &self.redis {
+            Some(redis) => Ok(redis.recover(channel, namespace, since, max_bytes).await?),
+            None => Ok(self.memory.recover(channel, namespace, since, max_bytes)),
+        }
     }
 
-    /// Adds a client to the presence of the channel, or renews it.
-    pub async fn enter(&self, channel: &str, client: &ClientInfo) -> Result<(), ClientError> {
-        self.memory.enter(channel, client);
-        Ok(())
-    }
-
-    /// Ends what [`Self::enter`] started.
-    pub async fn exit(&self, channel: &str, client: &str) -> Result<(), ClientError> {
-        self.memory.exit(channel, client);
-        Ok(())
-    }
-
-    pub async fn presence(&self, channel: &str) -> Result<PresenceResult, ClientError> {
-        Ok(self.memory.presence(channel))
-    }
-
-    pub async fn presence_stats(&self, channel: &str) -> Result<PresenceStatsResult, ClientError> {
-        Ok(self.memory.presence_stats(channel))
-    }
-
-    /// Tells the subscribers who want to know it that a client joined the channel.
-    pub async fn announce_join(&self, channel: &str, client: ClientInfo) {
-        let push = Push {
-            join: Some(Presence { info: Some(client) }),
-            ..Push::default()
-        };
-        self.broadcast(channel, push, StreamPosition::default());
-    }
-
-    /// Tells the subscribers who want to know it that a client left the channel.
-    pub async fn announce_leave(&self, channel: &str, client: ClientInfo) {
-        let push = Push {
-            leave: Some(Presence { info: Some(client) }),
-            ..Push::default()
-        };
-        self.broadcast(channel, push, StreamPosition::default());
-    }
-
-    /// Does something to the connections of a user. They may still be on it when this returns.
-    pub async fn control(&self, target: Target, order: Order) -> Result<(), ClientError> {
-        let control = Arc::new(Control { target, order });
-        for shard in &self.shards {
-            shard.send(ShardMessage::Control(Arc::clone(&control)));
+    /// Adds a client to the presence of the channel, or renews it. `announces` says whether others
+    /// are to learn when it is gone together with its node.
+    pub async fn enter(
+        &self,
+        channel: &str,
+        client: &ClientInfo,
+        announces: bool,
+    ) -> Result<(), ClientError> {
+        self.memory.enter(channel, client, announces);
+        if let Some(redis) = &self.redis {
+            let present = Present {
+                client: client.clone(),
+                announces,
+                returns: false,
+            };
+            let place = (channel.into(), client.client.as_str().into());
+            redis.presence.add(place, Some(present));
+            redis.presence.written().await?;
         }
         Ok(())
     }
 
-    /// Returns the channels with subscribers that pass the filter, and the number of these.
+    /// Ends what [`Self::enter`] started.
+    pub fn exit(&self, channel: &str, client: &str) {
+        self.memory.exit(channel, client);
+        if let Some(redis) = &self.redis {
+            redis.presence.add((channel.into(), client.into()), None);
+        }
+    }
+
+    pub async fn presence(&self, channel: &str) -> Result<PresenceResult, ClientError> {
+        match &self.redis {
+            Some(redis) => Ok(redis.presence(channel).await?),
+            None => Ok(self.memory.presence(channel)),
+        }
+    }
+
+    pub async fn presence_stats(&self, channel: &str) -> Result<PresenceStatsResult, ClientError> {
+        match &self.redis {
+            Some(redis) => Ok(redis.presence_stats(channel).await?),
+            None => Ok(self.memory.presence_stats(channel)),
+        }
+    }
+
+    /// Tells the subscribers who want to know it that a client joined the channel.
+    pub async fn announce_join(&self, channel: &str, client: ClientInfo) {
+        match &self.redis {
+            Some(redis) => redis.announce(channel, &client, true).await,
+            None => self.broadcast(channel, Push::join(client), StreamPosition::default()),
+        }
+    }
+
+    /// Tells the subscribers who want to know it that a client left the channel.
+    pub async fn announce_leave(&self, channel: &str, client: ClientInfo) {
+        match &self.redis {
+            Some(redis) => redis.announce(channel, &client, false).await,
+            None => self.broadcast(channel, Push::leave(client), StreamPosition::default()),
+        }
+    }
+
+    /// Does something to the connections of a user. They may still be on it when this returns.
+    pub async fn control(&self, target: Target, order: Order) -> Result<(), ClientError> {
+        let control = Control { target, order };
+        match &self.redis {
+            Some(redis) => redis.control(self.id, control).await?,
+            None => self.control_here(control),
+        }
+        Ok(())
+    }
+
+    fn control_here(&self, control: Control) {
+        let control = Arc::new(control);
+        for shard in &self.shards {
+            shard.send(ShardMessage::Control(Arc::clone(&control)));
+        }
+    }
+
+    /// Returns the channels with subscribers whose names fit, and the number of these.
     pub async fn channels(
         &self,
-        filter: ChannelFilter,
+        pattern: ChannelPattern,
     ) -> Result<BTreeMap<String, u32>, ClientError> {
+        let nodes = match &self.redis {
+            Some(redis) => redis.channels(self.id, pattern).await?,
+            None => vec![self.channels_here(pattern).await],
+        };
+        let mut channels = BTreeMap::new();
+        for (channel, subscribers) in nodes.into_iter().flatten() {
+            *channels.entry(channel).or_default() += subscribers;
+        }
+        Ok(channels)
+    }
+
+    async fn channels_here(&self, pattern: ChannelPattern) -> BTreeMap<String, u32> {
         let (sender, mut answers) = mpsc::unbounded_channel();
+        let pattern = Arc::new(pattern);
         for shard in &self.shards {
-            shard.send(ShardMessage::ListChannels(
-                Arc::clone(&filter),
-                sender.clone(),
-            ));
+            let pattern = Arc::clone(&pattern);
+            shard.send(ShardMessage::ListChannels(pattern, sender.clone()));
         }
         drop(sender);
         let mut channels = BTreeMap::new();
         while let Some((channel, subscribers)) = answers.recv().await {
             *channels.entry(channel).or_default() += subscribers;
         }
-        Ok(channels)
+        channels
     }
 
-    /// Describes every node. There is only this one so far.
+    /// Describes every node.
     pub async fn info(&self) -> Result<Vec<NodeInfo>, ClientError> {
-        Ok(vec![self.own_info()])
+        let mut nodes = match &self.redis {
+            Some(redis) => redis.nodes().await?,
+            None => Vec::new(),
+        };
+        // What others know about this one is a little older.
+        nodes.retain(|node| node.id != self.id);
+        nodes.push(self.own_info());
+        Ok(nodes)
     }
 
     /// Describes this node.
@@ -399,6 +493,17 @@ impl Node {
         });
     }
 
+    /// Tells the subscribers of the channel who must not miss it that something is lost.
+    fn lose(&self, channel: &str, loss: Loss) {
+        self.channels.with(channel, |shards| {
+            let channel: Arc<str> = channel.into();
+            for shard in shards {
+                let lost = ShardMessage::Lost(Arc::clone(&channel), loss);
+                self.shards[usize::from(*shard)].send(lost);
+            }
+        });
+    }
+
     fn send(&self, shards: &[ShardIndex], broadcast: Broadcast) {
         let broadcast = Arc::new(broadcast);
         for shard in shards {
@@ -412,68 +517,144 @@ impl Node {
         }
     }
 
-    /// Begins, renews or changes what a connection does in a channel, whose kind is given with its
-    /// settings.
-    pub async fn set_activity(
-        &self,
-        channel: &str,
-        kind: (&str, &ActivityKind),
-        connection: Uuid,
-        entry: Arc<Entry>,
-    ) -> Result<(), ClientError> {
-        self.activities.set(channel, kind, connection, entry);
-        Ok(())
-    }
-
-    /// Ends what a connection does in a channel: one kind, or everything.
-    pub async fn clear_activity(
-        &self,
-        channel: &str,
-        kind: Option<&str>,
-        actor: &Actor,
-        connection: Uuid,
-    ) -> Result<(), ClientError> {
-        self.activities.clear(channel, kind, actor, connection);
-        Ok(())
-    }
-
     /// What is going on in a channel, as JSON, and the number of the last message about it. The
-    /// shard has to [`Self::join`] the feed before that, so that nothing is lost in between.
-    pub async fn activity(&self, channel: &str) -> Result<(Bytes, u64), ClientError> {
-        let (state, number) = self.activities.state(channel);
-        Ok((state.to_json(), number))
+    /// caller waits for [`Self::joined`] with the feed before that, so that nothing is lost in
+    /// between.
+    pub fn activity(&self, channel: &str) -> (Bytes, u64) {
+        let (state, number) = self.followed().state(channel);
+        (state.to_json(), number)
+    }
+
+    /// What the followers on this node know.
+    fn followed(&self) -> &Activities {
+        let redis = self.redis.as_ref();
+        redis.map_or(&self.activities, |redis| &redis.view)
+    }
+
+    /// Adds a connection to those that decide the status of its user. `is_hidden` changes whether
+    /// others may know the status, if it is there.
+    pub async fn enter_status(
+        &self,
+        user: &Arc<str>,
+        connection: Uuid,
+        is_hidden: Option<bool>,
+    ) -> Result<(), ClientError> {
+        let Some(redis) = self.redis.as_ref().filter(|_| self.statuses.is_enabled()) else {
+            self.statuses.enter(user, connection, is_hidden, None);
+            return Ok(());
+        };
+        let user_only = std::slice::from_ref(user);
+        let elsewhere = match redis.statuses_of(user_only, is_hidden).await {
+            Ok(statuses) => statuses.into_iter().next(),
+            // The others would see somebody who is to be hidden.
+            Err(down) if is_hidden.is_some() => return Err(down.into()),
+            Err(_) => None,
+        };
+        let name = elsewhere.as_ref().map(|status| &*status.status);
+        self.statuses.enter(user, connection, None, name);
+        if let Some(status) = elsewhere {
+            self.statuses.remember_hidden(user, status.hidden);
+        }
+        Ok(())
+    }
+
+    /// What is true about some users, also if it is hidden from others.
+    pub async fn statuses(&self, users: &[Arc<str>]) -> Result<Vec<Status>, ClientError> {
+        if let Some(redis) = &self.redis {
+            return Ok(redis.statuses_of(users, None).await?);
+        }
+        let statuses = users.iter().map(|user| self.statuses.current(user));
+        Ok(statuses.collect())
+    }
+
+    /// Decides whether others may know the status of a user, who need not be online.
+    pub async fn hide(&self, user: &Arc<str>, is_hidden: bool) -> Result<(), ClientError> {
+        match &self.redis {
+            Some(redis) => {
+                let users = std::slice::from_ref(user);
+                redis.statuses_of(users, Some(is_hidden)).await?;
+            }
+            None => self.statuses.hide(user, is_hidden),
+        }
+        Ok(())
+    }
+
+    /// Returns what the watchers of some users know now, each with the number of the last message.
+    /// The shard has to join these in [`Self::watched`] before that, so that nothing is lost in
+    /// between.
+    pub async fn watch(&self, users: &[Arc<str>]) -> Result<Vec<(Status, u64)>, ClientError> {
+        match &self.redis {
+            Some(redis) => Ok(try_join_all(users.iter().map(|user| redis.watch(user))).await?),
+            None => Ok(users.iter().map(|user| self.statuses.told(user)).collect()),
+        }
+    }
+
+    /// Says that a shard no longer watches a user.
+    pub fn unwatch(&self, user: &str, shard: ShardIndex) {
+        let was_last = self.watched.leave(user, shard);
+        if was_last && let Some(redis) = &self.redis {
+            redis.unwatched(user);
+        }
     }
 
     /// Tells those who follow a feed what changes there, again and again. The node needs this once,
     /// on any thread.
     pub async fn run_feeds(&self) {
-        let position = |offset| StreamPosition {
-            offset,
-            ..StreamPosition::default()
-        };
-        let push = |data: Bytes| {
-            Push::from(Publication {
-                data,
-                ..Publication::default()
-            })
-        };
-        let tell_activity = |channel: &str, number, changes: &Changes| {
-            let feed = activity_channel(channel);
-            self.channels.with(&feed, |shards| {
-                let push = push(changes.to_json());
-                self.send(shards, Broadcast::new(&feed, push, position(number)));
-            });
-        };
-        let tell_status = |user: &str, number, status: &Status| {
-            self.watched.with(user, |shards| {
-                let push = push(status::to_json([(user, status)]));
-                self.send(shards, Broadcast::about(user, push, position(number)));
-            });
+        let tell_activity =
+            |channel: &str, number, changes: &Changes| self.tell_activity(channel, number, changes);
+        let Some(redis) = &self.redis else {
+            let tell_status =
+                |user: &Arc<str>, number, status: Status| self.tell_status(user, number, &status);
+            tokio::join!(
+                self.activities.run(tell_activity, || self.admit()),
+                self.statuses.run(tell_status, || self.admit()),
+            );
+            return;
         };
         tokio::join!(
-            self.activities.run(tell_activity, || self.admit()),
-            self.statuses.run(tell_status, || self.admit()),
+            redis.view.run(tell_activity, || self.admit()),
+            // This one tells the other nodes by itself.
+            self.activities.run(|_, _, _| {}, || ready(())),
+            self.statuses.run(
+                |user, _, status| redis.statuses.add(Arc::clone(user), status),
+                || redis.up(),
+            ),
         );
+    }
+
+    /// Keeps the connection to Redis, if the node has one. The node needs this once, on any thread.
+    pub async fn run_redis(&self) {
+        if let Some(redis) = &self.redis {
+            redis.run(self).await;
+        }
+    }
+
+    /// How often the connection to Redis was interrupted.
+    pub fn redis_interruptions(&self) -> u64 {
+        let interruptions = self.redis.as_ref().map(|redis| redis.interruptions.get());
+        interruptions.unwrap_or_default()
+    }
+
+    /// Whether the node can do everything now.
+    pub fn is_ready(&self) -> bool {
+        self.redis.as_ref().is_none_or(Redis::is_up)
+    }
+
+    /// Sends what has changed in a channel to its followers on this node.
+    fn tell_activity(&self, channel: &str, number: u64, changes: &Changes) {
+        let feed = activity_channel(channel);
+        self.channels.with(&feed, |shards| {
+            let (push, position) = feed_message(changes.to_json(), number);
+            self.send(shards, Broadcast::new(&feed, push, position));
+        });
+    }
+
+    /// Sends a status to the watchers on this node.
+    fn tell_status(&self, user: &str, number: u64, status: &Status) {
+        self.watched.with(user, |shards| {
+            let (push, position) = feed_message(status::to_json([(user, status)]), number);
+            self.send(shards, Broadcast::about(user, push, position));
+        });
     }
 
     /// Whether messages arrive faster than a shard can pass them on. Whoever brings further ones
@@ -536,8 +717,22 @@ impl Node {
         self.shards[usize::from(shard)].send(ShardMessage::Arrival(Box::new(arrival)));
     }
 
-    /// Gives a message to the client with this session. Returns whether there is one.
-    pub async fn pass_on(&self, session: SessionId, message: Bytes) -> bool {
+    /// Gives a message to the client with this session on a node. Returns whether there is one.
+    pub async fn pass_on(
+        &self,
+        node: Uuid,
+        session: SessionId,
+        message: Bytes,
+    ) -> Result<bool, ClientError> {
+        match &self.redis {
+            Some(redis) if node != self.id => {
+                Ok(redis.pass_on(self.id, node, session, &message).await?)
+            }
+            _ => Ok(node == self.id && self.pass_on_here(session, message).await),
+        }
+    }
+
+    async fn pass_on_here(&self, session: SessionId, message: Bytes) -> bool {
         let Some(shard) = self.shards.get(usize::from(session.shard)) else {
             return false;
         };
@@ -551,15 +746,37 @@ impl Node {
         self.channels.join(channel, shard)
     }
 
+    /// Waits until the publications of a channel that a shard has joined reach this node.
+    pub async fn joined(&self, channel: &str) -> Result<(), ClientError> {
+        match &self.redis {
+            Some(redis) => Ok(redis.joined(channel).await?),
+            None => Ok(()),
+        }
+    }
+
     /// Ends what [`Self::join`] started.
     pub fn leave(&self, channel: &str, shard: ShardIndex) {
-        let namespace = self.history_of(channel);
-        if let Some(namespace) = namespace {
+        let history = self.history_of(channel).filter(|_| self.redis.is_none());
+        if let Some(namespace) = history {
             self.memory.keep_position(channel, namespace);
         }
-        let was_last = self.channels.leave(channel, shard);
-        if was_last && namespace.is_some() {
+        if !self.channels.leave(channel, shard) {
+            return;
+        }
+        if history.is_some() {
             self.memory.rest(channel);
+        }
+        if let Some(redis) = &self.redis {
+            redis.left(channel);
+        }
+    }
+
+    /// Says that all clients have left, because the node stops.
+    pub async fn finish(&self) {
+        if let Some(redis) = &self.redis {
+            let delay = self.config.statuses.offline_delay;
+            // Others find out after some time if this fails.
+            let _ = timeout(LEAVE_TIMEOUT, redis.leave(delay)).await;
         }
     }
 
@@ -579,6 +796,19 @@ impl Node {
         let namespace = self.namespace(channel).ok()?;
         namespace.has_history().then_some(namespace)
     }
+}
+
+/// What a feed sends to those who follow it.
+fn feed_message(data: Bytes, number: u64) -> (Push, StreamPosition) {
+    let publication = Publication {
+        data,
+        ..Publication::default()
+    };
+    let position = StreamPosition {
+        offset: number,
+        ..StreamPosition::default()
+    };
+    (publication.into(), position)
 }
 
 #[cfg(test)]
@@ -645,7 +875,7 @@ mod tests {
         for number in 0..USERS {
             let user = Arc::from(number.to_string());
             node.watched.join(&user, 0);
-            node.statuses.enter(&user, Uuid::from_u128(1), None);
+            node.statuses.enter(&user, Uuid::from_u128(1), None, None);
         }
         let telling = Arc::clone(&node);
         tokio::spawn(async move { telling.run_feeds().await });

@@ -84,7 +84,7 @@ Others see a hidden user as `offline`, as if they had left. This is only about t
 - when the user connects, or when that is renewed, with `"hidden": true` in the [token](../authentication/#claims-of-a-connection) or in the answer to `connect` or `refresh`
 - at any time, with [`status_update`](../../reference/api/#status_update) of the server API
 
-It applies to all connections of the user until you say `false`. The server remembers it only as long as the status itself, so also put it into the token.
+It applies to all connections of the user until you say `false`. The server can [forget it](../../reference/configuration/#statuses) while the user is offline, so also put it into the token.
 
 A client keeps its token and may connect with it long after you have changed your mind. So `false` in a token only counts when a client renews its connection with it. It always counts in `status_update` and in an answer of your backend. `true` always counts, so a client with an old token can hide the user again. To show somebody who was hidden by a token, call `status_update` and say `false` in the tokens that you give out from then on.
 

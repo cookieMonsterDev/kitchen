@@ -946,8 +946,8 @@ async fn logs_the_cause_of_a_failure_without_secrets() {
     let (gate, slow) = Gate::start().await;
     for (url, cause) in [
         (&down, "Connection refused"),
-        (&wrong_type, "an invalid answer: expected u64"),
-        (&tricky, "an invalid answer: expected u64"),
+        (&wrong_type, "an invalid answer: expected a whole number"),
+        (&tricky, "an invalid answer: expected a whole number"),
         (&no_json, "an invalid answer: expected an object"),
         (&cut, "an invalid answer: not valid JSON for this answer"),
         (

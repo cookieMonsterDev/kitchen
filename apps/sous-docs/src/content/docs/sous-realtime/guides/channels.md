@@ -61,6 +61,17 @@ A client can be subscribed without asking for it:
 
 In the SDKs, their messages arrive at the client itself and not at a subscription: `client.on("publication", (context) => …)`.
 
+A client cannot subscribe to them again itself. So the server does it when messages may be missing, for example after [Redis was gone](../hosting/#when-something-fails), and the client stays connected. The client gets its events `unsubscribed` and `subscribed` then, but not again the `data` that came with the first subscription, except for the current state of [activity](../activity/#follow-what-others-do) and [statuses](../status/). Load the state of the others whenever nothing was recovered:
+
+```js
+client.on("subscribed", (context) => {
+  if (!context.recovered) {
+    // The channel is new for the client, or messages may be missing.
+    // Load the current state of context.channel from your backend.
+  }
+});
+```
+
 ## Publish
 
 Publish from your backend with the [server API](../../reference/api/#publish). It is the usual way: your backend checks and stores a message before others see it.
@@ -89,9 +100,9 @@ The server cannot know whether a client really had the position from which it wa
 
 What is guaranteed:
 
-- **Live messages arrive at most once.** Without a history, a client that is offline misses them, and does not notice.
+- **Live messages arrive at most once.** Without a history, a client misses those that come while it is not connected. It gets the event `subscribed` when it is back, and can then load the current state from your backend.
 - **With recovery, there is no silent gap.** A client gets all messages in order, or learns that it could not.
-- The history is in the memory of the node, and is gone when it restarts. The epoch is then another one, so clients notice.
+- **A lost history is noticed too.** It is in the memory of the node, or in that of Redis with [several nodes](../hosting/#run-several-nodes), and is gone when that restarts. The epoch is then another one, so clients learn that they could not recover.
 
 It is not a database. Keep what matters in yours, and use the history to bridge short interruptions.
 
@@ -109,3 +120,5 @@ const { numClients, numUsers } = await subscription.presenceStats();
 Each entry is a connection, with its user and its `info`. A user with two devices is there twice.
 
 Subscribers can also be told when somebody comes or goes: with `join_leave = "requested"` those that ask for it with `joinLeave: true`, and with `join_leave = "always"` all of them. In a channel with many subscribers, every one of them then gets a message for each change, so use it for small channels.
+
+`join_leave` needs `presence = true`, because only the presence can tell that a client is gone when its node has crashed. Clients still cannot read the presence unless `read_presence` allows it.

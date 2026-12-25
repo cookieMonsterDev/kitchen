@@ -68,11 +68,13 @@ The other official SDKs speak the same protocol and should work, but are not tes
 | `publish`, `broadcast`, `subscribe`, `unsubscribe`, `disconnect`, `refresh`, `presence`, `presence_stats`, `history`, `history_remove`, `channels`, `info`, `batch` | Same paths, fields and codes |
 | `delta`, `label_filter`, `all_users` | `delta` is ignored. The other two get the error `108` |
 | `metrics` in `info` | Missing. [Telemetry](../../guides/telemetry/) has the numbers |
+| `channels` with several nodes | Fails with the error `100` when a node does not answer, instead of leaving it out |
 | The API with gRPC, the old `/api` with the method in the body, and the key as `?api_key=` | Missing |
 | Codes of `disconnect` | From 3000 to 4999. Others get the error `107` |
 | Data that is not JSON in answers of `history` and `presence` | The error `108`. Centrifugo answers with the status `500` |
+| `join_leave` in an `override` | Has no effect without `presence`. Others only learn about clients that are in the presence |
 | `subscribe` of a client that is already subscribed | Nothing changes, and the answer is the same |
-| `recover_since` of `subscribe` | Also works in a namespace without recovery. Centrifugo then ignores it. When the messages are not there any more, the client is unsubscribed with `2500` instead of missing them silently |
+| `recover_since` of `subscribe` | Also works in a namespace without recovery. Centrifugo then ignores it. When the messages are not there any more, the client is unsubscribed with `2500` and subscribed again, so it does not miss them silently |
 | Size of a batch or a `broadcast` | At most 100,000 channels, and 10,000 calls in a batch. When the replies of a batch have reached [the size of a request](../configuration/#limits), the other calls are not made and get the error `106` |
 | API keys | Several, each with methods and namespaces of its own. Centrifugo has one key for everything |
 
@@ -110,5 +112,7 @@ And of the options of a question to the backend:
 [Configuration](../configuration/) lists everything.
 
 ## Other parts
+
+Several nodes share what they know [through one server with Redis or Valkey](../../guides/hosting/#run-several-nodes). Redis Cluster, Sentinel, and spreading the channels over several servers are missing.
 
 The web interface, push notifications, consumers of queues and databases, and NATS are missing, and are not planned. Neither are the features of Centrifugo PRO.

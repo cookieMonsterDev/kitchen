@@ -36,6 +36,9 @@ The [standard variables](https://opentelemetry.io/docs/specs/otel/configuration/
 | `sous_realtime.recoveries` | `outcome` | Clients that came back and asked for what they missed: `recovered` or `not_recovered` |
 | `sous_realtime.shard.queue.size` | | Bytes of messages that the node has not passed on yet |
 | `sous_realtime.node.congested` | | `1` while the node [holds back](../../internals/design-decisions/#delivery) whoever brings messages |
+| `sous_realtime.redis.up` | | `1` while the node is connected to Redis. Only with [several nodes](../hosting/#run-several-nodes) |
+| `sous_realtime.redis.interruptions` | | How often it has lost that connection |
+| `sous_realtime.backend.duration` | `method`, `outcome` | Duration of requests to your backend, in seconds, with the time in which they wait for their turn when too many are on their way. `method` is the [question](../authentication/#ask-your-backend), such as `connect`, and `outcome` is `answered` or `failed` |
 | `http.server.request.duration` | `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme` | Duration of requests to the server API, in seconds |
 
 A code that your backend chose counts as `other`. No metric has the name of a channel, a user or a namespace.
@@ -43,8 +46,10 @@ A code that your backend chose counts as `other`. No metric has the name of a ch
 Watch these:
 
 - `disconnects` with the code `3008`: clients that were too slow. A few are normal on mobile networks.
-- `recoveries` with `not_recovered`: the history is too short for the interruptions that your users have, or they missed more than a client may recover at once.
+- `recoveries` with `not_recovered`: the history is too short for the time that your users are away, or they missed more than a client may recover at once.
 - `node.congested`: the node has more to do than its CPUs can handle.
+- `redis.up` with `0`: [clients cannot publish or subscribe](../hosting/#when-something-fails), and messages of other nodes are missing.
+- `backend.duration` with `failed`: your backend does not answer in time, or not as it should.
 
 ## Traces and logs
 
@@ -56,4 +61,4 @@ Tokens, secrets, message contents, users and the names of channels are never exp
 
 ## When the collector fails
 
-Nothing waits for the collector. What cannot be exported is dropped, and `cannot export telemetry` is logged with the reason, at most every 5 minutes for each kind of telemetry. A node that stops exports what is left, which takes at most 5 seconds more than its shutdown timeout.
+Nothing waits for the collector. What cannot be exported is dropped, and `cannot export telemetry` is logged with the reason, at most every 5 minutes for each kind of telemetry. A node that stops exports what is left, for at most 5 seconds.

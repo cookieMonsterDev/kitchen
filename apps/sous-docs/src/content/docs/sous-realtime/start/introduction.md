@@ -6,7 +6,7 @@ order: 1
 
 sous-realtime is a self-hosted server that keeps connections to the users of your app and delivers messages to them in real time. It does the job of [Centrifugo](https://centrifugal.dev) and speaks its client protocol, for which there are official client SDKs.
 
-> **Status:** in development. One node has all features below. Webhooks and several nodes follow.
+> **Status:** in development.
 
 - **Channels** with permissions, history, recovery of missed messages, and presence
 - **Activity:** what somebody is doing in a channel right now, such as typing. Your app names the kinds
@@ -14,6 +14,7 @@ sous-realtime is a self-hosted server that keeps connections to the users of you
 - **Clients** through WebSocket, HTTP streaming or SSE, with JSON or Protobuf
 - **Authentication** with tokens, or by asking your backend
 - **A server API** to publish, and to control connections
+- **One node or several**, which share everything through Redis or Valkey
 
 ## How it works
 
@@ -26,6 +27,7 @@ sous-realtime is a self-hosted server that keeps connections to the users of you
 - [Getting started](../getting-started/) runs a server and sends a first message.
 - [Authentication](../../guides/authentication/) and [Channels](../../guides/channels/) explain what most apps need.
 - [Activity](../../guides/activity/) and [Status](../../guides/status/) show what others are doing and who is there.
+- [Hosting](../../guides/hosting/) is about Docker, proxies and several nodes.
 - [Configuration](../../reference/configuration/) has every setting.
 - [Compatibility](../../reference/compatibility/) and [Performance](../../reference/performance/) compare it with Centrifugo.
 - [Design decisions](../../internals/design-decisions/) has the reasons behind it.

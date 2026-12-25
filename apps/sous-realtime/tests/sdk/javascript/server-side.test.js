@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { env } from 'node:process';
 
 import {
   WIRES,
   apiOf,
+  backendUrl,
   channelIn,
   connected,
   connectedAs,
@@ -17,7 +19,13 @@ import {
   subscribed,
   uniqueName,
 } from '../support/clients.js';
+import { MAIN } from '../support/configuration.js';
+import { Link } from '../support/link.js';
+import { startServer } from '../support/server.js';
 import { suite, test } from '../support/test.js';
+
+const isWithRedis = env.SERVER !== 'centrifugo' && !env.TEST_IMAGE && Boolean(env.TEST_REDIS_URL);
+const WITH_REDIS = { skip: !isWithRedis && 'it cuts target/debug/sous-realtime off from TEST_REDIS_URL' };
 
 // Every user with a name gets the channel `personal:#<user>` by itself. The events of server-side
 // subscriptions come from the client.
@@ -155,6 +163,31 @@ suite('server-side subscriptions', () => {
     const { wasRecovering, recovered } = await client.events.next('subscribed', { channel: channel });
     assert.deepEqual({ wasRecovering, recovered }, { wasRecovering: true, recovered: true });
     assert.deepEqual(await received(client, 3), [1, 2, 3]);
+  });
+
+  test('a client stays and learns that it has missed something', WITH_REDIS, async (t) => {
+    const redis = new URL(env.TEST_REDIS_URL);
+    const link = await Link.to(`${redis.hostname}:${redis.port || 6379}`, t);
+    redis.host = link.address;
+    const server = await startServer(MAIN, backendUrl, redis.href);
+    t.after(() => server.stop());
+    const [recoverable, plain] = [channelIn('recovery'), channelIn('users')];
+    const claims = { channels: [recoverable, plain] };
+    const client = await connectedAs(t, uniqueName('user'), { address: server.address, claims });
+    await client.events.next('connecting');
+    await client.events.next('subscribed', { channel: plain });
+
+    link.cut();
+    link.repair();
+    assert.deepEqual(await client.events.next('unsubscribed'), { channel: plain });
+    await client.events.next('subscribed', { channel: plain });
+    for (const channel of [recoverable, plain]) {
+      await apiOf('main', server.address).publish({ channel, data: channel });
+      assert.equal((await client.events.next('publication')).data, channel);
+    }
+    // The history of the other channel has everything, so there is nothing to say about it.
+    assert.deepEqual(client.events.unread('unsubscribed'), []);
+    assert.deepEqual(client.events.unread('connecting'), []);
   });
 
   test('a subscription of the server API ends with the connection', async (t) => {

@@ -41,6 +41,7 @@ pub struct Namespace {
     pub data_format: DataFormat,
     /// Whether the server knows who is subscribed to a channel.
     pub presence: bool,
+    /// Needs the presence, because only that tells who has left together with their node.
     pub join_leave: JoinLeave,
     /// Publications that are kept for each channel.
     pub history_size: usize,
@@ -217,6 +218,9 @@ impl Namespace {
         if self.read_presence != Access::Nobody && !self.presence {
             return Err("read_presence needs presence");
         }
+        if self.join_leave != JoinLeave::Never && !self.presence {
+            return Err("join_leave needs presence");
+        }
         if self.position_ttl < self.history_ttl {
             return Err("position_ttl must not be shorter than history_ttl");
         }
@@ -380,7 +384,18 @@ mod tests {
             ("[a]\nsubscribe = \"subscribers\"", "nobody could"),
             ("[a]\nread_history = \"backend\"", "cannot be"),
             ("[a]\nread_history = \"everyone\"", "needs history_size"),
-            ("[a]\nread_presence = \"everyone\"", "needs presence"),
+            (
+                "[a]\nread_presence = \"everyone\"",
+                "read_presence needs presence",
+            ),
+            (
+                "[a]\njoin_leave = \"requested\"",
+                "a: join_leave needs presence",
+            ),
+            (
+                "[a]\njoin_leave = \"always\"",
+                "a: join_leave needs presence",
+            ),
             (
                 "[a]\nhistory_size = 1\nhistory_ttl = \"2s\"\nposition_ttl = \"1s\"",
                 "not be shorter",
