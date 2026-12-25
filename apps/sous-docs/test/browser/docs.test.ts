@@ -162,8 +162,8 @@ test('code can be copied', async ({ page, context }) => {
   await page.goto('docs/sous-files/guides/hosting/');
   await page.getByRole('button', { name: 'Copy code' }).first().click();
   await expect(page.getByRole('status').filter({ hasText: 'Copied' })).toBeVisible();
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
-    'docker build -f apps/sous-files/Dockerfile -t sous-files .',
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toMatch(
+    /^docker pull ghcr\.io\/cookiemonsterdev\/sous-files:\S+$/,
   );
 
   await page.getByRole('button', { name: 'Copy page' }).click();

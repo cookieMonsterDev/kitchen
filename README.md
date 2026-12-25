@@ -41,7 +41,7 @@ Modern apps end up depending on a dozen small cloud services and serverless glue
 
 | App | Replaces | What it does | Links | Status |
 | --- | --- | --- | --- | --- |
-| [`sous-files`](apps/sous-files) | Upload-confirmation Lambdas & media workers | Issues presigned URLs, verifies bucket uploads, processes media with `ffmpeg`, and sends signed webhooks | [Docs](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/introduction/) · [Getting started](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/getting-started/) · [API](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/api/) · [Glossary](apps/sous-files/GLOSSARY.md) | Complete, not yet used in production |
+| [`sous-files`](apps/sous-files) | Upload-confirmation Lambdas & media workers | Issues presigned URLs, verifies bucket uploads, processes media with `ffmpeg`, and sends signed webhooks | [Docs](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/introduction/) · [Getting started](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/getting-started/) · [API](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/api/) · [Glossary](apps/sous-files/GLOSSARY.md) | Complete |
 | [`sous-docs`](apps/sous-docs) | — | Documentation site for all apps in this repository | [Live site](https://cookiemonsterdev.github.io/kitchen/) · [README](apps/sous-docs/README.md) · [`llms.txt`](https://cookiemonsterdev.github.io/kitchen/llms.txt) | Published from `master` |
 
 ### `sous-files` at a glance
@@ -61,7 +61,9 @@ Future `sous-*` apps will tackle other common cloud-dependent backend pieces:
 
 ## Quick start
 
-Install [rustup](https://rustup.rs). It picks up the toolchain and components from [`rust-toolchain.toml`](rust-toolchain.toml).
+Each [release](https://github.com/cookieMonsterDev/kitchen/releases) of `sous-files` has a Docker image and programs for Linux and macOS. The [Hosting guide](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/) runs it on a server, with or without Docker.
+
+To work on the code, install [rustup](https://rustup.rs). It picks up the toolchain and components from [`rust-toolchain.toml`](rust-toolchain.toml).
 
 ```sh
 git clone https://github.com/cookieMonsterDev/kitchen.git
@@ -72,7 +74,7 @@ cargo clippy --all-targets -- -D warnings  # run lints
 cargo run -p sous-files                    # run a specific app
 ```
 
-To run `sous-files` end-to-end with a local bucket or Docker, follow [Getting started with sous-files](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/getting-started/) or the [Hosting guide](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/).
+To run `sous-files` end-to-end with a local bucket, follow [Getting started with sous-files](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/getting-started/).
 
 To run the documentation site locally (requires Node.js 24+ and pnpm 12):
 
