@@ -1,6 +1,6 @@
 # Tests with the official SDKs
 
-These tests use the server as applications do: with the unmodified client and server SDKs of Centrifugo. They also run against Centrifugo itself, which shows that they expect the right things.
+These tests use the server as applications do: with the unmodified client and server SDKs of Centrifugo. They also run against Centrifugo itself, which shows that they expect the right things. Only what it does not have is skipped there: activity, status, and channels in a token that end before it.
 
 | SDK                 | Language   | What it tests                                                                      |
 | ------------------- | ---------- | ---------------------------------------------------------------------------------- |
@@ -28,6 +28,7 @@ A run takes about 35 seconds. Most of it is the time that a server gives a clien
 - `support/configuration.js` describes each configuration once, with the settings of sous-realtime, and translates it for Centrifugo.
 - `support/backend.js` is the backend that the servers ask. The clients say in their data what it answers them.
 - `support/link.js` is a network that a test can cut, or make silent.
+- `support/examples.js` takes functions out of the documentation, so that the tests run what apps copy.
 
 A test uses its own channels and users, because others run at the same time. It waits for events and never for a time. To check that something does not happen, it waits for something else that comes later.
 

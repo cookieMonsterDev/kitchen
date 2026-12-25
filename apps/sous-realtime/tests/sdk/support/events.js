@@ -1,4 +1,5 @@
 import { EventEmitter, once } from 'node:events';
+import { isDeepStrictEqual } from 'node:util';
 
 import { PATIENCE_MS, within } from './time.js';
 
@@ -70,6 +71,36 @@ export class Events {
 
   #describe(name) {
     return `"${name}" of ${this.#label}, so far: ${this.#log.slice(-20).join(', ') || 'nothing'}`;
+  }
+}
+
+/** The latest state of something, for which a test can wait. */
+export class Latest {
+  #label;
+  #states = [];
+  #changes = new EventEmitter();
+
+  constructor(label) {
+    this.#label = label;
+  }
+
+  set(state) {
+    this.#states.push(state);
+    this.#changes.emit('change');
+  }
+
+  /** Waits until the state is this one, now or later. */
+  async until(expected) {
+    const change = async () => {
+      while (!isDeepStrictEqual(this.#states.at(-1), expected)) {
+        await once(this.#changes, 'change');
+      }
+    };
+    const describe = () => {
+      const last = this.#states.slice(-5).map((state) => JSON.stringify(state));
+      return `${this.#label} to be ${JSON.stringify(expected)}, last: ${last.join(', ')}`;
+    };
+    await within(change(), describe);
   }
 }
 

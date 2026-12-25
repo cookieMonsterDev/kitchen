@@ -21,6 +21,10 @@ _turns = {name: itertools.cycle(addresses) for name, addresses in _NODES.items()
 _names = itertools.count(1)
 
 
+# For tests of something that only sous-realtime has.
+only_here = unittest.skipIf(os.environ.get("SERVER") == "centrifugo", "Centrifugo does not have this")
+
+
 def address_of(server="main"):
     """An address of the server with this configuration. Its nodes take turns."""
     return next(_turns[server])

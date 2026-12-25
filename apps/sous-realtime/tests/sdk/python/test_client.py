@@ -135,6 +135,32 @@ class JsonClientTest(support.SdkTest):
         publication = await client.events.next("publication")
         self.assertEqual((publication.channel, publication.pub.data), (channel, self.payload("for you")))
 
+    @support.only_here
+    async def test_activity_of_others(self):
+        channel = support.channel_in("activity-tests")
+        ann = await self.connected_as("ann")
+        bob = await self.connected_as("bob")
+        for client in ann, bob:
+            await self.subscribed(client, channel)
+        feed = await self.subscribed(bob, f"activity:{channel}")
+        self.assertEqual(feed.start.data, self.payload({}))
+        answer = await ann.rpc("activity:set", self.payload({"channel": channel, "kind": "scan"}))
+        self.assertEqual(answer.data, self.payload({"lifetime_ms": 1000, "min_interval_ms": 100}))
+        began = {"scan": {"count": 1, "active": [{"id": "ann"}], "ended": []}}
+        self.assertEqual((await feed.events.next("publication")).data, self.payload(began))
+        ended = {"scan": {"count": 0, "active": [], "ended": ["ann"]}}
+        self.assertEqual((await feed.events.next("publication")).data, self.payload(ended))
+
+    @support.only_here
+    async def test_status_of_others(self):
+        user = support.channel_in()
+        watcher = await self.connected_as("watcher")
+        subscription = await self.subscribed(watcher, "status", data=self.payload({"ids": [user]}))
+        self.assertEqual(subscription.start.data, self.payload({user: {"status": "offline"}}))
+        await self.connected_as(user)
+        ready = self.payload({user: {"status": "ready"}})
+        self.assertEqual((await subscription.events.next("publication")).data, ready)
+
     async def test_the_server_ends_the_connection(self):
         user = support.channel_in()
         client = await self.connected_as(user)

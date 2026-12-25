@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+
+import {
+  WIRES,
+  askedBackend,
+  connected,
+  connectedAs,
+  connectedOverLink,
+  payload,
+  refused,
+  requestApi,
+  subscribed,
+  subscriptionToken,
+  uniqueName,
+} from '../support/clients.js';
+import { Latest } from '../support/events.js';
+import { exampleOf } from '../support/examples.js';
+import { ownSuite, test } from '../support/test.js';
+
+const PAGE = 'guides/status.md';
+
+/** The statuses without their times. */
+function names(statuses) {
+  return Object.fromEntries([...statuses].map(([id, { status }]) => [id, status]));
+}
+
+ownSuite('status', () => {
+  for (const { transport, encoding } of WIRES) {
+    test(`a client watches somebody over ${transport} with ${encoding}`, async (t) => {
+      const user = uniqueName('robot');
+      const watcher = await connected(t, 'main', { transport, encoding });
+      const options = { data: payload(encoding, { ids: [user] }) };
+      const subscription = await subscribed(watcher, 'status', options);
+      assert.deepEqual(subscription.start.data, payload(encoding, { [user]: { status: 'offline' } }));
+      const robot = await connectedAs(t, user, { transport, encoding });
+      const ready = payload(encoding, { [user]: { status: 'ready' } });
+      assert.deepEqual((await subscription.events.next('publication')).data, ready);
+      const answer = await robot.rpc('status:set', payload(encoding, { status: 'busy' }));
+      assert.deepEqual(answer.data, payload(encoding, {}));
+      const { data } = await subscription.events.next('publication');
+      const text = encoding === 'protobuf' ? new TextDecoder().decode(data) : JSON.stringify(data);
+      assert.match(text, /^\{"robot-[\d-]+":\{"status":"busy","last_active":\d{10}\}\}$/);
+    });
+  }
+
+  test('the function of the documentation shows the truth, also after an interruption', async (t) => {
+    const watchStatuses = await exampleOf(PAGE, 'watchStatuses');
+    const [first, second] = [uniqueName('user'), uniqueName('user')];
+    const { link, client } = await connectedOverLink(t);
+    const seen = new Latest('statuses');
+    const subscription = watchStatuses(client, [first], (statuses) => seen.set(names(statuses)));
+    await seen.until({ [first]: 'offline' });
+    const laptop = await connectedAs(t, first);
+    await seen.until({ [first]: 'ready' });
+
+    link.cut();
+    await client.events.next('connecting');
+    await laptop.rpc('status:set', { status: 'busy' });
+    link.repair();
+    await seen.until({ [first]: 'busy' });
+
+    // As the page says, a client watches others by subscribing again.
+    await connectedAs(t, second);
+    subscription.unsubscribe();
+    subscription.setData({ ids: [first, second] });
+    subscription.subscribe();
+    await seen.until({ [first]: 'busy', [second]: 'ready' });
+    laptop.disconnect();
+    await seen.until({ [first]: 'offline', [second]: 'ready' });
+
+    // It forgets those whom it no longer watches.
+    subscription.unsubscribe();
+    subscription.setData({ ids: [second] });
+    subscription.subscribe();
+    await seen.until({ [second]: 'ready' });
+  });
+
+  test('the backend decides again when the time of its answer is over', async (t) => {
+    const [first, second] = [uniqueName('user'), uniqueName('user')];
+    const client = await connected(t, 'asking', { data: { backend: { answer: { result: { user: 'ann' } } } } });
+    const allow = (ids) => ({ answer: { result: { ids } } });
+    const backend = [{ ...allow([first, second]), extendBySeconds: 1 }, allow([second])];
+    const subscription = await subscribed(client, 'status', { data: { ids: [first, second], backend } });
+    const offline = { status: 'offline' };
+    assert.deepEqual(subscription.start.data, { [first]: offline, [second]: offline });
+    await subscription.events.next('subscribing');
+    assert.equal(await subscription.events.nextCode('subscribing'), '2501 subscription expired');
+    assert.deepEqual((await subscription.events.next('subscribed')).data, { [second]: offline });
+    const questions = await askedBackend('subscribe', client.id, { count: 2 });
+    assert.equal(questions[1].body.channel, 'status');
+  });
+
+  test('a token names whom a client may watch', async (t) => {
+    const [allowed, other] = [uniqueName('user'), uniqueName('user')];
+    const client = await connectedAs(t, 'ann');
+    const token = subscriptionToken('ann', 'status', { ids: [allowed] });
+    const { start } = await subscribed(client, 'status', { token, data: { ids: [allowed, other] } });
+    assert.deepEqual(start.data, { [allowed]: { status: 'offline' } });
+  });
+
+  test('nobody sees who is hidden, except the backend', async (t) => {
+    const user = uniqueName('user');
+    await connectedAs(t, user, { claims: { hidden: true } });
+    const watcher = await connected(t);
+    const { start } = await subscribed(watcher, 'status', { data: { ids: [user] } });
+    assert.deepEqual(start.data, { [user]: { status: 'offline' } });
+    const response = await requestApi('main', 'status', { body: JSON.stringify({ ids: [user] }) });
+    const { result } = await response.json();
+    assert.deepEqual(result, { statuses: { [user]: { status: 'ready', hidden: true } } });
+  });
+
+  test('errors reach the application', async (t) => {
+    const client = await connectedAs(t, uniqueName('user'));
+    const set = (status) => client.rpc('status:set', { status });
+    assert.equal(await refused(set('offline')), '108 not available');
+    assert.equal(await refused((await connected(t)).rpc('status:set', { status: 'busy' })), '103 permission denied');
+  });
+});

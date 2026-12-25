@@ -14,7 +14,7 @@ import {
   uniqueName,
 } from '../support/clients.js';
 import { codeOf } from '../support/events.js';
-import { suite, test } from '../support/test.js';
+import { ownSuite, suite, test } from '../support/test.js';
 import { secondsFromNow } from '../support/time.js';
 
 /** Who the server thinks the client is: others see it in the messages that the client publishes. */
@@ -190,6 +190,22 @@ suite('connection expiry', () => {
     assert.equal(await client.events.nextCode('connecting'), '3005 connection expired');
     // The SDK comes back, with the token that it has.
     await client.events.next('connected');
+  });
+});
+
+ownSuite('expiry within a token', () => {
+  test('the SDK gets a new token when a channel in it has ended', async (t) => {
+    const [user, channel] = [uniqueName('user'), channelIn('closed')];
+    const withChannel = (expireAt) => connectionToken(user, { subs: { [channel]: { expire_at: expireAt } } });
+    const client = await connected(t, 'main', {
+      token: withChannel(secondsFromNow(2)),
+      getToken: async () => withChannel(secondsFromNow(60)),
+    });
+    await client.events.next('connecting');
+    assert.equal(await client.events.nextCode('connecting'), '3006 subscription expired');
+    const { error } = await client.events.next('error');
+    assert.equal(codeOf(error), '109 token expired');
+    await client.events.next('connected', { unless: 'disconnected' });
   });
 });
 

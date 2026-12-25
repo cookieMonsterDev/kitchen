@@ -43,6 +43,8 @@ const namespaces = {
     presence: true,
   },
   personal: HISTORY,
+  // Centrifugo has nothing like this, and gets the namespace without it.
+  'activity-tests': { subscribe: 'everyone', activity: { scan: { lifetime: '1s' } } },
 };
 
 const QUESTIONS_ABOUT_CHANNELS = {
@@ -58,6 +60,8 @@ export const MAIN = {
   maxCommandsPerSecond: 1_000_000,
   namespaces,
   personalNamespace: 'personal',
+  statuses: ['ready', 'busy'],
+  watchStatuses: 'everyone',
   backend: { ...QUESTIONS_ABOUT_CHANNELS, rpc: { include_meta: true } },
 };
 
@@ -74,6 +78,8 @@ export const STRICT = {
 export const ASKING = {
   allowAnonymous: false,
   namespaces,
+  statuses: ['ready'],
+  watchStatuses: 'backend',
   backend: {
     connect: {
       forward_headers: ['X-From-Transport'],
@@ -190,6 +196,9 @@ export function forSousRealtime(configuration, backendUrl) {
     PONG_TIMEOUT_SECONDS: configuration.pongTimeoutSeconds,
     PERSONAL_CHANNEL_NAMESPACE: configuration.personalNamespace,
     NAMESPACES: tables(configuration.namespaces),
+    STATUSES: configuration.statuses?.join(','),
+    STATUS_OFFLINE_DELAY_SECONDS: configuration.statuses && 1,
+    WATCH_STATUSES: configuration.watchStatuses,
     BACKEND: tables(Object.fromEntries(backend)),
   };
 }
