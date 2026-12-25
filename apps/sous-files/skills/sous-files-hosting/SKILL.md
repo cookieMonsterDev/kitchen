@@ -35,15 +35,17 @@ This skill builds on `sous-files`. Read it first for the rules every task shares
 ## Setup
 
 Follow the [hosting guide](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/): take the image of a release or build it,
-create the files with the secrets, and start it with Docker Compose. The
+create the files with the secrets, and start it with Docker Compose. Without Docker, use the program
+of a release and the [systemd service](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/#run-it-without-docker)
+of the guide. The program does not include ffmpeg. The
 [page of the provider](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/#providers) has the table for `buckets.toml`. Keep to this:
 
 - Each secret is in a file that is not committed, named in a `_FILE` variable.
 - `api-keys.toml` has only the hash of an API key. The key itself goes to your backend.
-- `/data` is a volume on a local disk, unless the database is PostgreSQL.
+- The database is on a local disk, unless it is PostgreSQL. With Docker, `/data` is a volume.
 - The port is bound to `127.0.0.1`, behind a reverse proxy with TLS.
-- `stop_grace_period` is `45s`.
-- The secret files stay readable, and their folder keeps other users out, because the image runs as
+- `stop_grace_period` is `45s`, or `TimeoutStopSec` with systemd.
+- With Docker, the secret files stay readable, and their folder keeps other users out, because the image runs as
   user `10001`.
 
 ## Core Patterns
