@@ -45,7 +45,11 @@ impl Wire {
 
 /// Bytes that are ready to be sent: a message with what its transport puts around it.
 #[derive(Clone, Debug)]
-pub struct Frame(Bytes);
+pub struct Frame {
+    bytes: Bytes,
+    /// Whether the client has asked for it with a command.
+    is_reply: bool,
+}
 
 impl Frame {
     pub fn reply(wire: Wire, reply: &Reply) -> Result<Self, NotJson> {
@@ -59,19 +63,24 @@ impl Frame {
         buffer.extend_from_slice(before);
         wire.encoding().write_reply(reply, &mut buffer)?;
         buffer.extend_from_slice(after);
-        Ok(match wire {
-            Wire::WebSocketJson => Self::websocket(OpCode::Text, buffer),
-            Wire::WebSocketProtobuf => Self::websocket(OpCode::Binary, buffer),
+        let bytes = match wire {
+            Wire::WebSocketJson => websocket_frame(OpCode::Text, buffer),
+            Wire::WebSocketProtobuf => websocket_frame(OpCode::Binary, buffer),
             Wire::HttpStreamJson | Wire::HttpStreamProtobuf | Wire::SseJson => {
                 buffer.shrink_to_fit();
-                Self(buffer.into())
+                buffer.into()
             }
-        })
+        };
+        let is_reply = reply.id != 0;
+        Ok(Self { bytes, is_reply })
     }
 
     /// A control frame of WebSocket.
     pub fn control(op_code: OpCode, payload: &[u8]) -> Self {
-        Self::websocket(op_code, [&[0; MAX_HEADER_LEN], payload].concat())
+        Self {
+            bytes: websocket_frame(op_code, [&[0; MAX_HEADER_LEN], payload].concat()),
+            is_reply: false,
+        }
     }
 
     /// The last frame of a connection. It tells the client why the connection ends.
@@ -91,20 +100,23 @@ impl Frame {
     }
 
     pub fn as_bytes(&self) -> &Bytes {
-        &self.0
+        &self.bytes
     }
 
-    /// Takes a message with room for the longest header in front of it.
-    fn websocket(op_code: OpCode, mut buffer: Vec<u8>) -> Self {
-        let mut header = [0; MAX_HEADER_LEN];
-        let header_len =
-            websocket::write_header(op_code, buffer.len() - MAX_HEADER_LEN, &mut header);
-        let start = MAX_HEADER_LEN - header_len;
-        buffer[start..MAX_HEADER_LEN].copy_from_slice(&header[..header_len]);
-        // Many small frames may wait for a client, and each would keep the room it did not need.
-        buffer.shrink_to_fit();
-        Self(Bytes::from(buffer).slice(start..))
+    pub fn is_reply(&self) -> bool {
+        self.is_reply
     }
+}
+
+/// Takes a message with room for the longest header in front of it.
+fn websocket_frame(op_code: OpCode, mut buffer: Vec<u8>) -> Bytes {
+    let mut header = [0; MAX_HEADER_LEN];
+    let header_len = websocket::write_header(op_code, buffer.len() - MAX_HEADER_LEN, &mut header);
+    let start = MAX_HEADER_LEN - header_len;
+    buffer[start..MAX_HEADER_LEN].copy_from_slice(&header[..header_len]);
+    // Many small frames may wait for a client, and each would keep the room it did not need.
+    buffer.shrink_to_fit();
+    Bytes::from(buffer).slice(start..)
 }
 
 #[cfg(test)]

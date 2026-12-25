@@ -12,6 +12,9 @@ const WRITE_BYTES: usize = 64 * 1024;
 /// limit in tiny frames.
 const FRAME_OVERHEAD: usize = 64;
 
+/// The replies that may wait before the client has to read some of them.
+const MAX_REPLY_BYTES: usize = 64 * 1024;
+
 /// The frames for which an output keeps room while nothing waits.
 const IDLE_CAPACITY: usize = 4;
 
@@ -26,25 +29,43 @@ pub struct Output {
     frames: VecDeque<Rc<Frame>>,
     /// How much of the first frame has been sent.
     sent: usize,
-    /// What the frames take together.
-    size: usize,
+    /// What the frames take together that are not replies.
+    pushed_bytes: usize,
+    reply_bytes: usize,
 }
 
 impl Output {
     pub fn push(&mut self, frame: Rc<Frame>) {
-        self.size += size_of_frame(&frame);
+        *self.bytes_like(&frame) += size_of_frame(&frame);
         self.frames.push_back(frame);
     }
 
-    /// About how much memory the frames take, if no other connection shares them.
-    pub fn size(&self) -> usize {
-        self.size
+    /// About how much memory the frames take that the client has not asked for, if no other
+    /// connection shares them.
+    pub fn pushed_bytes(&self) -> usize {
+        self.pushed_bytes
+    }
+
+    /// Whether the client has to read before it can ask for more.
+    pub fn has_many_replies(&self) -> bool {
+        self.reply_bytes > MAX_REPLY_BYTES
+    }
+
+    fn bytes_like(&mut self, frame: &Frame) -> &mut usize {
+        if frame.is_reply() {
+            &mut self.reply_bytes
+        } else {
+            &mut self.pushed_bytes
+        }
     }
 
     /// Drops every frame of which the client has seen nothing.
     pub fn drop_unsent(&mut self) {
-        self.frames.truncate(usize::from(self.sent > 0));
-        self.size = self.frames.iter().map(|frame| size_of_frame(frame)).sum();
+        while self.frames.len() > usize::from(self.sent > 0)
+            && let Some(frame) = self.frames.pop_back()
+        {
+            *self.bytes_like(&frame) -= size_of_frame(&frame);
+        }
     }
 
     /// Gives back the memory that many waiting frames have needed.
@@ -104,14 +125,12 @@ impl Output {
 
     fn advance(&mut self, sent: usize) {
         self.sent += sent;
-        while let Some(first) = self.frames.front() {
-            let len = first.as_bytes().len();
-            if self.sent < len {
-                break;
-            }
-            self.sent -= len;
-            self.size -= size_of_frame(first);
-            self.frames.pop_front();
+        while let Some(first) = self.frames.front()
+            && self.sent >= first.as_bytes().len()
+            && let Some(first) = self.frames.pop_front()
+        {
+            self.sent -= first.as_bytes().len();
+            *self.bytes_like(&first) -= size_of_frame(&first);
         }
     }
 }

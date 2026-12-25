@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpSocket,
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 use crate::support::{Client, PATIENCE, Server, ServerConfig, StreamClient, wait_until};
@@ -184,6 +184,50 @@ async fn a_client_must_read_its_pings() {
     })
     .await;
     assert!(start.elapsed() > Duration::from_secs(1));
+}
+
+/// Much is on its way to it all the time, so it never has read everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_reads_slowly_stays() {
+    const CHANNELS: usize = 100;
+    let namespaces = "[default]
+        subscribe = \"everyone\"
+        history_size = 1
+        history_ttl = \"60s\"";
+    let server = ServerConfig::new()
+        .set("NAMESPACES", namespaces)
+        .set("PING_INTERVAL_SECONDS", 2)
+        .set("PONG_TIMEOUT_SECONDS", 1)
+        .start()
+        .await;
+    for number in 0..CHANNELS {
+        server
+            .publish(&number.to_string(), "a".repeat(300_000))
+            .await;
+    }
+    let mut client = StreamClient::connect(server.address(), false).await;
+    for number in 0..CHANNELS {
+        let recover =
+            json!({ "channel": number.to_string(), "recover": true, "offset": 0, "epoch": "" });
+        let command = json!({ "id": 2 + number, "subscribe": recover });
+        assert_eq!(client.send(&command).await, 204);
+    }
+    let mut count = 0;
+    while count < CHANNELS {
+        let message = client.next().await;
+        if message == json!({}) {
+            assert_eq!(client.send(&json!({})).await, 204);
+        } else {
+            assert_eq!(
+                message["subscribe"]["recovered"],
+                true,
+                "{:.200}",
+                message.to_string()
+            );
+            count += 1;
+            sleep(Duration::from_millis(60)).await;
+        }
+    }
 }
 
 async fn connections(server: &Server) -> u64 {

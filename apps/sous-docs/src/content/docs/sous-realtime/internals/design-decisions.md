@@ -96,6 +96,10 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A client that is too slow is disconnected at 1 MiB**, unless the settings say otherwise, and at four times as much without WebSocket, because the HTTP server takes output only from time to time. What waits for it is dropped, and it gets a code that lets it come back. The server writes to it once more before it gives up, and only counts what waited before the new message. So a large message does not disconnect a client by itself, but the next one does if more than 1 MiB still waits then. Pings do not count as messages here. A reply with the history ends with the message before the one that would exceed this limit, but has at least one. A client that needs more asks again, and one that missed more cannot recover.
 
+**Replies do not make a client too slow, because it has asked for them.** When it comes back to many channels at once, it can get much more than 1 MiB. If that counted, it would be disconnected every time it comes back. Instead, its next command waits while more than 64 KiB of replies do. So a client that does not read gets nothing more, and costs no more memory than one reply.
+
+**A client that has missed more than 1 MiB in one channel has to load the state anew.** After it was too slow in a single busy channel, that is always so. A larger reply would not help it: SDKs give up after five seconds, connect again and ask for the same, so a client with a slow connection would never get on.
+
 **Positions of idle channels have a limit.** A client can invent names, and a channel with a history remembers its position for 30 days. The oldest of these are forgotten when there are more than 250,000. That is safe, because the channel then gets a new epoch, and clients learn that they cannot recover.
 
 ## Activity and status

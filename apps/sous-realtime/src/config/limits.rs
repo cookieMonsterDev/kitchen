@@ -18,7 +18,8 @@ pub struct Limits {
     pub message_bytes: NonZeroUsize,
     /// The longest name of a channel, in bytes.
     pub channel_name_bytes: NonZeroUsize,
-    /// What may wait for one client before it counts as too slow, in bytes.
+    /// What may wait for one client before it counts as too slow, in bytes. Replies to its commands
+    /// do not count.
     pub waiting_bytes: NonZeroUsize,
     /// Channels of which only the position in the history is remembered. When there are more, the
     /// one that was idle longest is forgotten.

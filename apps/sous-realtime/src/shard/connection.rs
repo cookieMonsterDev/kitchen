@@ -119,9 +119,9 @@ enum End {
 pub struct Input {
     /// What has to end before the client is heard again.
     job: Option<Job>,
-    /// Whether the job began in the middle of what was read.
+    /// Whether something that was read already has to wait.
     is_interrupted: bool,
-    /// The commands of the current message that come after the job.
+    /// The commands of the current message that have to wait.
     commands: Vec<u8>,
     /// The start of a frame. After an interruption, complete frames can be in front of it.
     bytes: Vec<u8>,
@@ -216,7 +216,8 @@ impl Connection {
     }
 
     /// Queues a frame. A client for which too much waits already, even after a write if one is
-    /// possible, is too slow and is disconnected.
+    /// possible, is too slow and is disconnected. Replies do not count, because a client that does
+    /// not read them cannot ask for more.
     pub fn queue(&self, frame: Rc<Frame>) {
         if self.end.get() != End::None {
             return;
@@ -234,7 +235,7 @@ impl Connection {
     }
 
     fn has_too_much(&self) -> bool {
-        self.output.borrow().size() > self.max_waiting_bytes
+        self.output.borrow().pushed_bytes() > self.max_waiting_bytes
     }
 
     /// Whether a flush could send something now.
@@ -260,9 +261,18 @@ impl Connection {
 
     /// Takes output for the body of a response. It is `None` after the last one.
     pub fn poll_output(&self, context: &Context<'_>) -> Poll<Option<Bytes>> {
-        if let Some(bytes) = self.output.borrow_mut().take() {
+        let mut output = self.output.borrow_mut();
+        let had_many_replies = output.has_many_replies();
+        if let Some(bytes) = output.take() {
+            if had_many_replies {
+                self.wake();
+            }
+            if let Link::Stream(stream) = &self.link {
+                stream.count_reader();
+            }
             return Poll::Ready(Some(bytes));
         }
+        drop(output);
         if self.end.get() != End::None {
             return Poll::Ready(None);
         }
@@ -410,11 +420,19 @@ impl Connection {
         Poll::Ready(ControlFlow::Break(()))
     }
 
-    /// Writes more to a client that has read.
+    /// Writes more to a client that has read. It has to do that when many replies wait for it.
     fn poll_unblocked(&self, context: &mut Context<'_>) -> Poll<()> {
-        while self.is_blocked.get()
-            && let Link::Socket(writer) = &self.link
-        {
+        if self.has_many_replies() {
+            self.flush();
+        }
+        let Link::Socket(writer) = &self.link else {
+            return if self.has_many_replies() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            };
+        };
+        while self.is_blocked.get() {
             if ready!(writer.as_ref().poll_write_ready(context)).is_err() {
                 self.end.set(End::Lost);
                 break;
@@ -423,6 +441,10 @@ impl Connection {
             self.flush();
         }
         Poll::Ready(())
+    }
+
+    fn has_many_replies(&self) -> bool {
+        self.output.borrow().has_many_replies()
     }
 
     fn next_request(&self) -> Option<Bytes> {
@@ -439,7 +461,7 @@ impl Connection {
         shard.flush_or_schedule(self);
     }
 
-    /// Goes on with what was already read when a job began.
+    /// Goes on with what was already read, but had to wait.
     fn resume(
         self: &Rc<Self>,
         input: &mut Input,
@@ -525,7 +547,8 @@ impl Connection {
     }
 
     /// Handles the commands in one message, one after the other. If one of them has to wait, it
-    /// becomes the current job, and the others stay in `input`.
+    /// becomes the current job, and the others stay in `input`. They also do when the client first
+    /// has to read.
     fn receive(
         self: &Rc<Self>,
         mut message: &[u8],
@@ -541,10 +564,12 @@ impl Connection {
                     result?;
                 } else {
                     input.job = Some(job);
-                    input.commands.extend_from_slice(message);
-                    input.is_interrupted = true;
-                    return Ok(());
                 }
+            }
+            if input.job.is_some() || self.has_many_replies() {
+                input.commands.extend_from_slice(message);
+                input.is_interrupted = true;
+                return Ok(());
             }
             if message.is_empty() || !self.is_open() {
                 return Ok(());

@@ -29,7 +29,7 @@ pub struct Stream {
     waiting_bytes: Cell<usize>,
     /// Waits for output.
     body: RefCell<Option<Waker>>,
-    /// Whether the client has not taken all output since the last ping.
+    /// Whether the client has taken no output since the last ping.
     is_behind: Cell<bool>,
     /// Ends the task that serves the HTTP connection.
     http_task: AbortHandle,
@@ -98,19 +98,22 @@ impl Stream {
     }
 
     pub fn wait_for_output(&self, context: &Context<'_>) {
-        self.is_behind.set(false);
         self.body.replace(Some(context.waker().clone()));
     }
 
-    /// Whether the client has not read the last ping. It can answer pings without reading them,
-    /// because its answers come in requests of their own.
+    /// Whether the client has read nothing since the last ping. It can answer pings without reading
+    /// them, because its answers come in requests of their own.
     pub fn is_behind(&self) -> bool {
         self.is_behind.get()
     }
 
-    /// Counts the client as behind until it has taken all output, with the ping that comes now.
+    /// Counts the client as behind until it takes output, at least the ping that comes now.
     pub fn expect_reader(&self) {
         self.is_behind.set(true);
+    }
+
+    pub fn count_reader(&self) {
+        self.is_behind.set(false);
     }
 
     pub fn wake_body(&self) {

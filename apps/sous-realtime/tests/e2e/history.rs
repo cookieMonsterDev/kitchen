@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 
-use crate::support::{Client, Server, ServerConfig};
+use crate::support::{Client, Server, ServerConfig, StreamClient};
 
 const WITH_HISTORY: &str = "[default]
     subscribe = \"everyone\"
@@ -206,6 +206,44 @@ async fn a_client_that_missed_too_many_bytes_cannot_recover() {
             _ => None,
         };
         assert_eq!(result["recovered"].as_bool(), is_recovered, "{result}");
+    }
+}
+
+/// Clients come back to all their channels at once. What they get then does not make them too slow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_can_recover_many_channels_at_once() {
+    const CHANNELS: usize = 40;
+    let config = ServerConfig::new().set("NAMESPACES", WITH_HISTORY);
+    let server = config.set("MAX_WAITING_BYTES", 400_000).start().await;
+    let data = "x".repeat(120_000);
+    for number in 0..CHANNELS {
+        for _ in 0..3 {
+            server.publish(&number.to_string(), data.clone()).await;
+        }
+    }
+    let commands: Vec<_> = (0..CHANNELS)
+        .map(|number| {
+            let request = recovery(&number.to_string(), 0, &json!(""));
+            json!({ "id": 100 + number, "subscribe": request })
+        })
+        .collect();
+    let mut client = Client::connect(server.address()).await;
+    let message: Vec<_> = commands.iter().map(Value::to_string).collect();
+    client.send_text(message.join("\n")).await;
+    let mut stream = StreamClient::connect(server.address(), false).await;
+    for command in &commands {
+        assert_eq!(stream.send(command).await, 204);
+    }
+    // Without a reader, the server only goes on until the connections are full.
+    sleep(Duration::from_millis(500)).await;
+    let channels = server.result("channels", json!({})).await;
+    let count = channels["channels"].as_object().unwrap().len();
+    assert!(count < CHANNELS, "all replies wait in the server");
+    for number in 0..CHANNELS {
+        for reply in [client.next().await, stream.next().await] {
+            assert_eq!(reply["id"], 100 + number);
+            assert_eq!(offsets(&reply["subscribe"]), [1, 2, 3]);
+        }
     }
 }
 
