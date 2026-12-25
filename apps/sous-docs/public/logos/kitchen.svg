@@ -1,9 +1,79 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Kitchen">
-  <rect width="32" height="32" rx="8" fill="#1a1210"/>
-  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M9 13a7 5.5 0 0 1 14 0" stroke="#f4ebe4" stroke-width="2"/>
-    <path d="M16 7.2V6" stroke="#f4ebe4" stroke-width="2.5"/>
-    <path d="M5 17.5h2M25 17.5h2" stroke="#ed6b3a" stroke-width="2.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Kitchen" class="logo-svg logo-kitchen">
+  <style>
+    .k-arcs,
+    .k-coil,
+    .k-core {
+      transform-origin: 16px 16px;
+    }
+    .logo-kitchen:hover .k-arcs,
+    .logo-trigger:hover .k-arcs,
+    .logo-trigger:focus-visible .k-arcs {
+      animation: k-spin 3.6s linear infinite;
+    }
+    .logo-kitchen:hover .k-coil,
+    .logo-trigger:hover .k-coil,
+    .logo-trigger:focus-visible .k-coil {
+      animation: k-pulse 1.4s ease-in-out infinite;
+    }
+    .logo-kitchen:hover .k-core,
+    .logo-trigger:hover .k-core,
+    .logo-trigger:focus-visible .k-core {
+      animation: k-core-pulse 1.4s ease-in-out infinite;
+    }
+    @keyframes k-spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+    @keyframes k-pulse {
+      0%,
+      100% {
+        transform: scale(0.92);
+        opacity: 0.78;
+      }
+      50% {
+        transform: scale(1.08);
+        opacity: 1;
+      }
+    }
+    @keyframes k-core-pulse {
+      0%,
+      100% {
+        transform: scale(0.86);
+      }
+      50% {
+        transform: scale(1.22);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .k-arcs,
+      .k-coil,
+      .k-core {
+        animation: none !important;
+      }
+    }
+  </style>
+  <defs>
+    <radialGradient id="k-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ff6324" stop-opacity="0.34" />
+      <stop offset="65%" stop-color="#ff6324" stop-opacity="0.08" />
+      <stop offset="100%" stop-color="#ff6324" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <rect width="32" height="32" rx="8" fill="#120c0a" />
+  <rect width="32" height="32" rx="8" fill="url(#k-glow)" />
+  <rect x="0.75" y="0.75" width="30.5" height="30.5" rx="7.25" fill="none" stroke="#ff6324" stroke-opacity="0.45" stroke-width="1" />
+  <path
+    class="k-arcs"
+    d="M16 6.5a9.5 9.5 0 0 1 8.8 5.9M25.5 16a9.5 9.5 0 0 1-5.9 8.8M16 25.5a9.5 9.5 0 0 1-8.8-5.9M6.5 16a9.5 9.5 0 0 1 5.9-8.8"
+    fill="none"
+    stroke="#faf4ef"
+    stroke-width="2.25"
+    stroke-linecap="round"
+  />
+  <g class="k-coil">
+    <circle cx="16" cy="16" r="5" fill="none" stroke="#ff6324" stroke-opacity="0.35" stroke-width="3.6" />
+    <circle cx="16" cy="16" r="4.8" fill="none" stroke="#ff6324" stroke-width="1.8" />
   </g>
-  <path d="M7 14.5h18V22a4 4 0 0 1-4 4H11a4 4 0 0 1-4-4z" fill="#ed6b3a"/>
+  <circle class="k-core" cx="16" cy="16" r="2.1" fill="#ff7a3d" />
 </svg>
