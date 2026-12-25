@@ -44,14 +44,6 @@
 //!
 //! In `activity` the servers do not do the same. The page about performance has the differences.
 //!
-//! Centrifugo has the buffers that its documentation recommends for little memory only in `idle`.
-//! This compares them with the default ones in another scenario:
-//!
-//! ```sh
-//! cargo bench -p sous-realtime --bench compare -- --scenarios recovery --servers \
-//!     sous-realtime,centrifugo,centrifugo+CENTRIFUGO_WEBSOCKET_USE_WRITE_BUFFER_POOL=true+CENTRIFUGO_WEBSOCKET_READ_BUFFER_SIZE=512
-//! ```
-//!
 //! The comparison builds the images `sous-realtime-bench:server` and `sous-realtime-bench:load`, and
 //! starts them by their ID. If another build takes these names meanwhile, runs fail, but none
 //! measures the wrong program.

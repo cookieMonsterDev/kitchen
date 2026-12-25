@@ -86,7 +86,9 @@ const CENTRIFUGO: &[(&str, &str)] = &[
     ),
 ];
 
-/// Needs less memory for connections with few messages, from transports/websocket.
+/// Needs less memory for connections with few messages, from transports/websocket. In `recovery`,
+/// this was 11% less on one node and 18% on two. The clients were back 8% later on one and 7% earlier
+/// on two, which can be chance.
 const CENTRIFUGO_SMALL_BUFFERS: &[(&str, &str)] = &[
     ("CENTRIFUGO_WEBSOCKET_USE_WRITE_BUFFER_POOL", "true"),
     ("CENTRIFUGO_WEBSOCKET_READ_BUFFER_SIZE", "512"),
@@ -189,7 +191,7 @@ impl Server {
                 CENTRIFUGO.iter().for_each(|(name, value)| set(name, value));
                 let more: &[&[_]] = match scenario.workload {
                     Workload::Idle => &[CENTRIFUGO_SMALL_BUFFERS, CENTRIFUGO_DEBUG],
-                    Workload::Recovery => &[CENTRIFUGO_RECOVERY],
+                    Workload::Recovery => &[CENTRIFUGO_SMALL_BUFFERS, CENTRIFUGO_RECOVERY],
                     Workload::Presence => &[CENTRIFUGO_PRESENCE],
                     Workload::Connect
                     | Workload::Fanout
