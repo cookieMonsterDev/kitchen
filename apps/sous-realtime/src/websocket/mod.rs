@@ -53,10 +53,8 @@ mod tests {
     }
 
     fn check_commands(encoding: Encoding, bytes: &[u8]) {
-        let commands: Vec<_> = encoding.commands(bytes).collect();
-        let (last, others) = commands.split_last().expect("a command or an error");
-        assert!(others.iter().all(Result::is_ok));
-        assert!(last.is_err() || !bytes.is_empty());
+        let mut message = bytes;
+        while encoding.take_command(&mut message).is_ok() && !message.is_empty() {}
     }
 
     fn check_payload(bytes: &[u8]) {

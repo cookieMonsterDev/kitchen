@@ -1,27 +1,25 @@
 //! JSON messages: one on each line, with payloads as raw JSON.
 
-use std::{io, iter, str};
+use std::{io, str};
 
-use serde::Serialize;
+use bytes::Bytes;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::ser::Formatter;
 
-use super::{Command, DecodeError, NotJson, Reply};
+use super::{Command, DecodeError, NotJson, Reply, SubscribeEntry};
 
-pub fn commands(frame: &[u8]) -> impl Iterator<Item = Result<Command, DecodeError>> {
-    let mut lines = frame
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.iter().all(|byte| b" \t\r".contains(byte)));
-    // A frame without a command is an error, as reading an empty line is.
-    let first = lines.next().unwrap_or_default();
-    let mut has_failed = false;
-    iter::once(first).chain(lines).map_while(move |line| {
-        if has_failed {
-            return None;
-        }
-        let command = read_command(line);
-        has_failed = command.is_err();
-        Some(command)
-    })
+pub fn take_command(message: &mut &[u8]) -> Result<Command, DecodeError> {
+    let text = without_blank_start(message);
+    let end = text.iter().position(|byte| *byte == b'\n');
+    let (line, rest) = text.split_at(end.unwrap_or(text.len()));
+    *message = without_blank_start(rest);
+    read_command(line)
+}
+
+fn without_blank_start(text: &[u8]) -> &[u8] {
+    let is_blank = |byte: &u8| b" \t\r\n".contains(byte);
+    let start = text.iter().position(|byte| !is_blank(byte));
+    &text[start.unwrap_or(text.len())..]
 }
 
 fn read_command(line: &[u8]) -> Result<Command, DecodeError> {
@@ -44,7 +42,8 @@ pub fn write_reply(reply: &Reply, output: &mut Vec<u8>) -> Result<(), NotJson> {
 }
 
 /// Writes compact JSON, and payloads without their line breaks. JSON allows a line break only
-/// between tokens, and a client would take it for the end of the message.
+/// between tokens, and a client would take it for the end of the message. Server-Sent Events also
+/// have a carriage return for that.
 struct OneLine;
 
 impl Formatter for OneLine {
@@ -54,9 +53,20 @@ impl Formatter for OneLine {
         fragment: &str,
     ) -> io::Result<()> {
         fragment
-            .split('\n')
-            .try_for_each(|part| writer.write_all(part.as_bytes()))
+            .as_bytes()
+            .split(|byte| matches!(byte, b'\n' | b'\r'))
+            .try_for_each(|part| writer.write_all(part))
     }
+}
+
+/// Reads the bytes of a string.
+pub fn text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
+    String::deserialize(deserializer).map(Bytes::from)
+}
+
+/// Writes the entries as one object.
+pub fn map<S: Serializer>(entries: &[SubscribeEntry], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(entries.iter().map(|entry| (&entry.channel, &entry.result)))
 }
 
 /// Reads and writes a payload as it is, instead of as a list of numbers.
@@ -82,18 +92,16 @@ pub mod raw {
 mod tests {
     use std::collections::BTreeMap;
 
-    use bytes::Bytes;
-
     use super::{
         super::{
-            ConnectRequest, Empty, HistoryRequest, PublishRequest, RpcResult, StreamPosition,
-            SubscribeRequest,
+            ConnectRequest, Empty, Encoding, HistoryRequest, PublishRequest, RpcResult,
+            StreamPosition, SubscribeRequest, tests::read_all,
         },
         *,
     };
 
     fn read(frame: impl AsRef<[u8]>) -> Vec<Option<Command>> {
-        commands(frame.as_ref()).map(Result::ok).collect()
+        read_all(Encoding::Json, frame.as_ref())
     }
 
     fn read_one(line: &str) -> Command {
@@ -294,7 +302,7 @@ mod tests {
     fn writes_payloads_on_one_line() {
         for (payload, data) in [
             (r#"{"a": "\n"}"#, r#"{"a": "\n"}"#),
-            ("\n{\n\"a\":\r\n [1,\n\n2]\n}\n", "{\"a\":\r [1,2]}"),
+            ("\n{\n\"a\":\r\n [1,\n\r2]\n}\n", "{\"a\": [1,2]}"),
             ("null", "null"),
             ("1e999", "1e999"),
         ] {

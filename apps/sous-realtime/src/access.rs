@@ -1,0 +1,178 @@
+//! What a client is given: by its token, by the backend, or through the server API.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::{Engine, prelude::BASE64_STANDARD};
+use bytes::Bytes;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+
+/// Lets a client connect.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Admission {
+    pub credentials: Credentials,
+    /// For the client, with the reply to `connect`.
+    pub data: Bytes,
+    /// The channels to which the server subscribes the client.
+    pub subscriptions: Vec<(String, Grant)>,
+}
+
+/// Who is behind a connection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Credentials {
+    /// Empty for an anonymous connection.
+    pub user: String,
+    /// What other clients see of the connection, in publications and presence.
+    pub info: Bytes,
+    /// JSON that only the backend sees.
+    pub meta: Bytes,
+    /// The Unix time in seconds at which they end, unless they are refreshed.
+    pub expire_at: Option<u64>,
+}
+
+/// Lets a client subscribe to a channel. The JSON has the fields that Centrifugo uses for this in
+/// subscription tokens and in the answers of the backend. The server API has them too, but reads
+/// names in it without regard to their case, so it does that by itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "GrantFields")]
+pub struct Grant {
+    /// What other clients in the channel see of this one, in publications and presence.
+    pub info: Bytes,
+    /// For the client, with the reply to `subscribe`.
+    pub data: Bytes,
+    /// The Unix time in seconds at which the subscription ends, unless it is refreshed.
+    pub expire_at: Option<u64>,
+    pub overrides: Overrides,
+}
+
+/// Replaces settings of the namespace for one subscription.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Overrides {
+    #[serde(deserialize_with = "bool_value")]
+    pub presence: Option<bool>,
+    #[serde(deserialize_with = "bool_value")]
+    pub join_leave: Option<bool>,
+    #[serde(deserialize_with = "bool_value")]
+    pub force_push_join_leave: Option<bool>,
+    #[serde(deserialize_with = "bool_value")]
+    pub force_positioning: Option<bool>,
+    #[serde(deserialize_with = "bool_value")]
+    pub force_recovery: Option<bool>,
+}
+
+/// New credentials for a connection, or a longer time for a subscription.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Extension {
+    pub expire_at: Option<u64>,
+    /// Replaces the earlier one.
+    pub info: Option<Bytes>,
+    /// Replaces the earlier one. Only connections have it.
+    pub meta: Option<Bytes>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct GrantFields {
+    info: Option<Box<RawValue>>,
+    b64info: Option<String>,
+    data: Option<Box<RawValue>>,
+    b64data: Option<String>,
+    expire_at: Option<u64>,
+    r#override: Option<Overrides>,
+}
+
+impl TryFrom<GrantFields> for Grant {
+    type Error = base64::DecodeError;
+
+    fn try_from(fields: GrantFields) -> Result<Self, Self::Error> {
+        Ok(Self {
+            info: payload(fields.info, fields.b64info)?,
+            data: payload(fields.data, fields.b64data)?,
+            expire_at: end(fields.expire_at),
+            overrides: fields.r#override.unwrap_or_default(),
+        })
+    }
+}
+
+/// The payload of a pair of fields such as `data` and `b64data`. The second holds base64 of what
+/// need not be JSON, and is used if both are there.
+pub fn payload(
+    json: Option<Box<RawValue>>,
+    base64: Option<String>,
+) -> Result<Bytes, base64::DecodeError> {
+    match base64 {
+        Some(text) if !text.is_empty() => BASE64_STANDARD.decode(text).map(Into::into),
+        _ => Ok(json.map_or_else(Bytes::new, |json| {
+            String::from(Box::<str>::from(json)).into()
+        })),
+    }
+}
+
+/// The time of the clock, as [`Credentials::expire_at`] has it.
+pub fn unix_seconds() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |time| time.as_secs())
+}
+
+/// Whether something that ends at this time is over.
+pub fn is_over(expire_at: Option<u64>) -> bool {
+    expire_at.is_some_and(|time| time <= unix_seconds())
+}
+
+/// Zero means that there is no end.
+pub fn end(expire_at: Option<u64>) -> Option<u64> {
+    expire_at.filter(|time| *time > 0)
+}
+
+fn bool_value<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    #[derive(Deserialize)]
+    struct BoolValue {
+        #[serde(default)]
+        value: bool,
+    }
+    let value = Option::<BoolValue>::deserialize(deserializer)?;
+    Ok(value.map(|value| value.value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_a_grant() {
+        let grant: Grant = serde_json::from_str(
+            r#"{
+                "channel": "news",
+                "info": {"name": "Ann"},
+                "b64data": "AAE=",
+                "expire_at": 1700000000,
+                "override": {"presence": {"value": true}, "join_leave": {}, "force_recovery": null}
+            }"#,
+        )
+        .unwrap();
+        let expected = Grant {
+            info: Bytes::from_static(br#"{"name": "Ann"}"#),
+            data: Bytes::from_static(&[0, 1]),
+            expire_at: Some(1_700_000_000),
+            overrides: Overrides {
+                presence: Some(true),
+                join_leave: Some(false),
+                ..Overrides::default()
+            },
+        };
+        assert_eq!(grant, expected);
+    }
+
+    #[test]
+    fn absent_fields_change_nothing() {
+        for json in [
+            "{}",
+            r#"{"info":null,"b64data":"","expire_at":0,"override":null}"#,
+        ] {
+            let grant: Grant = serde_json::from_str(json).unwrap();
+            assert_eq!(grant, Grant::default(), "{json}");
+        }
+        assert!(serde_json::from_str::<Grant>(r#"{"b64info":"?"}"#).is_err());
+    }
+}

@@ -1661,6 +1661,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2099,9 +2111,12 @@ name = "sous-realtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "aws-lc-rs",
  "axum",
  "base64 0.23.1",
  "bytes",
+ "form_urlencoded",
  "futures-util",
  "hdrhistogram",
  "hex",
@@ -2109,9 +2124,18 @@ dependencies = [
  "hyper",
  "hyper-util",
  "mio",
+ "opentelemetry",
+ "opentelemetry-appender-tracing",
+ "opentelemetry-http",
+ "opentelemetry-otlp",
+ "opentelemetry-proto",
+ "opentelemetry_sdk",
+ "percent-encoding",
  "prost",
+ "regex",
  "reqwest",
  "rustix",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha1",

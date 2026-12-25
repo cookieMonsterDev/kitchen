@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 /// How the messages of a connection are encoded, for its whole lifetime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,21 +25,31 @@ pub enum Encoding {
 #[error("a message cannot be decoded")]
 pub struct DecodeError;
 
+/// Whether a payload is JSON.
+pub fn is_json(payload: &[u8]) -> bool {
+    serde_json::from_slice::<&RawValue>(payload).is_ok()
+}
+
 /// The payload of a message is not JSON, so it cannot be sent to a client that uses JSON.
 #[derive(Debug, thiserror::Error)]
 #[error("a payload is not JSON")]
 pub struct NotJson;
 
 impl Encoding {
-    /// Reads the commands of one transport frame, in order. The first error ends the iteration.
-    pub fn commands(self, frame: &[u8]) -> impl Iterator<Item = Result<Command, DecodeError>> {
-        let (json, protobuf) = match self {
-            Self::Json => (Some(json::commands(frame)), None),
-            Self::Protobuf => (None, Some(protobuf::commands(frame))),
-        };
-        json.into_iter()
-            .flatten()
-            .chain(protobuf.into_iter().flatten())
+    /// Takes the first command from a message, which has at least one. After the last one the
+    /// message is empty.
+    pub fn take_command(self, message: &mut &[u8]) -> Result<Command, DecodeError> {
+        match self {
+            Self::Json => json::take_command(message),
+            Self::Protobuf => protobuf::take_command(message),
+        }
+    }
+
+    pub fn read_emulation(self, body: &[u8]) -> Result<EmulationRequest, DecodeError> {
+        match self {
+            Self::Json => serde_json::from_slice(body).map_err(|_| DecodeError),
+            Self::Protobuf => prost::Message::decode(body).map_err(|_| DecodeError),
+        }
     }
 
     /// Appends one reply to `output`, so that it can stand alone in a transport frame. For
@@ -52,6 +63,22 @@ impl Encoding {
             }
         }
     }
+}
+
+/// The body of a request with which a client sends that receives in another way.
+#[derive(Clone, PartialEq, prost::Message, Deserialize)]
+#[serde(default)]
+pub struct EmulationRequest {
+    /// The ID of the node, from the reply to `connect`.
+    #[prost(string, tag = "1")]
+    pub node: String,
+    /// From the reply to `connect`.
+    #[prost(string, tag = "2")]
+    pub session: String,
+    /// A message with commands. JSON has it as text.
+    #[prost(bytes = "bytes", tag = "3")]
+    #[serde(deserialize_with = "json::text")]
+    pub data: Bytes,
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -69,25 +96,46 @@ pub struct Command {
     #[prost(message, optional, tag = "5")]
     pub subscribe: Option<SubscribeRequest>,
     #[prost(message, optional, tag = "6")]
-    pub unsubscribe: Option<UnsubscribeRequest>,
+    pub unsubscribe: Option<ChannelRequest>,
     #[prost(message, optional, tag = "7")]
     pub publish: Option<PublishRequest>,
     #[prost(message, optional, tag = "8")]
-    pub presence: Option<PresenceRequest>,
+    pub presence: Option<ChannelRequest>,
     #[prost(message, optional, tag = "9")]
-    pub presence_stats: Option<PresenceStatsRequest>,
+    pub presence_stats: Option<ChannelRequest>,
     #[prost(message, optional, tag = "10")]
     pub history: Option<HistoryRequest>,
     #[prost(message, optional, tag = "11")]
     pub ping: Option<Empty>,
     #[prost(message, optional, tag = "12")]
-    pub send: Option<SendRequest>,
+    pub send: Option<Empty>,
     #[prost(message, optional, tag = "13")]
     pub rpc: Option<RpcRequest>,
     #[prost(message, optional, tag = "14")]
     pub refresh: Option<RefreshRequest>,
     #[prost(message, optional, tag = "15")]
     pub sub_refresh: Option<SubRefreshRequest>,
+}
+
+impl Command {
+    /// The number of requests in it. Only one makes sense.
+    pub fn count_requests(&self) -> usize {
+        let requests = [
+            self.connect.is_some(),
+            self.subscribe.is_some(),
+            self.unsubscribe.is_some(),
+            self.publish.is_some(),
+            self.presence.is_some(),
+            self.presence_stats.is_some(),
+            self.history.is_some(),
+            self.ping.is_some(),
+            self.send.is_some(),
+            self.rpc.is_some(),
+            self.refresh.is_some(),
+            self.sub_refresh.is_some(),
+        ];
+        requests.into_iter().map(usize::from).sum()
+    }
 }
 
 /// The answer to a command, or a push when `id` is zero. An empty one is a ping.
@@ -162,9 +210,6 @@ pub struct Push {
     #[prost(message, optional, tag = "7")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsubscribe: Option<UnsubscribePush>,
-    #[prost(message, optional, tag = "8")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub message: Option<SendRequest>,
     #[prost(message, optional, tag = "9")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subscribe: Option<SubscribePush>,
@@ -174,6 +219,24 @@ pub struct Push {
     #[prost(message, optional, tag = "12")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh: Option<Expiry>,
+}
+
+impl From<Push> for Reply {
+    fn from(push: Push) -> Self {
+        Self {
+            push: Some(push),
+            ..Self::default()
+        }
+    }
+}
+
+impl From<Publication> for Push {
+    fn from(publication: Publication) -> Self {
+        Self {
+            publication: Some(publication),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, prost::Message, Serialize)]
@@ -191,6 +254,14 @@ pub struct Publication {
     #[prost(btree_map = "string, string", tag = "7")]
     #[serde(skip_serializing_if = "is_default")]
     pub tags: BTreeMap<String, String>,
+}
+
+impl Publication {
+    /// About how many bytes it takes in a reply.
+    pub fn size(&self) -> usize {
+        // The rest is for the names of the fields in JSON.
+        prost::Message::encoded_len(self) + 32
+    }
 }
 
 #[derive(Clone, PartialEq, prost::Message, Serialize)]
@@ -286,9 +357,9 @@ pub struct ConnectResult {
     #[prost(bytes = "bytes", tag = "5")]
     #[serde(with = "json::raw", skip_serializing_if = "is_default")]
     pub data: Bytes,
-    #[prost(btree_map = "string, message", tag = "6")]
-    #[serde(skip_serializing_if = "is_default")]
-    pub subs: BTreeMap<String, SubscribeResult>,
+    #[prost(message, repeated, tag = "6")]
+    #[serde(serialize_with = "json::map", skip_serializing_if = "is_default")]
+    pub subs: Vec<SubscribeEntry>,
     /// Seconds between pings.
     #[prost(uint32, tag = "7")]
     #[serde(skip_serializing_if = "is_default")]
@@ -302,6 +373,16 @@ pub struct ConnectResult {
     #[prost(string, tag = "10")]
     #[serde(skip_serializing_if = "is_default")]
     pub node: String,
+}
+
+/// An entry of what is a map from channels to results in the schema. A map of `prost` leaves out a
+/// value that is empty, and the JavaScript SDK then fails.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct SubscribeEntry {
+    #[prost(string, tag = "1")]
+    pub channel: String,
+    #[prost(message, required, tag = "2")]
+    pub result: SubscribeResult,
 }
 
 #[derive(Clone, PartialEq, prost::Message, Deserialize)]
@@ -326,6 +407,10 @@ pub struct SubscribeRequest {
     pub recoverable: bool,
     #[prost(bool, tag = "11")]
     pub join_leave: bool,
+    /// A filter by tags, which this server does not have. It only notices that there is one.
+    #[prost(message, optional, tag = "13")]
+    #[serde(rename = "tf")]
+    pub tags_filter: Option<Empty>,
     #[prost(int64, tag = "14")]
     pub flag: i64,
     /// Zero for an ordinary subscription. Others are for features that do not exist here.
@@ -368,9 +453,10 @@ pub struct SubscribeResult {
     pub was_recovering: bool,
 }
 
+/// Of the commands that need nothing else.
 #[derive(Clone, PartialEq, prost::Message, Deserialize)]
 #[serde(default)]
-pub struct UnsubscribeRequest {
+pub struct ChannelRequest {
     #[prost(string, tag = "1")]
     pub channel: String,
 }
@@ -389,25 +475,11 @@ pub struct PublishRequest {
     pub kind: i32,
 }
 
-#[derive(Clone, PartialEq, prost::Message, Deserialize)]
-#[serde(default)]
-pub struct PresenceRequest {
-    #[prost(string, tag = "1")]
-    pub channel: String,
-}
-
 #[derive(Clone, PartialEq, prost::Message, Serialize)]
 pub struct PresenceResult {
     /// By the ID of the client.
     #[prost(btree_map = "string, message", tag = "1")]
     pub presence: BTreeMap<String, ClientInfo>,
-}
-
-#[derive(Clone, PartialEq, prost::Message, Deserialize)]
-#[serde(default)]
-pub struct PresenceStatsRequest {
-    #[prost(string, tag = "1")]
-    pub channel: String,
 }
 
 #[derive(Clone, PartialEq, prost::Message, Serialize)]
@@ -418,7 +490,9 @@ pub struct PresenceStatsResult {
     pub num_users: u32,
 }
 
-#[derive(Clone, PartialEq, prost::Message, Deserialize)]
+/// A place in the history of a channel. Offsets of different epochs have nothing to do with each
+/// other.
+#[derive(Clone, PartialEq, Eq, prost::Message, Deserialize)]
 #[serde(default)]
 pub struct StreamPosition {
     #[prost(uint64, tag = "1")]
@@ -468,15 +542,6 @@ pub struct RpcResult {
     pub data: Bytes,
 }
 
-/// A message without a reply, in either direction.
-#[derive(Clone, PartialEq, prost::Message, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SendRequest {
-    #[prost(bytes = "bytes", tag = "1")]
-    #[serde(with = "json::raw")]
-    pub data: Bytes,
-}
-
 #[derive(Clone, PartialEq, prost::Message, Deserialize)]
 #[serde(default)]
 pub struct RefreshRequest {
@@ -514,10 +579,6 @@ pub struct SubRefreshRequest {
     pub channel: String,
     #[prost(string, tag = "2")]
     pub token: String,
-    /// Zero for the token of an ordinary subscription.
-    #[prost(int32, tag = "3")]
-    #[serde(rename = "type")]
-    pub kind: i32,
 }
 
 #[derive(Clone, PartialEq, prost::Message, Serialize, Deserialize)]
@@ -528,6 +589,15 @@ mod tests {
     use prost::Message;
 
     use super::*;
+
+    /// The commands of a message up to the first error, which is `None`.
+    pub fn read_all(encoding: Encoding, mut message: &[u8]) -> Vec<Option<Command>> {
+        let mut commands = Vec::new();
+        while commands.is_empty() || (commands.last() != Some(&None) && !message.is_empty()) {
+            commands.push(encoding.take_command(&mut message).ok());
+        }
+        commands
+    }
 
     fn text(text: &str) -> String {
         text.to_owned()
@@ -626,7 +696,10 @@ mod tests {
                         expires: true,
                         ttl: 60,
                         data: payload("{}"),
-                        subs: BTreeMap::from([(text("#42"), SubscribeResult::default())]),
+                        subs: vec![SubscribeEntry {
+                            channel: text("#42"),
+                            result: SubscribeResult::default(),
+                        }],
                         ping: 25,
                         pong: true,
                         session: text("s"),
@@ -759,15 +832,6 @@ mod tests {
             ),
             (
                 push(Push {
-                    message: Some(SendRequest {
-                        data: payload("[]"),
-                    }),
-                    ..Default::default()
-                }),
-                r#"{"push":{"message":{"data":[]}}}"#,
-            ),
-            (
-                push(Push {
                     channel: text("a"),
                     subscribe: Some(SubscribePush {
                         recoverable: true,
@@ -838,6 +902,36 @@ mod tests {
         let mut output = Vec::new();
         Encoding::Protobuf.write_reply(&reply, &mut output).unwrap();
         assert_eq!(output, b"\x0D\x22\x0B\x12\x01a\x22\x06\x22\x02{}\x30\x07");
+    }
+
+    #[test]
+    fn a_publication_knows_about_how_large_it_is() {
+        let large = |len| Bytes::from(format!("\"{}\"", "a".repeat(len)));
+        for publication in [
+            publication(),
+            Publication {
+                data: large(1000),
+                ..Default::default()
+            },
+            Publication {
+                info: Some(ClientInfo {
+                    conn_info: large(1000),
+                    ..client_info()
+                }),
+                ..publication()
+            },
+            Publication {
+                tags: BTreeMap::from([(text("k"), "a".repeat(1000))]),
+                ..publication()
+            },
+        ] {
+            let actual = serde_json::to_string(&publication).unwrap().len();
+            let size = publication.size();
+            assert!(
+                (actual / 2..=actual * 2).contains(&size),
+                "{size}, {actual}"
+            );
+        }
     }
 
     #[test]

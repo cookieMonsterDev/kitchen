@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
+use reqwest::Url;
 use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -17,7 +18,7 @@ use tokio_tungstenite::tungstenite::{
     },
 };
 
-use crate::support::{API_KEY, Client, PATIENCE, ServerConfig, allow_open_files};
+use crate::support::{API_KEY, Client, PATIENCE, ServerConfig, StreamClient, allow_open_files};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connection_starts_with_connect() {
@@ -37,6 +38,32 @@ async fn a_connection_starts_with_connect() {
     assert_eq!(client.closed().await, (3501, "bad request".to_owned()));
 }
 
+/// The checks for `connect` would otherwise open the way for the other request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_can_come_in_the_same_command_as_connect() {
+    let namespaces = "[default]
+        allow_subscribe_for_client = true
+        allow_publish_for_client = true
+        allow_publish_for_anonymous = true";
+    let config = ServerConfig::new().set("NAMESPACES", namespaces);
+    let server = config.set("ALLOW_ANONYMOUS", false).start().await;
+    let mut reader = Client::connect_as(&server.address, "42").await;
+    reader.subscribe("news").await;
+    let publication = json!({ "channel": "news", "data": "forged" });
+    let command = json!({ "id": 1, "connect": {}, "publish": publication });
+    let mut stranger = Client::open(&server.address).await;
+    stranger.send(command.clone()).await;
+    assert_eq!(stranger.closed().await, (3501, "bad request".to_owned()));
+
+    // Anybody can make a browser open this with the cookies of the user.
+    let url = format!("http://{}/connection/sse", server.address);
+    let url = Url::parse_with_params(&url, [("cf_connect", command.to_string())]).unwrap();
+    let answer = reqwest::get(url).await.unwrap().text().await.unwrap();
+    assert!(answer.contains("3501"), "{answer}");
+    server.publish("news", "real").await;
+    assert_eq!(reader.publication().await.1, "real");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_that_cannot_be_read_ends_the_connection() {
     let server = ServerConfig::new().start().await;
@@ -47,6 +74,7 @@ async fn a_message_that_cannot_be_read_ends_the_connection() {
         "{\"id\":1}",
         "{\"subscribe\":{\"channel\":\"news\"}}",
         "{\"id\":\"one\",\"connect\":{}}",
+        "{\"id\":1,\"unsubscribe\":{\"channel\":\"news\"},\"rpc\":{}}",
     ] {
         let mut client = Client::connect(&server.address).await;
         client.send_text(text).await;
@@ -213,6 +241,35 @@ async fn strangers_do_not_keep_others_out() {
     let len = backend.read(&mut answer).await.unwrap();
     let answer = String::from_utf8_lossy(&answer[..len]);
     assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+}
+
+/// The connections for the requests of a stream do not count as clients.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_cannot_keep_any_number_of_connections_for_requests() {
+    allow_open_files();
+    let server = ServerConfig::new().set("WORKERS", 1).start().await;
+    let client = StreamClient::connect(&server.address, false).await;
+    let pong = client.message(&json!({}));
+    let request = format!(
+        "POST /emulation HTTP/1.1\r\nHost: test\r\nContent-Length: {}\r\n\r\n{pong}",
+        pong.len(),
+    );
+    let mut streams = Vec::new();
+    for _ in 0..1100 {
+        let mut stream = TcpStream::connect(&server.address).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = [0; 1024];
+        let len = stream.read(&mut answer).await.unwrap();
+        assert!(answer[..len].starts_with(b"HTTP/1.1 204 "));
+        streams.push(stream);
+    }
+    let end = timeout(PATIENCE, streams[0].read(&mut [0])).await;
+    assert_eq!(end.expect("it ends").unwrap(), 0);
+    // The newest one still works, and the client did not notice anything.
+    let newest = streams.last_mut().unwrap();
+    newest.write_all(request.as_bytes()).await.unwrap();
+    assert!(newest.read(&mut [0; 1024]).await.unwrap() > 0);
+    assert_eq!(client.send(&json!({})).await, 204);
 }
 
 /// As a proxy does that keeps its connections to the server.

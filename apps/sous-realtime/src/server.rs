@@ -18,29 +18,41 @@ use tracing::{info, warn};
 
 use crate::{
     api::Api,
+    auth::Auth,
+    backend::Backend,
     config::Config,
     node::{Node, NodeConfig, ShardIndex},
     shard,
+    telemetry::Telemetry,
 };
 
 /// Clients that may wait to be accepted. The system may allow fewer.
 const BACKLOG: i32 = 4096;
 
 /// Runs a node until `SIGTERM` or `SIGINT`.
-pub async fn run(config: Config) -> anyhow::Result<()> {
+pub async fn run(config: Config, telemetry: &Telemetry) -> anyhow::Result<()> {
     let termination = termination_signal()?;
     allow_open_files();
     let workers = config.workers.get();
     let listeners = listen(config.listen_addr, workers)
         .with_context(|| format!("cannot listen on {}", config.listen_addr))?;
     let node_config = NodeConfig {
+        name: config.node_name,
         namespaces: config.namespaces,
         allow_anonymous: config.allow_anonymous,
+        allowed_origins: config.allowed_origins,
+        personal_namespace: config.personal_namespace,
         timeouts: config.timeouts,
+        limits: config.limits,
     };
-    let (node, inboxes) = Node::new(node_config, workers);
+    let auth = Auth::new(config.tokens)?;
+    let backend = Backend::new(config.backend, telemetry)?;
+    let (node, inboxes) = Node::new(node_config, auth, backend, workers);
     let node = Arc::new(node);
-    let api = Api::new(Arc::clone(&node), config.api_keys);
+    telemetry.observe(&node);
+    let api = Api::new(Arc::clone(&node), config.api_keys, telemetry);
+    let cleaned = Arc::clone(&node);
+    tokio::spawn(async move { cleaned.clean_up().await });
     let stop = CancellationToken::new();
     let mut shards = JoinSet::new();
     for (index, (listener, inbox)) in (0..).zip(listeners.into_iter().zip(inboxes)) {
@@ -70,7 +82,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     }
     info!("stopping");
     stop.cancel();
-    if timeout(config.shutdown_timeout, shards.join_all())
+    if timeout(node.config.timeouts.shutdown, shards.join_all())
         .await
         .is_err()
     {

@@ -2,10 +2,15 @@
 //! shard, so the state of both needs no locks.
 
 mod commands;
+mod connect;
 mod connection;
 mod front_door;
 mod output;
 mod schedule;
+mod stream;
+mod subscribe;
+mod subscribers;
+mod tasks;
 mod timers;
 
 use std::{
@@ -19,30 +24,41 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use slab::Slab;
 use tokio::{
     net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
     select,
     sync::Notify,
     task::{JoinSet, spawn_local, yield_now},
-    time::{MissedTickBehavior, interval, sleep, timeout},
+    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::warn;
 
 use crate::{
     api::Api,
+    backend::ClientHeaders,
     codes::Disconnect,
-    frame::Frame,
-    node::{Broadcast, Inbox, Node, ShardIndex, ShardMessage},
-    protocol::{Encoding, Reply},
+    frame::{Frame, Wire},
+    node::{Arrival, Broadcast, Inbox, Node, ShardIndex, ShardMessage, Stats},
+    protocol::Reply,
 };
-use connection::{Connection, Input, Phase, READ_BYTES, Subscription};
+use commands::Task;
+use connection::{Connection, Input, Link, Phase, READ_BYTES};
 use schedule::{Moment, Schedule};
-use timers::Timers;
+pub use stream::SessionId;
+use stream::Stream;
+use subscribers::Channels;
+use timers::{Purpose, Timers};
 
 /// Time for a client to receive the reason of its disconnect and to close its side.
 const LINGER: Duration = Duration::from_secs(5);
+
+const MAX_EXPIRY_TIMER: Duration = Duration::from_mins(5);
+
+/// Time between the slices of [`Shard::close_all`].
+const CLOSE_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Messages that are taken from the inbox at once.
 const INBOX_BATCH: usize = 256;
@@ -51,11 +67,18 @@ const INBOX_BATCH: usize = 256;
 /// join the output of the connections that still wait, and so share a write.
 const FLUSH_BATCH: usize = 64;
 
+/// How much more may wait for a client that receives in the body of a response. The HTTP server
+/// only takes output when it has its turn, so a burst waits even for a client that reads.
+const STREAM_PATIENCE: usize = 4;
+
 pub struct Shard {
     node: Arc<Node>,
     index: ShardIndex,
+    stats: Arc<Stats>,
     connections: RefCell<Slab<Rc<Connection>>>,
-    channels: RefCell<HashMap<Arc<str>, Subscribers>>,
+    /// The places of the connections of each user.
+    users: RefCell<HashMap<Arc<str>, Vec<usize>>>,
+    channels: RefCell<Channels>,
     /// The connections with new output.
     schedule: RefCell<Schedule>,
     /// Tells the delivery that a connection was scheduled without a message in the inbox.
@@ -65,24 +88,8 @@ pub struct Shard {
     timers: RefCell<Timers>,
     /// Where the connections read into, one after the other.
     read_buffer: RefCell<Box<[u8]>>,
-    json_ping: Rc<Frame>,
-    protobuf_ping: Rc<Frame>,
-}
-
-/// The connections of a shard that are subscribed to one channel.
-#[derive(Default)]
-struct Subscribers {
-    json: Slab<Rc<Connection>>,
-    protobuf: Slab<Rc<Connection>>,
-}
-
-impl Subscribers {
-    fn of(&mut self, encoding: Encoding) -> &mut Slab<Rc<Connection>> {
-        match encoding {
-            Encoding::Json => &mut self.json,
-            Encoding::Protobuf => &mut self.protobuf,
-        }
-    }
+    /// For each [`Wire`].
+    pings: [Rc<Frame>; Wire::ALL.len()],
 }
 
 /// Serves clients until `stop`, and then until all of them are gone. It fails if one of the tasks
@@ -96,14 +103,17 @@ pub async fn run(
     stop: CancellationToken,
 ) -> io::Result<()> {
     let shard = Rc::new(Shard::new(node, index));
+    let answers = TaskTracker::new();
     // None of them ends by itself, and all of them end with the set.
     let mut tasks = JoinSet::new();
     tasks.spawn_local(Rc::clone(&shard).deliver(inbox));
     tasks.spawn_local(Rc::clone(&shard).run_timers());
     tasks.spawn_local(Rc::clone(&shard).release_clients());
     let serve = async {
-        front_door::serve(&shard, listener, api, stop).await;
+        front_door::serve(&shard, listener, api, stop, &answers).await;
         shard.close_all().await;
+        answers.close();
+        answers.wait().await;
     };
     select! {
         () = serve => Ok(()),
@@ -113,33 +123,41 @@ pub async fn run(
 
 impl Shard {
     fn new(node: Arc<Node>, index: ShardIndex) -> Self {
-        let ping = |encoding| {
-            let frame = Frame::reply(encoding, &Reply::default());
+        let ping = |wire| {
+            let frame = Frame::reply(wire, &Reply::default());
             Rc::new(frame.expect("a ping has no payload"))
         };
         Self {
+            stats: node.stats_of(index),
             node,
             index,
             connections: RefCell::default(),
+            users: RefCell::default(),
             channels: RefCell::default(),
             schedule: RefCell::default(),
             has_replies: Notify::new(),
             held_back: RefCell::default(),
             timers: RefCell::default(),
             read_buffer: RefCell::new(vec![0; READ_BYTES].into()),
-            json_ping: ping(Encoding::Json),
-            protobuf_ping: ping(Encoding::Protobuf),
+            pings: Wire::ALL.map(ping),
         }
     }
 
-    /// Gives a connection whose WebSocket handshake is done to its shard.
-    fn place(self: &Rc<Self>, encoding: Encoding, stream: TcpStream) {
+    /// Gives a client to the shard that is to serve it.
+    fn place(self: &Rc<Self>, arrival: Arrival) {
         let shard = self.node.place(self.index);
         if shard == self.index {
-            return self.open(encoding, stream);
+            return self.open(arrival);
         }
-        match stream.into_std() {
-            Ok(stream) => self.node.hand_over(shard, stream, encoding),
+        match arrival.stream.into_std() {
+            Ok(stream) => {
+                let arrival = Arrival {
+                    stream,
+                    wire: arrival.wire,
+                    headers: arrival.headers,
+                };
+                self.node.hand_over(shard, arrival);
+            }
             Err(error) => {
                 warn!(%error, "cannot hand over a connection");
                 self.node.remove_connection(shard);
@@ -147,18 +165,53 @@ impl Shard {
         }
     }
 
-    fn open(self: &Rc<Self>, encoding: Encoding, stream: TcpStream) {
-        let (reader, writer) = stream.into_split();
+    fn open(self: &Rc<Self>, arrival: Arrival) {
+        let (reader, writer) = arrival.stream.into_split();
+        let link = Link::Socket(writer);
+        self.open_link(link, arrival.wire, arrival.headers, Some(reader));
+    }
+
+    /// Opens a connection whose output goes into the body of a response. It stays on this shard.
+    fn open_with_stream(
+        self: &Rc<Self>,
+        wire: Wire,
+        headers: ClientHeaders,
+        stream: Stream,
+    ) -> Rc<Connection> {
+        self.node.add_connection(self.index);
+        let link = Link::Stream(Box::new(stream));
+        self.open_link(link, wire, headers, None)
+    }
+
+    fn open_link(
+        self: &Rc<Self>,
+        link: Link,
+        wire: Wire,
+        headers: ClientHeaders,
+        reader: Option<OwnedReadHalf>,
+    ) -> Rc<Connection> {
+        let mut max_waiting_bytes = self.node.config.limits.waiting_bytes.get();
+        if matches!(link, Link::Stream(_)) {
+            max_waiting_bytes = max_waiting_bytes.saturating_mul(STREAM_PATIENCE);
+        }
         let mut connections = self.connections.borrow_mut();
         let entry = connections.vacant_entry();
-        let connection = Rc::new(Connection::new(encoding, entry.key(), writer));
+        let connection = Rc::new(Connection::new(
+            link,
+            wire,
+            headers,
+            entry.key(),
+            max_waiting_bytes,
+            Arc::clone(&self.stats),
+        ));
         entry.insert(Rc::clone(&connection));
         drop(connections);
         self.set_timer(&connection, self.node.config.timeouts.connect);
-        spawn_local(Rc::clone(self).serve(connection, reader));
+        spawn_local(Rc::clone(self).serve(Rc::clone(&connection), reader));
+        connection
     }
 
-    async fn serve(self: Rc<Self>, connection: Rc<Connection>, mut reader: OwnedReadHalf) {
+    async fn serve(self: Rc<Self>, connection: Rc<Connection>, mut reader: Option<OwnedReadHalf>) {
         let mut input = Input::default();
         while poll_fn(|context| connection.poll_open(context, &mut reader, &mut input, &self))
             .await
@@ -167,14 +220,27 @@ impl Shard {
             // Unlike a wake, this also lets the runtime look for sockets that have become ready.
             yield_now().await;
         }
-        self.node.remove_connection(self.index);
-        for subscription in connection.subscriptions.take() {
-            self.remove_subscriber(connection.encoding, &subscription);
+        // Nothing that it still waits for may change what is now taken apart.
+        drop(input);
+        self.forget_user(&connection);
+        let subscriptions = connection.subscriptions.take();
+        for subscription in &subscriptions {
+            self.remove_subscriber(&connection, subscription);
         }
         // Boxed, because every open connection would otherwise reserve the memory for it.
-        let _ = Box::pin(timeout(LINGER, connection.finish(reader))).await;
-        // Only now, because a shutdown waits for all connections.
+        Box::pin(async {
+            for subscription in subscriptions {
+                self.leave(&connection, subscription).await;
+            }
+            let finished = timeout(LINGER, connection.finish(reader)).await;
+            if finished.is_err() {
+                connection.cut();
+            }
+        })
+        .await;
+        // Only now, because output may have waited until here, and a shutdown waits for everybody.
         self.connections.borrow_mut().remove(connection.place);
+        self.node.remove_connection(self.index);
     }
 
     /// Whether a client may not bring further commands now. Its task is then woken when it may.
@@ -203,32 +269,6 @@ impl Shard {
         }
     }
 
-    fn add_subscriber(&self, connection: &Rc<Connection>, channel: &str) -> Subscription {
-        let mut channels = self.channels.borrow_mut();
-        let name = match channels.get_key_value(channel) {
-            Some((name, _)) => Arc::clone(name),
-            None => self.node.join(channel, self.index),
-        };
-        let subscribers = channels.entry(Arc::clone(&name)).or_default();
-        let same_encoding = subscribers.of(connection.encoding);
-        Subscription {
-            channel: name,
-            place: same_encoding.insert(Rc::clone(connection)),
-        }
-    }
-
-    fn remove_subscriber(&self, encoding: Encoding, subscription: &Subscription) {
-        let mut channels = self.channels.borrow_mut();
-        let Some(subscribers) = channels.get_mut(&subscription.channel) else {
-            return;
-        };
-        subscribers.of(encoding).remove(subscription.place);
-        if subscribers.json.is_empty() && subscribers.protobuf.is_empty() {
-            channels.remove(&subscription.channel);
-            self.node.leave(&subscription.channel, self.index);
-        }
-    }
-
     /// Passes the messages for this shard on to its connections.
     async fn deliver(self: Rc<Self>, mut inbox: Inbox) {
         let mut messages = Vec::with_capacity(INBOX_BATCH);
@@ -251,16 +291,31 @@ impl Shard {
             for message in messages.drain(..) {
                 match message {
                     ShardMessage::Broadcast(broadcast) => self.broadcast(&broadcast, now),
-                    ShardMessage::Connection(stream, encoding) => self.take_over(stream, encoding),
+                    ShardMessage::Arrival(arrival) => self.take_over(*arrival),
+                    ShardMessage::Request(session, message, answer) => {
+                        let _ = answer.send(self.take_request(session, message));
+                    }
+                    ShardMessage::Control(control) => self.control(&control),
+                    ShardMessage::ListChannels(filter, answers) => {
+                        for (channel, subscribers) in self.channels.borrow().iter() {
+                            if filter(channel) {
+                                let _ = answers.send((channel.to_owned(), subscribers));
+                            }
+                        }
+                    }
                 }
             }
             self.flush_scheduled(now);
         }
     }
 
-    fn take_over(self: &Rc<Self>, stream: std::net::TcpStream, encoding: Encoding) {
-        match TcpStream::from_std(stream) {
-            Ok(stream) => self.open(encoding, stream),
+    fn take_over(self: &Rc<Self>, arrival: Arrival<std::net::TcpStream>) {
+        match TcpStream::from_std(arrival.stream) {
+            Ok(stream) => self.open(Arrival {
+                stream,
+                wire: arrival.wire,
+                headers: arrival.headers,
+            }),
             Err(error) => {
                 warn!(%error, "cannot take over a connection");
                 self.node.remove_connection(self.index);
@@ -268,32 +323,24 @@ impl Shard {
         }
     }
 
+    fn take_request(&self, session: SessionId, message: Bytes) -> bool {
+        let connections = self.connections.borrow();
+        let connection = connections.get(session.place);
+        let max_bytes = self.node.config.limits.waiting_bytes.get();
+        connection.is_some_and(|connection| connection.take_request(session, message, max_bytes))
+    }
+
     fn broadcast(&self, broadcast: &Broadcast, now: Moment) {
-        let channels = self.channels.borrow();
-        let Some(subscribers) = channels.get(broadcast.channel()) else {
-            return;
-        };
         let mut schedule = self.schedule.borrow_mut();
-        for (encoding, connections) in [
-            (Encoding::Json, &subscribers.json),
-            (Encoding::Protobuf, &subscribers.protobuf),
-        ] {
-            if connections.is_empty() {
-                continue;
-            }
-            let Ok(frame) = broadcast.frame(encoding).map(Rc::new) else {
-                for (_, connection) in connections {
-                    connection.close(&Disconnect::INAPPROPRIATE_PROTOCOL);
-                }
-                continue;
-            };
-            for (_, connection) in connections {
-                connection.queue(Rc::clone(&frame));
+        let outdated = self
+            .channels
+            .borrow_mut()
+            .broadcast(broadcast, |connection| {
                 if connection.can_flush() {
                     schedule.add(connection, now);
                 }
-            }
-        }
+            });
+        self.resynchronize(broadcast.channel(), &outdated);
     }
 
     fn flush_scheduled(&self, now: Moment) {
@@ -306,10 +353,24 @@ impl Shard {
         }
     }
 
-    /// Replaces the timer of a connection.
+    /// Replaces the timer of a connection for its pings and deadlines.
     fn set_timer(&self, connection: &Connection, after: Duration) {
-        let timer = self.timers.borrow_mut().set(connection.place, after);
-        connection.due.set(timer.due);
+        let mut timers = self.timers.borrow_mut();
+        let due = timers.set(connection.place, Purpose::Liveness, after);
+        connection.due.set(due);
+    }
+
+    /// Lets the connection be checked for what has expired, at the latest after this time. A check
+    /// sets the next timer, so an earlier one is enough. Timers stay until they are due, even when
+    /// they are void, so none is set far ahead.
+    fn set_expiry_timer(&self, connection: &Connection, after: Duration) {
+        let after = after.min(MAX_EXPIRY_TIMER);
+        let mut timers = self.timers.borrow_mut();
+        let current = connection.expiry_due.get();
+        if current == 0 || timers.due(after) < current {
+            let due = timers.set(connection.place, Purpose::Expiry, after);
+            connection.expiry_due.set(due);
+        }
     }
 
     async fn run_timers(self: Rc<Self>) {
@@ -319,11 +380,18 @@ impl Shard {
             ticks.tick().await;
             let due = self.timers.borrow_mut().advance();
             for timer in due {
-                let connection = self.connections.borrow().get(timer.place).cloned();
-                if let Some(connection) = connection
-                    && connection.due.get() == timer.due
-                {
-                    self.on_timer(&connection);
+                let Some(connection) = self.connections.borrow().get(timer.place).cloned() else {
+                    continue;
+                };
+                match timer.purpose {
+                    Purpose::Liveness if connection.due.get() == timer.due => {
+                        self.on_timer(&connection);
+                    }
+                    Purpose::Expiry if connection.expiry_due.get() == timer.due => {
+                        connection.expiry_due.set(0);
+                        connection.add_task(Task::CheckExpiry);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -333,10 +401,7 @@ impl Shard {
         let timeouts = &self.node.config.timeouts;
         if connection.phase.get() == Phase::Connected {
             connection.phase.set(Phase::AwaitingPong);
-            connection.ping(Rc::clone(match connection.encoding {
-                Encoding::Json => &self.json_ping,
-                Encoding::Protobuf => &self.protobuf_ping,
-            }));
+            connection.ping(Rc::clone(&self.pings[connection.wire as usize]));
             return self.set_timer(connection, timeouts.pong);
         }
         let is_excused = connection.take_excuse();
@@ -351,30 +416,43 @@ impl Shard {
         }
     }
 
+    /// Closes the connections, some at a time, so that the clients do not all come to the other
+    /// nodes at once. It takes half of the time that there is, and the rest is for slow clients.
     async fn close_all(&self) {
+        let end = Instant::now() + self.node.config.timeouts.shutdown / 2;
         while !self.connections.borrow().is_empty() {
-            // Other shards may still hand over connections.
-            for (_, connection) in &*self.connections.borrow() {
+            let left = end.saturating_duration_since(Instant::now());
+            let slices = left.as_millis().div_ceil(CLOSE_INTERVAL.as_millis()).max(1) as usize;
+            // Other shards may still hand over connections, so this looks at all of them again.
+            let mut open: Vec<_> = {
+                let connections = self.connections.borrow();
+                let connections = connections.iter().map(|(_, connection)| connection);
+                connections
+                    .filter(|connection| connection.is_open())
+                    .cloned()
+                    .collect()
+            };
+            // Clients without a socket of their own can no longer send, so they go first.
+            open.sort_by_key(|connection| matches!(connection.link, Link::Socket(_)));
+            for connection in open.iter().take(open.len().div_ceil(slices)) {
                 connection.close(&Disconnect::SHUTDOWN);
             }
-            sleep(timers::TICK).await;
+            sleep(CLOSE_INTERVAL).await;
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
+    use std::num::NonZeroU32;
+
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         runtime::{Builder, LocalOptions},
     };
 
     use super::*;
-    use crate::{
-        config::{Namespaces, Timeouts},
-        node::NodeConfig,
-    };
+    use crate::node::{PublishOptions, testing};
 
     pub fn run_on_a_shard(test: impl Future<Output = ()>) {
         let runtime = Builder::new_current_thread()
@@ -384,17 +462,9 @@ mod tests {
     }
 
     fn shards(count: usize) -> (Vec<Rc<Shard>>, Vec<Inbox>) {
-        let config = NodeConfig {
-            namespaces: Namespaces::default(),
-            allow_anonymous: true,
-            timeouts: Timeouts {
-                connect: Duration::from_secs(10),
-                ping_interval: Duration::from_secs(25),
-                pong: Duration::from_secs(8),
-            },
-        };
-        let (node, inboxes) = Node::new(config, count);
-        let node = Arc::new(node);
+        let (mut node, inboxes) = testing::node("[default]", count);
+        let limits = &mut Arc::get_mut(&mut node).unwrap().config.limits;
+        limits.commands_per_second = NonZeroU32::MAX;
         let shards = (0..count as ShardIndex).map(|index| Shard::new(Arc::clone(&node), index));
         (shards.map(Rc::new).collect(), inboxes)
     }
@@ -403,6 +473,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).await;
         (client.unwrap(), listener.accept().await.unwrap().0)
+    }
+
+    fn arrival(stream: TcpStream) -> Arrival {
+        Arrival {
+            stream,
+            wire: Wire::WebSocketJson,
+            headers: ClientHeaders::default(),
+        }
     }
 
     /// Sends a command, and returns whether any reply comes soon.
@@ -430,11 +508,15 @@ mod tests {
             spawn_local(Rc::clone(shard).release_clients());
             shard.node.join("news", 0);
             let data = Bytes::from(vec![b'1'; 5 * 1024 * 1024]);
-            shard.node.publish("news", data, None);
+            let message = testing::message(data);
+            let node = &shard.node;
+            let namespace = node.namespace("news").unwrap();
+            let result = node.publish("news", namespace, message, PublishOptions::default());
+            result.await.unwrap();
             assert!(shard.node.is_congested());
 
             let (mut client, stream) = sockets().await;
-            shard.place(Encoding::Json, stream);
+            shard.place(arrival(stream));
             assert!(!gets_a_reply(&mut client, CONNECT).await);
             let connection = Rc::clone(&shard.connections.borrow()[0]);
             shard.on_timer(&connection);
@@ -452,7 +534,7 @@ mod tests {
         run_on_a_shard(async {
             let (shards, _inboxes) = shards(1);
             let (mut client, stream) = sockets().await;
-            shards[0].place(Encoding::Json, stream);
+            shards[0].place(arrival(stream));
             let ping = [&[0x89, 0xFD, 0, 0, 0, 0][..], &[b'x'; 125]].concat();
             let pings = ping.repeat(100);
             let send_forever = async {
@@ -471,6 +553,48 @@ mod tests {
         });
     }
 
+    /// Every subscription that expires asks for a check.
+    #[test]
+    fn checks_of_what_expires_do_not_pile_up() {
+        run_on_a_shard(async {
+            let (shards, _inboxes) = shards(1);
+            let shard = &shards[0];
+            let (_client, stream) = sockets().await;
+            shard.place(arrival(stream));
+            let connection = Rc::clone(&shard.connections.borrow()[0]);
+            let count = |ticks: u32| {
+                let mut timers = shard.timers.borrow_mut();
+                let due = (0..ticks).flat_map(|_| timers.advance());
+                due.filter(|timer| timer.purpose == Purpose::Expiry).count()
+            };
+            for _ in 0..100 {
+                shard.set_expiry_timer(&connection, Duration::from_hours(24));
+            }
+            // An earlier one is needed as well.
+            shard.set_expiry_timer(&connection, Duration::from_secs(2));
+            assert_eq!(count(8), 1);
+            assert_eq!(
+                count(MAX_EXPIRY_TIMER.div_duration_f64(timers::TICK) as u32),
+                1
+            );
+        });
+    }
+
+    #[test]
+    fn a_client_that_leaves_is_not_counted_as_disconnected() {
+        run_on_a_shard(async {
+            let (shards, _inboxes) = shards(1);
+            let (mut client, stream) = sockets().await;
+            shards[0].place(arrival(stream));
+            assert!(gets_a_reply(&mut client, CONNECT).await);
+            client.write_all(&[0x88, 0x80, 0, 0, 0, 0]).await.unwrap();
+            let mut end = Vec::new();
+            client.read_to_end(&mut end).await.unwrap();
+            assert_eq!(end[..4], [0x88, 2, 0x03, 0xE8]);
+            assert!(shards[0].stats.disconnects.get().is_empty());
+        });
+    }
+
     #[test]
     fn a_shard_with_more_connections_hands_new_ones_over() {
         run_on_a_shard(async {
@@ -481,7 +605,7 @@ mod tests {
             let mut clients = Vec::new();
             for _ in 0..40 {
                 let (mut client, stream) = sockets().await;
-                shards[0].place(Encoding::Json, stream);
+                shards[0].place(arrival(stream));
                 assert!(gets_a_reply(&mut client, CONNECT).await);
                 clients.push(client);
             }

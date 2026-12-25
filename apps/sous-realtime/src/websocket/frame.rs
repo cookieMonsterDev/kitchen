@@ -40,7 +40,7 @@ impl OpCode {
         }
     }
 
-    fn is_control(self) -> bool {
+    pub fn is_control(self) -> bool {
         matches!(self, Self::Close | Self::Ping | Self::Pong)
     }
 }

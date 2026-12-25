@@ -3,14 +3,21 @@
 //! The server is the built binary, or the Docker image named by `TEST_IMAGE`.
 
 mod client;
+mod http;
 mod server;
+mod stream;
+mod token;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+use tokio::time::sleep;
 
 pub use client::Client;
-pub use server::{API_KEY, ServerConfig, run_to_exit};
+pub use http::{HttpConnection, serve};
+pub use server::{API_KEY, Server, ServerConfig, run_to_exit};
+pub use stream::StreamClient;
+pub use token::{TOKEN_SECRET, seconds_from_now, token};
 
 /// Lets this process have as many connections as the system allows. The usual limit is close to
 /// what some tests need.
@@ -25,6 +32,15 @@ pub fn allow_open_files() {
 
 /// How long a test waits for something that should happen.
 pub const PATIENCE: Duration = Duration::from_secs(20);
+
+/// Waits for something that no message announces.
+pub async fn wait_until(what: &str, is_true: impl AsyncFn() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !is_true().await {
+        assert!(Instant::now() < deadline, "still not: {what}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
 
 /// Part of published messages, so that a logged one is noticed.
 pub const CONTENT_MARKER: &str = "content-marker";

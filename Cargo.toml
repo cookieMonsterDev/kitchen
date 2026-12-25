@@ -11,6 +11,7 @@ publish = false
 # Dependencies that apps share. Each app names the features that it needs.
 [workspace.dependencies]
 anyhow = "1.0.105"
+async-trait = "0.1.92"
 axum = { version = "0.8.9", default-features = false }
 base64 = "0.23.1"
 bytes = "1.12.2"
@@ -18,6 +19,13 @@ futures-util = "0.3.34"
 hex = "0.4.3"
 hyper = "1.13.1"
 hyper-util = "0.1.22"
+opentelemetry = { version = "0.33.1", default-features = false }
+opentelemetry-appender-tracing = "0.33.1"
+opentelemetry-http = { version = "0.33.1", default-features = false }
+opentelemetry-otlp = { version = "0.33.1", default-features = false }
+opentelemetry-proto = { version = "0.33.1", default-features = false }
+opentelemetry_sdk = { version = "0.33.1", default-features = false }
+percent-encoding = "2.3.2"
 prost = "0.14.6"
 reqwest = { version = "0.13.5", default-features = false }
 rustix = "1.1.7"

@@ -122,11 +122,13 @@ impl Pace {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{
         super::tests::{run_on_a_shard, sockets},
         *,
     };
-    use crate::protocol::Encoding;
+    use crate::{backend::ClientHeaders, frame::Wire, shard::connection::Link};
 
     #[test]
     fn a_connection_that_has_rested_gets_its_turn_among_busy_ones() {
@@ -134,7 +136,16 @@ mod tests {
             let mut sockets = [sockets().await.0, sockets().await.0].into_iter();
             let mut connection = || {
                 let (_, writer) = sockets.next().unwrap().into_split();
-                Rc::new(Connection::new(Encoding::Json, 0, writer))
+                let link = Link::Socket(writer);
+                let wire = Wire::WebSocketJson;
+                Rc::new(Connection::new(
+                    link,
+                    wire,
+                    ClientHeaders::default(),
+                    0,
+                    1024,
+                    Arc::default(),
+                ))
             };
             let (busy, rested) = (connection(), connection());
             let mut schedule = Schedule::default();

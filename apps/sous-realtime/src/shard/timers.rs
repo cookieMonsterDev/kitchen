@@ -20,6 +20,16 @@ pub struct Timer {
     pub place: usize,
     /// The tick that ends it.
     pub due: u64,
+    pub purpose: Purpose,
+}
+
+/// A connection has at most one timer for each purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// The next ping, or the deadline of the client for `connect` or for its answer to a ping.
+    Liveness,
+    /// The connection or one of its subscriptions may have expired.
+    Expiry,
 }
 
 impl Default for Timers {
@@ -32,13 +42,22 @@ impl Default for Timers {
 }
 
 impl Timers {
-    pub fn set(&mut self, place: usize, after: Duration) -> Timer {
+    /// The tick that ends a timer of this length.
+    pub fn due(&self, after: Duration) -> u64 {
         let ticks = after.as_millis().div_ceil(TICK.as_millis()).max(1);
-        let due = self.now + u64::try_from(ticks).unwrap_or(u64::from(u32::MAX));
-        let timer = Timer { place, due };
-        let slot = self.slot(due);
+        self.now + u64::try_from(ticks).unwrap_or(u64::from(u32::MAX))
+    }
+
+    /// Returns the tick at which the timer is due.
+    pub fn set(&mut self, place: usize, purpose: Purpose, after: Duration) -> u64 {
+        let timer = Timer {
+            place,
+            due: self.due(after),
+            purpose,
+        };
+        let slot = self.slot(timer.due);
         self.slots[slot].push(timer);
-        timer
+        timer.due
     }
 
     /// Moves on by one tick, and returns the timers that are now due.
@@ -63,7 +82,7 @@ mod tests {
         for _ in 0..SLOTS / 2 {
             assert!(timers.advance().is_empty());
         }
-        timers.set(7, after);
+        timers.set(7, Purpose::Liveness, after);
         (1..)
             .find(|_| !timers.advance().is_empty())
             .expect("the timer becomes due")

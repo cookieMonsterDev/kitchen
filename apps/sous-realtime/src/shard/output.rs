@@ -1,5 +1,6 @@
 use std::{cell::RefCell, collections::VecDeque, io, rc::Rc};
 
+use bytes::Bytes;
 use tokio::net::tcp::OwnedWriteHalf;
 
 use crate::frame::Frame;
@@ -68,6 +69,21 @@ impl Output {
             self.advance(sent?);
         }
         Ok(())
+    }
+
+    /// Takes frames from the front, for a transport that writes by itself.
+    pub fn take(&mut self) -> Option<Bytes> {
+        let first = self.frames.front()?.as_bytes();
+        let bytes = if self.frames.len() == 1 || first.len() > WRITE_BYTES {
+            first.clone()
+        } else {
+            COMBINED.with_borrow_mut(|buffer| {
+                let len = self.combine(buffer);
+                Bytes::copy_from_slice(&buffer[..len])
+            })
+        };
+        self.advance(bytes.len());
+        Some(bytes)
     }
 
     /// Copies the frames from the front that fit as a whole, and returns their length.

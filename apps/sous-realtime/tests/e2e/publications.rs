@@ -96,7 +96,6 @@ async fn a_namespace_decides_who_may_do_what() {
         ("subscribe", "closed:1", 103),
         ("publish", "closed:1", 103),
         ("subscribe", "unknown:1", 102),
-        ("subscribe", "", 107),
         ("subscribe", &"a".repeat(256), 107),
     ] {
         let request = json!({ "channel": channel, "data": 1 });
@@ -108,6 +107,8 @@ async fn a_namespace_decides_who_may_do_what() {
         let answer = server.call("publish", publication).await;
         assert_eq!(answer["error"]["code"], code, "{answer}");
     }
+    client.send(json!({ "id": 9, "subscribe": {} })).await;
+    assert_eq!(client.closed().await, (3501, "bad request".to_owned()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -118,7 +119,7 @@ async fn a_client_gets_a_limited_number_of_ordinary_subscriptions() {
     let other_type = json!({ "channel": "news", "type": 1, "data": 1 });
     for method in ["subscribe", "publish"] {
         let reply = client.call(method, other_type.clone()).await;
-        assert_eq!(reply["error"]["code"], 108, "{reply}");
+        assert_eq!(reply["error"]["code"], 103, "{reply}");
     }
 
     for number in 0..128 {
@@ -142,7 +143,7 @@ async fn the_api_needs_a_key() {
     }
 
     let authorization = format!("apikey {API_KEY}");
-    for (request, status) in [(publication, 200), (json!({ "data": 1 }), 400)] {
+    for (request, status) in [(publication, 200), (json!({ "channel": 1 }), 400)] {
         let request = server.request("publish", request);
         let request = request.header("Authorization", &authorization);
         assert_eq!(request.send().await.unwrap().status(), status);

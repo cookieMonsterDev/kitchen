@@ -6,7 +6,12 @@ order: 1
 
 sous-realtime is a self-hosted server that keeps connections to the users of your app and delivers messages to them in real time. It does the job of [Centrifugo](https://centrifugal.dev) and speaks its client protocol, for which there are official client SDKs.
 
-> **Status:** in development. So far one node accepts WebSocket connections without tokens, and delivers what clients or your backend publish. Tests with the official SDKs follow.
+> **Status:** in development. One node has all features below. Activity, user status, webhooks and several nodes follow.
+
+- **Channels** with permissions, history, recovery of missed messages, and presence
+- **Clients** through WebSocket, HTTP streaming or SSE, with JSON or Protobuf
+- **Authentication** with tokens, or by asking your backend
+- **A server API** to publish, and to control connections
 
 ## How it works
 
@@ -17,7 +22,8 @@ sous-realtime is a self-hosted server that keeps connections to the users of you
 ## Where to go next
 
 - [Getting started](../getting-started/) runs a server and sends a first message.
+- [Authentication](../../guides/authentication/) and [Channels](../../guides/channels/) explain what most apps need.
 - [Configuration](../../reference/configuration/) has every setting.
-- [Performance](../../reference/performance/) compares it with Centrifugo.
+- [Compatibility](../../reference/compatibility/) and [Performance](../../reference/performance/) compare it with Centrifugo.
 - [Design decisions](../../internals/design-decisions/) has the reasons behind it.
 - The [glossary](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-realtime/GLOSSARY.md) defines the terms used here.

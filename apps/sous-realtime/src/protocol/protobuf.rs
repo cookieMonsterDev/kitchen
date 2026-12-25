@@ -1,22 +1,11 @@
 //! Protobuf messages, each with its length in front of it.
 
-use std::iter;
-
 use prost::Message;
 
 use super::{Command, DecodeError, Reply};
 
-pub fn commands(frame: &[u8]) -> impl Iterator<Item = Result<Command, DecodeError>> {
-    // A frame without a command is an error, as reading a length from no bytes is.
-    let mut unread = Some(frame);
-    iter::from_fn(move || {
-        let mut bytes = unread.take()?;
-        let command = Command::decode_length_delimited(&mut bytes).map_err(|_| DecodeError);
-        if command.is_ok() && !bytes.is_empty() {
-            unread = Some(bytes);
-        }
-        Some(command)
-    })
+pub fn take_command(message: &mut &[u8]) -> Result<Command, DecodeError> {
+    Command::decode_length_delimited(message).map_err(|_| DecodeError)
 }
 
 pub fn write_reply(reply: &Reply, output: &mut Vec<u8>) {
@@ -33,15 +22,15 @@ mod tests {
 
     use super::{
         super::{
-            ConnectRequest, Empty, HistoryRequest, PresenceRequest, PresenceStatsRequest,
-            PublishRequest, RefreshRequest, RpcRequest, SendRequest, StreamPosition,
-            SubRefreshRequest, SubscribeRequest, UnsubscribeRequest,
+            ChannelRequest, ConnectRequest, ConnectResult, Empty, Encoding, HistoryRequest,
+            PublishRequest, RefreshRequest, RpcRequest, StreamPosition, SubRefreshRequest,
+            SubscribeEntry, SubscribeRequest, SubscribeResult, tests::read_all,
         },
         *,
     };
 
     fn read(frame: &[u8]) -> Vec<Option<Command>> {
-        commands(frame).map(Result::ok).collect()
+        read_all(Encoding::Protobuf, frame)
     }
 
     /// A field with a number below 16 and a value below 128.
@@ -76,6 +65,7 @@ mod tests {
             positioned: true,
             recoverable: true,
             join_leave: true,
+            tags_filter: Some(Empty {}),
             flag: 2,
             kind: 1,
         };
@@ -89,6 +79,7 @@ mod tests {
             number(9, 1),
             number(10, 1),
             number(11, 1),
+            bytes(13, bytes(1, "eq")),
             number(14, 2),
             number(15, 1),
         ]
@@ -110,14 +101,12 @@ mod tests {
             bytes(6, [bytes(1, "k"), bytes(2, "v")].concat()),
         ]
         .concat();
-        let unsubscribe = UnsubscribeRequest { channel: text("c") };
+        let channel = ChannelRequest { channel: text("c") };
         let publish = PublishRequest {
             channel: text("c"),
             data: payload(),
             kind: 1,
         };
-        let presence = PresenceRequest { channel: text("c") };
-        let presence_stats = PresenceStatsRequest { channel: text("c") };
         let history = HistoryRequest {
             channel: text("c"),
             limit: 9,
@@ -137,7 +126,6 @@ mod tests {
         let sub_refresh = SubRefreshRequest {
             channel: text("c"),
             token: text("t"),
-            kind: 1,
         };
         let rpc = RpcRequest {
             data: payload(),
@@ -148,18 +136,18 @@ mod tests {
         let expected = [
             (bytes(4, connect_bytes), Command { connect: Some(connect), ..Default::default() }),
             (bytes(5, subscribe_bytes), Command { subscribe: Some(subscribe), ..Default::default() }),
-            (bytes(6, bytes(1, "c")), Command { unsubscribe: Some(unsubscribe), ..Default::default() }),
+            (bytes(6, bytes(1, "c")), Command { unsubscribe: Some(channel.clone()), ..Default::default() }),
             (
                 bytes(7, [bytes(1, "c"), bytes(2, payload()), number(3, 1)].concat()),
                 Command { publish: Some(publish), ..Default::default() },
             ),
-            (bytes(8, bytes(1, "c")), Command { presence: Some(presence), ..Default::default() }),
-            (bytes(9, bytes(1, "c")), Command { presence_stats: Some(presence_stats), ..Default::default() }),
+            (bytes(8, bytes(1, "c")), Command { presence: Some(channel.clone()), ..Default::default() }),
+            (bytes(9, bytes(1, "c")), Command { presence_stats: Some(channel), ..Default::default() }),
             (bytes(10, history_bytes), Command { history: Some(history), ..Default::default() }),
             (bytes(11, ""), Command { ping: Some(Empty {}), ..Default::default() }),
             (
                 bytes(12, bytes(1, payload())),
-                Command { send: Some(SendRequest { data: payload() }), ..Default::default() },
+                Command { send: Some(Empty {}), ..Default::default() },
             ),
             (
                 bytes(13, [bytes(1, payload()), bytes(2, "m")].concat()),
@@ -203,6 +191,26 @@ mod tests {
         let mut output = Vec::new();
         write_reply(&Reply::default(), &mut output);
         assert_eq!(output, [0]);
+    }
+
+    #[test]
+    fn a_channel_about_which_there_is_nothing_to_say_has_an_empty_result() {
+        let entry = SubscribeEntry {
+            channel: "c".to_owned(),
+            result: SubscribeResult::default(),
+        };
+        let connect = ConnectResult {
+            subs: vec![entry],
+            ..Default::default()
+        };
+        let reply = Reply {
+            connect: Some(connect),
+            ..Default::default()
+        };
+        let mut output = Vec::new();
+        write_reply(&reply, &mut output);
+        let entry = [bytes(1, "c"), bytes(2, "")].concat();
+        assert_eq!(output, delimited(bytes(5, bytes(6, entry))));
     }
 
     #[test]

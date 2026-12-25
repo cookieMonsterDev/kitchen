@@ -6,7 +6,7 @@ The domain language of this app. Use these words in code, docs, and reviews. The
 
 **Connection**:
 One open link between a client and a node, with an ID of its own. A client that comes back gets a new one.
-_Avoid_: session, socket
+_Avoid_: socket
 
 **Client**:
 The program at the other end of a connection, usually an SDK in a browser or an app.
@@ -25,8 +25,24 @@ A connection without a user.
 _Avoid_: guest
 
 **Stranger**:
-A new connection that has neither become a WebSocket nor brought a request with an API key.
+An HTTP connection that has neither become a WebSocket or a stream nor brought a request with an API key. One that sends commands of a client becomes a stranger again afterwards, but the newest. When there are too many, the oldest ends.
 _Avoid_: unknown client
+
+**Identity**:
+Who is behind a connection: the user, and what is known about them. It is there once `connect` was accepted.
+_Avoid_: session
+
+**Token**:
+A JWT with which a client connects or subscribes. The backend or an identity provider signs it.
+_Avoid_: API key
+
+**Session**:
+What tells the server which connection a request belongs to, when a client sends with requests of their own.
+_Avoid_: using it for a connection
+
+**Expiry**:
+The end of the time for which a connection or a subscription was allowed. It can be refreshed before.
+_Avoid_: timeout
 
 ## Channels
 
@@ -46,6 +62,38 @@ _Avoid_: membership, listener
 One message that was published to a channel.
 _Avoid_: event, post
 
+**History**:
+The last publications of a channel, limited by number and age.
+_Avoid_: log, archive
+
+**Offset**:
+The number of a publication in the history of its channel. Each is one more than the last.
+_Avoid_: ID, sequence
+
+**Epoch**:
+A name for one run of offsets. A channel gets a new one when its history was lost.
+_Avoid_: generation, version
+
+**Position**:
+An offset with its epoch: how far a client, or a channel, is.
+_Avoid_: cursor
+
+**Recovery**:
+Giving a client that comes back the publications after its position.
+_Avoid_: replay, resume
+
+**Idle channel**:
+A channel without subscribers and messages, of which the node remembers only the position.
+_Avoid_: empty channel, unused channel
+
+**Presence**:
+Who is subscribed to a channel.
+_Avoid_: roster
+
+**Personal channel**:
+A channel for one user, to which the server subscribes all connections of that user.
+_Avoid_: private channel (that is one with `$`, which needs a token)
+
 ## Protocol
 
 **Command**:
@@ -59,6 +107,14 @@ _Avoid_: response (that is one of HTTP)
 **Push**:
 A message to a client that answers no command, such as a publication.
 _Avoid_: notification
+
+**Transport**:
+How a client is connected: WebSocket, HTTP streaming or SSE.
+_Avoid_: protocol
+
+**Stream**:
+A connection over HTTP streaming or SSE, whose output is the body of a response.
+_Avoid_: using it for the history of a channel in the documentation
 
 **Encoding**:
 How a connection writes its messages: JSON or Protobuf.
@@ -85,6 +141,14 @@ _Avoid_: overloaded, blocked (that is a client whose connection is full)
 **Server API**:
 The HTTP requests with which the backend controls a node, such as `publish`.
 _Avoid_: HTTP API (clients can use HTTP too)
+
+**Question**:
+An HTTP request to the backend about what a client may do. Centrifugo calls it a proxy event.
+_Avoid_: webhook, callback
+
+**Grant**:
+What a client gets with the permission for something, such as its info in a channel.
+_Avoid_: capability
 
 **API key**:
 A credential of the backend for the server API.

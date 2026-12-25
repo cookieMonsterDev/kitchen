@@ -31,6 +31,12 @@ docker build -f apps/sous-realtime/Dockerfile -t sous-realtime:test .
 TEST_IMAGE=sous-realtime:test cargo test -p sous-realtime --test e2e
 ```
 
+The tests with the official SDKs of Centrifugo need Node.js, pnpm and Python. [Their README](tests/sdk/README.md) explains them:
+
+```sh
+apps/sous-realtime/scripts/test-sdk.sh
+```
+
 The [comparison with Centrifugo](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/performance/#how-it-was-measured) needs Docker too. It can also compare a change with an earlier build, to which you have given a tag:
 
 ```sh

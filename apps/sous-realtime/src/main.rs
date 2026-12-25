@@ -1,18 +1,23 @@
+mod access;
 mod api;
+mod auth;
+mod backend;
 mod codes;
 mod config;
 mod frame;
 mod healthcheck;
 mod node;
+mod outgoing;
 mod protocol;
+mod rate;
 mod server;
 mod shard;
+mod telemetry;
 mod websocket;
 
 use std::{ffi::OsStr, process::ExitCode};
 
 use tracing::{error, warn};
-use tracing_subscriber::fmt;
 
 use config::Config;
 
@@ -47,17 +52,17 @@ fn in_runtime(command: impl Future<Output = anyhow::Result<()>>) -> anyhow::Resu
 
 async fn serve() -> anyhow::Result<()> {
     let mut config = Config::from_env()?;
-    fmt()
-        .json()
-        .flatten_event(true)
-        .with_env_filter(std::mem::take(&mut config.log_filter))
-        .init();
+    let telemetry = telemetry::init(
+        std::mem::take(&mut config.log_filter),
+        config.telemetry.take(),
+    )?;
     for name in &config.unknown_variables {
         warn!(name, "ignoring an unknown configuration variable");
     }
-    let result = server::run(config).await;
+    let result = server::run(config, &telemetry).await;
     if let Err(error) = &result {
         error!(error = format!("{error:#}"), "stopped by an error");
     }
+    telemetry.shutdown().await;
     result
 }

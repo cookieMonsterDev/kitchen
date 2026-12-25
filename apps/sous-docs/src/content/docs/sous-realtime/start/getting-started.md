@@ -29,14 +29,25 @@ Anybody who reaches this server can subscribe to every channel, so use this conf
 
 ## Connect a client
 
-Clients speak JSON over WebSocket. With any WebSocket client, such as [websocat](https://github.com/vi/websocat), open `ws://localhost:8080/connection/websocket` from another terminal and send two commands:
+Clients use one of the [official SDKs](https://centrifugal.dev/docs/transports/client_sdk) of Centrifugo. With JavaScript and [Node.js](https://nodejs.org) 22 or newer:
 
-```json
-{"id":1,"connect":{}}
-{"id":2,"subscribe":{"channel":"news"}}
+```sh
+mkdir client && cd client
+npm init -y && npm install centrifuge
 ```
 
-The server answers each with the same `id`. It sends `{}` every 25 seconds, and disconnects a client that does not answer with `{}` within 8 seconds.
+```js
+// client.mjs
+import { Centrifuge } from "centrifuge";
+
+const client = new Centrifuge("ws://localhost:8080/connection/websocket");
+const news = client.newSubscription("news");
+news.on("publication", ({ data }) => console.log(data));
+news.subscribe();
+client.connect();
+```
+
+Run it with `node client.mjs` in another terminal. In a browser, also allow the address of your page with `SOUS_REALTIME_ALLOWED_ORIGINS`, such as `http://localhost:3000`.
 
 ## Publish a message
 
@@ -47,8 +58,9 @@ curl http://localhost:8080/api/publish \
   -d '{"channel":"news","data":{"text":"hello"}}'
 ```
 
-The answer is `{"result":{}}`, and the client gets:
+The answer is `{"result":{}}`, and the client prints `{ text: 'hello' }`.
 
-```json
-{"push":{"channel":"news","pub":{"data":{"text":"hello"}}}}
-```
+## Next steps
+
+- Let only your users in, with [tokens](../../guides/authentication/#tokens).
+- Decide who may use which [channel](../../guides/channels/#who-may-subscribe), and turn on history and recovery.

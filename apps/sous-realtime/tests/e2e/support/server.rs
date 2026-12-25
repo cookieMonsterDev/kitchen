@@ -9,12 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::time::sleep;
 
-use super::{CONTENT_MARKER, PATIENCE};
+use super::{CONTENT_MARKER, PATIENCE, TOKEN_SECRET};
 
 pub const API_KEY: &str = "e2e-api-key-secret";
 
@@ -29,9 +29,13 @@ allow_publish_for_client = true
 allow_publish_for_anonymous = true
 
 [closed]
+
+[half]
+allow_subscribe_for_client = true
+allow_subscribe_for_anonymous = true
 ";
 
-fn image() -> Option<String> {
+pub fn image() -> Option<String> {
     std::env::var("TEST_IMAGE").ok()
 }
 
@@ -50,6 +54,7 @@ impl ServerConfig {
         config
             // The most detailed level, because the output is searched for secrets.
             .set("LOG", "trace")
+            .set("TOKEN_HMAC_SECRET", TOKEN_SECRET)
             // More than one, so that messages cross between them.
             .set("WORKERS", 3)
             .set("ALLOW_ANONYMOUS", true)
@@ -61,9 +66,13 @@ impl ServerConfig {
     }
 
     /// Sets the variable `SOUS_REALTIME_<name>`.
-    pub fn set(mut self, name: &str, value: impl Display) -> Self {
-        let name = format!("SOUS_REALTIME_{name}");
-        self.variables.insert(name, value.to_string());
+    pub fn set(self, name: &str, value: impl Display) -> Self {
+        self.set_standard(&format!("SOUS_REALTIME_{name}"), value)
+    }
+
+    /// Sets a variable that is not only for sous-realtime.
+    pub fn set_standard(mut self, name: &str, value: impl Display) -> Self {
+        self.variables.insert(name.to_owned(), value.to_string());
         self
     }
 
@@ -115,6 +124,18 @@ impl Server {
         response.json().await.unwrap()
     }
 
+    /// Calls a method of the server API that must work, and returns its result.
+    pub async fn result(&self, method: &str, request: Value) -> Value {
+        let mut answer = self.call(method, request).await;
+        assert!(answer["result"].is_object(), "{method}: {answer}");
+        answer["result"].take()
+    }
+
+    pub async fn publish(&self, channel: &str, data: impl Into<Value>) {
+        let publication = json!({ "channel": channel, "data": data.into() });
+        self.result("publish", publication).await;
+    }
+
     /// A request to the server API that has no key yet.
     pub fn request(&self, method: &str, request: Value) -> reqwest::RequestBuilder {
         let url = format!("http://{}/api/{method}", self.address);
@@ -134,6 +155,11 @@ impl Server {
             .env_clear()
             .env("SOUS_REALTIME_LISTEN_ADDR", &self.address);
         output_of(process)
+    }
+
+    /// Sends `SIGTERM` without waiting for the exit.
+    pub fn request_stop(&self) {
+        send_sigterm(&self.process);
     }
 
     /// Sends `SIGTERM`, expects a successful exit and returns the time it took.
@@ -186,7 +212,7 @@ impl Server {
             assert!(entry.is_ok(), "not a JSON log line: {line}");
         }
         for line in self.output().lines() {
-            let leak = [API_KEY, CONTENT_MARKER]
+            let leak = [API_KEY, TOKEN_SECRET, CONTENT_MARKER]
                 .into_iter()
                 .find(|text| line.contains(text));
             assert_eq!(leak, None, "leaked by the server: {line}");
@@ -257,7 +283,8 @@ fn server_command(port: u16, variables: &BTreeMap<String, String>) -> Command {
     let mut command = Command::new("docker");
     command
         .args(["run", "--rm", "--name", &container_name(port)])
-        .arg(format!("--publish=127.0.0.1:{port}:8080"));
+        .arg(format!("--publish=127.0.0.1:{port}:8080"))
+        .arg("--add-host=host.docker.internal:host-gateway");
     for (name, value) in variables {
         command.args(["--env", name]).env(name, value);
     }

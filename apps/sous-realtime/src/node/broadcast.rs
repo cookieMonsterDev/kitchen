@@ -1,42 +1,36 @@
 use std::sync::OnceLock;
 
-use bytes::Bytes;
-
 use crate::{
-    frame::Frame,
-    protocol::{ClientInfo, Encoding, NotJson, Publication, Push, Reply},
+    frame::{Frame, Wire},
+    protocol::{NotJson, Push, Reply, StreamPosition},
 };
 
-/// A message for all subscribers of a channel. It is encoded at most once for each encoding, and
+/// A message for all subscribers of a channel. It is encoded at most once for each [`Wire`], and
 /// all connections send the same bytes.
 pub struct Broadcast {
     message: Reply,
+    /// Where the channel is after it. Zero for what is not in the history.
+    pub position: StreamPosition,
     /// About how much memory it takes.
     size: usize,
-    json: OnceLock<Option<Frame>>,
-    protobuf: OnceLock<Option<Frame>>,
+    frames: [OnceLock<Option<Frame>>; Wire::ALL.len()],
 }
 
 impl Broadcast {
-    pub fn publication(channel: &str, data: Bytes, info: Option<ClientInfo>) -> Self {
-        let size = size_of::<Self>() + channel.len() + data.len();
-        let push = Push {
-            channel: channel.to_owned(),
-            publication: Some(Publication {
-                data,
-                info,
-                ..Publication::default()
-            }),
-            ..Push::default()
-        };
+    pub fn new(channel: &str, push: Push, position: StreamPosition) -> Self {
+        let payload = push.publication.as_ref();
+        let payload = payload.map_or(0, |publication| publication.data.len());
         Self {
             message: Reply {
-                push: Some(push),
+                push: Some(Push {
+                    channel: channel.to_owned(),
+                    ..push
+                }),
                 ..Reply::default()
             },
-            size,
-            json: OnceLock::new(),
-            protobuf: OnceLock::new(),
+            position,
+            size: size_of::<Self>() + channel.len() + payload,
+            frames: Default::default(),
         }
     }
 
@@ -49,12 +43,14 @@ impl Broadcast {
         self.size
     }
 
-    pub fn frame(&self, encoding: Encoding) -> Result<Frame, NotJson> {
-        let cell = match encoding {
-            Encoding::Json => &self.json,
-            Encoding::Protobuf => &self.protobuf,
-        };
-        cell.get_or_init(|| Frame::reply(encoding, &self.message).ok())
+    pub fn is_join_or_leave(&self) -> bool {
+        let push = self.message.push.as_ref();
+        push.is_some_and(|push| push.join.is_some() || push.leave.is_some())
+    }
+
+    pub fn frame(&self, wire: Wire) -> Result<Frame, NotJson> {
+        self.frames[wire as usize]
+            .get_or_init(|| Frame::reply(wire, &self.message).ok())
             .clone()
             .ok_or(NotJson)
     }

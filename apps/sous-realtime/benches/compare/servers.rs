@@ -26,6 +26,8 @@ allow_publish_for_client = true
 allow_publish_for_anonymous = true
 ";
 
+const NO_LIMIT: &str = "4294967295";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     SousRealtime,
@@ -117,6 +119,8 @@ impl Server {
                 ("SOUS_REALTIME_API_KEYS", API_KEYS_OF_SOUS_REALTIME),
                 ("SOUS_REALTIME_NAMESPACES", NAMESPACES_OF_SOUS_REALTIME),
                 ("SOUS_REALTIME_ALLOW_ANONYMOUS", "true"),
+                // Publishers send as fast as they can.
+                ("SOUS_REALTIME_MAX_COMMANDS_PER_SECOND", NO_LIMIT),
             ],
             Kind::Centrifugo if scenario == "idle" => [CENTRIFUGO, CENTRIFUGO_IDLE].concat(),
             Kind::Centrifugo => CENTRIFUGO.to_vec(),

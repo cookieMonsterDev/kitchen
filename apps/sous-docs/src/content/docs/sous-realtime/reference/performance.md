@@ -1,7 +1,7 @@
 ---
 title: Performance
 description: How fast sous-realtime is, what a connection costs, and how it compares with Centrifugo.
-order: 2
+order: 4
 ---
 
 On the same two CPUs, sous-realtime passes on 2.3 to 19 times as many messages as Centrifugo before it falls behind. An idle connection needs a fifth of the memory, and new connections half the CPU time. At a light load both are fast, and for the slowest messages Centrifugo is sometimes faster.
@@ -111,6 +111,7 @@ cargo bench -p sous-realtime --bench compare -- --runs 3 --highest-rate --set se
 
 - **Machine:** an Apple M5 with 10 cores and 32 GB of memory. Docker Desktop runs Linux in a virtual machine with 6 CPUs.
 - **Centrifugo:** version 6.10.6, the latest stable release, with its default settings for messages. For idle connections it uses the write buffer pool and small read buffers that its documentation recommends, and collects its garbage before the memory is read. Its license, Apache 2.0, allows publishing results.
+- **sous-realtime** has its default settings too, except that a client may send more commands per second. Centrifugo does not limit them by default.
 - **Both servers** get 2 CPUs and 4 GB of memory, the same protocol and the same messages with 128 bytes of data in JSON. They run one after another in alternating order, each time in a new container.
 - **The load generator** has 2 CPUs of its own. It never sleeps while there are messages, because the server would otherwise pay for waking it. It reports how busy it is, and the results say when it was the limit.
 - **Latency** counts from the time when a message should have been sent until a subscriber has it. A server that falls behind cannot hide it by slowing down the generator.

@@ -35,6 +35,13 @@ impl EnvReader {
         reader
     }
 
+    /// Variables without [`PREFIX`], for tests.
+    #[cfg(test)]
+    pub fn of(variables: &[(&str, &str)]) -> Self {
+        let variables = variables.iter();
+        Self::new(variables.map(|(name, value)| (format!("{PREFIX}{name}").into(), value.into())))
+    }
+
     /// Returns the value of `name`, or the contents of the file named by `name_FILE`.
     /// An empty value counts as unset.
     pub fn optional(&mut self, name: &str) -> Option<String> {
@@ -66,13 +73,18 @@ impl EnvReader {
     where
         T: FromStr<Err: Display>,
     {
-        let Some(text) = self.optional(name) else {
-            return default;
-        };
-        text.parse().unwrap_or_else(|error| {
-            self.problem(name, format!("is invalid: {error}"));
-            default
-        })
+        self.optional_parsed(name).unwrap_or(default)
+    }
+
+    /// Like [`Self::parsed`], without a default.
+    pub fn optional_parsed<T>(&mut self, name: &str) -> Option<T>
+    where
+        T: FromStr<Err: Display>,
+    {
+        self.optional(name)?
+            .parse()
+            .map_err(|error| self.problem(name, format!("is invalid: {error}")))
+            .ok()
     }
 
     /// Parses `name` as a TOML document when it is set.
@@ -82,7 +94,8 @@ impl EnvReader {
             .map_err(|error| {
                 let start = error.span().map_or(0, |span| span.start);
                 let line = text[..start].matches('\n').count() + 1;
-                let hint = safe_hint(error.message());
+                let hint = safe_hint(error.message())
+                    .unwrap_or_else(|| "is not valid TOML for this setting".to_owned());
                 self.problem(name, format!("line {line}: {hint}"));
             })
             .ok()
@@ -110,35 +123,25 @@ impl EnvReader {
     }
 }
 
-/// Takes the part of a TOML error that comes from the types of this app. The rest can quote the
-/// value or the name that it is about.
-fn safe_hint(message: &str) -> String {
+/// Takes the part of an error of Serde that comes from the types of this app. The rest can quote
+/// the value or the name that it is about.
+pub fn safe_hint(message: &str) -> Option<String> {
     if message.starts_with("missing field ") {
-        return message.to_owned();
+        return Some(message.to_owned());
     }
-    message.rsplit_once(", expected ").map_or_else(
-        || "is not valid TOML for this setting".to_owned(),
-        |(_, expected)| format!("expected {expected}"),
-    )
+    let (_, expected) = message.rsplit_once(", expected ")?;
+    Some(format!("expected {expected}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn reader(variables: &[(&str, &str)]) -> EnvReader {
-        EnvReader::new(
-            variables
-                .iter()
-                .map(|(name, value)| (format!("{PREFIX}{name}").into(), value.into())),
-        )
-    }
-
     #[test]
     fn reads_a_secret_from_a_file() {
         let file = tempfile::NamedTempFile::new().unwrap();
         fs::write(&file, "from-file\n").unwrap();
-        let mut env = reader(&[("TOKEN_FILE", file.path().to_str().unwrap())]);
+        let mut env = EnvReader::of(&[("TOKEN_FILE", file.path().to_str().unwrap())]);
 
         assert_eq!(env.optional("TOKEN").as_deref(), Some("from-file"));
         assert_eq!(env.finish(), (vec![], vec![]));
@@ -146,7 +149,7 @@ mod tests {
 
     #[test]
     fn rejects_a_value_given_twice() {
-        let mut env = reader(&[("TOKEN", "a"), ("TOKEN_FILE", "/b")]);
+        let mut env = EnvReader::of(&[("TOKEN", "a"), ("TOKEN_FILE", "/b")]);
         env.optional("TOKEN");
         assert_eq!(
             env.finish().0,
@@ -156,7 +159,7 @@ mod tests {
 
     #[test]
     fn collects_every_problem() {
-        let mut env = reader(&[("COUNT", "many"), ("KEY_FILE", "/does/not/exist")]);
+        let mut env = EnvReader::of(&[("COUNT", "many"), ("KEY_FILE", "/does/not/exist")]);
         assert_eq!(env.parsed("COUNT", 3_u32), 3);
         env.optional("KEY");
 
@@ -185,7 +188,7 @@ mod tests {
             ("a = hunter2", "line 1: "),
             ("[a]\ndigest = 'hunter2", "line 2: "),
         ] {
-            let mut env = reader(&[("ENTRIES", toml)]);
+            let mut env = EnvReader::of(&[("ENTRIES", toml)]);
             let entries = env.optional_toml::<BTreeMap<String, Entry>>("ENTRIES");
             assert!(entries.is_none(), "{toml}");
             let problem = env.finish().0.concat();
@@ -197,7 +200,7 @@ mod tests {
 
     #[test]
     fn reports_unknown_variables() {
-        let (_, unknown) = reader(&[("TYPO", "1")]).finish();
+        let (_, unknown) = EnvReader::of(&[("TYPO", "1")]).finish();
         assert_eq!(unknown, ["SOUS_REALTIME_TYPO"]);
     }
 }

@@ -1,43 +1,27 @@
-use std::{
-    collections::HashMap,
-    hash::{BuildHasher, RandomState},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-};
+use std::{collections::HashMap, sync::Arc};
 
-use super::ShardIndex;
-
-/// Channels with the same stripe wait for each other, others do not.
-const STRIPES: usize = 256;
-
-type Stripe = HashMap<Arc<str>, Vec<ShardIndex>, RandomState>;
+use super::{ShardIndex, stripes::Stripes};
 
 /// The channels that have subscribers on this node, and the shards where these are.
-pub struct Channels {
-    hasher: RandomState,
-    stripes: Box<[Mutex<Stripe>]>,
-}
-
-impl Default for Channels {
-    fn default() -> Self {
-        Self {
-            hasher: RandomState::new(),
-            stripes: (0..STRIPES).map(|_| Mutex::default()).collect(),
-        }
-    }
-}
+#[derive(Default)]
+pub struct Channels(Stripes<HashMap<Arc<str>, Vec<ShardIndex>>>);
 
 impl Channels {
     /// Calls `use_shards` with the shards of the channel, if it has any. Calls for one channel do
     /// not overlap, so messages that they send arrive in the same order everywhere.
     pub fn with(&self, channel: &str, use_shards: impl FnOnce(&[ShardIndex])) {
-        let stripe = self.stripe(channel);
+        let stripe = self.0.of(channel);
         if let Some(shards) = stripe.get(channel) {
             use_shards(shards);
         }
     }
 
+    pub fn contains(&self, channel: &str) -> bool {
+        self.0.of(channel).contains_key(channel)
+    }
+
     pub fn join(&self, channel: &str, shard: ShardIndex) -> Arc<str> {
-        let mut stripe = self.stripe(channel);
+        let mut stripe = self.0.of(channel);
         let name = match stripe.get_key_value(channel) {
             Some((name, _)) => Arc::clone(name),
             None => Arc::from(channel),
@@ -49,22 +33,22 @@ impl Channels {
         name
     }
 
-    pub fn leave(&self, channel: &str, shard: ShardIndex) {
-        let mut stripe = self.stripe(channel);
+    /// Returns whether no shard is left.
+    pub fn leave(&self, channel: &str, shard: ShardIndex) -> bool {
+        let mut stripe = self.0.of(channel);
         let Some(shards) = stripe.get_mut(channel) else {
-            return;
+            return true;
         };
         shards.retain(|other| *other != shard);
-        if shards.is_empty() {
+        let is_empty = shards.is_empty();
+        if is_empty {
             stripe.remove(channel);
         }
+        is_empty
     }
 
-    fn stripe(&self, channel: &str) -> MutexGuard<'_, Stripe> {
-        let index = self.hasher.hash_one(channel) as usize % STRIPES;
-        self.stripes[index]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    pub fn len(&self) -> u32 {
+        self.0.sum(HashMap::len)
     }
 }
 
@@ -86,9 +70,11 @@ mod tests {
         channels.join("news", 3);
         assert_eq!(shards(&channels, "news"), [0, 3]);
 
-        channels.leave("news", 0);
+        assert!(!channels.leave("news", 0));
         assert_eq!(shards(&channels, "news"), [3]);
-        channels.leave("news", 3);
+        assert!(channels.contains("news"));
+        assert!(channels.leave("news", 3));
         assert!(shards(&channels, "news").is_empty());
+        assert!(!channels.contains("news"));
     }
 }

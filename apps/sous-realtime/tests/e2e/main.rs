@@ -1,10 +1,20 @@
 //! Black-box tests of the running server. They rely only on what sous-docs promises.
 
+mod backend;
+mod channels;
 mod connections;
+mod control;
+mod history;
+mod limits;
 mod publications;
 mod support;
+mod telemetry;
+mod tokens;
+mod transports;
 
-use support::{ServerConfig, run_to_exit};
+use std::time::Duration;
+
+use support::{HttpConnection, ServerConfig, run_to_exit};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answers_health_checks_and_stops_on_sigterm() {
@@ -13,6 +23,16 @@ async fn answers_health_checks_and_stops_on_sigterm() {
     assert_eq!(server.status("/health/ready").await, Some(200));
     assert!(server.run_beside("healthcheck").status.success());
     server.stop();
+}
+
+/// A proxy keeps connections open that carry no request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_http_connection_does_not_delay_the_shutdown() {
+    let server = ServerConfig::new().start().await;
+    let mut idle = HttpConnection::open(&server.address).await;
+    assert_eq!(idle.status("/health/ready").await, 200);
+    let stopped = tokio::task::spawn_blocking(move || server.stop());
+    assert!(stopped.await.unwrap() < Duration::from_secs(2));
 }
 
 #[test]

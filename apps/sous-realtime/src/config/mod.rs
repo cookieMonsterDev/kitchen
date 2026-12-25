@@ -1,35 +1,61 @@
 //! Process configuration, read once at startup from environment variables.
 
 mod api_keys;
+mod backend;
+mod duration;
 mod env;
+mod limits;
 mod namespaces;
+mod origins;
+mod secret;
+mod telemetry;
+mod tokens;
 
 use std::{
-    collections::BTreeSet,
-    ffi::OsString,
     net::{Ipv4Addr, SocketAddr},
     num::{NonZeroU32, NonZeroUsize},
     thread::available_parallelism,
     time::Duration,
 };
 
+use rustix::system::uname;
 use tracing_subscriber::EnvFilter;
 
 use env::EnvReader;
 
-pub use api_keys::SecretHash;
-pub use namespaces::{DataFormat, Namespace, Namespaces};
+#[cfg(test)]
+pub use api_keys::api_keys;
+pub use api_keys::{ApiKey, ApiKeys, ApiMethod, SecretHash};
+pub use backend::{BackendSettings, EndpointSettings};
+pub use env::safe_hint;
+pub use limits::Limits;
+pub use namespaces::{
+    Namespace, Namespaces, PRIVATE_PREFIX, Permission, is_for_user, personal_channel, split,
+};
+pub use origins::AllowedOrigins;
+pub use secret::Secret;
+pub use telemetry::TelemetryConfig;
+pub use tokens::{KeySource, TokenRules, TokenSettings};
 
 pub struct Config {
     pub listen_addr: SocketAddr,
+    /// What the server API calls this node, next to an ID that no other node has.
+    pub node_name: String,
     /// Threads that serve connections.
     pub workers: NonZeroUsize,
-    pub api_keys: BTreeSet<SecretHash>,
+    pub api_keys: ApiKeys,
     pub namespaces: Namespaces,
     /// Whether clients may connect without a token.
     pub allow_anonymous: bool,
+    pub allowed_origins: AllowedOrigins,
+    /// The namespace of the channels that each user has for themselves, if there are any.
+    pub personal_namespace: Option<String>,
+    pub tokens: TokenSettings,
+    pub backend: BackendSettings,
+    pub limits: Limits,
     pub log_filter: EnvFilter,
-    pub shutdown_timeout: Duration,
+    /// Set when telemetry is exported.
+    pub telemetry: Option<TelemetryConfig>,
     pub timeouts: Timeouts,
     /// Variables with the app's prefix that no setting uses, reported once logging works.
     pub unknown_variables: Vec<String>,
@@ -43,6 +69,8 @@ pub struct Timeouts {
     pub ping_interval: Duration,
     /// Time to answer a ping.
     pub pong: Duration,
+    /// Time for all clients to leave when the server stops.
+    pub shutdown: Duration,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -68,30 +96,50 @@ fn listen_addr(env: &mut EnvReader) -> SocketAddr {
 
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_variables(std::env::vars_os())
+        Self::read(EnvReader::new(std::env::vars_os()))
     }
 
-    fn from_variables(
-        variables: impl IntoIterator<Item = (OsString, OsString)>,
-    ) -> Result<Self, ConfigError> {
-        let mut env = EnvReader::new(variables);
-
+    fn read(mut env: EnvReader) -> Result<Self, ConfigError> {
         let listen_addr = listen_addr(&mut env);
+        let node_name = env
+            .optional("NODE_NAME")
+            .unwrap_or_else(|| uname().nodename().to_string_lossy().into_owned());
         let workers = env.parsed(
             "WORKERS",
             available_parallelism().unwrap_or(NonZeroUsize::MIN),
         );
-        let api_keys = env
-            .optional_toml("API_KEYS")
-            .and_then(|entries| resolved(&mut env, "API_KEYS", api_keys::resolve(entries)))
-            .unwrap_or_default();
         let namespaces = env
             .optional_toml("NAMESPACES")
             .and_then(|entries| resolved(&mut env, "NAMESPACES", namespaces::resolve(entries)))
             .unwrap_or_default();
+        let api_keys = api_keys::read(&mut env, &namespaces);
         let allow_anonymous = env.parsed("ALLOW_ANONYMOUS", false);
+        let allowed_origins = origins::read(&mut env);
+        let personal_namespace = env.optional("PERSONAL_CHANNEL_NAMESPACE");
+        if let Some(name) = &personal_namespace {
+            match namespaces.get(name) {
+                None => env.problem(
+                    "PERSONAL_CHANNEL_NAMESPACE",
+                    "must be the name of a namespace",
+                ),
+                Some(namespace) if namespace.opens_personal_channels() => env.problem(
+                    "PERSONAL_CHANNEL_NAMESPACE",
+                    "names a namespace that lets clients read the channels of others. There, \
+                     allow_subscribe_for_client needs allow_user_limited_channels, and \
+                     allow_history_for_subscriber and allow_presence_for_subscriber replace the \
+                     settings for every client",
+                ),
+                Some(_) => {}
+            }
+        }
+        let tokens = tokens::read(&mut env);
+        let backend: BackendSettings = env.optional_toml("BACKEND").unwrap_or_default();
+        if let Err(problem) = backend.check(&namespaces) {
+            env.problem("BACKEND", problem);
+        }
+        let limits = Limits::read(&mut env);
         let log_filter = env.parsed("LOG", EnvFilter::new("info"));
-        let shutdown_timeout = seconds(&mut env, "SHUTDOWN_TIMEOUT_SECONDS", 30);
+        let telemetry = telemetry::read(&mut env);
         let timeouts = timeouts(&mut env);
 
         let (problems, unknown_variables) = env.finish();
@@ -100,12 +148,18 @@ impl Config {
         }
         Ok(Self {
             listen_addr,
+            node_name,
             workers,
             api_keys,
             namespaces,
             allow_anonymous,
+            allowed_origins,
+            personal_namespace,
+            tokens,
+            backend,
+            limits,
             log_filter,
-            shutdown_timeout,
+            telemetry,
             timeouts,
             unknown_variables,
         })
@@ -117,6 +171,7 @@ fn timeouts(env: &mut EnvReader) -> Timeouts {
         connect: seconds(env, "CONNECT_TIMEOUT_SECONDS", 10),
         ping_interval: seconds(env, "PING_INTERVAL_SECONDS", 25),
         pong: seconds(env, "PONG_TIMEOUT_SECONDS", 8),
+        shutdown: seconds(env, "SHUTDOWN_TIMEOUT_SECONDS", 30),
     };
     if timeouts.pong >= timeouts.ping_interval {
         env.problem(
@@ -136,24 +191,28 @@ fn resolved<T>(env: &mut EnvReader, name: &str, result: Result<T, String>) -> Op
     result.map_err(|problem| env.problem(name, problem)).ok()
 }
 
+/// Namespaces from TOML.
+#[cfg(test)]
+pub fn namespaces(toml: &str) -> Namespaces {
+    namespaces::resolve(toml::from_str(toml).unwrap()).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn load(variables: &[(&str, &str)]) -> Result<Config, ConfigError> {
-        Config::from_variables(
-            variables
-                .iter()
-                .map(|(name, value)| (format!("SOUS_REALTIME_{name}").into(), value.into())),
-        )
+        Config::read(EnvReader::of(variables))
     }
 
     #[test]
     fn applies_defaults() {
         let config = load(&[]).unwrap();
         assert_eq!(config.listen_addr.port(), 8080);
+        assert!(!config.node_name.is_empty());
         assert!(!config.allow_anonymous);
         assert!(config.api_keys.is_empty());
+        assert_eq!(config.limits.api_request_bytes.get(), 32 * 1024 * 1024);
         assert!(config.namespaces.of("news").is_none());
     }
 
@@ -165,7 +224,9 @@ mod tests {
             ("ALLOW_ANONYMOUS", "hunter2"),
             ("LOG", "sous_realtime=loud"),
             ("API_KEYS", "[web]\nsecret_sha256 = \"hunter2\""),
+            ("MAX_API_REQUEST_BYTES", "0"),
             ("NAMESPACES", "[chat]\nhunter2"),
+            ("BACKEND", "[rpc]\nendpoint = \"hunter2\""),
         ];
         let message = load(&changes).err().unwrap().to_string();
         for (name, _) in changes {
@@ -173,5 +234,48 @@ mod tests {
             assert!(message.contains(&name), "{message}");
         }
         assert!(!message.contains("hunter2"), "{message}");
+    }
+
+    #[test]
+    fn personal_channels_are_closed_to_others() {
+        for (toml, problem) in [
+            ("[chat]", Some("must be the name")),
+            ("[me]", None),
+            (
+                "[me]\nallow_subscribe_for_client = true",
+                Some("needs allow_user_limited"),
+            ),
+            (
+                "[me]\nallow_history_for_client = true\nallow_user_limited_channels = true",
+                Some("allow_history_for_subscriber"),
+            ),
+            (
+                "[me]\npresence = true\nallow_presence_for_client = true",
+                Some("allow_presence_for_subscriber"),
+            ),
+            (
+                "[me]\nallow_subscribe_for_client = true\nallow_user_limited_channels = true",
+                None,
+            ),
+        ] {
+            let personal = ("PERSONAL_CHANNEL_NAMESPACE", "me");
+            let result = load(&[("NAMESPACES", toml), personal]);
+            let message = result.err().map(|error| error.to_string());
+            assert_eq!(message.is_some(), problem.is_some(), "{toml}: {message:?}");
+            let expected = problem.unwrap_or_default();
+            assert!(message.unwrap_or_default().contains(expected), "{toml}");
+        }
+    }
+
+    #[test]
+    fn a_namespace_needs_the_endpoints_that_it_asks() {
+        let namespaces = ("NAMESPACES", "[chat]\nsubscribe_proxy_enabled = true");
+        let message = load(&[namespaces]).err().unwrap().to_string();
+        assert!(
+            message.contains("SOUS_REALTIME_BACKEND has no endpoint for subscribe"),
+            "{message}"
+        );
+        let backend = ("BACKEND", "[subscribe]\nendpoint = \"http://app.example\"");
+        assert!(load(&[namespaces, backend]).is_ok());
     }
 }

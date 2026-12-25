@@ -8,7 +8,7 @@ use axum::http::{
 use base64::{Engine, prelude::BASE64_STANDARD};
 use sha1::{Digest, Sha1};
 
-use crate::protocol::Encoding;
+use crate::frame::Wire;
 
 /// What a server appends to the key of a client before it hashes it.
 const KEY_SUFFIX: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -17,11 +17,11 @@ const KEY_LEN: usize = 16;
 const PROTOBUF_SUBPROTOCOL: &str = "centrifuge-protobuf";
 
 /// Checks the request of a client. The answer agrees to the change of the protocol, or explains
-/// why not and comes without an encoding.
+/// why not and comes without a wire.
 ///
 /// The encoding is Protobuf when the client offers the subprotocol `centrifuge-protobuf`, and
 /// otherwise JSON. The answer names the subprotocol that was chosen, if any.
-pub fn shake_hands<B, C: Default>(request: &Request<B>) -> (Response<C>, Option<Encoding>) {
+pub fn shake_hands<B, C: Default>(request: &Request<B>) -> (Response<C>, Option<Wire>) {
     let headers = request.headers();
     let has_token = |name, token: &str| {
         values(headers, name).any(|value| value.eq_ignore_ascii_case(token.as_bytes()))
@@ -58,11 +58,11 @@ pub fn shake_hands<B, C: Default>(request: &Request<B>) -> (Response<C>, Option<
     headers.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
     headers.insert(SEC_WEBSOCKET_ACCEPT, accept_key(key));
     if !offers_protobuf {
-        return (response, Some(Encoding::Json));
+        return (response, Some(Wire::WebSocketJson));
     }
     let subprotocol = HeaderValue::from_static(PROTOBUF_SUBPROTOCOL);
     headers.insert(SEC_WEBSOCKET_PROTOCOL, subprotocol);
-    (response, Some(Encoding::Protobuf))
+    (response, Some(Wire::WebSocketProtobuf))
 }
 
 fn is_key(key: &[u8]) -> bool {
@@ -108,7 +108,7 @@ mod tests {
     ];
 
     /// The answer to a valid handshake in which `values` replace those of the header `name`.
-    fn answer_to(name: &str, values: &[&str]) -> (Response<()>, Option<Encoding>) {
+    fn answer_to(name: &str, values: &[&str]) -> (Response<()>, Option<Wire>) {
         let kept = HEADERS.iter().filter(|(kept, _)| *kept != name).copied();
         let changed = values.iter().map(|value| (name, *value));
         let mut request = Request::builder();
@@ -119,16 +119,16 @@ mod tests {
     }
 
     fn status_with(name: &str, values: &[&str]) -> u16 {
-        let (response, encoding) = answer_to(name, values);
-        assert_eq!(encoding.is_some(), response.status() == 101);
+        let (response, wire) = answer_to(name, values);
+        assert_eq!(wire.is_some(), response.status() == 101);
         response.status().as_u16()
     }
 
     /// RFC 6455, section 1.3.
     #[test]
     fn accepts_the_example_of_the_standard() {
-        let (response, encoding) = answer_to("host", &["server.example.com"]);
-        assert_eq!(encoding, Some(Encoding::Json));
+        let (response, wire) = answer_to("host", &["server.example.com"]);
+        assert_eq!(wire, Some(Wire::WebSocketJson));
         assert_eq!(response.status(), 101);
         let headers = [
             ("upgrade", "websocket"),
@@ -144,9 +144,9 @@ mod tests {
     #[test]
     fn chooses_only_a_known_subprotocol() {
         let chosen = |offers: &[&str]| {
-            let (response, encoding) = answer_to("sec-websocket-protocol", offers);
+            let (response, wire) = answer_to("sec-websocket-protocol", offers);
             let chosen = response.headers().get("sec-websocket-protocol").cloned();
-            (encoding.unwrap(), chosen)
+            (wire.unwrap(), chosen)
         };
         let protobuf = HeaderValue::from_static("centrifuge-protobuf");
         for offers in [
@@ -154,7 +154,7 @@ mod tests {
             &["chat,\tcentrifuge-protobuf , superchat"],
             &["chat", "centrifuge-protobuf"],
         ] {
-            let expected = (Encoding::Protobuf, Some(protobuf.clone()));
+            let expected = (Wire::WebSocketProtobuf, Some(protobuf.clone()));
             assert_eq!(chosen(offers), expected, "{offers:?}");
         }
         for offer in [
@@ -163,7 +163,7 @@ mod tests {
             "centrifuge-protobuf2",
             "",
         ] {
-            assert_eq!(chosen(&[offer]), (Encoding::Json, None), "{offer}");
+            assert_eq!(chosen(&[offer]), (Wire::WebSocketJson, None), "{offer}");
         }
     }
 
@@ -210,17 +210,17 @@ mod tests {
             for (name, value) in HEADERS {
                 request = request.header(name, value);
             }
-            let (response, encoding) = shake_hands::<_, ()>(&request.body(()).unwrap());
-            assert_eq!((response.status().as_u16(), encoding), (400, None));
+            let (response, wire) = shake_hands::<_, ()>(&request.body(()).unwrap());
+            assert_eq!((response.status().as_u16(), wire), (400, None));
         }
     }
 
     #[test]
     fn names_the_version_that_it_supports() {
         for values in [&[][..], &["8"], &["013"], &["13, 8"], &["13", "13"]] {
-            let (response, encoding) = answer_to("sec-websocket-version", values);
+            let (response, wire) = answer_to("sec-websocket-version", values);
             assert_eq!(
-                (response.status().as_u16(), encoding),
+                (response.status().as_u16(), wire),
                 (426, None),
                 "{values:?}"
             );

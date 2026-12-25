@@ -8,7 +8,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::CloseFrame},
 };
 
-use super::PATIENCE;
+use super::{PATIENCE, token};
 
 /// A client that speaks JSON over WebSocket and shows exactly what the server sends.
 pub struct Client {
@@ -36,10 +36,23 @@ impl Client {
 
     /// Opens a connection and sends `connect`.
     pub async fn connect(address: &str) -> Self {
+        Self::connect_with(address, json!({})).await.0
+    }
+
+    /// Connects as this user, with a token.
+    pub async fn connect_as(address: &str, user: &str) -> Self {
+        let token = token(&json!({ "sub": user }));
+        Self::connect_with(address, json!({ "token": token }))
+            .await
+            .0
+    }
+
+    /// Opens a connection and sends this `connect`. Also returns the result.
+    pub async fn connect_with(address: &str, connect: Value) -> (Self, Value) {
         let mut client = Self::open(address).await;
-        let reply = client.call("connect", json!({})).await;
+        let mut reply = client.call("connect", connect).await;
         assert!(reply["connect"]["client"].is_string(), "{reply}");
-        client
+        (client, reply["connect"].take())
     }
 
     pub async fn subscribe(&mut self, channel: &str) {
@@ -64,6 +77,20 @@ impl Client {
         }
     }
 
+    /// Sends a command that must work, and returns its result.
+    pub async fn result(&mut self, method: &str, request: Value) -> Value {
+        let mut reply = self.call(method, request).await;
+        assert!(reply[method].is_object(), "{method}: {reply}");
+        reply[method].take()
+    }
+
+    /// Sends a command that must fail, and returns the code of the error.
+    pub async fn error(&mut self, method: &str, request: Value) -> u64 {
+        let reply = self.call(method, request).await;
+        let code = reply["error"]["code"].as_u64();
+        code.unwrap_or_else(|| panic!("{method}: {reply}"))
+    }
+
     pub async fn send(&mut self, command: Value) {
         self.send_text(command.to_string()).await;
     }
@@ -75,25 +102,41 @@ impl Client {
 
     /// The next message of the server, whatever it is.
     pub async fn next(&mut self) -> Value {
+        let message = self.next_or_closed().await;
+        message.unwrap_or_else(|reason| panic!("the server closed the connection: {reason:?}"))
+    }
+
+    /// The next message, or the code and the reason with which the server closes the connection.
+    pub async fn next_or_closed(&mut self) -> Result<Value, (u16, String)> {
         loop {
             if let Some(message) = self.received.pop_front() {
-                return message;
+                return Ok(message);
             }
             match self.next_frame().await {
                 Message::Text(text) => {
                     let messages = text.lines().map(|line| serde_json::from_str(line).unwrap());
                     self.received.extend(messages);
                 }
+                Message::Close(frame) => {
+                    let CloseFrame { code, reason } = frame.expect("the server sends a code");
+                    return Err((code.into(), reason.to_string()));
+                }
                 other => panic!("expected a message, got {other:?}"),
             }
         }
     }
 
+    /// The next message, which must be a push.
+    pub async fn push(&mut self) -> Value {
+        let mut message = self.next().await;
+        assert!(message["push"].is_object(), "{message}");
+        message["push"].take()
+    }
+
     /// The channel and data of the next publication.
     pub async fn publication(&mut self) -> (String, Value) {
-        let message = self.next().await;
-        let push = &message["push"];
-        assert!(push["pub"].is_object(), "{message}");
+        let push = self.push().await;
+        assert!(push["pub"].is_object(), "{push}");
         let channel = push["channel"].as_str().unwrap().to_owned();
         (channel, push["pub"]["data"].clone())
     }
@@ -101,9 +144,8 @@ impl Client {
     /// Reads until the server closes the connection, and returns the code and the reason.
     pub async fn closed(&mut self) -> (u16, String) {
         loop {
-            if let Message::Close(frame) = self.next_frame().await {
-                let CloseFrame { code, reason } = frame.expect("the server sends a code");
-                return (code.into(), reason.to_string());
+            if let Err(reason) = self.next_or_closed().await {
+                return reason;
             }
         }
     }

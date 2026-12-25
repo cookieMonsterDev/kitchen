@@ -6,16 +6,37 @@ use std::sync::{
     },
 };
 
-use tokio::sync::mpsc;
+use bytes::Bytes;
+use tokio::{
+    net::TcpStream,
+    sync::{mpsc, oneshot},
+};
 
-use super::Broadcast;
-use crate::protocol::Encoding;
+use super::{Broadcast, Control, Stats};
+use crate::{backend::ClientHeaders, frame::Wire, shard::SessionId};
+
+/// Chooses channels by their names.
+pub type ChannelFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// A client that has done the handshake of WebSocket.
+pub struct Arrival<S = TcpStream> {
+    pub stream: S,
+    pub wire: Wire,
+    /// What the backend will need of the request.
+    pub headers: ClientHeaders,
+}
 
 /// A message for a shard.
 pub enum ShardMessage {
     Broadcast(Arc<Broadcast>),
-    /// A connection that arrived at another shard, after its handshake.
-    Connection(std::net::TcpStream, Encoding),
+    /// A client that arrived at another shard.
+    Arrival(Box<Arrival<std::net::TcpStream>>),
+    /// A message of a client that sends with requests of their own. The answer is whether the
+    /// client has a connection.
+    Request(SessionId, Bytes, oneshot::Sender<bool>),
+    Control(Arc<Control>),
+    /// Asks for the channels on the shard that pass the filter, and the number of subscribers.
+    ListChannels(ChannelFilter, mpsc::UnboundedSender<(String, u32)>),
 }
 
 impl ShardMessage {
@@ -23,7 +44,8 @@ impl ShardMessage {
     fn size(&self) -> usize {
         match self {
             Self::Broadcast(broadcast) => broadcast.size(),
-            Self::Connection(..) => size_of::<Self>(),
+            Self::Request(_, message, _) => size_of::<Self>() + message.len(),
+            _ => size_of::<Self>(),
         }
     }
 }
@@ -33,6 +55,7 @@ impl ShardMessage {
 struct Load {
     waiting_bytes: AtomicUsize,
     connections: AtomicU32,
+    stats: Arc<Stats>,
 }
 
 /// The way to a shard.
@@ -76,6 +99,10 @@ impl Outbox {
 
     pub fn connections(&self) -> u32 {
         self.load.connections.load(Relaxed)
+    }
+
+    pub fn stats(&self) -> &Arc<Stats> {
+        &self.load.stats
     }
 
     pub fn add_connection(&self) {
