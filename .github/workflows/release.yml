@@ -97,6 +97,52 @@ jobs:
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: node .github/release/release-chain.mjs ${{ inputs.dry_run && '--dry-run' || '' }}
 
+  sync-develop:
+    name: Sync versions to develop
+    needs: [release]
+    if: >-
+      always() &&
+      inputs.dry_run != true &&
+      needs.release.outputs.released == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Open PR from master into develop
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch origin master develop
+          if git merge-base --is-ancestor origin/master origin/develop; then
+            echo "develop already contains master; no sync PR"
+            exit 0
+          fi
+          if gh pr list --base develop --head master --state open --json number --jq 'length' | grep -qx '0'; then
+            gh pr create \
+              --base develop \
+              --head master \
+              --title "chore: sync release versions into develop" \
+              --body "$(cat <<'EOF'
+          ## Summary
+
+          Back-merge `master` into `develop` so `Cargo.toml`, `Cargo.lock`, `SKILL.md`,
+          `package.json`, and `CHANGELOG.md` match the versions just released.
+
+          - Created by the [Release](../actions/workflows/release.yml) workflow
+          - Safe to merge with a merge commit (do not squash: keep release commits)
+
+          EOF
+          )"
+          else
+            echo "A master → develop PR is already open"
+          fi
+
   artifacts-plan:
     name: Plan release artifacts
     needs: [release]

@@ -74,11 +74,12 @@ When two apps need the same dependency, declare it once under `[workspace.depend
 
 ## Releasing
 
-Releases are automated with [semantic-release](https://semantic-release.gitbook.io/) via [`release.yml`](.github/workflows/release.yml).
+`develop` is the default integration branch. `master` is the release branch. Releases are automated with [semantic-release](https://semantic-release.gitbook.io/) via [`release.yml`](.github/workflows/release.yml).
 
-1. Merge PRs with [Conventional Commits](#commits) into `master`.
+1. Merge the release PR **`develop` → `master`** with a **merge commit** (do not squash: semantic-release reads every Conventional Commit since the last tag).
 2. On every push to `master`, [`release.yml`](.github/workflows/release.yml) detects which folders under `apps/` changed (`dorny/paths-filter`) and runs semantic-release for each changed app independently.
-3. You can also trigger it manually under **Actions → Release** with `app` (`auto`, `all`, or an app folder name such as `sous-files`) and `dry_run` (`true` to preview the next version without publishing).
+3. A bot PR **`master` → `develop`** back-merges the updated versions and changelogs into `develop`. Merge it with a merge commit too.
+4. You can also trigger a release manually under **Actions → Release** on `master` with `app` (`auto`, `all`, or an app folder name such as `sous-files`) and `dry_run` (`true` to preview the next version without publishing).
 
 For each released Rust app (`apps/<app>/Cargo.toml`), semantic-release:
 
@@ -107,7 +108,7 @@ _Avoid_: synonyms not to use
 
 ## Branch names
 
-Branch from **`master`**. Use kebab-case, with a Conventional Commit **type** as the prefix:
+Branch from **`develop`**. Use kebab-case, with a Conventional Commit **type** as the prefix:
 
 ```
 <type>/<short-kebab-description>
@@ -142,10 +143,12 @@ chore: update dependencies
 
 ## Pull requests
 
-1. Create a branch from up-to-date **`master`**.
+1. Create a branch from up-to-date **`develop`**.
 2. Implement the change with tests, and update the docs it affects.
 3. Run the format check, Clippy, and tests.
-4. Open a PR against **`master`**.
+4. Open a PR against **`develop`**.
+
+Releases are not done from topic PRs. Merge `develop` into `master` with a merge commit when you want to publish; see [Releasing](#releasing).
 
 A PR should do **one** thing. Do not mix a feature with a repo-wide reformat. Discuss a large or breaking change in an issue first.
 

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [develop, master]
   pull_request:
   # Finds advisories and new Clippy lints that were published since the last change.
   schedule:
@@ -169,9 +169,9 @@ jobs:
             ghcr.io/google/osv-scanner:v2.7.1@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde \
             scan source --lockfile=Cargo.lock --lockfile=apps/sous-docs/pnpm-lock.yaml --lockfile=.github/release/pnpm-lock.yaml
 
-  # The only check that the ruleset of `master` requires. A new job needs no change in the
-  # settings: list it under `needs`. Without `always()` this job would be skipped when another
-  # fails, and a skipped check counts as passed.
+  # The only check that the branch rulesets (`develop` and `master`) require. A new job needs no
+  # change in the settings: list it under `needs`. Without `always()` this job would be skipped
+  # when another fails, and a skipped check counts as passed.
   verification-gate:
     name: Verification gate
     if: always()

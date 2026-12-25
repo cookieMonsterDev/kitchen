@@ -240,6 +240,14 @@ describe('semantic-release integration (dry-run)', () => {
         stderr: { write() {} },
       };
 
+      // Scrub CI environment variables so env-ci reads the temp git repo's `master` branch
+      // instead of the outer GitHub Actions PR context.
+      const cleanEnv = Object.fromEntries(
+        Object.entries(process.env).filter(
+          ([key]) => key !== 'CI' && !key.startsWith('GITHUB_') && !key.startsWith('ACTIONS_'),
+        ),
+      );
+
       // Omit @semantic-release/github verifyConditions (which requires a GitHub token) in offline test.
       const stripGithub = (cfg) => ({
         ...cfg,
@@ -248,13 +256,13 @@ describe('semantic-release integration (dry-run)', () => {
 
       const noFilesRelease = await semanticRelease(
         { ...stripGithub(createReleaseConfig(workDir, sousFilesApp)), dryRun: true, ci: false },
-        { cwd: workDir, ...silentStreams },
+        { cwd: workDir, env: cleanEnv, ...silentStreams },
       );
       assert.equal(noFilesRelease, false, 'sous-files should not release when only sous-realtime changed');
 
       const realtimeRelease = await semanticRelease(
         { ...stripGithub(createReleaseConfig(workDir, sousRealtimeApp)), dryRun: true, ci: false },
-        { cwd: workDir, ...silentStreams },
+        { cwd: workDir, env: cleanEnv, ...silentStreams },
       );
       assert.ok(realtimeRelease, 'sous-realtime should release');
       assert.equal(realtimeRelease.nextRelease.version, '1.0.0');
@@ -270,7 +278,7 @@ describe('semantic-release integration (dry-run)', () => {
 
       const filesPatch = await semanticRelease(
         { ...stripGithub(createReleaseConfig(workDir, sousFilesApp)), dryRun: true, ci: false },
-        { cwd: workDir, ...silentStreams },
+        { cwd: workDir, env: cleanEnv, ...silentStreams },
       );
       assert.ok(filesPatch, 'sous-files should release patch');
       assert.equal(filesPatch.nextRelease.version, '1.0.1');
