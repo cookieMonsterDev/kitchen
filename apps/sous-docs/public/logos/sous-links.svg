@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="sous-links" class="logo-svg logo-sous-links">
+  <style>
+    .logo-sous-links:hover .sl-a,
+    .logo-trigger:hover .sl-a,
+    .logo-trigger:focus-visible .sl-a {
+      animation: sl-pull-a 1.45s ease-in-out infinite;
+    }
+    .logo-sous-links:hover .sl-b,
+    .logo-trigger:hover .sl-b,
+    .logo-trigger:focus-visible .sl-b {
+      animation: sl-pull-b 1.45s ease-in-out infinite;
+    }
+    @keyframes sl-pull-a {
+      0%,
+      100% {
+        transform: translateX(0);
+      }
+      45% {
+        transform: translateX(-1.35px);
+      }
+      75% {
+        transform: translateX(0.45px);
+      }
+    }
+    @keyframes sl-pull-b {
+      0%,
+      100% {
+        transform: translateX(0);
+      }
+      45% {
+        transform: translateX(1.35px);
+      }
+      75% {
+        transform: translateX(-0.45px);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .sl-a,
+      .sl-b {
+        animation: none !important;
+      }
+    }
+  </style>
+  <defs>
+    <radialGradient id="sl-glow" cx="56%" cy="44%" r="52%">
+      <stop offset="0%" stop-color="#ff6324" stop-opacity="0.34" />
+      <stop offset="65%" stop-color="#ff6324" stop-opacity="0.07" />
+      <stop offset="100%" stop-color="#ff6324" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <rect width="32" height="32" rx="8" fill="#120c0a" />
+  <rect width="32" height="32" rx="8" fill="url(#sl-glow)" />
+  <rect x="0.75" y="0.75" width="30.5" height="30.5" rx="7.25" fill="none" stroke="#ff6324" stroke-opacity="0.45" stroke-width="1" />
+  <g transform="rotate(-45 16 16)">
+    <rect class="sl-a" x="6.5" y="12.6" width="11.5" height="6.8" rx="3.4" fill="none" stroke="#faf4ef" stroke-width="2.2" />
+    <g class="sl-b">
+      <rect x="14" y="12.6" width="11.5" height="6.8" rx="3.4" fill="none" stroke="#ff6324" stroke-opacity="0.34" stroke-width="4.4" />
+      <rect x="14" y="12.6" width="11.5" height="6.8" rx="3.4" fill="none" stroke="#ff6324" stroke-width="2.2" />
+    </g>
+  </g>
+</svg>
