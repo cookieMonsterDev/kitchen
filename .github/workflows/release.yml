@@ -241,7 +241,7 @@ jobs:
           mv "${RUNNER_TEMP}/checksums.txt" "${{ matrix.app }}_${{ matrix.version }}_checksums.txt"
           cat "${{ matrix.app }}_${{ matrix.version }}_checksums.txt"
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: release-assets/*
       - name: Upload binaries and checksums to GitHub release
