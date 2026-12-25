@@ -12,7 +12,7 @@ metadata:
     explains where the outputs are and what to do when a job fails.
   type: sub-skill
   library: 'sous-files'
-  library_version: '1.0.0'
+  library_version: '0.1.0'
 requires:
   - sous-files
 sources:

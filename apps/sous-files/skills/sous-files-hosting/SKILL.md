@@ -12,7 +12,7 @@ metadata:
     keeps it running: several nodes, limits, backup, monitoring and upgrades.
   type: lifecycle
   library: 'sous-files'
-  library_version: '1.0.0'
+  library_version: '0.1.0'
 requires:
   - sous-files
 sources:
