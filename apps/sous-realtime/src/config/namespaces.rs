@@ -35,8 +35,8 @@ pub struct Namespace {
     pub read_presence: Access,
     /// Whether a channel whose name ends with `#` and the IDs of users is only for these.
     pub user_limited_channels: bool,
-    /// What the name of a channel must look like after the prefix, when a client subscribes.
-    #[serde(deserialize_with = "regex")]
+    /// What the whole name of a channel after the prefix must look like, when a client subscribes.
+    #[serde(deserialize_with = "whole_regex")]
     pub name_pattern: Option<Regex>,
     pub data_format: DataFormat,
     /// Whether the server knows who is subscribed to a channel.
@@ -245,9 +245,12 @@ pub enum DataFormat {
     Binary,
 }
 
-fn regex<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Regex>, D::Error> {
+/// Reads a regular expression that matches only a whole text.
+fn whole_regex<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Regex>, D::Error> {
     let text = String::deserialize(deserializer)?;
+    // Alone first, because the group would make something else of `a)|(b`, which is not valid.
     let regex = Regex::new(&text)
+        .and_then(|_| Regex::new(&format!("^(?:{text})$")))
         .map_err(|_| D::Error::custom("invalid, expected a regular expression"))?;
     Ok(Some(regex))
 }
@@ -383,6 +386,25 @@ mod tests {
     }
 
     #[test]
+    fn a_pattern_matches_the_whole_name() {
+        for (pattern, name, expected) in [
+            ("[0-9]+", "12", true),
+            ("[0-9]+", "admin-1", false),
+            ("[0-9]+", "1\n", false),
+            ("a|b", "b", true),
+            ("a|b", "ax", false),
+            ("a|b", "xb", false),
+            ("a|ab", "ab", true),
+            ("^[0-9]+$", "12", true),
+        ] {
+            let toml = format!("name_pattern = '{pattern}'");
+            let namespace: Namespace = toml::from_str(&toml).unwrap();
+            let is_match = namespace.name_pattern.unwrap().is_match(name);
+            assert_eq!(is_match, expected, "{pattern} {name:?}");
+        }
+    }
+
+    #[test]
     fn refuses_settings_that_cannot_work() {
         for (toml, problem) in [
             ("[\"a:b\"]", "namespace a:b"),
@@ -417,7 +439,11 @@ mod tests {
             let result = resolve(toml::from_str(toml).unwrap());
             assert!(result.unwrap_err().contains(problem), "{toml}");
         }
-        for toml in ["[a]\nname_pattern = \"(\"", "[a]\nhistory_ttl = \"1\""] {
+        for toml in [
+            "[a]\nname_pattern = \"(\"",
+            "[a]\nname_pattern = \"a)|(b\"",
+            "[a]\nhistory_ttl = \"1\"",
+        ] {
             assert!(toml::from_str::<BTreeMap<String, Namespace>>(toml).is_err());
         }
     }
