@@ -36,6 +36,9 @@ const LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// was until then.
 const MOVE_TIME: Duration = Duration::from_mins(1);
 
+/// Time that all nodes have to come back after Redis has restarted. Until then no order succeeds.
+const RETURN_TIME: Duration = Duration::from_secs(10);
+
 /// The way to Redis, whether or not there is a connection now.
 pub struct Link {
     client: Client,
@@ -43,7 +46,20 @@ pub struct Link {
     session: watch::Sender<Option<Session>>,
     /// The nodes that this one has been in earlier sessions, as far as others may still count them.
     former_nodes: Mutex<Vec<String>>,
+    last_sign: Mutex<LastSign>,
     refusals: Arc<Throttle>,
+}
+
+/// What was true when Redis heard from this node for the last time.
+#[derive(Default)]
+struct LastSign {
+    /// The name of the node.
+    node: String,
+    /// The number of the run of Redis.
+    run: u64,
+    /// The number of the last order of the backend. If the node has got others since then, it does not
+    /// know whether these are all.
+    order: u64,
 }
 
 /// One time without an interruption. Nobody knows which of the last commands before an interruption
@@ -63,6 +79,8 @@ pub struct Connected {
     pub subscriber: Subscriber,
     /// Brings the messages of topics.
     pub stream: PubSubStream,
+    /// Whether an order of the backend has succeeded without this node.
+    pub has_missed_orders: bool,
 }
 
 /// Says which topics [`Connected::stream`] brings.
@@ -95,6 +113,7 @@ impl Link {
             prefix,
             session: watch::Sender::default(),
             former_nodes: Mutex::default(),
+            last_sign: Mutex::default(),
             refusals: Arc::new(Throttle::new(LOG_INTERVAL)),
         }
     }
@@ -145,14 +164,29 @@ impl Link {
             let mut register = REGISTER.call(&[&self.prefix]);
             register
                 .arg(run_id.unwrap_or_default())
-                .arg(MOVE_TIME.as_millis() as u64);
+                .arg(MOVE_TIME.as_millis() as u64)
+                .arg(RETURN_TIME.as_millis() as u64)
+                .arg(&node)
+                .arg(&lock(&self.last_sign).node);
             {
-                let mut former = self.former_nodes();
-                register.arg(&node).arg(&*former);
+                let mut former = lock(&self.former_nodes);
+                register.arg(&*former);
                 // Nobody knows whether this works before the answer is here.
                 former.push(node.clone());
             }
-            let run: u64 = register.query_async(&mut connection).await?;
+            let (run, order, was_there): (u64, u64, bool) =
+                register.query_async(&mut connection).await?;
+            let has_missed_orders = {
+                let mut last = lock(&self.last_sign);
+                let known = if last.run == run { last.order } else { 0 };
+                *last = LastSign {
+                    node: node.clone(),
+                    run,
+                    order,
+                };
+                // While the others counted on it, no order could succeed without its answer.
+                !was_there && order != known
+            };
             let session = Session {
                 keys: Arc::new(Keys::new(&self.prefix, run, node)),
                 connection,
@@ -167,6 +201,7 @@ impl Link {
                 session,
                 subscriber,
                 stream,
+                has_missed_orders,
             })
         };
         let result = timeout(CONNECT_TIMEOUT * 2, connect).await;
@@ -177,17 +212,21 @@ impl Link {
     /// written again.
     pub async fn leave_former_nodes(&self, session: &Session) -> Result<(), Down> {
         let is_former = |node: &mut String| *node != session.keys.node;
-        let former: Vec<_> = self.former_nodes().extract_if(.., is_former).collect();
+        let former: Vec<_> = lock(&self.former_nodes).extract_if(.., is_former).collect();
         if former.is_empty() {
             return Ok(());
         }
         session.run(RELEASE.call(&[&self.prefix]).arg(former)).await
     }
 
-    fn former_nodes(&self) -> MutexGuard<'_, Vec<String>> {
-        let former = self.former_nodes.lock();
-        former.unwrap_or_else(PoisonError::into_inner)
+    /// Remembers the number of the last order that this node can have got.
+    pub fn remember_order(&self, number: u64) {
+        lock(&self.last_sign).order = number;
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Why there is no connection. The texts of other errors are not logged, because they can quote the

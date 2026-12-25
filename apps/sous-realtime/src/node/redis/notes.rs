@@ -203,7 +203,8 @@ impl Redis {
         let note = note(pending.number);
         let session = self.link.session()?;
         let mut call = TELL_NODES.call(&[&session.keys.prefix]);
-        let nodes: Vec<String> = session.run(call.arg(note.start())).await?;
+        let is_order = matches!(note, Note::Control { .. });
+        let nodes: Vec<String> = session.run(call.arg(note.start()).arg(is_order)).await?;
         if nodes.is_empty() {
             return Err(Down);
         }

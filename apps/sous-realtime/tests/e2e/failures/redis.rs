@@ -478,25 +478,161 @@ async fn no_order_is_lost_while_a_node_hears_nothing() {
     let Some(redis) = Redis::start().await else {
         return;
     };
-    let (first, second, proxy) = one_behind_a_proxy(&redis).await;
+    let mut nodes = one_behind_a_proxy(&redis).await;
+    let (first, second, proxy) = &nodes;
     let user = json!({ "user": "robot" });
 
     // Redis cannot know that the connection is dead, and still counts the listener.
     let mut robot = Client::connect_as(second.address(), "robot").await;
     proxy.silence_subscribers();
-    assert_eq!(error(&first, "disconnect", user.clone()).await, Some(100));
+    assert_eq!(error(first, "disconnect", user.clone()).await, Some(100));
     // The node connects again after some seconds, but Redis goes on to count the dead connection.
     robot.patience = Duration::from_secs(20);
-    let ((), closed) = join!(insist(&first, "disconnect", &user), robot.closed());
+    let ((), closed) = join!(insist(first, "disconnect", &user), robot.closed());
     assert_eq!(closed.0, 3503);
 
-    for _ in 0..10 {
-        wait_until_ready(&second, true).await;
+    for turn in 1..=10 {
+        if turn % 4 == 0 {
+            // Nodes that lose Redis again and again take longer each time to come back.
+            nodes = one_behind_a_proxy(&redis).await;
+        }
+        let (first, second, _proxy) = &nodes;
+        wait_until_ready(second, true).await;
         let mut robot = Client::connect_as(second.address(), "robot").await;
         redis.cut_newest_subscriber().await;
-        insist(&first, "disconnect", &user).await;
+        insist(first, "disconnect", &user).await;
         assert_eq!(robot.closed().await.0, 3503);
     }
+}
+
+/// The others do not wait for a node for ever. It cannot know what the order was, so all its clients
+/// connect again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clients_connect_again_when_their_node_has_missed_an_order() {
+    let Some(redis) = Redis::start().await else {
+        return;
+    };
+    let (first, second, proxy) = one_behind_a_proxy(&redis).await;
+    let mut robot = Client::connect_as(second.address(), "robot").await;
+    let mut other = Client::connect(second.address()).await;
+    proxy.cut(true);
+    insist(&first, "disconnect", &json!({ "user": "robot" })).await;
+    proxy.cut(false);
+    for client in [&mut robot, &mut other] {
+        assert_eq!(client.closed().await.0, 3010);
+    }
+
+    // Nothing is missed now.
+    let mut robot = Client::connect_as(second.address(), "robot").await;
+    wait_until_ready(&second, true).await;
+    proxy.cut(true);
+    wait_until_ready(&second, false).await;
+    proxy.cut(false);
+    wait_until_ready(&second, true).await;
+    insist(&first, "disconnect", &json!({ "user": "robot" })).await;
+    assert_eq!(robot.closed().await.0, 3503);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clients_stay_when_their_node_was_away_for_long_and_missed_no_order() {
+    let Some(redis) = Redis::start().await else {
+        return;
+    };
+    let (first, second, proxy) = one_behind_a_proxy(&redis).await;
+    let mut robot = Client::connect_as(second.address(), "robot").await;
+    robot.subscribe("news").await;
+    insist(&first, "disconnect", &json!({ "user": "nobody" })).await;
+    // The node learns with its next sign of life that this one counts.
+    sleep(Duration::from_secs(4)).await;
+    proxy.cut(true);
+    let start = Instant::now();
+    while first.result("info", json!({})).await["nodes"]
+        .as_array()
+        .unwrap()
+        .len()
+        > 1
+    {
+        assert!(
+            start.elapsed() < GIVE_UP_TIME,
+            "the node is still in the list"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+    proxy.cut(false);
+    wait_until_ready(&second, true).await;
+    // It would be closed at once.
+    sleep(Duration::from_secs(1)).await;
+    first.publish("news", 1).await;
+    assert_eq!(robot.publication().await.1, 1);
+}
+
+/// It lets clients in as soon as it has started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_notices_that_it_has_missed_an_order_before_it_reached_redis() {
+    let Some(redis) = Redis::start().await else {
+        return;
+    };
+    let proxy = Proxy::start(&redis.address()).await;
+    proxy.cut(true);
+    let config = config().on_one_node().with_redis(&redis.url());
+    let behind = config.clone().set("REDIS_URL", proxy.url());
+    let (first, second) = join!(config.start(), behind.start_unready());
+    let mut robot = Client::connect_as(second.address(), "robot").await;
+    insist(&first, "disconnect", &json!({ "user": "robot" })).await;
+    proxy.cut(false);
+    assert_eq!(robot.closed().await.0, 3010);
+}
+
+/// Redis counts the orders from the beginning then, and has as many as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_notices_that_it_has_missed_an_order_when_redis_has_lost_its_data() {
+    let Some(redis) = Redis::start().await else {
+        return;
+    };
+    let (first, second, proxy) = one_behind_a_proxy(&redis).await;
+    let mut robot = Client::connect_as(second.address(), "robot").await;
+    let mut other = Client::connect(first.address()).await;
+    other.subscribe("plain:1").await;
+    insist(&first, "disconnect", &json!({ "user": "nobody" })).await;
+    // The nodes learn the number with their next sign of life.
+    sleep(Duration::from_secs(4)).await;
+    proxy.cut(true);
+    redis.kill().await;
+    redis.start_again().await;
+    wait_until_ready(&first, true).await;
+    insist(&first, "disconnect", &json!({ "user": "robot" })).await;
+    proxy.cut(false);
+    assert_eq!(robot.closed().await.0, 3010);
+    // The other node has missed nothing.
+    first.publish("plain:1", 1).await;
+    loop {
+        // It subscribes again, because something may be missing in the channel.
+        let message = other.next().await;
+        if message["push"]["unsubscribe"].is_object() {
+            other.subscribe("plain:1").await;
+            break;
+        }
+    }
+}
+
+/// Redis has lost the list of nodes, and one is back before the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orders_wait_until_all_nodes_are_back() {
+    let Some(redis) = Redis::start().await else {
+        return;
+    };
+    let (first, second, proxy) = one_behind_a_proxy(&redis).await;
+    let mut robot = Client::connect_as(second.address(), "robot").await;
+    robot.patience = GIVE_UP_TIME;
+    proxy.cut(true);
+    redis.kill().await;
+    redis.start_again().await;
+    wait_until_ready(&first, true).await;
+    let user = json!({ "user": "robot" });
+    assert_eq!(error(&first, "disconnect", user.clone()).await, Some(100));
+    proxy.cut(false);
+    let ((), closed) = join!(insist(&first, "disconnect", &user), robot.closed());
+    assert_eq!(closed.0, 3503);
 }
 
 /// The other node still knows the last status then, and first has to ask again whether it is over.
@@ -802,8 +938,12 @@ async fn all_clients_stay_when_the_history_of_a_chosen_channel_is_lost() {
     let config = config().set("MAX_CONNECTS_IN_PROGRESS", 4);
     let server = config.on_one_node().with_redis(&redis.url()).start().await;
     let connect = with_channels(&["news"]);
-    let connects = (0..200).map(|_| Client::connect_with(server.address(), connect.clone()));
-    let mut clients = join_all(connects).await;
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        // macOS refuses more than 128 connections that nobody has accepted yet.
+        let connects = (0..100).map(|_| Client::connect_with(server.address(), connect.clone()));
+        clients.extend(join_all(connects).await);
+    }
     let before = publish_numbers(&[&server], "news", 1..=5).await;
     for (client, _) in &mut clients {
         for number in 1..=5 {

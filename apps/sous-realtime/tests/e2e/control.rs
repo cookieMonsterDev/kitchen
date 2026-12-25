@@ -302,6 +302,43 @@ async fn a_client_learns_that_it_cannot_go_on_after_a_position_and_stays_subscri
     assert_eq!(stats["num_clients"], 1);
 }
 
+/// The backend lets a client in, and takes that back before its answer is here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orders_count_while_the_client_connects() {
+    let admission = json!({ "user": "42", "channels": ["news", "old"] });
+    let (url, question, answer) = slow_backend(admission).await;
+    let config = ServerConfig::new().set(
+        "BACKEND",
+        format!("[connect]\nurl = \"{url}\"\ntimeout = \"30s\""),
+    );
+    let server = config.start().await;
+    let mut client = Client::open(server.address()).await;
+    client.send(json!({ "id": 1, "connect": {} })).await;
+    question.notified().await;
+    for (user, channel) in [("42", "old"), ("43", "news")] {
+        let request = json!({ "user": user, "channel": channel });
+        server.result("unsubscribe", request).await;
+    }
+    server.result("disconnect", json!({ "user": "43" })).await;
+    answer.notify_one();
+    assert!(client.next().await["connect"].is_object());
+    let push = client.push().await;
+    assert_eq!(push["channel"], "old");
+    assert_eq!(push["unsubscribe"]["code"], 2000);
+    for channel in ["old", "news"] {
+        server.publish(channel, 1).await;
+    }
+    assert_eq!(client.publication().await.0, "news");
+
+    let mut client = Client::open(server.address()).await;
+    client.send(json!({ "id": 1, "connect": {} })).await;
+    question.notified().await;
+    server.result("disconnect", json!({ "user": "42" })).await;
+    answer.notify_one();
+    let end = client.next_or_closed().await.unwrap_err();
+    assert_eq!(end.0, 3503);
+}
+
 /// Otherwise the client would get with the answer what was published after the order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_order_to_unsubscribe_counts_while_the_client_subscribes() {

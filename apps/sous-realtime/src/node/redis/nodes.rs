@@ -38,11 +38,9 @@ impl Redis {
                 .arg(about)
                 .arg(millis(MAX_SILENCE))
                 .arg(may_judge);
-            let is_known: bool = session.run(&call).await?;
-            if !is_known {
-                // It was silent for too long. Everything has to be written again.
-                return Err(Down);
-            }
+            // Without an answer, it was silent for too long. Everything has to be written again.
+            let last_order: Option<u64> = session.run(&call).await?;
+            self.link.remember_order(last_order.ok_or(Down)?);
         }
     }
 

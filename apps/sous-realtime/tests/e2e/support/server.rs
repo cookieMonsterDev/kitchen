@@ -111,11 +111,20 @@ impl ServerConfig {
     }
 
     pub async fn start(self) -> Server {
+        self.start_until("/health/ready").await
+    }
+
+    /// Does not wait for Redis.
+    pub async fn start_unready(self) -> Server {
+        self.start_until("/health/live").await
+    }
+
+    async fn start_until(self, health_check: &str) -> Server {
         let mut nodes: Vec<_> = (0..self.nodes)
             .map(|_| Node::start(&self.variables))
             .collect();
         for node in &mut nodes {
-            while !node.wait_until_ready().await {
+            while !node.wait_until(health_check).await {
                 *node = Node::start(&self.variables);
             }
         }
@@ -315,10 +324,11 @@ impl Node {
         duration
     }
 
-    /// Returns whether it is ready, or else its port was taken by something else in the meantime.
-    async fn wait_until_ready(&mut self) -> bool {
+    /// Returns whether the health check succeeds, or else the port was taken by something else in the
+    /// meantime.
+    async fn wait_until(&mut self, health_check: &str) -> bool {
         let deadline = Instant::now() + PATIENCE;
-        while status(&self.address, "/health/ready").await != Some(200) {
+        while status(&self.address, health_check).await != Some(200) {
             if let Some(status) = self.process.try_wait().unwrap() {
                 self.is_stopped = true;
                 let output = self.output();

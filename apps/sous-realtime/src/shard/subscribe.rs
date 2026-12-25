@@ -273,7 +273,7 @@ impl Shard {
             }
         };
         let mut result = result.await;
-        if connection.is_to_leave(channel) {
+        if self.is_to_leave(connection, channel) {
             self.silence_subscription(connection, channel);
         }
         let subscriber = (connection.wire, place);

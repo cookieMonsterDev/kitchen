@@ -39,26 +39,14 @@ impl Shard {
     /// Passes an order on to the connections that it is for.
     pub fn control(&self, control: &Arc<Control>) {
         let connections = self.connections.borrow();
-        let is_target = |connection: &Rc<Connection>| {
-            let target = &control.target;
-            let session = || connection.session_id(self.index).map(|id| id.to_string());
-            connection.user_name() == target.user
-                && connection.identity.get().is_some()
-                && target
-                    .client
-                    .as_ref()
-                    .is_none_or(|id| *id == connection.id.to_string())
-                && target
-                    .session
-                    .as_ref()
-                    .is_none_or(|id| Some(id) == session().as_ref())
-        };
-        let pass_on = |connection: &Rc<Connection>| match &control.order {
-            Order::Disconnect { reason, except } => {
-                if !except.contains(&connection.id.to_string()) {
-                    connection.close(reason);
-                }
+        for place in &*self.entering.borrow() {
+            if let Some(connection) = connections.get(*place) {
+                // They find out themselves whether it is for them.
+                connection.add_task(Task::Control(Arc::clone(control)));
             }
+        }
+        let pass_on = |connection: &Rc<Connection>| match &control.order {
+            Order::Disconnect { reason, .. } => connection.close(reason),
             order => {
                 if let Order::Unsubscribe { channel } = order {
                     // The rest waits for its turn, but what is published from now on must not reach
@@ -72,15 +60,64 @@ impl Shard {
             // Anonymous connections have nothing by which they could be found faster.
             let all = connections.iter().map(|(_, connection)| connection);
             return all
-                .filter(|connection| is_target(connection))
+                .filter(|connection| self.is_for(control, connection))
                 .for_each(pass_on);
         }
         let users = self.users.borrow();
         let places = users.get(&*control.target.user).into_iter().flatten();
         places
             .filter_map(|place| connections.get(*place))
-            .filter(|connection| is_target(connection))
+            .filter(|connection| self.is_for(control, connection))
             .for_each(pass_on);
+    }
+
+    fn is_for(&self, control: &Control, connection: &Connection) -> bool {
+        let target = &control.target;
+        let session = || connection.session_id(self.index).map(|id| id.to_string());
+        let stays = match &control.order {
+            Order::Disconnect { except, .. } => except.contains(&connection.id.to_string()),
+            _ => false,
+        };
+        connection.user_name() == target.user
+            && connection.identity.get().is_some()
+            && target
+                .client
+                .as_ref()
+                .is_none_or(|id| *id == connection.id.to_string())
+            && target
+                .session
+                .as_ref()
+                .is_none_or(|id| Some(id) == session().as_ref())
+            && !stays
+    }
+
+    /// Looks for something in the orders for a connection that wait for their turn.
+    fn find_order<R>(
+        &self,
+        connection: &Connection,
+        find: impl Fn(&Order) -> Option<R>,
+    ) -> Option<R> {
+        connection.find_task(|task| match task {
+            Task::Control(control) if self.is_for(control, connection) => find(&control.order),
+            _ => None,
+        })
+    }
+
+    /// Whether the backend has ended the subscription to the channel already.
+    pub fn is_to_leave(&self, connection: &Connection, channel: &str) -> bool {
+        let order = self.find_order(connection, |order| match order {
+            Order::Unsubscribe { channel: left } if left == channel => Some(()),
+            _ => None,
+        });
+        order.is_some()
+    }
+
+    /// Why the backend has disconnected the client already, if it has.
+    pub fn is_to_go(&self, connection: &Connection) -> Option<Disconnect> {
+        self.find_order(connection, |order| match order {
+            Order::Disconnect { reason, .. } => Some(reason.clone()),
+            _ => None,
+        })
     }
 
     /// Lets clients begin anew whose position in the channel is no longer valid.
@@ -94,6 +131,7 @@ impl Shard {
         let (shard, connection) = (Rc::clone(self), Rc::clone(connection));
         Box::pin(async move {
             match task {
+                Task::Control(control) if !shard.is_for(&control, &connection) => Ok(()),
                 Task::Control(control) => shard.obey(&connection, &control.order).await,
                 Task::Resynchronize(channel) => shard.begin_anew(&connection, &channel).await,
                 Task::CheckExpiry => shard.check_expiry(&connection).await,
@@ -211,7 +249,7 @@ impl Shard {
         }
         self.end_subscription(connection, channel).await;
         // With another reason, the client would subscribe again to what the backend has ended.
-        let reason = if connection.is_to_leave(channel) {
+        let reason = if self.is_to_leave(connection, channel) {
             &Unsubscribe::SERVER
         } else {
             reason

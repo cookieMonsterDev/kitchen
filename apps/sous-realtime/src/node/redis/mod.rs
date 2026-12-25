@@ -143,6 +143,11 @@ impl Redis {
             let started_at = Instant::now();
             let session = connected.session.clone();
             self.begin(node, &session);
+            // A node that has just started has missed all of them, but usually nobody is there yet.
+            if connected.has_missed_orders && node.connections() > 0 {
+                warn!("orders of the backend are missed, so all clients have to connect again");
+                node.renew_clients();
+            }
             select! {
                 () = session.ended() => {}
                 Err(Down) = self.work(node, connected) => session.end(),
@@ -250,6 +255,7 @@ impl Redis {
             session,
             subscriber,
             stream,
+            has_missed_orders: _,
         }: Connected,
     ) -> Result<Infallible, Down> {
         let session = &session;

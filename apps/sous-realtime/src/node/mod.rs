@@ -407,6 +407,13 @@ impl Node {
         }
     }
 
+    /// Lets all clients that are here now connect again, so that what they may do is checked again.
+    fn renew_clients(&self) {
+        for shard in &self.shards {
+            shard.send(ShardMessage::RenewClients);
+        }
+    }
+
     /// Returns the channels with subscribers whose names fit, and the number of these.
     pub async fn channels(
         &self,

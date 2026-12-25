@@ -1,10 +1,10 @@
--- A sign of life of a node. Gives up others that are silent, and returns 0 when others have done that
--- with this one.
+-- A sign of life of a node. Gives up others that are silent, and returns nothing when others have done
+-- that with this one. Otherwise it returns the number of the last order.
 -- ARGV: node, what it says about itself, how many milliseconds a node can be silent, and 1 if this one
 -- can tell that others are.
 local node, about, max_silence, may_judge = unpack(ARGV)
 if not is_known(node) then
-  return 0
+  return false
 end
 redis.call('ZADD', nodes, now(), node)
 redis.call('SET', prefix .. ':about:' .. node, about, 'PX', max_silence * 2)
@@ -13,4 +13,4 @@ if may_judge == '1' then
     give_up(other, 0)
   end
 end
-return 1
+return tonumber(redis.call('GET', prefix .. ':orders') or 0)

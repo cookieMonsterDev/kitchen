@@ -30,7 +30,7 @@ use crate::{
     backend::{Caller, ClientHeaders},
     codes::Disconnect,
     frame::{Frame, Wire},
-    node::{Order, Stats, User},
+    node::{Stats, User},
     protocol::{ClientInfo, Push, Reply},
     rate::Meter,
     websocket::{self, OpCode},
@@ -301,14 +301,9 @@ impl Connection {
         self.wake();
     }
 
-    /// Whether the backend has ended the subscription to the channel, and that waits for its turn.
-    pub fn is_to_leave(&self, channel: &str) -> bool {
-        self.tasks.borrow().iter().any(|task| {
-            let Task::Control(control) = task else {
-                return false;
-            };
-            matches!(&control.order, Order::Unsubscribe { channel: left } if left == channel)
-        })
+    /// Looks for something among the tasks that wait for their turn.
+    pub fn find_task<R>(&self, find: impl Fn(&Task) -> Option<R>) -> Option<R> {
+        self.tasks.borrow().iter().find_map(find)
     }
 
     /// Sends the reason after everything that already waits, and ends the connection.

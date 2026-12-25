@@ -31,6 +31,26 @@ use crate::{
 /// another time.
 const TURN_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// While it exists, the orders of the backend also reach a connection of which nobody knows yet whose
+/// it is. The backend can let a client in and take that back before its first answer is here.
+struct Entering<'a> {
+    shard: &'a Shard,
+    place: usize,
+}
+
+impl<'a> Entering<'a> {
+    fn new(shard: &'a Shard, place: usize) -> Self {
+        shard.entering.borrow_mut().insert(place);
+        Self { shard, place }
+    }
+}
+
+impl Drop for Entering<'_> {
+    fn drop(&mut self) {
+        self.shard.entering.borrow_mut().remove(&self.place);
+    }
+}
+
 impl Shard {
     pub async fn connect(
         &self,
@@ -76,7 +96,10 @@ impl Shard {
         if !connection.headers.borrow().have_room_for(&request.headers) {
             return Err(Disconnect::BAD_REQUEST.into());
         }
-        let admission = self.permit_connection(connection, &request).await?;
+        let admission = {
+            let _entering = Entering::new(self, connection.place);
+            self.permit_connection(connection, &request).await?
+        };
         let expire_at = admission.credentials.expire_at;
         if is_over(expire_at) {
             return Err(ClientError::EXPIRED.into());
@@ -84,6 +107,9 @@ impl Shard {
         let renewer = Renewer::new(self.node.backend.refreshes(), !request.token.is_empty());
         let is_hidden = admission.credentials.is_hidden;
         self.identify(connection, admission.credentials, renewer)?;
+        if let Some(reason) = self.is_to_go(connection) {
+            return Err(reason.into());
+        }
         let expiry = expiry(expire_at, renewer);
         self.node
             .backend

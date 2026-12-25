@@ -17,7 +17,7 @@ mod timers;
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::poll_fn,
     io,
     rc::Rc,
@@ -62,6 +62,10 @@ const MAX_EXPIRY_TIMER: Duration = Duration::from_mins(5);
 /// Time between the slices of [`Shard::close_all`].
 const CLOSE_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Time in which clients are sent away that have to connect again. All at once would come back at the
+/// same moment.
+const RENEW_TIME: Duration = Duration::from_secs(10);
+
 /// Messages that are taken from the inbox at once.
 const INBOX_BATCH: usize = 256;
 
@@ -80,6 +84,8 @@ pub struct Shard {
     connections: RefCell<Slab<Rc<Connection>>>,
     /// The places of the connections of each user.
     users: RefCell<HashMap<Arc<str>, Vec<usize>>>,
+    /// The places of the connections of which it is being found out who they are.
+    entering: RefCell<HashSet<usize>>,
     channels: RefCell<Channels>,
     /// The users whose statuses clients of this shard watch, as if they were channels.
     watched: RefCell<Channels>,
@@ -137,6 +143,7 @@ impl Shard {
             index,
             connections: RefCell::default(),
             users: RefCell::default(),
+            entering: RefCell::default(),
             channels: RefCell::default(),
             watched: RefCell::default(),
             schedule: RefCell::default(),
@@ -305,6 +312,9 @@ impl Shard {
                         let _ = answer.send(self.take_request(session, message));
                     }
                     ShardMessage::Control(control) => self.control(&control),
+                    ShardMessage::RenewClients => {
+                        spawn_local(Rc::clone(&self).renew_clients());
+                    }
                     ShardMessage::ListChannels(pattern, answers) => {
                         for (channel, subscribers) in self.channels.borrow().iter() {
                             if pattern.fits(channel) {
@@ -424,6 +434,22 @@ impl Shard {
                 connection.phase.set(Phase::Connected);
                 self.set_timer(connection, timeouts.ping_interval - timeouts.pong);
             }
+        }
+    }
+
+    /// Lets the clients connect again that are here now, some at a time.
+    async fn renew_clients(self: Rc<Self>) {
+        let connections: Vec<_> = {
+            let connections = self.connections.borrow();
+            let connections = connections.iter();
+            connections.map(|(_, one)| Rc::clone(one)).collect()
+        };
+        let slices = (RENEW_TIME.as_millis() / CLOSE_INTERVAL.as_millis()) as usize;
+        for some in connections.chunks(connections.len().div_ceil(slices).max(1)) {
+            for connection in some {
+                connection.close(&Disconnect::INSUFFICIENT_STATE);
+            }
+            sleep(CLOSE_INTERVAL).await;
         }
     }
 

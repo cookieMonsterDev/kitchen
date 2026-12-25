@@ -201,7 +201,7 @@ Clients get the same codes as the backend. After a temporary error, the same com
 | `3001` | The server stops | yes |
 | `3005`, `3006` | The connection or a subscription has expired | yes |
 | `3008` | The client was too slow | yes |
-| `3010` | Messages may be missing in a channel that the server chose, and it could not subscribe the client again, for example because Redis is gone again. The client recovers if it can | yes |
+| `3010` | Messages may be missing in a channel that the server chose, and it could not subscribe the client again, for example because Redis is gone again. Or the node was without Redis when your backend [took away access](../../guides/hosting/#when-something-fails). The client recovers if it can | yes |
 | `3012` | The client did not answer a ping, or one without WebSocket did not read it | yes |
 | `3013` | Too many commands, or too many clients connected at once | yes |
 | `3500` | The token is not valid, or is for another user or channel | no |
