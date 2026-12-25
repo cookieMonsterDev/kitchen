@@ -9,7 +9,7 @@ use crate::support::{Client, Server, ServerConfig, seconds_from_now, token};
 
 /// Only tokens open anything there.
 async fn closed_server() -> Server {
-    let namespaces = "[default]\nallow_publish_for_subscriber = true\n[chat]";
+    let namespaces = "[default]\npublish = \"subscribers\"\n[chat]";
     let config = ServerConfig::new().set("ALLOW_ANONYMOUS", false);
     config.set("NAMESPACES", namespaces).start().await
 }
@@ -113,23 +113,22 @@ fn channel_token(channel: &str, claims: Value) -> Value {
 async fn a_token_opens_a_channel() {
     let server = closed_server().await;
     let mut client = Client::connect_as(&server.address, "42").await;
-    // This one is always private.
-    let channel = json!({ "channel": "$chat:1" });
+    let channel = json!({ "channel": "chat:1" });
     assert_eq!(client.error("subscribe", channel).await, 103);
 
     let claims = json!({
         "info": 7, "data": { "topic": "a" }, "exp": seconds_from_now(100),
     });
     let result = client
-        .result("subscribe", channel_token("$chat:1", claims))
+        .result("subscribe", channel_token("chat:1", claims))
         .await;
     assert_eq!(result["data"], json!({ "topic": "a" }));
     assert_eq!(result["expires"], true);
 
-    let longer = channel_token("$chat:1", json!({ "exp": seconds_from_now(200) }));
+    let longer = channel_token("chat:1", json!({ "exp": seconds_from_now(200) }));
     let result = client.result("sub_refresh", longer).await;
     assert!((198..=200).contains(&result["ttl"].as_u64().unwrap()));
-    let forever = channel_token("$chat:1", json!({}));
+    let forever = channel_token("chat:1", json!({}));
     assert_eq!(client.result("sub_refresh", forever).await, json!({}));
 
     let not_subscribed = channel_token("news", json!({}));

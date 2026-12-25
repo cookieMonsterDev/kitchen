@@ -111,7 +111,7 @@ async fn few_clients_connect_at_the_same_time() {
         }),
     );
     let backend = serve(router).await;
-    let endpoint = format!("[connect]\nendpoint = \"{backend}/connect\"\ntimeout = \"9s\"");
+    let endpoint = format!("[connect]\nurl = \"{backend}/connect\"\ntimeout = \"9s\"");
     let config = ServerConfig::new().set("BACKEND", endpoint);
     let server = config.set("MAX_CONNECTS_IN_PROGRESS", 2).start().await;
     let connect = async || {
@@ -192,8 +192,8 @@ async fn clients_without_websocket_leave_first() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reply_does_not_get_larger_than_what_may_wait() {
     let namespaces = "[default]
-        allow_subscribe_for_client = true
-        allow_history_for_client = true
+        subscribe = \"users\"
+        read_history = \"users\"
         history_size = 10
         history_ttl = \"60s\"";
     let config = ServerConfig::new().set("NAMESPACES", namespaces);
@@ -220,7 +220,7 @@ async fn a_reply_does_not_get_larger_than_what_may_wait() {
     for (offset, is_recovered) in [(1, false), (2, true)] {
         let mut client = Client::connect_as(&server.address, "42").await;
         let request = json!({
-            "channel": "news", "recoverable": true,
+            "channel": "news",
             "recover": true, "offset": offset, "epoch": history["epoch"],
         });
         let result = client.result("subscribe", request).await;

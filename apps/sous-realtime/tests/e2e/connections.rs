@@ -42,9 +42,8 @@ async fn a_connection_starts_with_connect() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_can_come_in_the_same_command_as_connect() {
     let namespaces = "[default]
-        allow_subscribe_for_client = true
-        allow_publish_for_client = true
-        allow_publish_for_anonymous = true";
+        subscribe = \"users\"
+        publish = \"everyone\"";
     let config = ServerConfig::new().set("NAMESPACES", namespaces);
     let server = config.set("ALLOW_ANONYMOUS", false).start().await;
     let mut reader = Client::connect_as(&server.address, "42").await;

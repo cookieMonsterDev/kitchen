@@ -522,7 +522,7 @@ mod tests {
         [default]
         history_size = 10
         history_ttl = "1h"
-        history_meta_ttl = "2h"
+        position_ttl = "2h"
         [plain]
     "#;
 

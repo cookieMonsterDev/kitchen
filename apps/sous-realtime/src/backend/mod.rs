@@ -1,4 +1,4 @@
-//! Asks the backend of the app what clients may do, with the requests that Centrifugo calls proxy.
+//! Asks the backend of the app what clients may do.
 
 mod answer;
 mod endpoint;
@@ -40,7 +40,7 @@ pub struct Backend {
     request_headers: HashSet<HeaderName>,
     /// Those that questions after `connect` need.
     later_request_headers: HashSet<HeaderName>,
-    later_emulated_headers: HashSet<HeaderName>,
+    later_claimed_headers: HashSet<HeaderName>,
 }
 
 /// What the backend learns about the client with every question.
@@ -90,12 +90,14 @@ impl Backend {
         let rpc = endpoint("rpc", settings.rpc)?;
 
         let later = [&refresh, &subscribe, &sub_refresh, &publish, &rpc];
-        let later_request_headers = header_names(&later, |settings| &settings.http_headers);
-        let connect_headers = header_names(&[&connect], |settings| &settings.http_headers);
+        let later_request_headers = header_names(&later, |settings| &settings.forward_headers);
+        let connect_headers = header_names(&[&connect], |settings| &settings.forward_headers);
         Ok(Self {
             request_headers: &connect_headers | &later_request_headers,
             later_request_headers,
-            later_emulated_headers: header_names(&later, |settings| &settings.emulated_headers),
+            later_claimed_headers: header_names(&later, |settings| {
+                &settings.forward_claimed_headers
+            }),
             connect,
             refresh,
             subscribe,
@@ -125,7 +127,7 @@ impl Backend {
     /// stays in memory as long as the connection.
     pub fn keep_after_connect(&self, headers: &mut ClientHeaders, request: &ConnectRequest) {
         headers.retain_of_request(&self.later_request_headers);
-        headers.emulate(&request.headers, &self.later_emulated_headers);
+        headers.claim(&request.headers, &self.later_claimed_headers);
     }
 
     /// The headers of the caller need only be those of its HTTP request. The time that the backend
@@ -136,8 +138,8 @@ impl Backend {
         request: &ConnectRequest,
     ) -> Result<Admission, Refusal> {
         if let Some(endpoint) = &self.connect {
-            let names = &endpoint.settings.emulated_headers;
-            caller.headers.emulate(&request.headers, names);
+            let names = &endpoint.settings.forward_claimed_headers;
+            caller.headers.claim(&request.headers, names);
         }
         let answer = ask(&self.connect, &caller, &request.data, |question| {
             question.user = None;

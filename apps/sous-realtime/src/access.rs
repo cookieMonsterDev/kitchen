@@ -1,6 +1,9 @@
 //! What a client is given: by its token, by the backend, or through the server API.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    collections::BTreeMap,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
@@ -30,9 +33,9 @@ pub struct Credentials {
     pub expire_at: Option<u64>,
 }
 
-/// Lets a client subscribe to a channel. The JSON has the fields that Centrifugo uses for this in
-/// subscription tokens and in the answers of the backend. The server API has them too, but reads
-/// names in it without regard to their case, so it does that by itself.
+/// Lets a client subscribe to a channel. The JSON is that of subscription tokens and of the answers
+/// of the backend. The server API has the same fields, but reads names in it without regard to
+/// their case, so it does that by itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "GrantFields")]
 pub struct Grant {
@@ -107,6 +110,19 @@ pub fn payload(
             String::from(Box::<str>::from(json)).into()
         })),
     }
+}
+
+/// The channels to which the server subscribes a client that connects: those that are only named,
+/// and those with something of their own.
+pub fn chosen_channels(
+    names: Option<Vec<String>>,
+    with_grants: Option<BTreeMap<String, Option<Grant>>>,
+) -> Vec<(String, Grant)> {
+    let names = names.unwrap_or_default().into_iter();
+    let mut channels: BTreeMap<_, _> = names.map(|name| (name, Grant::default())).collect();
+    let with_grants = with_grants.unwrap_or_default().into_iter();
+    channels.extend(with_grants.map(|(name, grant)| (name, grant.unwrap_or_default())));
+    channels.into_iter().collect()
 }
 
 /// The time of the clock, as [`Credentials::expire_at`] has it.

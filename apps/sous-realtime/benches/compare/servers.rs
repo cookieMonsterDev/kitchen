@@ -20,10 +20,8 @@ secret_sha256 = \"b0962662e937d44c699c8305d90cbf190b3150c59b13863d1380b5cc3c711b
 ";
 
 const NAMESPACES_OF_SOUS_REALTIME: &str = "[default]
-allow_subscribe_for_client = true
-allow_subscribe_for_anonymous = true
-allow_publish_for_client = true
-allow_publish_for_anonymous = true
+subscribe = \"everyone\"
+publish = \"everyone\"
 ";
 
 const NO_LIMIT: &str = "4294967295";

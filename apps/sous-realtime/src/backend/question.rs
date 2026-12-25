@@ -5,8 +5,7 @@ use serde_json::value::RawValue;
 use super::Caller;
 use crate::{codes::ClientError, config::EndpointSettings, protocol::Encoding};
 
-/// What the backend is asked, with the fields of Centrifugo's proxy requests. Those that are empty
-/// or `None` are left out.
+/// What the backend is asked. Fields that are empty or `None` are left out.
 #[derive(Default, Serialize)]
 pub struct Question<'a> {
     pub client: String,
@@ -41,7 +40,7 @@ impl<'a> Question<'a> {
         payload: &'a [u8],
         settings: &EndpointSettings,
     ) -> Result<Self, ClientError> {
-        let is_binary = settings.binary_encoding;
+        let is_binary = settings.base64;
         Ok(Self {
             client: caller.client.to_string(),
             transport: caller.transport,
@@ -53,7 +52,7 @@ impl<'a> Question<'a> {
             user: Some(caller.user),
             data: if is_binary { None } else { json(payload)? },
             b64data: (is_binary && !payload.is_empty()).then(|| BASE64_STANDARD.encode(payload)),
-            meta: if settings.include_connection_meta {
+            meta: if settings.include_meta {
                 json(&caller.meta)?
             } else {
                 None

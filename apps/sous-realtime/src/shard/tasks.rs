@@ -248,7 +248,7 @@ impl Shard {
 
     fn asks_backend(&self, subscription: &Subscription) -> bool {
         let namespace = self.node.namespace(&subscription.channel);
-        namespace.is_ok_and(|namespace| namespace.sub_refresh_proxy_enabled)
+        namespace.is_ok_and(|namespace| namespace.backend_renews_subscriptions)
     }
 
     async fn check_expiry(&self, connection: &Connection) -> Result<(), Disconnect> {

@@ -9,7 +9,7 @@ use crate::{
     access::{Extension, Grant, is_over},
     auth::{SubscriptionToken, TokenError},
     codes::{ClientError, Disconnect, Refusal},
-    config::{Namespace, PRIVATE_PREFIX, Permission, is_for_user, split},
+    config::{Access, JoinLeave, Namespace, is_for_user, split},
     protocol::{
         Expiry, Publication, Reply, StreamPosition, SubRefreshRequest, SubscribeRequest,
         SubscribeResult,
@@ -45,41 +45,23 @@ struct Features {
 }
 
 impl Features {
-    fn new(
-        connection: &Connection,
-        namespace: &Namespace,
-        grant: &Grant,
-        request: &SubscribeRequest,
-    ) -> Self {
+    fn new(namespace: &Namespace, grant: &Grant, request: &SubscribeRequest) -> Self {
         let overrides = &grant.overrides;
-        // The client is about to be a subscriber.
-        let may = |permission: Permission| permission.allows(connection.user().is_none(), || true);
-        let may_read_history = may(namespace.who_may_read_history());
-
-        let announces_joins = overrides.join_leave.unwrap_or(namespace.join_leave);
-        let pushes_joins = overrides
-            .force_push_join_leave
-            .unwrap_or(namespace.force_push_join_leave);
         let has_history = namespace.has_history();
-        let is_recoverable = has_history
-            && (overrides.force_recovery.unwrap_or(namespace.force_recovery)
-                || (request.recoverable && (namespace.allow_recovery || may_read_history)));
-        let force_positioning = overrides
-            .force_positioning
-            .unwrap_or(namespace.force_positioning);
-        let is_positioned = has_history
-            && (is_recoverable
-                || force_positioning
-                || (request.positioned && (namespace.allow_positioning || may_read_history)));
+        let is_recoverable = has_history && overrides.force_recovery.unwrap_or(namespace.recovery);
+        let is_positioned = has_history && overrides.force_positioning == Some(true);
+
+        let announces_joins = overrides.join_leave;
+        let announces_joins = announces_joins.unwrap_or(namespace.join_leave != JoinLeave::Never);
+        let pushes_joins = overrides.force_push_join_leave;
+        let pushes_joins = pushes_joins.unwrap_or(namespace.join_leave == JoinLeave::Always);
         Self {
             has_presence: overrides.presence.unwrap_or(namespace.presence),
             announces_joins,
             is_recoverable,
             kind: Kind {
-                takes_joins: announces_joins
-                    && (pushes_joins
-                        || (request.join_leave && may(namespace.who_may_read_presence()))),
-                is_positioned,
+                takes_joins: announces_joins && (pushes_joins || request.join_leave),
+                is_positioned: is_positioned || is_recoverable,
             },
         }
     }
@@ -148,7 +130,8 @@ impl Shard {
         }
     }
 
-    /// Checks whether a client may subscribe, in the order that Centrifugo documents.
+    /// Checks whether a client may subscribe. A token says it for sure, so it goes before the
+    /// settings of the namespace.
     async fn permit_subscription(
         &self,
         connection: &Connection,
@@ -160,8 +143,8 @@ impl Shard {
             return Err(ClientError::PERMISSION_DENIED.into());
         }
         let (_, name) = split(channel);
-        let regex = namespace.channel_regex.as_ref();
-        if request.tags_filter.is_some() || regex.is_some_and(|regex| !regex.is_match(name)) {
+        let pattern = namespace.name_pattern.as_ref();
+        if request.tags_filter.is_some() || pattern.is_some_and(|pattern| !pattern.is_match(name)) {
             return Err(ClientError::BAD_REQUEST.into());
         }
         if connection.is_subscribed(channel) {
@@ -177,19 +160,16 @@ impl Shard {
             })?;
             return Ok(own_grant(connection, channel, token)?);
         }
-        if channel.starts_with(PRIVATE_PREFIX) {
-            return Err(ClientError::PERMISSION_DENIED.into());
-        }
-        if namespace.allow_user_limited_channels
+        if namespace.user_limited_channels
             && let Some(is_allowed) = is_for_user(channel, connection.user_name())
         {
             return grant_if(is_allowed);
         }
-        if namespace.subscribe_proxy_enabled {
+        if namespace.subscribe == Access::Backend {
             let caller = connection.caller();
             return self.node.backend.subscribe(&caller, request).await;
         }
-        grant_if(connection.may(channel, namespace.who_may_subscribe()))
+        grant_if(connection.may(channel, namespace.subscribe))
     }
 
     /// Subscribes a client, whoever wanted it. The caller then tells the client, and calls
@@ -216,7 +196,7 @@ impl Shard {
         if connection.subscriptions.borrow().len() >= limit {
             return Err(ClientError::LIMIT_EXCEEDED);
         }
-        let features = Features::new(connection, namespace, &grant, request);
+        let features = Features::new(namespace, &grant, request);
         let place = self.add_subscription(connection, channel, &grant, &features, is_server_side);
         let result = self
             .catch_up(connection, namespace, request, place, &features, max_bytes)
@@ -232,7 +212,7 @@ impl Shard {
         }
         let expiry = self.expiry(
             grant.expire_at,
-            namespace.sub_refresh_proxy_enabled || is_server_side,
+            namespace.backend_renews_subscriptions || is_server_side,
         );
         result.map(|result| SubscribeResult {
             expires: expiry.expires,

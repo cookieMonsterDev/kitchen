@@ -156,8 +156,7 @@ async fn a_client_that_does_not_read_is_cut_off() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_must_read_its_pings() {
     let namespaces = "[default]
-        allow_history_for_client = true
-        allow_history_for_anonymous = true
+        read_history = \"everyone\"
         history_size = 20
         history_ttl = \"60s\"";
     let server = ServerConfig::new()

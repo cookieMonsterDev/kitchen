@@ -1,4 +1,4 @@
-//! Durations as in the configuration of Centrifugo: `500ms`, `30s`, `1h30m`.
+//! Durations such as `500ms`, `30s` or `1h30m`.
 
 use std::time::Duration;
 

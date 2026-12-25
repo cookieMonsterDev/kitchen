@@ -105,11 +105,6 @@ suite('subscribe without a token', () => {
     await subscribed(client, 'a'.repeat(255));
     assert.equal(await refusedSubscription(client, 'a'.repeat(256)), BAD_REQUEST);
   });
-
-  test('a private channel needs a token', async (t) => {
-    const client = await connectedAs(t, 'user');
-    assert.equal(await refusedSubscription(client, `$${channelIn()}`), PERMISSION_DENIED);
-  });
 });
 
 suite('subscribe with a token', () => {
@@ -123,12 +118,6 @@ suite('subscribe with a token', () => {
     assert.deepEqual(subscription.start.data, { topic: 'soup' });
     const { presence } = await apiOf('main').presence({ channel });
     assert.deepEqual(presence[client.id].chanInfo, { role: 'cook' });
-  });
-
-  test('a token opens a private channel', async (t) => {
-    const client = await connectedAs(t, 'user');
-    const channel = `$${channelIn()}`;
-    await subscribed(client, channel, { token: subscriptionToken('user', channel) });
   });
 
   test('an anonymous client can have a token', async (t) => {

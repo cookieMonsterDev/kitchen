@@ -9,10 +9,10 @@ use crate::support::{Client, ServerConfig, token};
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_channel_can_be_for_certain_users() {
     let namespaces = "[default]
-        allow_user_limited_channels = true
+        user_limited_channels = true
         [numbers]
-        allow_subscribe_for_client = true
-        channel_regex = \"^[0-9]+$\"
+        subscribe = \"users\"
+        name_pattern = \"^[0-9]+$\"
         [me]";
     let config = ServerConfig::new().set("NAMESPACES", namespaces);
     let config = config.set("PERSONAL_CHANNEL_NAMESPACE", "me");
@@ -39,7 +39,6 @@ async fn a_channel_can_be_for_certain_users() {
 
     let (mut anonymous, result) = Client::connect_with(&server.address, json!({})).await;
     assert_eq!(result["subs"], Value::Null);
-    // There anonymous clients need `allow_subscribe_for_anonymous` too.
     for channel in ["dialog#", "numbers:1"] {
         let request = json!({ "channel": channel });
         assert_eq!(anonymous.error("subscribe", request).await, 103);
@@ -47,13 +46,12 @@ async fn a_channel_can_be_for_certain_users() {
 }
 
 const WITH_PRESENCE: &str = "[default]
-    allow_subscribe_for_client = true
-    allow_presence_for_subscriber = true
+    subscribe = \"users\"
     presence = true
-    join_leave = true
+    read_presence = \"subscribers\"
+    join_leave = \"requested\"
     [quiet]
-    allow_subscribe_for_client = true
-    allow_presence_for_client = true";
+    subscribe = \"users\"";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_sees_who_else_is_in_a_channel() {
@@ -110,51 +108,44 @@ async fn a_client_sees_who_else_is_in_a_channel() {
     assert_eq!(answer["error"]["code"], 108);
 }
 
-/// A client that did not ask for joins, or may not see who is there, gets none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn joins_are_only_for_those_who_may_have_them() {
-    let namespaces = "[asked]
-        allow_subscribe_for_client = true
-        allow_presence_for_client = true
-        join_leave = true
-        [secret]
-        allow_subscribe_for_client = true
-        join_leave = true
-        [pushed]
-        allow_subscribe_for_client = true
-        join_leave = true
-        force_push_join_leave = true";
+async fn a_namespace_decides_who_learns_that_others_join() {
+    let namespaces = "[never]
+        subscribe = \"users\"
+        [requested]
+        subscribe = \"users\"
+        join_leave = \"requested\"
+        [always]
+        subscribe = \"users\"
+        join_leave = \"always\"";
     let config = ServerConfig::new().set("NAMESPACES", namespaces);
     let server = config.start().await;
     let mut client = Client::connect_as(&server.address, "42").await;
-    for (channel, join_leave) in [
-        ("asked:1", false),
-        ("asked:2", true),
-        ("secret:1", true),
-        ("pushed:1", false),
+    for (channel, is_requested, expected) in [
+        ("never:1", true, 0),
+        ("requested:1", false, 0),
+        ("requested:2", true, 1),
+        ("always:1", false, 1),
     ] {
-        let request = json!({ "channel": channel, "join_leave": join_leave });
+        let request = json!({ "channel": channel, "join_leave": is_requested });
         client.result("subscribe", request).await;
         server.publish(channel, "end").await;
         let mut joins = 0;
         while client.push().await["join"].is_object() {
             joins += 1;
         }
-        let expected = u32::from(matches!(channel, "asked:2" | "pushed:1"));
         assert_eq!(joins, expected, "{channel}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_permission_can_be_for_subscribers_or_anonymous_clients() {
+async fn a_namespace_can_be_for_users_subscribers_or_everyone() {
     let namespaces = "[a]
-        allow_subscribe_for_client = true
-        allow_publish_for_subscriber = true
+        subscribe = \"users\"
+        publish = \"subscribers\"
         [b]
-        allow_subscribe_for_client = true
-        allow_subscribe_for_anonymous = true
-        allow_publish_for_client = true
-        allow_publish_for_anonymous = true";
+        subscribe = \"everyone\"
+        publish = \"everyone\"";
     let config = ServerConfig::new().set("NAMESPACES", namespaces);
     let server = config.start().await;
     let mut known = Client::connect_as(&server.address, "42").await;

@@ -9,7 +9,7 @@ use super::{
 use crate::{
     backend::PublishGrant,
     codes::{ClientError, Disconnect, Refusal, Unsubscribe},
-    config::Permission,
+    config::Access,
     node::Control,
     protocol::{
         self, ChannelRequest, Command, Empty, Encoding, HistoryRequest, HistoryResult,
@@ -167,10 +167,10 @@ impl Shard {
         if !namespace.accepts(|| is_json(connection.wire.encoding(), &request.data)) {
             return Err(ClientError::BAD_REQUEST.into());
         }
-        let grant = if namespace.publish_proxy_enabled {
+        let grant = if namespace.publish == Access::Backend {
             let caller = connection.caller();
             self.node.backend.publish(&caller, &request).await?
-        } else if connection.may(&request.channel, namespace.who_may_publish()) {
+        } else if connection.may(&request.channel, namespace.publish) {
             PublishGrant::default()
         } else {
             return Err(ClientError::PERMISSION_DENIED.into());
@@ -225,7 +225,7 @@ impl Shard {
         if !namespace.presence {
             return Err(ClientError::NOT_AVAILABLE);
         }
-        if !connection.may(channel, namespace.who_may_read_presence()) {
+        if !connection.may(channel, namespace.read_presence) {
             return Err(ClientError::PERMISSION_DENIED);
         }
         Ok(())
@@ -240,10 +240,10 @@ impl Shard {
         if !namespace.has_history() {
             return Err(ClientError::NOT_AVAILABLE.into());
         }
-        if !connection.may(&request.channel, namespace.who_may_read_history()) {
+        if !connection.may(&request.channel, namespace.read_history) {
             return Err(ClientError::PERMISSION_DENIED.into());
         }
-        let max = i32::try_from(namespace.history_max_publication_limit).unwrap_or(i32::MAX);
+        let max = i32::try_from(namespace.max_history_page).unwrap_or(i32::MAX);
         if request.limit < 0 || request.limit > max {
             request.limit = max;
         }
@@ -262,9 +262,9 @@ impl Shard {
 }
 
 impl Connection {
-    /// Whether the client has a permission of the namespace in the channel.
-    pub fn may(&self, channel: &str, permission: Permission) -> bool {
-        permission.allows(self.user().is_none(), || self.is_subscribed(channel))
+    /// Whether the client may do what the namespace of the channel leaves to these clients.
+    pub fn may(&self, channel: &str, access: Access) -> bool {
+        access.allows(self.user().is_some(), || self.is_subscribed(channel))
     }
 
     /// Tells the client why a command failed. A disconnect is left to the caller.

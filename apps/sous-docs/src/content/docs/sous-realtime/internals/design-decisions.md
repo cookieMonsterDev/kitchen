@@ -12,15 +12,29 @@ Choices that are not obvious from the code, with the reason for each.
 
 **The messages are written by hand as Rust types, not generated.** One type has the names for JSON and the numbers for Protobuf, so both encodings share it. The build needs no Protobuf compiler.
 
-**Where Centrifugo does more than its documentation says, it was asked.** A container with the free version answered requests that the documentation leaves open, such as a second `connect` or an unknown channel, and sous-realtime does the same. [Compatibility](../../reference/compatibility/) lists the differences.
+**Compatibility ends at the client protocol and the server API.** The official SDKs need both, and nobody has to write new ones. Settings, defaults and everything else are what fits this server best. Where the documentation of the protocol leaves something open, such as a second `connect`, a container with Centrifugo was asked, because the SDKs expect what it does. [Compatibility](../../reference/compatibility/) lists the differences.
 
-**The subset is that of the free version.** Its features that few apps need, such as delta compression and map subscriptions, are missing, because each would make the path of every message longer or the code harder to change.
+**Features that few apps need are missing**, such as delta compression and map subscriptions. Each would make the path of every message longer or the code harder to change.
 
 **Only the subprotocol chooses the encoding.** A client that asks for `centrifuge-protobuf` gets Protobuf, and every other gets JSON. The official SDKs do this.
 
 **Payloads are passed on unread.** The `data` of a message is only checked to be valid JSON, and is otherwise just bytes.
 
-**What a client publishes must be JSON, unless the namespace says otherwise.** In Centrifugo it is the other way round. A client with JSON that has to get anything else is disconnected with a code that tells it not to come back, so one client could do that to all others in a channel. The option `publication_data_format` is that of Centrifugo.
+**What a client publishes must be JSON, unless the namespace says otherwise.** A client with JSON that has to get anything else is disconnected with a code that tells it not to come back, so one client could do that to all others in a channel.
+
+## Settings
+
+**One option for each thing that clients can do.** It names who may do it: nobody, subscribers, users, everyone or the backend. With a switch for each group, some combinations would mean nothing, and an app could be open to more clients than its owner sees at a glance.
+
+**Everything starts closed.** A namespace that forgets an option lets too few in, which somebody notices, and not too many, which nobody does.
+
+**A history brings recovery with it.** Whoever keeps messages wants clients that come back to get them. So this is on with every history, and the client does not have to ask for it.
+
+**A connection without a user is a normal one.** Not every app has users. What identifies such a client in the presence is the ID of its connection.
+
+**The status `401` or `403` of the backend refuses.** Most web frameworks answer with these when a session is over, without any code for sous-realtime. Any other unusual status counts as a failure, which must not end anything.
+
+**Impossible combinations stop the start**, such as access to a history that is not kept. Otherwise the option would do nothing, and nobody would know why.
 
 ## Connections
 
@@ -96,7 +110,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Payloads from clients are checked before they are sent to the backend.** They are inserted into the JSON of a question as they are, so anything else than one JSON value could add fields to it.
 
-**A personal channel must be personal.** The server does not start when the namespace for them lets every client subscribe, or read the history or the presence. Centrifugo leaves this to whoever configures it.
+**A personal channel must be personal.** The server does not start when the namespace for them lets every client subscribe, publish, or read the history or the presence.
 
 **API keys are stored as SHA-256.** The configuration holds no key that works. They are long random values, so a slow hash would add only load.
 

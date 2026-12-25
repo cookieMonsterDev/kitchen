@@ -44,11 +44,13 @@ The other official SDKs speak the same protocol and should work, but are not tes
 
 | Feature | |
 | --- | --- |
-| Namespaces, private channels with `$`, user-limited channels with `#` | Same. The characters cannot be changed |
+| Namespaces, user-limited channels with `#` | Same. The characters cannot be changed |
+| Private channels with `$` | The `$` means nothing. A channel needs a token when the option [`subscribe`](../../guides/channels/#who-may-do-what) of its namespace lets nobody in, which is the default |
 | Personal channels | Same, with a setting of its own. A user gets none when the name of the channel would not be possible, or would stand for several users because of a comma. `single_connection` is missing |
 | Tokens with HMAC, RSA, ECDSA and Ed25519, and JWKS | Same algorithms. A HMAC secret needs at least 32 bytes and an RSA key 2048 bits. Templates in the JWKS address and `user_id_claim` are missing |
-| Claims of tokens | Same, without `caps`, which needs Centrifugo PRO |
+| Claims of tokens | Same, without `caps`. When a token has both `channels` and `subs`, both count |
 | Questions to the backend (proxy events) through HTTP | Same format. All RPC methods go to one endpoint, and all namespaces to the same one |
+| Backend that answers with a status | `401` and `403` refuse. Every other status except `200` is a failure |
 | The same through gRPC, and `subscribe_stream` | Missing |
 | A connect question without a result | Always closed with `3501`. Centrifugo can let the client in as anonymous |
 | Redirects of the backend | Not followed |
@@ -65,21 +67,42 @@ The other official SDKs speak the same protocol and should work, but are not tes
 | Codes of `disconnect` | From 3000 to 4999. Others get the error `107` |
 | Data that is not JSON in answers of `history` and `presence` | The error `108`. Centrifugo answers with the status `500` |
 | `subscribe` of a client that is already subscribed | Nothing changes, and the answer is the same |
-| `recover_since` of `subscribe` | Also works without `force_recovery`. Centrifugo then ignores it. When the messages are not there any more, the client is unsubscribed with `2500` instead of missing them silently |
+| `recover_since` of `subscribe` | Also works in a namespace without recovery. Centrifugo then ignores it. When the messages are not there any more, the client is unsubscribed with `2500` instead of missing them silently |
 | Size of a batch or a `broadcast` | At most 100,000 channels, and 10,000 calls in a batch. When the replies of a batch have reached [the size of a request](../configuration/#limits), the other calls are not made and get the error `106` |
 | API keys | Several, each with methods and namespaces of its own. Centrifugo has one key for everything |
 
 ## Settings
 
-The options of namespaces have the same names and meanings, except:
+The settings are those of sous-realtime. For somebody who knows Centrifugo, this is what became of the options of a namespace:
 
-| Option | Difference |
+| Centrifugo | sous-realtime |
 | --- | --- |
-| `publication_data_format` | The default is `json`. In Centrifugo, a client can publish anything by default, also what clients with JSON cannot receive. `json_object` is missing |
-| `history_meta_ttl_initial` | Missing. Before its first message, the position of a channel is known for `history_ttl` |
-| `allowed_delta_types`, `delta_publish`, `force_recovery_mode`, `auto_cache_recover`, `allow_tags_filter`, `child`, `shared_position_sync` and the options of maps and polling | Missing |
+| `allow_subscribe_for_client`, `allow_subscribe_for_anonymous`, `subscribe_proxy_enabled` | `subscribe` |
+| `allow_publish_for_client`, `allow_publish_for_anonymous`, `allow_publish_for_subscriber`, `publish_proxy_enabled` | `publish` |
+| `allow_history_for_client`, `allow_history_for_anonymous`, `allow_history_for_subscriber` | `read_history` |
+| `allow_presence_for_client`, `allow_presence_for_anonymous`, `allow_presence_for_subscriber` | `read_presence` |
+| `force_recovery`, `allow_recovery` | `recovery`, which is on with every history |
+| `force_positioning`, `allow_positioning` | None. Recovery includes it |
+| `join_leave`, `force_push_join_leave` | `join_leave` with `"requested"` or `"always"` |
+| `allow_user_limited_channels` | `user_limited_channels` |
+| `sub_refresh_proxy_enabled` | `backend_renews_subscriptions` |
+| `channel_regex` | `name_pattern` |
+| `publication_data_format` | `data_format`, where `json` is the default. In Centrifugo, a client can publish anything by default, also what clients with JSON cannot receive |
+| `history_meta_ttl` | `position_ttl` |
+| `history_max_publication_limit`, `recovery_max_publication_limit` | `max_history_page`, `max_recovered` |
+| `presence`, `history_size`, `history_ttl` | Same |
+| All others | Missing |
 
-The rest is configured with variables of its own, which [Configuration](../configuration/) lists.
+And of the options of a question to the backend:
+
+| Centrifugo | sous-realtime |
+| --- | --- |
+| `endpoint`, `timeout` | `url`, `timeout` |
+| `http_headers`, `emulated_headers`, `http.static_headers` | `forward_headers`, `forward_claimed_headers`, `headers` |
+| `include_connection_meta`, `binary_encoding` | `include_meta`, `base64` |
+| `http.status_to_code_transforms` | None. `401` and `403` refuse |
+
+[Configuration](../configuration/) lists everything.
 
 ## Other parts
 

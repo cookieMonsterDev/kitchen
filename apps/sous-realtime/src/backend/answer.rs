@@ -1,5 +1,5 @@
-//! The answers of the backend, with the fields of Centrifugo's proxy responses. As there, a field
-//! that is `null` counts as one that is missing.
+//! The answers of the backend. A field that is `null` counts as one that is missing, because many
+//! languages write what they do not have like that.
 
 use std::collections::BTreeMap;
 
@@ -10,7 +10,7 @@ use serde_json::value::RawValue;
 
 use super::PublishGrant;
 use crate::{
-    access::{Admission, Credentials, Extension, Grant, end, payload},
+    access::{Admission, Credentials, Extension, Grant, chosen_channels, end, payload},
     codes::{ClientError, Disconnect, Refusal},
     config::safe_hint,
     node::PublishOptions,
@@ -87,13 +87,6 @@ impl TryFrom<ConnectFields> for ConnectResult {
     type Error = DecodeError;
 
     fn try_from(fields: ConnectFields) -> Result<Self, Self::Error> {
-        let channels = fields.channels.unwrap_or_default().into_iter();
-        let mut subscriptions: BTreeMap<_, _> = channels
-            .map(|channel| (channel, Grant::default()))
-            .collect();
-        let with_options = fields.subs.unwrap_or_default().into_iter();
-        subscriptions
-            .extend(with_options.map(|(channel, grant)| (channel, grant.unwrap_or_default())));
         Ok(Self(Admission {
             credentials: Credentials {
                 user: fields.user.unwrap_or_default(),
@@ -102,7 +95,7 @@ impl TryFrom<ConnectFields> for ConnectResult {
                 expire_at: end(fields.expire_at),
             },
             data: payload(fields.data, fields.b64data)?,
-            subscriptions: subscriptions.into_iter().collect(),
+            subscriptions: chosen_channels(fields.channels, fields.subs),
         }))
     }
 }

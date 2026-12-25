@@ -23,16 +23,13 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// Lets everybody do everything.
 const OPEN_NAMESPACES: &str = "[default]
-allow_subscribe_for_client = true
-allow_subscribe_for_anonymous = true
-allow_publish_for_client = true
-allow_publish_for_anonymous = true
+subscribe = \"everyone\"
+publish = \"everyone\"
 
 [closed]
 
 [half]
-allow_subscribe_for_client = true
-allow_subscribe_for_anonymous = true
+subscribe = \"everyone\"
 ";
 
 pub fn image() -> Option<String> {

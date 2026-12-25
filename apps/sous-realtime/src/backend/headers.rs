@@ -21,7 +21,7 @@ pub struct ClientHeaders {
     /// Those of the HTTP request with which the client came.
     of_request: Headers,
     /// Those in `connect`, where the client can claim anything.
-    emulated: Headers,
+    claimed: Headers,
 }
 
 impl ClientHeaders {
@@ -33,7 +33,7 @@ impl ClientHeaders {
         });
         Self {
             of_request: headers.collect(),
-            emulated: Headers::default(),
+            claimed: Headers::default(),
         }
     }
 
@@ -41,20 +41,20 @@ impl ClientHeaders {
     pub fn have_room_for(&self, headers: &BTreeMap<String, String>) -> bool {
         let of_request = self.of_request.iter();
         let of_request = of_request.map(|(name, value)| name.as_str().len() + value.len());
-        let emulated = headers.iter().map(|(name, value)| name.len() + value.len());
+        let claimed = headers.iter().map(|(name, value)| name.len() + value.len());
         self.of_request.len() + headers.len() <= MAX_COUNT
-            && of_request.chain(emulated).sum::<usize>() <= MAX_BYTES
+            && of_request.chain(claimed).sum::<usize>() <= MAX_BYTES
     }
 
     /// Takes one header with each of the names from `connect`. Those that HTTP does not allow, for
     /// example because of a line break, are left out.
-    pub fn emulate(&mut self, headers: &BTreeMap<String, String>, names: &HashSet<HeaderName>) {
+    pub fn claim(&mut self, headers: &BTreeMap<String, String>, names: &HashSet<HeaderName>) {
         let headers = names.iter().filter_map(|name| {
             let mut headers = headers.iter();
             let (_, value) = headers.find(|(key, _)| key.eq_ignore_ascii_case(name.as_str()))?;
             Some((name.clone(), copy(value.as_bytes())?))
         });
-        self.emulated = headers.collect();
+        self.claimed = headers.collect();
     }
 
     /// Drops the headers of the request without one of the names.
@@ -63,12 +63,12 @@ impl ClientHeaders {
         self.of_request = headers.filter(|(name, _)| names.contains(name)).collect();
     }
 
-    /// Adds what the endpoint may see to the headers of a request to it. An emulated header
+    /// Adds what the endpoint may see to the headers of a request to it. A claimed header
     /// replaces what is there, and one of the request replaces both.
     pub fn pass_on(&self, settings: &EndpointSettings, headers: &mut HeaderMap) {
         for (source, names) in [
-            (&self.emulated, &settings.emulated_headers),
-            (&self.of_request, &settings.http_headers),
+            (&self.claimed, &settings.forward_claimed_headers),
+            (&self.of_request, &settings.forward_headers),
         ] {
             let allowed = source.iter().filter(|(name, _)| names.contains(name));
             headers.extend(allowed.cloned().collect::<HeaderMap>());
@@ -93,11 +93,11 @@ mod tests {
             .collect()
     }
 
-    fn settings(http_headers: &[&'static str], emulated: &[&'static str]) -> EndpointSettings {
-        let settings: EndpointSettings = toml::from_str("endpoint = \"http://a\"").unwrap();
+    fn settings(forwarded: &[&'static str], claimed: &[&'static str]) -> EndpointSettings {
+        let settings: EndpointSettings = toml::from_str("url = \"http://a\"").unwrap();
         EndpointSettings {
-            http_headers: names(http_headers),
-            emulated_headers: names(emulated),
+            forward_headers: names(forwarded),
+            forward_claimed_headers: names(claimed),
             ..settings
         }
     }
@@ -114,7 +114,7 @@ mod tests {
             .collect()
     }
 
-    fn emulated(headers: &[(&str, &str)]) -> BTreeMap<String, String> {
+    fn claims(headers: &[(&str, &str)]) -> BTreeMap<String, String> {
         headers
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
@@ -124,10 +124,10 @@ mod tests {
     #[test]
     fn a_client_cannot_claim_a_header_of_its_request() {
         let settings = settings(&["x-user-id", "cookie"], &["authorization"]);
-        let mut client = ClientHeaders::of_request(&HeaderMap::new(), &settings.http_headers);
-        let claims = [("X-User-Id", "admin"), ("authorization", "Bearer 1")];
+        let mut client = ClientHeaders::of_request(&HeaderMap::new(), &settings.forward_headers);
+        let claimed = [("X-User-Id", "admin"), ("authorization", "Bearer 1")];
         // The names of one endpoint must not open the way for those of another.
-        client.emulate(&emulated(&claims), &names(&["x-user-id", "authorization"]));
+        client.claim(&claims(&claimed), &names(&["x-user-id", "authorization"]));
 
         let mut headers = HeaderMap::new();
         client.pass_on(&settings, &mut headers);
@@ -135,12 +135,12 @@ mod tests {
     }
 
     #[test]
-    fn a_header_of_the_request_wins_over_an_emulated_one_and_both_over_a_static_one() {
+    fn a_header_of_the_request_wins_over_a_claimed_one_and_both_over_a_static_one() {
         let both = settings(&["x-a", "x-b", "x-c"], &["x-a", "x-b", "x-c"]);
         let of_request = request(&[("x-a", "request 1"), ("x-a", "request 2")]);
-        let mut client = ClientHeaders::of_request(&of_request, &both.http_headers);
-        let claims = [("x-a", "emulated"), ("X-B", "emulated")];
-        client.emulate(&emulated(&claims), &both.emulated_headers);
+        let mut client = ClientHeaders::of_request(&of_request, &both.forward_headers);
+        let claimed = [("x-a", "claimed"), ("X-B", "claimed")];
+        client.claim(&claims(&claimed), &both.forward_claimed_headers);
 
         let fixed = [("x-a", "static"), ("x-b", "static"), ("x-c", "static")];
         let mut headers = request(&fixed);
@@ -148,7 +148,7 @@ mod tests {
         let expected = [
             ("x-a", "request 1"),
             ("x-a", "request 2"),
-            ("x-b", "emulated"),
+            ("x-b", "claimed"),
             ("x-c", "static"),
         ];
         assert_eq!(headers, request(&expected));
@@ -158,12 +158,12 @@ mod tests {
     fn leaves_out_what_is_not_wanted_or_not_allowed() {
         let wanted = names(&["x-a", "x-b"]);
         let mut client = ClientHeaders::default();
-        let claims = [("x-a", "1\r\nx-c: 2"), ("x b", "1"), ("x-c", "1")];
-        client.emulate(&emulated(&claims), &wanted);
-        assert!(client.emulated.is_empty());
+        let claimed = [("x-a", "1\r\nx-c: 2"), ("x b", "1"), ("x-c", "1")];
+        client.claim(&claims(&claimed), &wanted);
+        assert!(client.claimed.is_empty());
 
-        client.emulate(&emulated(&[("X-B", "é"), ("x-b", "2")]), &wanted);
-        let [(name, value)] = &client.emulated[..] else {
+        client.claim(&claims(&[("X-B", "é"), ("x-b", "2")]), &wanted);
+        let [(name, value)] = &client.claimed[..] else {
             panic!("there is one value for each name");
         };
         assert_eq!((name.as_str(), value.as_bytes()), ("x-b", "é".as_bytes()));

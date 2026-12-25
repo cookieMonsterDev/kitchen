@@ -8,28 +8,26 @@ use tokio::time::sleep;
 use crate::support::{Client, Server, ServerConfig};
 
 const WITH_HISTORY: &str = "[default]
-    allow_subscribe_for_client = true
-    allow_subscribe_for_anonymous = true
-    allow_history_for_client = true
-    allow_history_for_anonymous = true
+    subscribe = \"everyone\"
+    read_history = \"everyone\"
     history_size = 5
     history_ttl = \"60s\"
     [short]
-    allow_subscribe_for_client = true
-    allow_subscribe_for_anonymous = true
-    allow_recovery = true
+    subscribe = \"everyone\"
     history_size = 5
     history_ttl = \"1s\"
     [long]
-    allow_subscribe_for_client = true
-    allow_subscribe_for_anonymous = true
-    force_recovery = true
+    subscribe = \"everyone\"
     history_size = 10000
     history_ttl = \"60s\"
-    recovery_max_publication_limit = 10000
+    max_recovered = 10000
     [none]
-    allow_subscribe_for_client = true
-    allow_subscribe_for_anonymous = true";
+    subscribe = \"everyone\"
+    [unrecoverable]
+    subscribe = \"everyone\"
+    recovery = false
+    history_size = 5
+    history_ttl = \"60s\"";
 
 async fn start() -> Server {
     let config = ServerConfig::new().set("NAMESPACES", WITH_HISTORY);
@@ -57,8 +55,7 @@ fn numbers(range: std::ops::RangeInclusive<u64>) -> Vec<(Value, u64)> {
 /// Asks to go on after a position.
 fn recovery(channel: &str, offset: u64, epoch: &Value) -> Value {
     json!({
-        "channel": channel, "recoverable": true,
-        "recover": true, "offset": offset, "epoch": epoch,
+        "channel": channel, "recover": true, "offset": offset, "epoch": epoch,
     })
 }
 
@@ -115,8 +112,9 @@ async fn a_client_that_comes_back_gets_what_it_missed() {
     let server = start().await;
     let mut client = Client::connect(&server.address).await;
     server.publish("news", 1).await;
-    let request = json!({ "channel": "news", "recoverable": true });
-    let result = client.result("subscribe", request).await;
+    let result = client
+        .result("subscribe", json!({ "channel": "news" }))
+        .await;
     let epoch = &result["epoch"];
     let expected = json!({
         "recoverable": true, "positioned": true, "epoch": epoch, "offset": 1,
@@ -159,11 +157,20 @@ async fn a_client_that_comes_back_gets_what_it_missed() {
     }
 }
 
+/// Whatever the client asks for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_namespace_can_have_a_history_without_recovery() {
+    let server = start().await;
+    let mut client = Client::connect(&server.address).await;
+    let request = recovery("unrecoverable:1", 0, &json!(""));
+    assert_eq!(client.result("subscribe", request).await, json!({}));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_learns_that_the_history_was_too_short() {
     let server = start().await;
     let mut client = Client::connect(&server.address).await;
-    let request = json!({ "channel": "short:1", "recoverable": true });
+    let request = json!({ "channel": "short:1" });
     let epoch = client.result("subscribe", request).await["epoch"].take();
     server.publish("short:1", 1).await;
     drop(client);

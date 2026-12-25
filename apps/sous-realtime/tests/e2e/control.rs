@@ -7,13 +7,13 @@ use crate::support::{Client, Server, ServerConfig, StreamClient, seconds_from_no
 const NAMESPACES: &str = "[default]
     history_size = 10
     history_ttl = \"60s\"
-    force_recovery = true
     presence = true
     [optional]
     history_size = 10
     history_ttl = \"60s\"
+    recovery = false
     [plain]
-    allow_subscribe_for_client = true";
+    subscribe = \"users\"";
 
 async fn start() -> Server {
     let config = ServerConfig::new().set("NAMESPACES", NAMESPACES);
@@ -157,8 +157,7 @@ async fn a_client_is_not_too_slow_for_the_messages_that_it_missed() {
     const COUNT: usize = 2000;
     let namespaces = format!(
         "[default]\nhistory_size = {COUNT}\nhistory_ttl = \"60s\"\n\
-         recovery_max_publication_limit = {COUNT}\n\
-         join_leave = true\nforce_push_join_leave = true",
+         max_recovered = {COUNT}\njoin_leave = \"always\"",
     );
     let config = ServerConfig::new().set("NAMESPACES", namespaces);
     let server = config.set("MAX_WAITING_BYTES", 100_000).start().await;

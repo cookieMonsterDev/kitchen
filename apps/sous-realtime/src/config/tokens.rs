@@ -112,7 +112,7 @@ fn rules(env: &mut EnvReader, prefix: &str) -> Option<TokenRules> {
     })
 }
 
-/// Centrifugo can fill `{{name}}` in the URL with a part of a claim.
+/// Refuses a template such as `{{name}}`, which other servers fill with a part of a claim.
 fn http_url(text: &str) -> Option<Url> {
     let url = Url::parse(text).ok()?;
     let is_supported = outgoing::is_http(&url) && !text.contains("{{");

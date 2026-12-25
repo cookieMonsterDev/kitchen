@@ -75,9 +75,9 @@ impl RemoteKeys {
 
     /// Finds the keys with this ID, and loads the set again if it does not hold them.
     ///
-    /// When the endpoint does not know the ID either, the token counts as expired, as in
-    /// Centrifugo: during a rotation it can be signed with a key that is not published yet. The
-    /// client then comes back with a new token, while an invalid one would keep it away.
+    /// When the endpoint does not know the ID either, the token counts as expired: during a rotation
+    /// it can be signed with a key that is not published yet. The client then comes back with a new
+    /// token, while an invalid one would keep it away.
     pub async fn find(&self, id: &str) -> Result<Arc<[Key]>, TokenError> {
         let mut loaded = self.loaded.clone();
         {

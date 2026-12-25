@@ -121,26 +121,26 @@ impl Endpoint {
         headers: &ClientHeaders,
         question: &Question<'_>,
     ) -> Result<Answer<T>, Cause> {
-        let mut all_headers = self.settings.http.static_headers.clone();
+        let mut all_headers = self.settings.headers.clone();
         headers.pass_on(&self.settings, &mut all_headers);
         all_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Some(trace) = current_traceparent().and_then(|trace| trace.parse().ok()) {
             all_headers.insert("traceparent", trace);
         }
         let request = http_client()?
-            .post(self.settings.endpoint.clone())
+            .post(self.settings.url.clone())
             .headers(all_headers)
             .json(question);
         let response = request.send().await?;
         let status = response.status();
-        let transforms = &self.settings.http.status_to_code_transforms;
-        if let Some(refusal) = transforms.get(&status.as_u16()) {
-            return Ok(Err(refusal.clone()));
+        match status {
+            StatusCode::OK => Ok(answer::read(&outgoing::read_body(response).await?)?),
+            // Web frameworks refuse a request in this way, before the code of the app can answer.
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                Ok(Err(ClientError::PERMISSION_DENIED.into()))
+            }
+            _ => Err(Cause::Status(status)),
         }
-        if status != StatusCode::OK {
-            return Err(Cause::Status(status));
-        }
-        Ok(answer::read(&outgoing::read_body(response).await?)?)
     }
 }
 

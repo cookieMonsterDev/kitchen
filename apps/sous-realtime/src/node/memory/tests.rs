@@ -22,8 +22,8 @@ fn namespace() -> Namespace {
         [default]
         history_size = 5
         history_ttl = "1h"
-        history_meta_ttl = "10h"
-        recovery_max_publication_limit = 4
+        position_ttl = "10h"
+        max_recovered = 4
     "#;
     config::namespaces(toml).of(CHANNEL).unwrap().clone()
 }
@@ -287,7 +287,7 @@ fn does_not_recover_what_history_size_has_displaced() {
     let memory = memory();
     let epoch = memory.publish_many(8).epoch;
     let mut namespace = namespace();
-    namespace.recovery_max_publication_limit = 100;
+    namespace.max_recovered = 100;
     for (offset, is_complete) in [(3, true), (2, false)] {
         let epoch = epoch.clone();
         let since = StreamPosition { offset, epoch };

@@ -1,6 +1,6 @@
 # sous-realtime glossary
 
-The domain language of this app. Use these words in code, docs, and reviews. They are those of Centrifugo where it has one.
+The domain language of this app. Use these words in code, docs, and reviews. What the client SDKs name too has the same name here.
 
 ## Clients
 
@@ -13,7 +13,7 @@ The program at the other end of a connection, usually an SDK in a browser or an 
 _Avoid_: consumer, device
 
 **User**:
-The person or account that a connection belongs to, by the ID that the backend chose. One user can have many connections.
+Who or what a connection belongs to, by an ID that the backend chose: a person, a device, a service. One user can have many connections, and an app need not have any users.
 _Avoid_: account, member
 
 **Backend**:
@@ -21,7 +21,7 @@ The app's own server. It decides what users may do, and publishes through the se
 _Avoid_: application, origin
 
 **Anonymous**:
-A connection without a user.
+A connection without a user. In some apps that is every connection.
 _Avoid_: guest
 
 **Stranger**:
@@ -92,7 +92,7 @@ _Avoid_: roster
 
 **Personal channel**:
 A channel for one user, to which the server subscribes all connections of that user.
-_Avoid_: private channel (that is one with `$`, which needs a token)
+_Avoid_: private channel
 
 ## Protocol
 
@@ -143,7 +143,7 @@ The HTTP requests with which the backend controls a node, such as `publish`.
 _Avoid_: HTTP API (clients can use HTTP too)
 
 **Question**:
-An HTTP request to the backend about what a client may do. Centrifugo calls it a proxy event.
+An HTTP request to the backend about what a client may do.
 _Avoid_: webhook, callback
 
 **Grant**:

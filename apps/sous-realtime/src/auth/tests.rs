@@ -278,7 +278,7 @@ async fn reads_what_a_connection_gets() {
 #[tokio::test]
 async fn reads_the_options_of_subscriptions_by_the_server() {
     let admission = admission(json!({
-        "channels": ["ignored"],
+        "channels": ["b", "c"],
         "subs": {
             "a": {"data": {"x": 1}, "b64info": "AAE=", "override": {"presence": {"value": true}}},
             "b": null,
@@ -296,12 +296,9 @@ async fn reads_the_options_of_subscriptions_by_the_server() {
     let expected = [
         ("a".to_owned(), options),
         ("b".to_owned(), Grant::default()),
+        ("c".to_owned(), Grant::default()),
     ];
     assert_eq!(admission.await.unwrap().subscriptions, expected);
-
-    let without_options = json!({"channels": ["news"], "subs": {}});
-    let admission = self::admission(without_options).await.unwrap();
-    assert_eq!(admission.subscriptions.len(), 1);
 }
 
 #[tokio::test]

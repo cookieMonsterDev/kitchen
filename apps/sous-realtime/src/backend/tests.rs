@@ -81,7 +81,7 @@ fn backend(url: &str, settings: &str) -> Backend {
 
 fn backend_with_limit(url: &str, settings: &str, max_requests_in_progress: u32) -> Backend {
     let settings = format!("max_requests_in_progress = {max_requests_in_progress}\n{settings}");
-    let endpoints = EVENTS.map(|event| format!("[{event}]\nendpoint = \"{url}\"\n{settings}\n"));
+    let endpoints = EVENTS.map(|event| format!("[{event}]\nurl = \"{url}\"\n{settings}\n"));
     let settings: BackendSettings = toml::from_str(&endpoints.concat()).unwrap();
     Backend::new(settings, &Telemetry::default()).unwrap()
 }
@@ -241,7 +241,7 @@ async fn asks_with_the_requests_of_the_documentation() {
 #[tokio::test]
 async fn passes_payloads_on_as_they_are() {
     let (url, asked) = answering(200, "{}").await;
-    let backend = backend(&url, "include_connection_meta = true");
+    let backend = backend(&url, "include_meta = true");
     let client = Client {
         encoding: Encoding::Protobuf,
         meta: payload(r#"{"id": 1.0}"#),
@@ -267,7 +267,7 @@ async fn sends_binary_payloads_only_as_base64() {
         ..Client::default()
     };
     let caller = client.caller();
-    let binary = backend(&url, "binary_encoding = true");
+    let binary = backend(&url, "base64 = true");
     let json = backend(&url, "");
     for (data, base64) in [
         ("\0\u{1}", "AAE="),
@@ -307,10 +307,7 @@ async fn sends_meta_only_if_it_is_wanted() {
     };
     let _ = backend(&url, "").refresh(&client.caller()).await;
     assert_eq!(asked.body().get("meta"), None);
-    let with_meta = backend(
-        &url,
-        "include_connection_meta = true\nbinary_encoding = true",
-    );
+    let with_meta = backend(&url, "include_meta = true\nbase64 = true");
     let _ = with_meta.refresh(&client.caller()).await;
     assert_eq!(asked.body()["meta"], json!({"role": "admin"}));
 }
@@ -510,10 +507,6 @@ async fn passes_on_errors_and_disconnects_of_the_backend() {
             reason: reason.into(),
         })
     };
-    let transforms = r#"http.status_to_code_transforms = [
-        { status_code = 404, to_error = { code = 404, message = "not found" } },
-        { status_code = 403, to_disconnect = { code = 4903, reason = "denied" } },
-    ]"#;
     for (status, answer, expected) in [
         (
             200,
@@ -540,11 +533,15 @@ async fn passes_on_errors_and_disconnects_of_the_backend() {
             r#"{"disconnect":{"code":3500},"error":{"code":1000}}"#,
             disconnect(3500, ""),
         ),
-        (404, r#"{"result":{}}"#, error(404, "not found", false)),
-        (403, "", disconnect(4903, "denied")),
+        (
+            401,
+            r#"{"result":{}}"#,
+            error(103, "permission denied", false),
+        ),
+        (403, "", error(103, "permission denied", false)),
     ] {
         let (url, _) = answering(status, answer).await;
-        let (refusals, renewals) = outcomes(&backend(&url, transforms)).await;
+        let (refusals, renewals) = outcomes(&backend(&url, "")).await;
         assert!(
             refusals
                 .iter()
@@ -665,17 +662,17 @@ async fn passes_on_the_headers_that_an_endpoint_may_see() {
     let settings = format!(
         r#"
         [connect]
-        endpoint = "{}"
-        http_headers = ["Cookie", "X-User-Id"]
-        emulated_headers = ["Authorization"]
-        [connect.http.static_headers]
+        url = "{}"
+        forward_headers = ["Cookie", "X-User-Id"]
+        forward_claimed_headers = ["Authorization"]
+        [connect.headers]
         X-Key = "static"
         Authorization = "static"
         Content-Type = "text/plain"
         [rpc]
-        endpoint = "{url}"
-        http_headers = ["Origin"]
-        emulated_headers = ["X-Device"]
+        url = "{url}"
+        forward_headers = ["Origin"]
+        forward_claimed_headers = ["X-Device"]
         "#,
         url.replace("http://", "http://ann:hunter2@"),
     );
@@ -958,7 +955,7 @@ async fn logs_the_cause_of_a_failure_without_secrets() {
         (&slow, "no answer in time"),
     ] {
         let url = url.replace("http://", "http://ann:hunter2@") + "/hunter2?key=hunter2";
-        let settings = "timeout = \"300ms\"\nemulated_headers = [\"X-Token\"]\nhttp.static_headers.X-Key = \"hunter2\"";
+        let settings = "timeout = \"300ms\"\nforward_claimed_headers = [\"X-Token\"]\nheaders.X-Key = \"hunter2\"";
         let backend = backend(&url, settings);
         let request = ConnectRequest {
             token: "hunter2".to_owned(),

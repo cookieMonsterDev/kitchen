@@ -65,50 +65,40 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 
 ## Namespaces
 
-[Channels](../../guides/channels/) explains what they do. The options have the names of those in Centrifugo:
+[Channels](../../guides/channels/) explains what they do:
 
 ```toml
 [default]
-allow_subscribe_for_client = true
+subscribe = "everyone"
 
 [chat]
-allow_subscribe_for_client = true
-allow_publish_for_subscriber = true
+subscribe = "users"
+publish = "subscribers"
 presence = true
 history_size = 100
 history_ttl = "10m"
-force_recovery = true
 ```
 
 The name of a namespace has ASCII letters, digits, `-`, `_` and `.`. Durations look like `10m`, `1h30m` or `500ms`.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `allow_subscribe_for_client` | `false` | Whether every user may subscribe |
-| `allow_subscribe_for_anonymous` | `false` | Whether that includes clients without a user |
-| `allow_user_limited_channels` | `false` | Whether the users after a `#` in the name may subscribe |
-| `channel_regex` | none | What the name must look like after the namespace, when a client subscribes |
-| `allow_publish_for_client`, `allow_publish_for_subscriber` | `false` | Whether every user, or everyone who is subscribed, may publish |
-| `allow_publish_for_anonymous` | `false` | Whether that includes clients without a user |
-| `publication_data_format` | `json` | What the data of a message is: `json`, or `binary` for anything. A client that uses JSON is disconnected when it would get data that is not JSON |
+| `subscribe` | `nobody` | [Who may](../../guides/channels/#who-may-do-what) subscribe without a token: `nobody`, `users`, `everyone` or `backend` |
+| `publish` | `nobody` | Who may publish: `nobody`, `subscribers`, `users`, `everyone` or `backend` |
+| `read_history` | `nobody` | Who may read the history: `nobody`, `subscribers`, `users` or `everyone` |
+| `read_presence` | `nobody` | Who may see who is in a channel, with the same values |
+| `user_limited_channels` | `false` | Whether the users after a `#` in the name may subscribe, and nobody else |
+| `name_pattern` | none | A regular expression that the name after the namespace must match when a client subscribes |
+| `data_format` | `json` | What the data of a message is: `json`, or `binary` for anything. A client that uses JSON is disconnected when it would get data that is not JSON |
 | `history_size` | `0` | Messages that a channel keeps |
 | `history_ttl` | none | How long it keeps them. `history_size` and `history_ttl` need each other |
-| `history_meta_ttl` | `720h` | How long the position of a channel is known after it was last used. Before its first message, it is only `history_ttl` |
-| `history_max_publication_limit` | `300` | The most messages that a client gets with one request for the history. It gets fewer when they are larger than [`SOUS_REALTIME_MAX_WAITING_BYTES`](#limits) |
-| `allow_history_for_client`, `allow_history_for_subscriber` | `false` | Whether every user, or everyone who is subscribed, may read the history |
-| `allow_history_for_anonymous` | `false` | Whether that includes clients without a user |
-| `force_recovery` | `false` | Whether clients recover missed messages. All official SDKs then do |
-| `allow_recovery` | `false` | Whether only those clients do that ask for it. A client that may read the history can always ask |
-| `recovery_max_publication_limit` | `300` | The most messages that a client can recover. Together, they can also not be larger than [`SOUS_REALTIME_MAX_WAITING_BYTES`](#limits) |
-| `force_positioning`, `allow_positioning` | `false` | Whether a client is told when it missed a message, without getting it. Recovery includes this, and a client that may read the history can always ask for it |
+| `position_ttl` | `720h` | How long the position of a channel is known after it was last used. Before its first message, it is only `history_ttl` |
+| `max_history_page` | `300` | The most messages that a client gets with one request for the history. It gets fewer when they are larger than [`SOUS_REALTIME_MAX_WAITING_BYTES`](#limits) |
+| `recovery` | `true` | Whether clients that come back get what they missed, if there is a history |
+| `max_recovered` | `300` | The most messages that a client can recover. Together, they can also not be larger than [`SOUS_REALTIME_MAX_WAITING_BYTES`](#limits) |
 | `presence` | `false` | Whether the server knows who is in a channel |
-| `allow_presence_for_client`, `allow_presence_for_subscriber` | `false` | Whether every user, or everyone who is subscribed, may see that |
-| `allow_presence_for_anonymous` | `false` | Whether that includes clients without a user |
-| `join_leave` | `false` | Whether subscribers can learn when somebody comes or goes |
-| `force_push_join_leave` | `false` | Whether they learn it without asking |
-| `subscribe_proxy_enabled` | `false` | Whether your [backend](#backend) decides who may subscribe |
-| `publish_proxy_enabled` | `false` | Whether it decides about every message of a client |
-| `sub_refresh_proxy_enabled` | `false` | Whether it decides how long a subscription lasts |
+| `join_leave` | `never` | Which subscribers learn that others come and go: `never` anybody, those that ask for it with `requested`, or `always` all |
+| `backend_renews_subscriptions` | `false` | Whether your [backend](#backend) decides how long a subscription lasts, instead of new tokens of the client |
 
 ## API keys
 
@@ -139,30 +129,24 @@ Which questions [your backend](../../guides/authentication/#ask-your-backend) an
 
 ```toml
 [connect]
-endpoint = "https://app.example.com/realtime/connect"
+url = "https://app.example.com/realtime/connect"
 timeout = "2s"
-http_headers = ["Cookie"]
-
-[connect.http]
-static_headers = { X-Key = "…" }
-status_to_code_transforms = [
-  { status_code = 401, to_disconnect = { code = 4501, reason = "unauthorized" } },
-]
+headers = { X-Key = "…" }
+forward_headers = ["Cookie"]
 ```
 
 The tables are `connect`, `refresh`, `subscribe`, `sub_refresh`, `publish` and `rpc`:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `endpoint` | required | An address with `http` or `https` |
+| `url` | required | An address with `http` or `https` |
 | `timeout` | `1s` | Time for the answer, including the wait for a turn |
 | `max_requests_in_progress` | `128` | Questions that the node asks there at the same time. Others wait for their turn |
-| `http_headers` | `[]` | Headers of the client's request that are passed on |
-| `emulated_headers` | `[]` | Headers that a client sends with `connect`, where it can write anything |
-| `include_connection_meta` | `false` | Whether the question has the `meta` of the connection |
-| `binary_encoding` | `false` | Whether payloads are sent as base64 in `b64data`, so that they need not be JSON |
-| `http.static_headers` | none | More headers, for example a key by which your backend knows the server |
-| `http.status_to_code_transforms` | none | What a status other than `200` means for the client: `to_error` or `to_disconnect` |
+| `headers` | none | Headers of every question, for example a key by which your backend knows the server |
+| `forward_headers` | `[]` | Headers of the client's request that are passed on |
+| `forward_claimed_headers` | `[]` | Headers that a client sends with `connect`, where it can write anything |
+| `include_meta` | `false` | Whether the question has the `meta` of the connection |
+| `base64` | `false` | Whether payloads are sent as base64 in `b64data`, so that they need not be JSON |
 
 ## Network
 

@@ -1,68 +1,54 @@
-// The configurations of the servers under test, each described once. Both servers get their own form
-// of it. The options of a namespace and of a question to the backend have the names of Centrifugo.
+// The configurations of the servers under test, each described once with the settings of
+// sous-realtime, and translated for Centrifugo.
 
 import { createHash } from 'node:crypto';
 
 export const API_KEY = 'sdk-tests-api-key';
 export const TOKEN_SECRET = 'sdk-tests-token-secret-of-32-bytes';
 
-const FOR_CLIENTS = { allow_subscribe_for_client: true };
-const FOR_EVERYBODY = { ...FOR_CLIENTS, allow_subscribe_for_anonymous: true };
 const HISTORY = { history_size: 10, history_ttl: '60s' };
 
 const namespaces = {
-  default: { ...FOR_EVERYBODY, allow_publish_for_client: true, allow_publish_for_anonymous: true },
+  default: { subscribe: 'everyone', publish: 'everyone' },
   closed: { ...HISTORY, presence: true },
-  users: { ...FOR_CLIENTS, allow_publish_for_client: true },
+  users: { subscribe: 'users', publish: 'users' },
   members: {
-    ...FOR_CLIENTS,
     ...HISTORY,
+    subscribe: 'users',
+    publish: 'subscribers',
+    read_history: 'subscribers',
+    read_presence: 'subscribers',
     presence: true,
-    allow_publish_for_subscriber: true,
-    allow_history_for_subscriber: true,
-    allow_presence_for_subscriber: true,
   },
-  limited: { allow_user_limited_channels: true },
-  digits: { ...FOR_CLIENTS, channel_regex: '^\\d+$' },
-  json: { ...FOR_CLIENTS, allow_publish_for_client: true, publication_data_format: 'json' },
-  binary: { ...FOR_CLIENTS, allow_publish_for_client: true, publication_data_format: 'binary' },
-  history: { ...FOR_CLIENTS, ...HISTORY, allow_history_for_client: true },
-  recovery: { ...FOR_CLIENTS, ...HISTORY, force_recovery: true },
+  limited: { user_limited_channels: true },
+  digits: { subscribe: 'users', name_pattern: '^\\d+$' },
+  json: { subscribe: 'users', publish: 'users', data_format: 'json' },
+  binary: { subscribe: 'users', publish: 'users', data_format: 'binary' },
+  history: { ...HISTORY, subscribe: 'users', read_history: 'users' },
+  recovery: { ...HISTORY, subscribe: 'users' },
+  unrecoverable: { ...HISTORY, subscribe: 'users', recovery: false },
   // Large enough for the largest number of messages of a test.
-  stream: {
-    ...FOR_CLIENTS,
-    history_size: 2000,
-    history_ttl: '60s',
-    force_recovery: true,
-    recovery_max_publication_limit: 2000,
-  },
-  capped: { ...FOR_CLIENTS, ...HISTORY, force_recovery: true, recovery_max_publication_limit: 3 },
-  positions: { ...FOR_CLIENTS, ...HISTORY, force_positioning: true },
-  recoverable: { ...FOR_CLIENTS, ...HISTORY, allow_recovery: true },
-  presence: {
-    ...FOR_CLIENTS,
-    presence: true,
-    join_leave: true,
-    force_push_join_leave: true,
-    allow_presence_for_client: true,
-  },
-  joins: { ...FOR_CLIENTS, presence: true, join_leave: true, allow_presence_for_client: true },
+  stream: { subscribe: 'users', history_size: 2000, history_ttl: '60s', max_recovered: 2000 },
+  capped: { ...HISTORY, subscribe: 'users', max_recovered: 3 },
+  presence: { subscribe: 'users', read_presence: 'users', presence: true, join_leave: 'always' },
+  joins: { subscribe: 'users', read_presence: 'users', presence: true, join_leave: 'requested' },
   asked: {
     ...HISTORY,
-    subscribe_proxy_enabled: true,
-    publish_proxy_enabled: true,
-    sub_refresh_proxy_enabled: true,
+    subscribe: 'backend',
+    publish: 'backend',
+    read_history: 'subscribers',
+    read_presence: 'subscribers',
+    backend_renews_subscriptions: true,
+    recovery: false,
     presence: true,
-    allow_presence_for_subscriber: true,
-    allow_history_for_subscriber: true,
   },
-  personal: { ...HISTORY, force_recovery: true },
+  personal: HISTORY,
 };
 
 const QUESTIONS_ABOUT_CHANNELS = {
-  subscribe: { include_connection_meta: true },
-  publish: { include_connection_meta: true },
-  sub_refresh: { include_connection_meta: true },
+  subscribe: { include_meta: true },
+  publish: { include_meta: true },
+  sub_refresh: { include_meta: true },
 };
 
 /** Anonymous clients may come, and tokens say who the others are. */
@@ -72,7 +58,7 @@ export const MAIN = {
   maxCommandsPerSecond: 1_000_000,
   namespaces,
   personalNamespace: 'personal',
-  backend: { ...QUESTIONS_ABOUT_CHANNELS, rpc: { include_connection_meta: true } },
+  backend: { ...QUESTIONS_ABOUT_CHANNELS, rpc: { include_meta: true } },
 };
 
 /** Without a token nobody gets in. Finds silent clients fast, and trusts the pages of one site. */
@@ -90,21 +76,67 @@ export const ASKING = {
   namespaces,
   backend: {
     connect: {
-      http_headers: ['X-From-Transport'],
-      emulated_headers: ['X-From-Client'],
-      http: { static_headers: { 'X-From-Server': 'static' } },
+      forward_headers: ['X-From-Transport'],
+      forward_claimed_headers: ['X-From-Client'],
+      headers: { 'X-From-Server': 'static' },
     },
-    refresh: { include_connection_meta: true },
+    refresh: { include_meta: true },
     ...QUESTIONS_ABOUT_CHANNELS,
-    rpc: { binary_encoding: true },
+    rpc: { base64: true },
   },
 };
+
+/** The options of Centrifugo that let the same clients do something. */
+const OPTIONS_OF_CENTRIFUGO = {
+  nobody: () => [],
+  subscribers: (action) => [`allow_${action}_for_subscriber`],
+  users: (action) => [`allow_${action}_for_client`],
+  everyone: (action) => [`allow_${action}_for_client`, `allow_${action}_for_anonymous`],
+  backend: (action) => [`${action}_proxy_enabled`],
+};
+
+function namespaceOfCentrifugo(namespace) {
+  const { join_leave = 'never', recovery = true } = namespace;
+  const access = {
+    subscribe: namespace.subscribe,
+    publish: namespace.publish,
+    history: namespace.read_history,
+    presence: namespace.read_presence,
+  };
+  const allowed = Object.entries(access).flatMap(([action, who = 'nobody']) => OPTIONS_OF_CENTRIFUGO[who](action));
+  return {
+    ...Object.fromEntries(allowed.map((option) => [option, true])),
+    allow_user_limited_channels: namespace.user_limited_channels,
+    channel_regex: namespace.name_pattern,
+    publication_data_format: namespace.data_format,
+    history_size: namespace.history_size,
+    history_ttl: namespace.history_ttl,
+    force_recovery: recovery && 'history_size' in namespace,
+    recovery_max_publication_limit: namespace.max_recovered,
+    presence: namespace.presence,
+    join_leave: join_leave !== 'never',
+    force_push_join_leave: join_leave === 'always',
+    sub_refresh_proxy_enabled: namespace.backend_renews_subscriptions,
+  };
+}
+
+function questionOfCentrifugo(url, options) {
+  return {
+    enabled: true,
+    endpoint: url,
+    http_headers: options.forward_headers,
+    emulated_headers: options.forward_claimed_headers,
+    http: options.headers && { static_headers: options.headers },
+    include_connection_meta: options.include_meta,
+    binary_encoding: options.base64,
+  };
+}
 
 export function forCentrifugo(configuration, backendUrl) {
   const { default: withoutNamespace, ...others } = configuration.namespaces;
   const question = (name) => {
     const options = configuration.backend?.[name];
-    return options && { enabled: true, endpoint: `${backendUrl}/${name}`, ...options };
+    return options && questionOfCentrifugo(`${backendUrl}/${name}`, options);
   };
   const { enabled, ...rpc } = question('rpc') ?? {};
   return {
@@ -129,8 +161,8 @@ export function forCentrifugo(configuration, backendUrl) {
       },
     },
     channel: {
-      without_namespace: withoutNamespace,
-      namespaces: Object.entries(others).map(([name, options]) => ({ name, ...options })),
+      without_namespace: namespaceOfCentrifugo(withoutNamespace),
+      namespaces: Object.entries(others).map(([name, options]) => ({ name, ...namespaceOfCentrifugo(options) })),
       proxy: Object.fromEntries(
         Object.keys(QUESTIONS_ABOUT_CHANNELS).map((name) => {
           const { enabled, ...options } = question(name) ?? {};
@@ -145,7 +177,7 @@ export function forCentrifugo(configuration, backendUrl) {
 /** The variables without their prefix `SOUS_REALTIME_`. */
 export function forSousRealtime(configuration, backendUrl) {
   const questions = Object.entries(configuration.backend ?? {});
-  const backend = questions.map(([name, options]) => [name, { endpoint: `${backendUrl}/${name}`, ...options }]);
+  const backend = questions.map(([name, options]) => [name, { url: `${backendUrl}/${name}`, ...options }]);
   return {
     LOG: 'debug',
     MAX_COMMANDS_PER_SECOND: configuration.maxCommandsPerSecond,

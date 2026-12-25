@@ -48,7 +48,7 @@ impl Limits {
             channel_name_bytes: env.parsed("MAX_CHANNEL_NAME_BYTES", size(255)),
             waiting_bytes: env.parsed("MAX_WAITING_BYTES", size(1024 * 1024)),
             idle_channels: env.parsed("MAX_IDLE_CHANNELS", size(250_000)),
-            // The default of Centrifugo, so that a backend can keep the size of its batches.
+            // A thousand messages of 30 KB in one batch.
             api_request_bytes: env.parsed("MAX_API_REQUEST_BYTES", size(32 * 1024 * 1024)),
             commands_per_second: env.parsed("MAX_COMMANDS_PER_SECOND", number(1000)),
             user_commands_per_second: env.parsed("MAX_USER_COMMANDS_PER_SECOND", number(5000)),

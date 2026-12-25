@@ -22,11 +22,11 @@ use crate::support::{
 };
 
 const NAMESPACES: &str = "[default]
-    subscribe_proxy_enabled = true
-    publish_proxy_enabled = true
+    subscribe = \"backend\"
+    publish = \"backend\"
     [short]
-    subscribe_proxy_enabled = true
-    sub_refresh_proxy_enabled = true
+    subscribe = \"backend\"
+    backend_renews_subscriptions = true
     [server]";
 
 /// The questions so far, each with the name of its event.
@@ -64,9 +64,9 @@ async fn start(answers: Answers) -> (Server, Questions) {
     ];
     let endpoints = endpoints.map(|event| {
         format!(
-            "[{event}]\nendpoint = \"{backend}/{event}\"\ntimeout = \"5s\"\n\
-             emulated_headers = [\"X-Tenant\"]\n\
-             http.static_headers.X-Key = \"{CONTENT_MARKER}\"\n"
+            "[{event}]\nurl = \"{backend}/{event}\"\ntimeout = \"5s\"\n\
+             forward_claimed_headers = [\"X-Tenant\"]\n\
+             headers.X-Key = \"{CONTENT_MARKER}\"\n"
         )
     });
     let config = ServerConfig::new()
@@ -103,10 +103,10 @@ async fn a_few_questions_about_subscriptions_that_expire_go_out_at_once() {
         .route("/sub_refresh", axum::routing::post(refresh));
     let backend = serve(router).await;
     let endpoints = ["subscribe", "sub_refresh"]
-        .map(|event| format!("[{event}]\nendpoint = \"{backend}/{event}\"\ntimeout = \"5s\"\n"));
+        .map(|event| format!("[{event}]\nurl = \"{backend}/{event}\"\ntimeout = \"5s\"\n"));
     let namespaces = "[default]
-        subscribe_proxy_enabled = true
-        sub_refresh_proxy_enabled = true";
+        subscribe = \"backend\"
+        backend_renews_subscriptions = true";
     let config = ServerConfig::new().set("NAMESPACES", namespaces);
     let server = config.set("BACKEND", endpoints.concat()).start().await;
     let mut client = Client::connect(&server.address).await;
@@ -140,6 +140,7 @@ async fn the_backend_decides_what_clients_may_do() {
         "subscribe" if question["channel"] == "news" => {
             answer(json!({ "result": { "info": "reader", "data": 1 } }))
         }
+        "subscribe" if question["channel"] == "secret" => StatusCode::FORBIDDEN.into_response(),
         "subscribe" => {
             answer(json!({ "error": { "code": 1000, "message": "closed", "temporary": true } }))
         }
@@ -163,6 +164,8 @@ async fn the_backend_decides_what_clients_may_do() {
         .await;
     let error = json!({ "code": 1000, "message": "closed", "temporary": true });
     assert_eq!(reply["error"], error);
+    let secret = json!({ "channel": "secret" });
+    assert_eq!(client.error("subscribe", secret).await, 103);
 
     let publication = json!({ "channel": "news", "data": "hi" });
     client.result("publish", publication).await;
@@ -183,6 +186,7 @@ async fn the_backend_decides_what_clients_may_do() {
     let events: Vec<_> = questions.iter().map(|(event, _)| event.as_str()).collect();
     let expected = [
         "connect",
+        "subscribe",
         "subscribe",
         "subscribe",
         "publish",

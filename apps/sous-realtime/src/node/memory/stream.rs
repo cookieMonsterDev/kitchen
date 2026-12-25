@@ -112,7 +112,7 @@ impl Stream {
     pub fn keep_position(&mut self, namespace: &Namespace, now: Millis) {
         let ttl = match self.offset {
             0 => namespace.history_ttl,
-            _ => namespace.history_meta_ttl,
+            _ => namespace.position_ttl,
         };
         self.forget_at = self.forget_at.max(after(now, ttl));
     }
@@ -210,7 +210,7 @@ impl Stream {
             .map(|since| since.offset.saturating_add(1)..offsets.end)
             .filter(|missed| (offsets.start..=offsets.end).contains(&missed.start))
             .filter(|missed| {
-                let limit = namespace.recovery_max_publication_limit as u64;
+                let limit = namespace.max_recovered as u64;
                 missed.end - missed.start <= limit
             });
         let publications = missed.and_then(|missed| self.up_to(max_bytes, missed));

@@ -30,7 +30,7 @@ pub use backend::{BackendSettings, EndpointSettings};
 pub use env::safe_hint;
 pub use limits::Limits;
 pub use namespaces::{
-    Namespace, Namespaces, PRIVATE_PREFIX, Permission, is_for_user, personal_channel, split,
+    Access, JoinLeave, Namespace, Namespaces, is_for_user, personal_channel, split,
 };
 pub use origins::AllowedOrigins;
 pub use secret::Secret;
@@ -124,10 +124,9 @@ impl Config {
                 ),
                 Some(namespace) if namespace.opens_personal_channels() => env.problem(
                     "PERSONAL_CHANNEL_NAMESPACE",
-                    "names a namespace that lets clients read the channels of others. There, \
-                     allow_subscribe_for_client needs allow_user_limited_channels, and \
-                     allow_history_for_subscriber and allow_presence_for_subscriber replace the \
-                     settings for every client",
+                    "names a namespace that lets clients use the channels of others. There, \
+                     publish, read_history and read_presence can be \"subscribers\", and subscribe \
+                     needs user_limited_channels",
                 ),
                 Some(_) => {}
             }
@@ -226,7 +225,7 @@ mod tests {
             ("API_KEYS", "[web]\nsecret_sha256 = \"hunter2\""),
             ("MAX_API_REQUEST_BYTES", "0"),
             ("NAMESPACES", "[chat]\nhunter2"),
-            ("BACKEND", "[rpc]\nendpoint = \"hunter2\""),
+            ("BACKEND", "[rpc]\nurl = \"hunter2\""),
         ];
         let message = load(&changes).err().unwrap().to_string();
         for (name, _) in changes {
@@ -242,19 +241,19 @@ mod tests {
             ("[chat]", Some("must be the name")),
             ("[me]", None),
             (
-                "[me]\nallow_subscribe_for_client = true",
-                Some("needs allow_user_limited"),
+                "[me]\nsubscribe = \"users\"",
+                Some("needs user_limited_channels"),
             ),
             (
-                "[me]\nallow_history_for_client = true\nallow_user_limited_channels = true",
-                Some("allow_history_for_subscriber"),
+                "[me]\npublish = \"users\"\nuser_limited_channels = true",
+                Some("can be \"subscribers\""),
             ),
             (
-                "[me]\npresence = true\nallow_presence_for_client = true",
-                Some("allow_presence_for_subscriber"),
+                "[me]\npresence = true\nread_presence = \"everyone\"",
+                Some("can be \"subscribers\""),
             ),
             (
-                "[me]\nallow_subscribe_for_client = true\nallow_user_limited_channels = true",
+                "[me]\nsubscribe = \"users\"\nuser_limited_channels = true\npublish = \"subscribers\"",
                 None,
             ),
         ] {
@@ -269,13 +268,13 @@ mod tests {
 
     #[test]
     fn a_namespace_needs_the_endpoints_that_it_asks() {
-        let namespaces = ("NAMESPACES", "[chat]\nsubscribe_proxy_enabled = true");
+        let namespaces = ("NAMESPACES", "[chat]\nsubscribe = \"backend\"");
         let message = load(&[namespaces]).err().unwrap().to_string();
         assert!(
             message.contains("SOUS_REALTIME_BACKEND has no endpoint for subscribe"),
             "{message}"
         );
-        let backend = ("BACKEND", "[subscribe]\nendpoint = \"http://app.example\"");
+        let backend = ("BACKEND", "[subscribe]\nurl = \"http://app.example\"");
         assert!(load(&[namespaces, backend]).is_ok());
     }
 }

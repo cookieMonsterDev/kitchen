@@ -10,6 +10,7 @@ import {
   publishAll,
   received,
   subscribed,
+  subscriptionToken,
 } from '../support/clients.js';
 import { MAIN } from '../support/configuration.js';
 import { startServer } from '../support/server.js';
@@ -98,26 +99,13 @@ suite('recovery after a cut connection', () => {
     assert.deepEqual(await received(subscription, 2), [2, 3]);
   });
 
-  test('a client asks for recovery where the namespace only allows it', async (t) => {
+  test('a client without recovery only learns that it missed something', async (t) => {
     const { link, client } = await connectedOverLink(t);
-    const asks = await subscribed(client, channelIn('recoverable'), { recoverable: true });
-    const other = await subscribed(client, channelIn('recoverable'));
-    assert.equal(asks.start.recoverable, true);
-    assert.equal(other.start.recoverable, false);
-    await cut(link, client);
-    const api = apiOf('main');
-    await publishAll(api, asks.channel, [1]);
-    await publishAll(api, other.channel, [1]);
-    link.repair();
-    assert.deepEqual(recovery(await asks.events.next('subscribed')), ALL_BACK);
-    assert.deepEqual(recovery(await other.events.next('subscribed')), NOT_ASKED);
-    assert.deepEqual(await received(asks, 1), [1]);
-    assert.deepEqual(other.events.unread('publication'), []);
-  });
-
-  test('a namespace without recovery only counts', async (t) => {
-    const { link, client } = await connectedOverLink(t);
-    const subscription = await subscribed(client, channelIn('positions'));
+    const channel = channelIn('unrecoverable');
+    const override = { force_positioning: { value: true } };
+    const subscription = await subscribed(client, channel, {
+      token: subscriptionToken('user', channel, { override }),
+    });
     const { positioned, recoverable, streamPosition } = subscription.start;
     assert.deepEqual({ positioned, recoverable }, { positioned: true, recoverable: false });
     assert.equal(streamPosition.offset, 0);

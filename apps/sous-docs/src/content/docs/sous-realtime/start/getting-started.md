@@ -15,8 +15,7 @@ cd kitchen
 export SOUS_REALTIME_ALLOW_ANONYMOUS=true
 export SOUS_REALTIME_NAMESPACES='
   [default]
-  allow_subscribe_for_client = true
-  allow_subscribe_for_anonymous = true
+  subscribe = "everyone"
 '
 export SOUS_REALTIME_API_KEYS="
   [backend]

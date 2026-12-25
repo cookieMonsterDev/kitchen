@@ -11,38 +11,28 @@ const DEFAULT: &str = "default";
 /// Separates the namespace from the rest of the name of a channel.
 const BOUNDARY: char = ':';
 
-/// Starts the names of channels that need a token, in front of the namespace.
-pub const PRIVATE_PREFIX: char = '$';
-
 /// Comes before the users for whom a channel is.
 const USER_BOUNDARY: char = '#';
 
 const USER_SEPARATOR: char = ',';
 
-/// The settings of the channels with one prefix. The options have the names of those in
-/// Centrifugo.
+/// The settings of the channels with one prefix.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Namespace {
-    pub allow_subscribe_for_client: bool,
-    pub allow_subscribe_for_anonymous: bool,
-    pub allow_publish_for_client: bool,
-    pub allow_publish_for_subscriber: bool,
-    pub allow_publish_for_anonymous: bool,
-    pub allow_history_for_client: bool,
-    pub allow_history_for_subscriber: bool,
-    pub allow_history_for_anonymous: bool,
-    pub allow_presence_for_client: bool,
-    pub allow_presence_for_subscriber: bool,
-    pub allow_presence_for_anonymous: bool,
-    pub allow_user_limited_channels: bool,
+    pub subscribe: Access,
+    pub publish: Access,
+    pub read_history: Access,
+    pub read_presence: Access,
+    /// Whether a channel whose name ends with `#` and the IDs of users is only for these.
+    pub user_limited_channels: bool,
     /// What the name of a channel must look like after the prefix, when a client subscribes.
     #[serde(deserialize_with = "regex")]
-    pub channel_regex: Option<Regex>,
-    pub publication_data_format: DataFormat,
+    pub name_pattern: Option<Regex>,
+    pub data_format: DataFormat,
+    /// Whether the server knows who is subscribed to a channel.
     pub presence: bool,
-    pub join_leave: bool,
-    pub force_push_join_leave: bool,
+    pub join_leave: JoinLeave,
     /// Publications that are kept for each channel.
     pub history_size: usize,
     /// How long they are kept.
@@ -50,57 +40,82 @@ pub struct Namespace {
     pub history_ttl: Duration,
     /// How long the position of a channel is remembered after somebody last used its history.
     #[serde(deserialize_with = "duration::deserialize")]
-    pub history_meta_ttl: Duration,
-    pub force_positioning: bool,
-    pub allow_positioning: bool,
-    pub force_recovery: bool,
-    pub allow_recovery: bool,
+    pub position_ttl: Duration,
+    /// Whether subscribers get what they missed, if there is a history.
+    pub recovery: bool,
     /// The most publications that a client can miss and still recover.
-    pub recovery_max_publication_limit: usize,
+    pub max_recovered: usize,
     /// The most publications that a client gets with one request for the history.
-    pub history_max_publication_limit: usize,
-    /// Whether the backend decides who may subscribe.
-    pub subscribe_proxy_enabled: bool,
-    /// Whether the backend decides who may publish.
-    pub publish_proxy_enabled: bool,
-    /// Whether the backend decides how long a subscription lasts.
-    pub sub_refresh_proxy_enabled: bool,
+    pub max_history_page: usize,
+    /// Whether the backend decides how long a subscription lasts. Clients do it otherwise, with
+    /// new tokens.
+    pub backend_renews_subscriptions: bool,
 }
 
 impl Default for Namespace {
     fn default() -> Self {
         Self {
-            allow_subscribe_for_client: false,
-            allow_subscribe_for_anonymous: false,
-            allow_publish_for_client: false,
-            allow_publish_for_subscriber: false,
-            allow_publish_for_anonymous: false,
-            allow_history_for_client: false,
-            allow_history_for_subscriber: false,
-            allow_history_for_anonymous: false,
-            allow_presence_for_client: false,
-            allow_presence_for_subscriber: false,
-            allow_presence_for_anonymous: false,
-            allow_user_limited_channels: false,
-            channel_regex: None,
-            publication_data_format: DataFormat::Json,
+            subscribe: Access::Nobody,
+            publish: Access::Nobody,
+            read_history: Access::Nobody,
+            read_presence: Access::Nobody,
+            user_limited_channels: false,
+            name_pattern: None,
+            data_format: DataFormat::Json,
             presence: false,
-            join_leave: false,
-            force_push_join_leave: false,
+            join_leave: JoinLeave::Never,
             history_size: 0,
             history_ttl: Duration::ZERO,
-            history_meta_ttl: Duration::from_hours(720),
-            force_positioning: false,
-            allow_positioning: false,
-            force_recovery: false,
-            allow_recovery: false,
-            recovery_max_publication_limit: 300,
-            history_max_publication_limit: 300,
-            subscribe_proxy_enabled: false,
-            publish_proxy_enabled: false,
-            sub_refresh_proxy_enabled: false,
+            position_ttl: Duration::from_hours(720),
+            recovery: true,
+            max_recovered: 300,
+            max_history_page: 300,
+            backend_renews_subscriptions: false,
         }
     }
+}
+
+/// Which clients may do something in the channels of a namespace. A token and the server API can
+/// always allow more.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Access {
+    #[default]
+    Nobody,
+    /// Clients that are subscribed to the channel.
+    Subscribers,
+    /// Clients that have a user.
+    Users,
+    Everyone,
+    /// The backend is asked each time.
+    Backend,
+}
+
+impl Access {
+    pub fn allows(self, has_user: bool, is_subscribed: impl FnOnce() -> bool) -> bool {
+        match self {
+            Self::Nobody | Self::Backend => false,
+            Self::Subscribers => is_subscribed(),
+            Self::Users => has_user,
+            Self::Everyone => true,
+        }
+    }
+
+    /// Whether clients that have nothing to do with a channel are allowed.
+    fn is_open(self) -> bool {
+        matches!(self, Self::Users | Self::Everyone)
+    }
+}
+
+/// Which subscribers learn that others join and leave a channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinLeave {
+    #[default]
+    Never,
+    /// Those that ask for it when they subscribe.
+    Requested,
+    Always,
 }
 
 impl Namespace {
@@ -108,83 +123,40 @@ impl Namespace {
         self.history_size > 0 && !self.history_ttl.is_zero()
     }
 
-    pub fn who_may_subscribe(&self) -> Permission {
-        Permission {
-            is_for_clients: self.allow_subscribe_for_client,
-            is_for_subscribers: false,
-            is_for_anonymous: self.allow_subscribe_for_anonymous,
-        }
-    }
-
-    pub fn who_may_publish(&self) -> Permission {
-        Permission {
-            is_for_clients: self.allow_publish_for_client,
-            is_for_subscribers: self.allow_publish_for_subscriber,
-            is_for_anonymous: self.allow_publish_for_anonymous,
-        }
-    }
-
-    pub fn who_may_read_history(&self) -> Permission {
-        Permission {
-            is_for_clients: self.allow_history_for_client,
-            is_for_subscribers: self.allow_history_for_subscriber,
-            is_for_anonymous: self.allow_history_for_anonymous,
-        }
-    }
-
-    pub fn who_may_read_presence(&self) -> Permission {
-        Permission {
-            is_for_clients: self.allow_presence_for_client,
-            is_for_subscribers: self.allow_presence_for_subscriber,
-            is_for_anonymous: self.allow_presence_for_anonymous,
-        }
-    }
-
-    /// Whether every client could read the personal channel of somebody else.
+    /// Whether every client could use the personal channel of somebody else.
     pub fn opens_personal_channels(&self) -> bool {
-        (self.allow_subscribe_for_client && !self.allow_user_limited_channels)
-            || self.allow_history_for_client
-            || self.allow_presence_for_client
+        (self.subscribe.is_open() && !self.user_limited_channels)
+            || self.publish.is_open()
+            || self.read_history.is_open()
+            || self.read_presence.is_open()
     }
 
     /// Whether publications may have data that is JSON or not. Subscribers with JSON are
     /// disconnected by what is not, so most namespaces accept none of it.
     pub fn accepts(&self, is_json: impl FnOnce() -> bool) -> bool {
-        self.publication_data_format == DataFormat::Binary || is_json()
+        self.data_format == DataFormat::Binary || is_json()
     }
 
     fn check(&self) -> Result<(), &'static str> {
-        let has_positions = self.force_positioning
-            || self.allow_positioning
-            || self.force_recovery
-            || self.allow_recovery;
+        if self.subscribe == Access::Subscribers {
+            return Err("subscribe cannot be \"subscribers\", because nobody could become one");
+        }
+        if [self.read_history, self.read_presence].contains(&Access::Backend) {
+            return Err("read_history and read_presence cannot be \"backend\"");
+        }
         if (self.history_size > 0) == self.history_ttl.is_zero() {
             return Err("history_size and history_ttl need each other");
         }
-        if has_positions && !self.has_history() {
-            return Err("positioning and recovery need history_size and history_ttl");
+        if self.read_history != Access::Nobody && !self.has_history() {
+            return Err("read_history needs history_size and history_ttl");
         }
-        if self.history_meta_ttl < self.history_ttl {
-            return Err("history_meta_ttl must not be shorter than history_ttl");
+        if self.read_presence != Access::Nobody && !self.presence {
+            return Err("read_presence needs presence");
+        }
+        if self.position_ttl < self.history_ttl {
+            return Err("position_ttl must not be shorter than history_ttl");
         }
         Ok(())
-    }
-}
-
-/// Which clients a namespace lets do something in its channels.
-#[derive(Clone, Copy, Debug)]
-pub struct Permission {
-    is_for_clients: bool,
-    /// Whether it is for clients that are subscribed to the channel.
-    is_for_subscribers: bool,
-    /// Whether clients without a user are not left out.
-    is_for_anonymous: bool,
-}
-
-impl Permission {
-    pub fn allows(self, is_anonymous: bool, is_subscribed: impl FnOnce() -> bool) -> bool {
-        (self.is_for_anonymous || !is_anonymous)
-            && (self.is_for_clients || (self.is_for_subscribers && is_subscribed()))
     }
 }
 
@@ -229,7 +201,6 @@ pub fn split(channel: &str) -> (&str, &str) {
     let Some((namespace, name)) = channel.split_once(BOUNDARY) else {
         return (DEFAULT, channel);
     };
-    let namespace = namespace.strip_prefix(PRIVATE_PREFIX).unwrap_or(namespace);
     (namespace, name)
 }
 
@@ -275,17 +246,28 @@ mod tests {
 
     #[test]
     fn finds_the_namespace_by_the_prefix() {
-        let entries = toml::from_str("[default]\n[chat]\nallow_publish_for_client = true").unwrap();
+        let entries = toml::from_str("[default]\n[chat]\npublish = \"users\"").unwrap();
         let namespaces = resolve(entries).unwrap();
-        assert!(!namespaces.of("news").unwrap().allow_publish_for_client);
-        assert!(
-            namespaces
-                .of("chat:room:1")
-                .unwrap()
-                .allow_publish_for_client
-        );
-        assert!(namespaces.of("$chat:1").unwrap().allow_publish_for_client);
-        assert!(namespaces.of("other:1").is_none());
+        let publish = |channel| Some(namespaces.of(channel)?.publish);
+        assert_eq!(publish("news"), Some(Access::Nobody));
+        assert_eq!(publish("chat:room:1"), Some(Access::Users));
+        assert_eq!(publish("other:1"), None);
+    }
+
+    #[test]
+    fn access_depends_on_the_client() {
+        for (access, expected) in [
+            (Access::Nobody, [false, false, false]),
+            (Access::Subscribers, [false, true, false]),
+            (Access::Users, [false, false, true]),
+            (Access::Everyone, [true, true, true]),
+            (Access::Backend, [false, false, false]),
+        ] {
+            let clients = [(false, false), (false, true), (true, false)];
+            let allowed =
+                clients.map(|(has_user, is_subscribed)| access.allows(has_user, || is_subscribed));
+            assert_eq!(allowed, expected, "{access:?}");
+        }
     }
 
     #[test]
@@ -314,17 +296,19 @@ mod tests {
             ("[\"a:b\"]", "namespace a:b"),
             ("[a]\nhistory_size = 1", "need each other"),
             ("[a]\nhistory_ttl = \"1s\"", "need each other"),
-            ("[a]\nforce_recovery = true", "need history_size"),
-            ("[a]\nallow_positioning = true", "need history_size"),
+            ("[a]\nsubscribe = \"subscribers\"", "nobody could"),
+            ("[a]\nread_history = \"backend\"", "cannot be"),
+            ("[a]\nread_history = \"everyone\"", "needs history_size"),
+            ("[a]\nread_presence = \"everyone\"", "needs presence"),
             (
-                "[a]\nhistory_size = 1\nhistory_ttl = \"2s\"\nhistory_meta_ttl = \"1s\"",
+                "[a]\nhistory_size = 1\nhistory_ttl = \"2s\"\nposition_ttl = \"1s\"",
                 "not be shorter",
             ),
         ] {
             let result = resolve(toml::from_str(toml).unwrap());
             assert!(result.unwrap_err().contains(problem), "{toml}");
         }
-        for toml in ["[a]\nchannel_regex = \"(\"", "[a]\nhistory_ttl = \"1\""] {
+        for toml in ["[a]\nname_pattern = \"(\"", "[a]\nhistory_ttl = \"1\""] {
             assert!(toml::from_str::<BTreeMap<String, Namespace>>(toml).is_err());
         }
     }

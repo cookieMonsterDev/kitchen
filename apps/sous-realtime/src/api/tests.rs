@@ -30,7 +30,7 @@ const NAMESPACES: &str = "
     [with_presence]
     presence = true
     [binary]
-    publication_data_format = 'binary'
+    data_format = 'binary'
 ";
 
 const MAX_BODY_BYTES: usize = 1_000_000;

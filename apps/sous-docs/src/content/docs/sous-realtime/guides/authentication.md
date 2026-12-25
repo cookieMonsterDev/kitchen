@@ -55,9 +55,9 @@ client.connect();
 | `expire_at` | Replaces `exp` as the end of the connection. `0` is never |
 | `nbf` | The token is not valid before this time |
 | `info` | Any JSON. Others see it in [publications](../channels/#publish) of the user and in the [presence](../channels/#presence). `b64info` has it as base64, for data that is not JSON |
-| `meta` | JSON for your backend, which gets it with the questions that have [`include_connection_meta`](../../reference/configuration/#backend). Other clients do not see it, but whoever has the token can read it |
+| `meta` | JSON for your backend, which gets it with the questions that have [`include_meta`](../../reference/configuration/#backend). Other clients do not see it, but whoever has the token can read it |
 | `channels` | A list of [channels to which the server subscribes](../channels/#channels-that-the-server-chooses) the client |
-| `subs` | The same with options: an object with an object for each channel, such as `{"news": {"info": {}, "data": {}}}` |
+| `subs` | More of these channels, with options: an object with an object for each channel, such as `{"news": {"info": {}, "data": {}}}` |
 | `aud`, `iss` | Checked against `SOUS_REALTIME_TOKEN_AUDIENCE` and `SOUS_REALTIME_TOKEN_ISSUER`, if they are set |
 
 ### Token for a subscription
@@ -65,7 +65,7 @@ client.connect();
 A token can also let a user subscribe to one channel. It has `sub` with the same user, and `channel`. `exp`, `expire_at` and `info` work as above, `data` is JSON for the client, and `override` changes [options of the namespace](../../reference/configuration/#namespaces) for this subscription, such as `{"presence": {"value": true}}`.
 
 ```js
-const subscription = client.newSubscription("$chat:room-1", {
+const subscription = client.newSubscription("chat:room-1", {
   getToken: async (context) => (await fetch(`/realtime-token?channel=${context.channel}`)).text(),
 });
 subscription.subscribe();
@@ -91,7 +91,7 @@ The same variables with `SOUS_REALTIME_SUBSCRIPTION_TOKEN_` are for the tokens o
 
 ## Anonymous clients
 
-`SOUS_REALTIME_ALLOW_ANONYMOUS=true` lets clients connect without a token. Such a connection has no user. What it may do in a channel needs an extra option, such as `allow_subscribe_for_anonymous` next to `allow_subscribe_for_client`.
+`SOUS_REALTIME_ALLOW_ANONYMOUS=true` lets clients connect without a token. Such a connection has no user, only an ID of its own. In a channel it may do what [`"everyone"` or `"subscribers"`](../channels/#who-may-do-what) may do. An app without users needs nothing else.
 
 ## Ask your backend
 
@@ -100,11 +100,11 @@ sous-realtime can ask your backend through HTTP when something happens. The requ
 ```toml
 # SOUS_REALTIME_BACKEND
 [connect]
-endpoint = "https://app.example.com/realtime/connect"
-http_headers = ["Cookie"]
+url = "https://app.example.com/realtime/connect"
+forward_headers = ["Cookie"]
 
 [rpc]
-endpoint = "https://app.example.com/realtime/rpc"
+url = "https://app.example.com/realtime/rpc"
 ```
 
 | Table | Asked when | Turned on by |
@@ -112,9 +112,9 @@ endpoint = "https://app.example.com/realtime/rpc"
 | `connect` | A client without a token connects | The table |
 | `refresh` | The time of a connection is over | The table |
 | `rpc` | A client calls an RPC method | The table |
-| `subscribe` | A client without a token subscribes | `subscribe_proxy_enabled` of the [namespace](../../reference/configuration/#namespaces) |
-| `publish` | A client publishes | `publish_proxy_enabled` of the namespace |
-| `sub_refresh` | The time of a subscription is over | `sub_refresh_proxy_enabled` of the namespace |
+| `subscribe` | A client without a token subscribes | `subscribe = "backend"` in the [namespace](../../reference/configuration/#namespaces) |
+| `publish` | A client publishes | `publish = "backend"` in the namespace |
+| `sub_refresh` | The time of a subscription is over | `backend_renews_subscriptions = true` in the namespace |
 
 Every request is a `POST` with JSON:
 
@@ -132,7 +132,7 @@ Every request is a `POST` with JSON:
 
 `user` is missing in the question about `connect`, `channel` is there when the question is about one, and `data` is what the client sent with it. `rpc` has the `method`. `connect` has the `name` and `version` of the client, if it sent them, and the `channels` that it wants to recover.
 
-Answer with the status `200` and one of these:
+Answer with the status `401` or `403` to refuse, or with `200` and one of these:
 
 | Answer | Effect |
 | --- | --- |
@@ -140,7 +140,7 @@ Answer with the status `200` and one of these:
 | `{"error": {"code": 1000, "message": "…"}}` | The command fails with this error |
 | `{"disconnect": {"code": 4500, "reason": "…"}}` | The connection ends. The client comes back after codes below 3500 and between 4000 and 4499 |
 
-The questions `refresh` and `sub_refresh` belong to no command. There, both of these answers mean the same as `"expired": true`, and the client comes back.
+A refused command fails with the error `103`, and a refused `connect` closes the connection. The questions `refresh` and `sub_refresh` belong to no command. There, a refusal, an `error` and a `disconnect` mean the same as `"expired": true`, and the client comes back.
 
 | Question | Fields of the result |
 | --- | --- |
@@ -153,11 +153,11 @@ The questions `refresh` and `sub_refresh` belong to no command. There, both of t
 
 ### Headers
 
-`http_headers` names headers of the client's request that your backend gets too, such as `Cookie`. Browsers cannot set headers for a WebSocket, so a client can send them with `connect` instead, and `emulated_headers` names those. A client can write anything there. A header that your reverse proxy sets, and that your backend trusts, belongs in `http_headers` and never in `emulated_headers`. A client can have 50 headers with 6 KB together, because many HTTP servers refuse a request with 100 headers or with 8 KB of them, and your backend could then not answer. A client with more is disconnected.
+`forward_headers` names headers of the client's request that your backend gets too, such as `Cookie`. Browsers cannot set headers for a WebSocket, so a client can send them with `connect` instead, and `forward_claimed_headers` names those. A client can write anything there. A header that your reverse proxy sets, and that your backend trusts, belongs in `forward_headers` and never in `forward_claimed_headers`. A client can have 50 headers with 6 KB together, because many HTTP servers refuse a request with 100 headers or with 8 KB of them, and your backend could then not answer. A client with more is disconnected.
 
 ### When the backend does not answer
 
-A question may take one second, and the [configuration](../../reference/configuration/#backend) can change that. When there is no useful answer, the command fails with the temporary error `100`, and SDKs try again. A connection or a subscription whose time is over stays, and the backend is asked again a minute later. So a backend that is down ends nothing that it has allowed before. An answer with another status than `200` counts as none, also `401` and `403`, unless [`status_to_code_transforms`](../../reference/configuration/#backend) gives the status a meaning. Otherwise only an answer as [above](#ask-your-backend) ends a connection.
+A question may take one second, and the [configuration](../../reference/configuration/#backend) can change that. When there is no useful answer, the command fails with the temporary error `100`, and SDKs try again. A connection or a subscription whose time is over stays, and the backend is asked again a minute later. So a backend that is down ends nothing that it has allowed before. An answer with another status than `200`, `401` and `403` counts as none.
 
 ## Origins
 

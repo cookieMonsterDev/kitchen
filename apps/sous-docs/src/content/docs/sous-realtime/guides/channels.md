@@ -13,16 +13,31 @@ What a channel can do depends on its namespace, the part of the name before the 
 ```toml
 # SOUS_REALTIME_NAMESPACES
 [default]
-allow_subscribe_for_client = true
+subscribe = "everyone"
 
 [chat]
+subscribe = "backend"
+publish = "subscribers"
 presence = true
 history_size = 100
 history_ttl = "10m"
-force_recovery = true
 ```
 
-Everything is off until a namespace turns it on, and a channel in a namespace that is not configured does not exist. [Configuration](../../reference/configuration/#namespaces) has all options. They have the names and the meaning of those in Centrifugo.
+Everything is off until a namespace turns it on, and a channel in a namespace that is not configured does not exist. [Configuration](../../reference/configuration/#namespaces) has all options.
+
+## Who may do what
+
+Four options decide which clients may do something in the channels of a namespace: `subscribe`, `publish`, `read_history` and `read_presence`. Each has one of these values:
+
+| Value | Which clients |
+| --- | --- |
+| `"nobody"` | None. This is the default |
+| `"subscribers"` | Those that are subscribed to the channel. Not for `subscribe` |
+| `"users"` | Those with a user, so all that are not anonymous |
+| `"everyone"` | All, also anonymous ones. An app without users needs nothing else |
+| `"backend"` | [Your backend](../authentication/#ask-your-backend) decides each time. Only for `subscribe` and `publish` |
+
+Your backend itself can always do everything with the [server API](../../reference/api/).
 
 ## Who may subscribe
 
@@ -31,10 +46,8 @@ The first line that fits the client and the channel decides:
 | | May subscribe |
 | --- | --- |
 | The client sends a [token for the channel](../authentication/#token-for-a-subscription) | If the token is valid |
-| The name starts with `$`, such as `$chat:room-1` | Never without a token |
-| The name has a `#`, and the namespace has `allow_user_limited_channels` | The users after the `#`, separated by commas: `dialog#42,7` is for the users 42 and 7 |
-| The namespace has `subscribe_proxy_enabled` | If [your backend](../authentication/#ask-your-backend) says so |
-| The namespace has `allow_subscribe_for_client` | Every user, and anonymous clients with `allow_subscribe_for_anonymous` too |
+| The name has a `#`, and the namespace has `user_limited_channels = true` | The users after the `#`, separated by commas: `dialog#42,7` is for the users 42 and 7 |
+| Any other | As the option `subscribe` of the namespace says |
 
 ## Channels that the server chooses
 
@@ -42,7 +55,7 @@ A client can be subscribed without asking for it:
 
 - when it connects, with `channels` or `subs` in its [token](../authentication/#claims-of-a-connection) or in the answer of your backend
 - at any time, with [`subscribe`](../../reference/api/#subscribe) of the server API
-- to a channel of its own, `#<user>`, when `SOUS_REALTIME_PERSONAL_CHANNEL_NAMESPACE` names a namespace. With the namespace `me`, user 42 gets `me:#42`. A user gets none when the name would be too long or not ASCII, or would stand for several users because the ID has a comma. The server does not start when the namespace lets every client subscribe, read the history or read the presence, because users could then look into the channels of others. Use `allow_history_for_subscriber` and `allow_presence_for_subscriber` instead, and `allow_user_limited_channels` to let only the user subscribe. None of this limits who can publish: with `allow_publish_for_client`, every client can publish into the channels of all users
+- to a channel of its own, `#<user>`, when `SOUS_REALTIME_PERSONAL_CHANNEL_NAMESPACE` names a namespace. With the namespace `me`, user 42 gets `me:#42`. A user gets none when the name would be too long or not ASCII, or would stand for several users because the ID has a comma. The server does not start when `publish`, `read_history` or `read_presence` of the namespace is `"users"` or `"everyone"`, because clients could then use the channels of others. `subscribe` can only be that with `user_limited_channels = true`
 
 In the SDKs, their messages arrive at the client itself and not at a subscription: `client.on("publication", (context) => …)`.
 
@@ -50,15 +63,15 @@ In the SDKs, their messages arrive at the client itself and not at a subscriptio
 
 Publish from your backend with the [server API](../../reference/api/#publish). It is the usual way: your backend checks and stores a message before others see it.
 
-Clients can publish too, when `allow_publish_for_client` lets all users do it, `allow_publish_for_subscriber` those who are subscribed, or `publish_proxy_enabled` asks your backend about each message. Others then see who published: the message has the user, the ID of the connection and its `info`.
+Clients can publish too, if the option `publish` of the namespace allows it. With `"backend"`, your backend decides about each message and can change it. Others then see who published: the message has the user, the ID of the connection and its `info`.
 
-The data must be JSON. A namespace with `publication_data_format = "binary"` takes anything, and only clients with Protobuf can receive that.
+The data must be JSON. A namespace with `data_format = "binary"` takes anything, and only clients with Protobuf can receive that.
 
 ## History and recovery
 
 With `history_size` and `history_ttl`, a channel keeps its last messages. A message is gone when there are `history_size` newer ones, or when it is older than `history_ttl`.
 
-Every message in the history has an offset, which grows by one. Clients remember the offset of the last message they got, together with the epoch, which names this run of offsets. After a lost connection, the SDK sends both, and the server answers with everything that the client missed. Turn this on with `force_recovery = true`.
+Every message in the history has an offset, which grows by one. Clients remember the offset of the last message they got, together with the epoch, which names this run of offsets. After a lost connection, the SDK sends both, and the server answers with everything that the client missed. This works in every namespace with a history, unless it has `recovery = false`.
 
 ```js
 subscription.on("subscribed", (context) => {
@@ -68,7 +81,7 @@ subscription.on("subscribed", (context) => {
 });
 ```
 
-Recovery is not possible when a missed message is gone from the history, when more than `recovery_max_publication_limit` were missed or they are larger than [`SOUS_REALTIME_MAX_WAITING_BYTES`](../../reference/configuration/#limits) together, or when the epoch has changed. The client always learns about that, as above.
+Recovery is not possible when a missed message is gone from the history, when more than `max_recovered` were missed or they are larger than [`SOUS_REALTIME_MAX_WAITING_BYTES`](../../reference/configuration/#limits) together, or when the epoch has changed. The client always learns about that, as above.
 
 What is guaranteed:
 
@@ -78,11 +91,11 @@ What is guaranteed:
 
 It is not a database. Keep what matters in yours, and use the history to bridge short interruptions.
 
-A client can also [read the history](https://centrifugal.dev/docs/transports/client_api#history) itself, if `allow_history_for_client` or `allow_history_for_subscriber` allows it. An answer can have fewer messages than the client asked for, because its size is limited too. So a short answer is not the end, but an empty one is. A client that reads from old to new is also at the end when it got the message with the `offset` of the answer.
+A client can also [read the history](https://centrifugal.dev/docs/transports/client_api#history) itself, if `read_history` allows it. An answer can have fewer messages than the client asked for, because its size is limited too. So a short answer is not the end, but an empty one is. A client that reads from old to new is also at the end when it got the message with the `offset` of the answer.
 
 ## Presence
 
-With `presence = true`, the server knows who is subscribed to a channel. Your backend reads it with [`presence` and `presence_stats`](../../reference/api/#presence), and clients do with `allow_presence_for_client` or `allow_presence_for_subscriber`:
+With `presence = true`, the server knows who is subscribed to a channel. Your backend reads it with [`presence` and `presence_stats`](../../reference/api/#presence), and clients can if `read_presence` allows it:
 
 ```js
 const { clients } = await subscription.presence();
@@ -91,4 +104,4 @@ const { numClients, numUsers } = await subscription.presenceStats();
 
 Each entry is a connection, with its user and its `info`. A user with two devices is there twice.
 
-With `join_leave = true` as well, subscribers can be told when somebody comes or goes. A client gets these messages when it asks for them with `joinLeave: true` and may read the presence, or always with `force_push_join_leave = true`. In a channel with many subscribers, every one of them then gets a message for each change, so use it for small channels.
+Subscribers can also be told when somebody comes or goes: with `join_leave = "requested"` those that ask for it with `joinLeave: true`, and with `join_leave = "always"` all of them. In a channel with many subscribers, every one of them then gets a message for each change, so use it for small channels.

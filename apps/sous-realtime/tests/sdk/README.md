@@ -25,7 +25,7 @@ A run takes about 35 seconds. Most of it is the time that a server gives a clien
 ## How it works
 
 - `run.js` starts three servers with different configurations and a small backend, runs all tests against them, and stops everything. A test starts a server of its own only to restart it.
-- `support/configuration.js` describes each configuration once. Both servers get their own form of it.
+- `support/configuration.js` describes each configuration once, with the settings of sous-realtime, and translates it for Centrifugo.
 - `support/backend.js` is the backend that the servers ask. The clients say in their data what it answers them.
 - `support/link.js` is a network that a test can cut, or make silent.
 

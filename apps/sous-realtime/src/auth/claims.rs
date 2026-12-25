@@ -1,6 +1,6 @@
-//! What the claims of a token mean. They have the names and the meaning that Centrifugo gives them.
+//! What the claims of a token mean.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
@@ -31,8 +31,8 @@ impl Validity {
     /// Checks for whom and when the token is valid. Returns the time at which the connection or
     /// the subscription ends.
     ///
-    /// A token that is not valid yet counts as expired, as in Centrifugo: the clock of the backend
-    /// may be a little ahead. The client then comes back with a new token, while an invalid one
+    /// A token that is not valid yet counts as expired, because the clock of the backend may be a
+    /// little ahead. The client then comes back with a new token, while an invalid one
     /// would keep it away.
     pub fn check(
         &self,
@@ -70,7 +70,7 @@ struct ConnectionClaims {
     info: Option<Box<RawValue>>,
     b64info: Option<String>,
     meta: Option<Box<RawValue>>,
-    channels: Option<BTreeSet<String>>,
+    channels: Option<Vec<String>>,
     subs: Option<BTreeMap<String, Option<Grant>>>,
     /// Only there in a token for a subscription.
     channel: Option<String>,
@@ -82,19 +82,6 @@ pub fn admission(claims: &[u8], expire_at: Option<u64>) -> Result<Admission, Tok
     if claims.channel.is_some_and(|channel| !channel.is_empty()) {
         return Err(TokenError::Invalid);
     }
-    // As in Centrifugo, `channels` only counts without `subs`.
-    let subscriptions = match claims.subs.filter(|subs| !subs.is_empty()) {
-        Some(subs) => subs
-            .into_iter()
-            .map(|(channel, grant)| (channel, grant.unwrap_or_default()))
-            .collect(),
-        None => claims
-            .channels
-            .unwrap_or_default()
-            .into_iter()
-            .map(|channel| (channel, Grant::default()))
-            .collect(),
-    };
     let info = access::payload(claims.info, claims.b64info).map_err(|_| TokenError::Invalid)?;
     let meta = access::payload(claims.meta, None).map_err(|_| TokenError::Invalid)?;
     Ok(Admission {
@@ -104,7 +91,7 @@ pub fn admission(claims: &[u8], expire_at: Option<u64>) -> Result<Admission, Tok
             meta,
             expire_at,
         },
-        subscriptions,
+        subscriptions: access::chosen_channels(claims.channels, claims.subs),
         ..Admission::default()
     })
 }
