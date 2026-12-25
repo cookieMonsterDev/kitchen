@@ -1,0 +1,28 @@
+---
+interface Props {
+  /** Filename without extension under `public/logos/`. */
+  name: string;
+  size: number;
+  class?: string;
+}
+
+const logos: Record<string, string> = import.meta.glob('../../public/logos/*.svg', {
+  query: '?raw',
+  import: 'default',
+  eager: true,
+});
+
+const { name, size, class: className = 'shrink-0' } = Astro.props;
+const raw = logos[`../../public/logos/${name}.svg`];
+if (raw == null) throw new Error(`Missing logo public/logos/${name}.svg`);
+
+// Scope gradient IDs per instance so multiple inline logos on one page never collide.
+const suffix = Math.random().toString(36).slice(2, 8);
+const scoped = raw
+  .replace(/id="([^"]+)"/g, `id="$1-${suffix}"`)
+  .replace(/url\(#([^)]+)\)/g, `url(#$1-${suffix})`)
+  .replace(/role="img"\s+aria-label="[^"]*"/, `width="${size}" height="${size}" aria-hidden="true" focusable="false"`)
+  .replace(/class="([^"]*)"/, `class="$1 ${className}"`);
+---
+
+<Fragment set:html={scoped} />

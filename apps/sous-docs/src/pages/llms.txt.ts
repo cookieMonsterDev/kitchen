@@ -6,7 +6,7 @@ import { absoluteUrl, versionOf } from '@/lib/site';
 
 export const GET: APIRoute = async () => {
   const entries = await getCollection('docs');
-  const lines = ['# Kitchen', '', '> Small Rust apps to host yourself.'];
+  const lines = ['# Kitchen', '', '> Self-hosted Rust services to cut costs on SaaS.'];
   for (const app of APPS) {
     lines.push('', `## ${app.id} ${versionOf(app)}`, '', app.description, '');
     for (const entry of pagesOf(entries, app)) {

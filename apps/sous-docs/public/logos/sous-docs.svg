@@ -1,6 +1,61 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="sous-docs">
-  <rect width="32" height="32" rx="8" fill="#1a1210"/>
-  <path d="M16 10c-2.6-2-5.8-2.5-10-2.5V23c4.2 0 7.4.5 10 2.5z" fill="#ed6b3a"/>
-  <path d="M16 10c2.6-2 5.8-2.5 10-2.5V23c-4.2 0-7.4.5-10 2.5z" fill="#f4ebe4"/>
-  <path d="M19.5 13.4c1.1-.4 2.2-.6 3.5-.8M19.5 17.4c1.1-.4 2.2-.6 3.5-.8" fill="none" stroke="#1a1210" stroke-width="1.75" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="sous-docs" class="logo-svg logo-sous-docs">
+  <style>
+    .sd-bar {
+      transform-origin: 10.2px 14.25px;
+    }
+    .logo-sous-docs:hover .sd-back,
+    .logo-trigger:hover .sd-back,
+    .logo-trigger:focus-visible .sd-back {
+      animation: sd-peek 1.8s ease-in-out infinite;
+    }
+    .logo-sous-docs:hover .sd-bar,
+    .logo-trigger:hover .sd-bar,
+    .logo-trigger:focus-visible .sd-bar {
+      animation: sd-scan 1.4s ease-in-out infinite;
+    }
+    @keyframes sd-peek {
+      0%,
+      100% {
+        transform: translate(0, 0);
+      }
+      50% {
+        transform: translate(1.4px, -1.3px);
+      }
+    }
+    @keyframes sd-scan {
+      0%,
+      100% {
+        transform: scaleX(0.68);
+        opacity: 0.78;
+      }
+      50% {
+        transform: scaleX(1.04);
+        opacity: 1;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .sd-back,
+      .sd-bar {
+        animation: none !important;
+      }
+    }
+  </style>
+  <defs>
+    <radialGradient id="sd-glow" cx="46%" cy="46%" r="52%">
+      <stop offset="0%" stop-color="#ff6324" stop-opacity="0.3" />
+      <stop offset="65%" stop-color="#ff6324" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#ff6324" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <rect width="32" height="32" rx="8" fill="#120c0a" />
+  <rect width="32" height="32" rx="8" fill="url(#sd-glow)" />
+  <rect x="0.75" y="0.75" width="30.5" height="30.5" rx="7.25" fill="none" stroke="#ff6324" stroke-opacity="0.45" stroke-width="1" />
+  <rect class="sd-back" x="11" y="6.5" width="13.5" height="16.5" rx="2.5" fill="none" stroke="#faf4ef" stroke-opacity="0.45" stroke-width="1.8" />
+  <rect x="7.5" y="9.5" width="14" height="16" rx="2.5" fill="#120c0a" stroke="#faf4ef" stroke-width="2" />
+  <g class="sd-bar">
+    <rect x="9.8" y="12.5" width="9.4" height="3.5" rx="1.75" fill="#ff6324" fill-opacity="0.32" />
+    <rect x="10.2" y="13.1" width="8.6" height="2.3" rx="1.15" fill="#ff6324" />
+  </g>
+  <rect x="10.2" y="17.2" width="8.6" height="1.8" rx="0.9" fill="#faf4ef" />
+  <rect x="10.2" y="20.6" width="5.8" height="1.8" rx="0.9" fill="#faf4ef" fill-opacity="0.7" />
 </svg>
