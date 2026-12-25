@@ -34,8 +34,9 @@ async fn nobody_stays_when_their_node_was_killed() {
             seen.is_gone() && seen.news.contains(&left)
         })
         .await;
+    // 15 seconds of silence, and then up to 3 each until the other node gives it up and clears up.
     assert!(
-        killed.elapsed() < Duration::from_secs(20),
+        killed.elapsed() < Duration::from_secs(24),
         "{:?}",
         killed.elapsed()
     );

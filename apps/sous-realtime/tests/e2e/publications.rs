@@ -210,15 +210,11 @@ async fn a_slow_client_is_told_to_reconnect_and_delays_nobody() {
     let mut quick = Client::connect(server.address()).await;
     quick.subscribe("news").await;
 
-    // First the buffers of the connection get full, and then the queue of the server.
     let text = "x".repeat(50_000);
-    let subscribers = async || {
-        let result = server.result("channels", json!({})).await;
-        result["channels"]["news"]["num_clients"].clone()
-    };
     let mut number = 0;
-    while subscribers().await == 2 {
-        assert!(number < 1000, "the slow client still gets everything");
+    // The server does not wait long until a client that it gave up reads the reason.
+    while server.count_subscribers("news").await == 2 {
+        assert!(number < 1000, "nobody was too slow");
         let data = json!({ "number": number, "text": text });
         let publication = json!({ "channel": "news", "data": data });
         server.call("publish", publication).await;

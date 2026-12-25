@@ -166,6 +166,14 @@ impl Server {
         self.result("publish", publication).await;
     }
 
+    /// How many clients are subscribed to this channel at this moment, without those that the
+    /// server gave up.
+    pub async fn count_subscribers(&self, channel: &str) -> u64 {
+        let result = self.result("channels", json!({ "pattern": channel })).await;
+        let count = &result["channels"][channel]["num_clients"];
+        count.as_u64().unwrap_or(0)
+    }
+
     /// A request to the server API that has no key yet.
     pub fn request(&self, method: &str, request: Value) -> reqwest::RequestBuilder {
         let url = format!("http://{}/api/{method}", self.address());

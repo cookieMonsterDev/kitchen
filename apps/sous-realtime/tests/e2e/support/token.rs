@@ -18,7 +18,7 @@ pub fn token(claims: &Value) -> String {
     format!("{content}.{}", encode(signature.as_ref()))
 }
 
-/// The Unix time after a number of seconds.
+/// The Unix time after a number of seconds, of which the first may be over at any moment.
 pub fn seconds_from_now(seconds: i64) -> i64 {
     let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
     i64::try_from(now).unwrap() + seconds

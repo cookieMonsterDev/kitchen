@@ -96,7 +96,7 @@ async fn a_few_questions_about_subscriptions_that_expire_go_out_at_once() {
     }
     let load = Arc::new(Load::default());
     let of_backend = Arc::clone(&load);
-    let subscribe = async || Json(json!({ "result": { "expire_at": seconds_from_now(1) } }));
+    let subscribe = async || Json(json!({ "result": { "expire_at": seconds_from_now(2) } }));
     let refresh = async move || {
         let waiting = of_backend.waiting.fetch_add(1, SeqCst) + 1;
         of_backend.most_waiting.fetch_max(waiting, SeqCst);
@@ -241,7 +241,7 @@ async fn commands_are_answered_in_order_while_the_backend_thinks() {
 async fn the_backend_decides_how_long_clients_stay() {
     static STAYS: Mutex<bool> = Mutex::new(true);
     let (server, questions) = start(|event, _| {
-        let soon = seconds_from_now(1);
+        let soon = seconds_from_now(2);
         match event {
             "connect" => answer(json!({ "result": { "user": "42", "expire_at": soon } })),
             "subscribe" => answer(json!({ "result": { "expire_at": soon } })),
@@ -293,7 +293,7 @@ async fn what_was_allowed_for_a_time_has_to_start_again() {
     // This one got a token since, so it has time to bring the next one.
     let (mut with_token, _) = Client::connect_with(server.address(), connect()).await;
     with_token.subscribe("news").await;
-    let mut claims = json!({ "sub": "42", "exp": seconds_from_now(1) });
+    let mut claims = json!({ "sub": "42", "exp": seconds_from_now(2) });
     let request = json!({ "token": token(&claims) });
     with_token.result("refresh", request).await;
     claims["channel"] = "news".into();
@@ -317,7 +317,7 @@ async fn what_was_allowed_for_a_time_has_to_start_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backend_that_is_down_ends_nothing() {
     let (server, questions) = start(|event, _| {
-        let soon = seconds_from_now(1);
+        let soon = seconds_from_now(2);
         match event {
             "connect" => answer(json!({ "result": { "user": "42", "expire_at": soon } })),
             "subscribe" => answer(json!({ "result": { "expire_at": soon } })),

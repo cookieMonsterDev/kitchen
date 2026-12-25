@@ -139,11 +139,12 @@ async fn a_client_that_does_not_read_is_cut_off() {
         channels["channels"]["news"].is_object()
     };
     wait_until("subscribed", &is_subscribed).await;
-    let (count, bytes) = (100, 400_000);
-    for _ in 0..count {
+    let (mut count, bytes) = (0, 400_000);
+    while is_subscribed().await {
+        assert!(count < 1000, "it is not cut off");
         server.publish("news", "a".repeat(bytes)).await;
+        count += 1;
     }
-    wait_until("cut off", async || !is_subscribed().await).await;
     // It has some time for the last messages, and counts until then.
     assert_eq!(connections(&server).await, 1);
     wait_until("gone", async || connections(&server).await == 0).await;

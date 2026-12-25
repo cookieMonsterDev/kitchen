@@ -51,9 +51,11 @@ async fn set(client: &mut Client, status: &str) -> Result<Value, u64> {
 }
 
 /// Checks that somebody was active just now, and returns the rest of the status.
+#[track_caller]
 fn without_time(mut status: Value) -> Value {
-    let time = status.as_object_mut().unwrap().remove("last_active");
-    let time = time.expect("somebody was active before");
+    let Some(time) = status.as_object_mut().unwrap().remove("last_active") else {
+        panic!("nobody was active before: {status}");
+    };
     let expected = seconds_from_now(-10)..=seconds_from_now(0);
     assert!(expected.contains(&time.as_i64().unwrap()), "{time}");
     status
@@ -107,7 +109,11 @@ async fn watchers_learn_the_status_from_all_connections() {
     drop(third);
     assert_eq!(without_time(news(&mut early).await), offline());
     assert!(left.elapsed() >= Duration::from_secs(1));
-    let (_, status) = watcher(&server).await;
+    let (mut last, mut status) = watcher(&server).await;
+    if status == ready {
+        // The node has not heard of it yet, but the watcher must.
+        status = news(&mut last).await;
+    }
     assert_eq!(without_time(status), offline());
 }
 

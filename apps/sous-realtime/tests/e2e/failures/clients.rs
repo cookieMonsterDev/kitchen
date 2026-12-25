@@ -1,12 +1,15 @@
 //! The connections of clients break, or clients are too slow.
 
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    time::{Duration, Instant},
+};
 
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 use tokio::{
+    join,
     net::{TcpSocket, TcpStream},
-    select,
     time::sleep,
 };
 
@@ -17,31 +20,34 @@ const SEED: u64 = 20_261_225;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clients_whose_connections_break_miss_nothing() {
-    const LAST: u64 = 3000;
     let server = config().start().await;
     // With several nodes, they come back to another one.
     let servers = [&server, &server];
     let mut readers = join_all((0..10).map(|_| Reader::start(&servers, "news"))).await;
     let mut random = Random::new(SEED);
+    let has_enough = Cell::new(false);
     let cut = async {
-        loop {
+        let count = |reader: &Reader| reader.count(&Event::Subscribed);
+        while readers.iter().map(count).sum::<usize>() < 200 {
             sleep(Duration::from_millis(random.below(20) as u64)).await;
             random.one_of(&readers).cut();
         }
+        has_enough.set(true);
     };
-    let servers = [&server];
-    let published = select! {
-        published = publish_numbers(&servers, "news", 1..=LAST) => published,
-        () = cut => unreachable!(),
+    let publish = async {
+        let mut published = Vec::new();
+        while !has_enough.get() {
+            let next = published.len() as u64 + 1;
+            published.extend(publish_numbers(&[&server], "news", next..next + 20).await);
+        }
+        published
     };
-    let mut subscriptions = 0;
+    let (published, ()) = join!(publish, cut);
     for reader in &mut readers {
-        reader.read_until(LAST).await;
+        reader.read_until(published.len() as u64).await;
         assert_eq!(reader.messages(), published);
         assert_eq!(reader.count(&Event::Gap), 0);
-        subscriptions += reader.count(&Event::Subscribed);
     }
-    assert!(subscriptions > 50, "{subscriptions}");
 }
 
 /// Connects a client for which the system keeps little that it has not read.
@@ -63,12 +69,6 @@ async fn publish_batch(server: &Server, publications: impl Iterator<Item = Value
     for reply in answer["replies"].as_array().unwrap() {
         assert!(reply["publish"].is_object(), "{reply}");
     }
-}
-
-/// The number of subscriptions, which end as soon as the server gives a client up.
-async fn count_subscriptions(server: &Server) -> u64 {
-    let info = server.result("info", json!({})).await;
-    info["nodes"][0]["num_subs"].as_u64().unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -100,7 +100,7 @@ async fn slow_clients_cost_little_memory_and_delay_nobody() {
     let grown = server.memory().saturating_sub(before);
     assert!(grown < 40_000_000, "{grown} bytes");
     assert!(slowest < Duration::from_secs(2), "{slowest:?}");
-    assert_eq!(count_subscriptions(&server).await, 1);
+    assert_eq!(server.count_subscribers("plain:1").await, 1);
     drop(slow);
 }
 
@@ -109,25 +109,31 @@ async fn a_client_that_was_too_slow_recovers() {
     let server = config().on_one_node().start().await;
     let mut reader = Reader::start(&[&server], "news").await;
     let mut slow = connect_narrow(&server, "news").await;
+    slow.subscribe("plain:1").await;
     let mut last = 0_u64;
-    while count_subscriptions(&server).await == 2 {
+    // The system takes megabytes for the client before anything waits in the server. Large messages
+    // fill that, in another channel, because a client can only recover a limited size.
+    let filler = json!({ "channel": "plain:1", "data": "a".repeat(50_000) });
+    while server.count_subscribers("news").await == 2 {
         let publications =
-            (1..=500).map(|number| json!({ "channel": "news", "data": last + number }));
-        publish_batch(&server, publications).await;
-        last += 500;
-        assert!(last < 1_000_000, "nobody was too slow");
+            (1..=10).map(|number| json!({ "channel": "news", "data": last + number }));
+        publish_batch(&server, publications.chain([filler.clone()])).await;
+        last += 10;
+        assert!(last < 10_000, "nobody was too slow");
     }
     let mut offset = 0;
     let end = loop {
         match slow.next_or_closed().await {
-            Ok(message) => {
+            Ok(message) if message["push"]["channel"] == "news" => {
                 offset += 1;
                 assert_eq!(message["push"]["pub"]["offset"], offset);
             }
+            Ok(_) => {}
             Err(end) => break end,
         }
     };
     assert_eq!(end, (3008, "slow".to_owned()));
+    assert!(offset < last, "it missed nothing");
     reader.read_until(last).await;
     assert_eq!(reader.numbers(), Vec::from_iter(1..=last));
     let epoch = &reader.messages()[0].epoch;

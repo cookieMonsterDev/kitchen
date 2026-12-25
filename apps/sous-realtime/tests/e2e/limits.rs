@@ -29,6 +29,12 @@ async fn flood(client: &mut Client, count: usize) -> (Vec<u64>, Option<u16>) {
     (codes, None)
 }
 
+/// The most commands that are accepted from this moment on with a limit of 100 per second. Some
+/// more are allowed while the others are handled.
+fn most_since(start: Instant) -> usize {
+    101 + (start.elapsed().as_secs_f64() * 100.0) as usize
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_may_send_a_number_of_commands_per_second() {
     let config = ServerConfig::new().set("MAX_COMMANDS_PER_SECOND", 100);
@@ -38,7 +44,7 @@ async fn a_client_may_send_a_number_of_commands_per_second() {
     let (codes, end) = flood(&mut client, 150).await;
     assert_eq!(end, None);
     let accepted = codes.iter().filter(|code| **code != 111).count();
-    let most = 101 + allowed_since(start);
+    let most = most_since(start);
     assert!((99..=most).contains(&accepted), "{accepted} of {most}");
     assert_eq!(codes[..90], [0; 90]);
     client
@@ -47,17 +53,12 @@ async fn a_client_may_send_a_number_of_commands_per_second() {
 
     sleep(Duration::from_millis(1600)).await;
     assert_eq!(flood(&mut client, 90).await, (vec![0; 90], None));
-    // This one does not listen.
+    // This one does not listen, and has as many refusals as commands are accepted at once.
     let start = Instant::now();
     let (codes, end) = flood(&mut client, 1000).await;
     assert_eq!(end, Some(3013));
-    let most = 250 + allowed_since(start);
-    assert!(codes.len() < most, "{} of {most}", codes.len());
-}
-
-/// How many commands more a limit of 100 per second allows while others are handled.
-fn allowed_since(start: Instant) -> usize {
-    (start.elapsed().as_secs_f64() * 100.0) as usize
+    let most = 100 + most_since(start);
+    assert!(codes.len() <= most, "{} of {most}", codes.len());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -73,7 +74,7 @@ async fn the_connections_of_a_user_share_a_limit() {
     }
     let start = Instant::now();
     let results = join_all(clients.iter_mut().map(|client| flood(client, 60))).await;
-    let most = 101 + allowed_since(start);
+    let most = most_since(start);
     let codes: Vec<_> = results.iter().flat_map(|(codes, _)| codes).collect();
     let accepted = codes.iter().filter(|code| ***code == 0).count();
     assert!((95..=most).contains(&accepted), "{accepted} of {most}");
@@ -277,9 +278,13 @@ async fn a_client_that_does_not_read_does_not_hold_up_others() {
     let mut client = Client::connect(server.address()).await;
     client.subscribe("news").await;
     let data = Value::from("a".repeat(50_000));
-    for _ in 0..200 {
+    let mut count = 0;
+    // The server does not wait long until a client that it gave up reads the reason.
+    while server.count_subscribers("news").await == 2 {
+        assert!(count < 1000, "nobody was too slow");
         server.publish("news", data.clone()).await;
         assert_eq!(client.publication().await.1, data);
+        count += 1;
     }
     assert_eq!(slow.closed().await, (3008, "slow".to_owned()));
 }

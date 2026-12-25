@@ -154,8 +154,8 @@ async fn nothing_is_read_from_a_client_that_does_not_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_reads_a_large_message_slowly_is_not_disconnected() {
     let config = ServerConfig::new()
-        .set("PING_INTERVAL_SECONDS", 2)
-        .set("PONG_TIMEOUT_SECONDS", 1);
+        .set("PING_INTERVAL_SECONDS", 3)
+        .set("PONG_TIMEOUT_SECONDS", 2);
     let server = config.start().await;
     let socket = TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(8 * 1024).unwrap();
@@ -164,18 +164,20 @@ async fn a_client_that_reads_a_large_message_slowly_is_not_disconnected() {
     client.call("connect", json!({})).await;
     client.subscribe("news").await;
 
-    assert_eq!(client.next().await, json!({}));
-    let ping = Instant::now();
     let large = "x".repeat(1_900_000);
     let publication = json!({ "channel": "news", "data": large });
+    assert_eq!(client.next().await, json!({}));
+    // This has to fill the connection in time for the answer.
     server.call("publish", publication).await;
     client.send(json!({})).await;
     // The next ping has to wait behind more than what may wait for a client.
-    sleep(Duration::from_millis(2300)).await;
+    sleep(Duration::from_millis(3300)).await;
     assert_eq!(client.publication().await.1, large);
-    // Clients reconnect when a ping is late.
+    let read = Instant::now();
+    // It comes right behind that and not with the one after it, because clients reconnect when a
+    // ping is late.
     assert_eq!(client.next().await, json!({}));
-    assert!(ping.elapsed() < Duration::from_secs(3));
+    assert!(read.elapsed() < Duration::from_secs(1));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

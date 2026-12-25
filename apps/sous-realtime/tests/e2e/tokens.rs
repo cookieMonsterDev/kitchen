@@ -204,8 +204,8 @@ async fn a_token_for_something_else_ends_the_connection() {
 async fn what_is_not_refreshed_ends() {
     let config = ServerConfig::new().set("PING_INTERVAL_SECONDS", 60);
     let server = config.set("NAMESPACES", "[default]\n[chat]").start().await;
-    let soon = json!({ "exp": seconds_from_now(1) });
-    let claims = json!({ "sub": "42", "exp": seconds_from_now(1) });
+    let soon = json!({ "exp": seconds_from_now(2) });
+    let claims = json!({ "sub": "42", "exp": seconds_from_now(2) });
     let connect = json!({ "token": token(&claims) });
     let (mut expiring, _) = Client::connect_with(server.address(), connect).await;
     let mut client = Client::connect_as(server.address(), "42").await;
