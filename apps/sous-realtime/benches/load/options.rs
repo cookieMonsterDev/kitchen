@@ -266,6 +266,8 @@ impl Options {
             },
             "presence" => Plan {
                 presence_reads,
+                // Those of all nodes, because each node has to tell the others.
+                actors: channels * subscribers,
                 ..messages(channels, Action::ChangeSubscription)
             },
             "activity" => Plan {
@@ -432,6 +434,13 @@ mod tests {
                 .into_iter()
                 .all(|one| one == options.api_address())
         );
+    }
+
+    #[test]
+    fn clients_come_and_go_on_all_nodes() {
+        let line = "presence --channels 3 --subscribers 5 \
+                    --url http://127.0.0.1:1,http://127.0.0.1:2";
+        assert_eq!(parse(line).unwrap().plan.actors, 15);
     }
 
     #[test]

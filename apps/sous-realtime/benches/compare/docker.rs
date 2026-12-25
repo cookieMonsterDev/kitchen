@@ -1,7 +1,10 @@
 //! The containers of a run. It only ever touches containers with names of its own.
 
 use std::{
+    collections::BTreeMap,
+    fs,
     os::unix::process::CommandExt,
+    path::Path,
     process::{Command, Output, Stdio},
     sync::{Mutex, MutexGuard},
 };
@@ -12,27 +15,51 @@ use serde_json::Value;
 /// Held while a container is made, so that none can appear after the last cleanup.
 static CREATION: Mutex<()> = Mutex::new(());
 
-/// It is removed when this is dropped.
+/// The containers of one run. They are removed together when this is dropped.
+#[derive(Default)]
+pub struct Containers(Vec<Container>);
+
 pub struct Container {
     pub name: String,
     pub id: String,
 }
 
-impl Container {
-    pub fn create(role: &str, arguments: &[String]) -> anyhow::Result<Self> {
+impl Containers {
+    pub fn create(&mut self, role: &str, arguments: &[String]) -> anyhow::Result<&Container> {
         let _guard = lock();
         let name = name(role);
         let mut all = vec!["create".to_owned(), "--name".to_owned(), name.clone()];
         all.extend_from_slice(arguments);
         // If it fails after all, the container is removed too.
-        let mut container = Self {
-            name,
-            id: String::new(),
-        };
-        container.id = docker(&all)?;
+        let id = String::new();
+        self.0.push(Container { name, id });
+        let id = docker(&all)?;
+        let container = self.0.last_mut().context("the container was added")?;
+        container.id = id;
         Ok(container)
     }
 
+    /// The one whose network the others share.
+    pub fn first(&self) -> Option<&Container> {
+        self.0.first()
+    }
+
+    /// The last lines of the output of each.
+    pub fn logs(&self) -> Vec<String> {
+        self.0.iter().map(Container::logs).collect()
+    }
+}
+
+impl Drop for Containers {
+    fn drop(&mut self) {
+        let names: Vec<_> = self.0.iter().map(|one| &one.name).collect();
+        if !names.is_empty() {
+            remove(&names);
+        }
+    }
+}
+
+impl Container {
     pub fn start(&self) -> anyhow::Result<()> {
         docker(&["start", &self.name]).map(drop)
     }
@@ -42,19 +69,12 @@ impl Container {
         docker(&["start", "--attach", &self.name])
     }
 
-    /// The last lines of both of its outputs.
-    pub fn logs(&self) -> String {
+    fn logs(&self) -> String {
         let output = command(&["logs", "--tail", "20", &self.name]).output();
         output.map_or_else(
             |error| error.to_string(),
             |output| text(&output.stdout) + &text(&output.stderr),
         )
-    }
-}
-
-impl Drop for Container {
-    fn drop(&mut self) {
-        remove(&[&self.name]);
     }
 }
 
@@ -121,34 +141,40 @@ pub fn docker_json(arguments: &[&str]) -> anyhow::Result<Value> {
     Ok(serde_json::from_str(&docker(arguments)?)?)
 }
 
-/// Builds images at the same time, and shows the output only of those that fail.
+/// Builds a target of the Dockerfile for each image at the same time, and shows the output only of
+/// those that fail. Returns the ID of each image, because another build may take its name.
 pub fn build(
-    images: &[(&str, &str)],
-    dockerfile: &str,
-    build_argument: &str,
-    context: &str,
-) -> anyhow::Result<()> {
+    images: &[(&'static str, &str)],
+    dockerfile: &Path,
+    context: &Path,
+) -> anyhow::Result<BTreeMap<&'static str, String>> {
+    let directory = tempfile::tempdir()?;
     let builds: Vec<_> = images
         .iter()
-        .map(|(image, target)| {
-            let mut arguments = vec!["build", "--file", dockerfile, "--tag", image];
-            arguments.extend(["--build-arg", build_argument]);
-            if !target.is_empty() {
-                arguments.extend(["--target", target]);
-            }
-            arguments.push(context);
-            let mut build = command(&arguments);
+        .map(|&(image, target)| {
+            let id_file = directory.path().join(target);
+            // The provenance has the time of the build. Without it, the same sources have the same
+            // ID, so an interrupted comparison can go on after others.
+            let mut build = command(&["build", "--provenance=false"]);
+            build.args(["--tag", image, "--target", target, "--iidfile"]);
+            build
+                .arg(&id_file)
+                .arg("--file")
+                .arg(dockerfile)
+                .arg(context);
             build.stdout(Stdio::piped()).stderr(Stdio::piped());
-            Ok((image, build.spawn()?))
+            Ok((image, id_file, build.spawn()?))
         })
         .collect::<std::io::Result<_>>()?;
-    for (image, build) in builds {
+    let mut ids = BTreeMap::new();
+    for (image, id_file, build) in builds {
         let output = build.wait_with_output()?;
         if !output.status.success() {
             bail!("cannot build {image}: {}", describe(&output));
         }
+        ids.insert(image, fs::read_to_string(id_file)?);
     }
-    Ok(())
+    Ok(ids)
 }
 
 fn command(arguments: &[impl AsRef<str>]) -> Command {

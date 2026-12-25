@@ -5,6 +5,8 @@
 
 mod docker;
 mod options;
+mod report;
+mod results;
 mod runner;
 mod saturation;
 mod scenarios;

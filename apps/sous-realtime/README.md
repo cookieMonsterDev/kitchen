@@ -36,7 +36,7 @@ Other arguments of the script choose tests, as for `cargo test`: `test-e2e.sh --
 
 To test with another number of nodes, name your own Redis: `TEST_REDIS_URL=redis://127.0.0.1:6379 TEST_NODES=3 cargo test -p sous-realtime`.
 
-The [comparison with Centrifugo](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/performance/#how-it-was-measured) needs Docker too. It can also compare a change with an earlier build, to which you have given a tag:
+The [comparison with Centrifugo](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/performance/#how-it-was-measured) needs Docker too. It can also compare a change with an earlier build. `sous-realtime-bench:server` is the last one that it has measured, so give that another tag before the next comparison:
 
 ```sh
 docker tag sous-realtime-bench:server sous-realtime-bench:before

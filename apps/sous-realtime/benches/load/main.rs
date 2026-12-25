@@ -33,9 +33,9 @@
 //!
 //! At the end of `presence`, the server must know for each channel who is in it.
 //!
-//! `--url` takes the nodes of a server, separated by commas. The API and all clients that send
-//! something use the first one, and the subscribers of each channel are on all of them. After an
-//! outage, clients come back to another node.
+//! `--url` takes the nodes of a server, separated by commas. The API and all clients that publish or
+//! begin an activity use the first one, and the subscribers of each channel are on all of them. In
+//! `presence`, those of all nodes come and go. After an outage, clients come back to another node.
 //!
 //! With `--cgroup <directory>`, the result has the CPU time and memory of the server during the
 //! measured window, which starts after the warm-up. In `recovery` it is the time from the end of the

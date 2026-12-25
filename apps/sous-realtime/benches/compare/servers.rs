@@ -3,9 +3,8 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, bail};
-use serde_json::{Value, json};
 
-use crate::scenarios::Scenario;
+use crate::scenarios::{Scenario, Workload};
 
 pub const API_KEY: &str = "bench-key";
 
@@ -16,13 +15,9 @@ pub const REDIS_IMAGE: &str =
     "redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2";
 const REDIS_URL: &str = "redis://127.0.0.1:6379";
 
-/// The comparison builds these images with the tags of [`own_image`]. Another tag, such as one that
-/// was put on an earlier build, compares two versions.
-const OWN_IMAGES: &str = "sous-realtime-bench";
-
-/// An environment variable with a name for this checkout, so that comparisons of several
-/// checkouts on one machine do not replace the images of each other.
-const CHECKOUT: &str = "SOUS_REALTIME_BENCH_CHECKOUT";
+/// The comparison builds these two images.
+pub const SERVER_IMAGE: &str = "sous-realtime-bench:server";
+pub const LOAD_IMAGE: &str = "sous-realtime-bench:load";
 
 /// Of the API key, as `printf bench-key | sha256sum` prints it.
 const API_KEYS_OF_SOUS_REALTIME: &str = "[bench]
@@ -61,8 +56,7 @@ pub struct Server {
 /// What the documentation at <https://centrifugal.dev/docs> recommends, and what makes both
 /// servers do the same work.
 ///
-/// Smaller buffers and the buffer pool are recommended for connections with few messages, so only
-/// `idle` has them. Compression and the settings of Centrifugo PRO are not used.
+/// Compression and the settings of Centrifugo PRO are not used.
 const CENTRIFUGO: &[(&str, &str)] = &[
     ("CENTRIFUGO_LOG_LEVEL", "error"),
     // The container has no network.
@@ -92,16 +86,16 @@ const CENTRIFUGO: &[(&str, &str)] = &[
     ),
 ];
 
-/// Only for `idle`.
-const CENTRIFUGO_IDLE: &[(&str, &str)] = &[
-    // From transports/websocket.
+/// Needs less memory for connections with few messages, from transports/websocket.
+const CENTRIFUGO_SMALL_BUFFERS: &[(&str, &str)] = &[
     ("CENTRIFUGO_WEBSOCKET_USE_WRITE_BUFFER_POOL", "true"),
     ("CENTRIFUGO_WEBSOCKET_READ_BUFFER_SIZE", "512"),
-    // Lets the harness collect garbage before it reads the memory.
-    ("CENTRIFUGO_DEBUG_ENABLED", "true"),
 ];
 
-/// Only for `recovery`, from server/history_and_recovery. sous-realtime keeps the same.
+/// Lets the harness collect garbage before it reads the memory.
+const CENTRIFUGO_DEBUG: &[(&str, &str)] = &[("CENTRIFUGO_DEBUG_ENABLED", "true")];
+
+/// From server/history_and_recovery. sous-realtime keeps the same.
 const CENTRIFUGO_RECOVERY: &[(&str, &str)] = &[
     ("CENTRIFUGO_CHANNEL_WITHOUT_NAMESPACE_HISTORY_SIZE", "100"),
     ("CENTRIFUGO_CHANNEL_WITHOUT_NAMESPACE_HISTORY_TTL", "300s"),
@@ -111,16 +105,20 @@ const CENTRIFUGO_RECOVERY: &[(&str, &str)] = &[
     ),
 ];
 
-/// Only for `presence`, from server/presence.
+/// From server/presence.
 const CENTRIFUGO_PRESENCE: &[(&str, &str)] =
     &[("CENTRIFUGO_CHANNEL_WITHOUT_NAMESPACE_PRESENCE", "true")];
 
-/// Only for several nodes, from server/engines. The history is in streams by default.
+/// Only for several nodes, from server/engines. The history is in streams by default. The option
+/// `presence_user_mapping` is for channels with very many subscribers and costs memory, so it is not
+/// used.
 const CENTRIFUGO_REDIS: &[(&str, &str)] = &[
     ("CENTRIFUGO_ENGINE_TYPE", "redis"),
     ("CENTRIFUGO_ENGINE_REDIS_ADDRESS", REDIS_URL),
     // Redis starts at the same time.
     ("CENTRIFUGO_ENGINE_REDIS_STARTUP_WAIT_TIMEOUT", "30s"),
+    // Makes presence cheaper from Redis 7.4 on.
+    ("CENTRIFUGO_ENGINE_REDIS_PRESENCE_HASH_FIELD_TTL", "true"),
 ];
 
 impl Server {
@@ -129,8 +127,11 @@ impl Server {
         let name = parts.next().unwrap_or_default();
         let (kind, image) = match name.split_once('@') {
             None if name == "centrifugo" => (Kind::Centrifugo, CENTRIFUGO_IMAGE.to_owned()),
-            None if name == "sous-realtime" => (Kind::SousRealtime, own_image("server")),
-            Some(("sous-realtime", tag)) => (Kind::SousRealtime, format!("{OWN_IMAGES}:{tag}")),
+            None if name == "sous-realtime" => (Kind::SousRealtime, SERVER_IMAGE.to_owned()),
+            // An earlier build that somebody has given this tag.
+            Some(("sous-realtime", tag)) => {
+                (Kind::SousRealtime, format!("sous-realtime-bench:{tag}"))
+            }
             _ => bail!("the servers are sous-realtime and centrifugo, not {label:?}"),
         };
         let extra_settings = parts.map(|part| {
@@ -145,6 +146,15 @@ impl Server {
         })
     }
 
+    /// For readers.
+    pub fn name(&self) -> &str {
+        if self.label == "centrifugo" {
+            "Centrifugo"
+        } else {
+            &self.label
+        }
+    }
+
     /// The environment variables of a node.
     pub fn settings(&self, scenario: &Scenario, node: usize) -> BTreeMap<String, String> {
         let mut settings = BTreeMap::new();
@@ -157,11 +167,15 @@ impl Server {
                 SOUS_REALTIME
                     .iter()
                     .for_each(|(name, value)| set(name, value));
-                let options = match scenario.name {
-                    "recovery" => "history_size = 100\nhistory_ttl = \"5m\"\n",
-                    "presence" => "presence = true\n",
-                    "activity" => "[default.activity.typing]\n",
-                    _ => "",
+                let options = match scenario.workload {
+                    Workload::Recovery => "history_size = 100\nhistory_ttl = \"5m\"\n",
+                    Workload::Presence => "presence = true\n",
+                    Workload::Activity => "[default.activity.typing]\n",
+                    Workload::Idle
+                    | Workload::Connect
+                    | Workload::Fanout
+                    | Workload::Channels
+                    | Workload::Publishers => "",
                 };
                 let namespace = format!("{NAMESPACE_OF_SOUS_REALTIME}{options}");
                 set("SOUS_REALTIME_NAMESPACES", &namespace);
@@ -173,13 +187,20 @@ impl Server {
             }
             Kind::Centrifugo => {
                 CENTRIFUGO.iter().for_each(|(name, value)| set(name, value));
-                let more = match scenario.name {
-                    "idle" => CENTRIFUGO_IDLE,
-                    "recovery" => CENTRIFUGO_RECOVERY,
-                    "presence" => CENTRIFUGO_PRESENCE,
-                    _ => &[],
+                let more: &[&[_]] = match scenario.workload {
+                    Workload::Idle => &[CENTRIFUGO_SMALL_BUFFERS, CENTRIFUGO_DEBUG],
+                    Workload::Recovery => &[CENTRIFUGO_RECOVERY],
+                    Workload::Presence => &[CENTRIFUGO_PRESENCE],
+                    Workload::Connect
+                    | Workload::Fanout
+                    | Workload::Channels
+                    | Workload::Publishers
+                    | Workload::Activity => &[],
                 };
-                more.iter().for_each(|(name, value)| set(name, value));
+                more.iter()
+                    .copied()
+                    .flatten()
+                    .for_each(|(name, value)| set(name, value));
                 if scenario.nodes > 1 {
                     CENTRIFUGO_REDIS
                         .iter()
@@ -210,48 +231,38 @@ impl Server {
             Kind::Centrifugo => ("/health", "publications"),
         };
         let mut arguments = vec!["--url", &urls, "--health-path", health_path];
-        if scenario.name == "activity" {
+        if scenario.workload == Workload::Activity {
             arguments.extend(["--activity", activity]);
         }
         // Go keeps garbage in memory until it is worth collecting. The authors of Centrifugo
         // measure idle connections after a collection too, see
         // <https://centrifugal.dev/blog/2026/08/17/tuning-idle-connections>.
-        if self.kind == Kind::Centrifugo && scenario.name == "idle" {
+        if self.kind == Kind::Centrifugo && scenario.workload == Workload::Idle {
             arguments.extend(["--garbage-path", "/debug/pprof/heap?gc=1"]);
         }
         arguments.into_iter().map(str::to_owned).collect()
     }
 
-    pub fn to_json(&self, scenario: &Scenario) -> Value {
-        let settings = (0..scenario.nodes).map(|node| self.settings(scenario, node));
-        json!({ "server": self.label, "settings_of_nodes": settings.collect::<Vec<_>>() })
+    pub fn settings_of_nodes(&self, scenario: &Scenario) -> Vec<BTreeMap<String, String>> {
+        let nodes = 0..scenario.nodes;
+        nodes.map(|node| self.settings(scenario, node)).collect()
     }
-}
-
-/// The name of an image that the comparison builds.
-pub fn own_image(target: &str) -> String {
-    format!("{OWN_IMAGES}:{target}{}", checkout())
-}
-
-/// Empty, or the name of the checkout after a hyphen.
-pub fn checkout() -> String {
-    std::env::var(CHECKOUT).map_or(String::new(), |name| format!("-{name}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn scenario(name: &str, nodes: usize) -> Scenario {
+    fn scenario(workload: Workload, nodes: usize) -> Scenario {
         let mut all = Scenario::all(false).into_iter();
-        all.find(|one| one.name == name && one.nodes == nodes)
+        all.find(|one| one.workload == workload && one.nodes == nodes)
             .unwrap()
     }
 
     #[test]
     fn settings_of_the_command_line_replace_the_others() {
         let server = Server::parse("centrifugo+CENTRIFUGO_LOG_LEVEL=info+GOGC=200").unwrap();
-        let settings = server.settings(&scenario("fanout", 1), 0);
+        let settings = server.settings(&scenario(Workload::Fanout, 1), 0);
         assert_eq!(settings["CENTRIFUGO_LOG_LEVEL"], "info");
         assert_eq!(settings["GOGC"], "200");
         assert_eq!(settings["CENTRIFUGO_HTTP_API_KEY"], API_KEY);
@@ -272,12 +283,12 @@ mod tests {
             ),
         ] {
             let server = Server::parse(label).unwrap();
-            let alone = server.settings(&scenario("fanout", 1), 0);
+            let alone = server.settings(&scenario(Workload::Fanout, 1), 0);
             assert!(!alone.contains_key(redis) && !alone.contains_key(port.0));
-            let second = server.settings(&scenario("fanout", 2), 1);
+            let second = server.settings(&scenario(Workload::Fanout, 2), 1);
             assert_eq!(second[redis], REDIS_URL);
             assert_eq!(second[port.0], port.1);
-            let load = server.load_arguments(&scenario("fanout", 2));
+            let load = server.load_arguments(&scenario(Workload::Fanout, 2));
             assert!(load[1].contains(','), "{load:?}");
         }
     }
@@ -285,7 +296,7 @@ mod tests {
     #[test]
     fn a_tag_chooses_another_version() {
         let image = |label| Server::parse(label).unwrap().image;
-        assert_eq!(image("sous-realtime"), own_image("server"));
+        assert_eq!(image("sous-realtime"), SERVER_IMAGE);
         assert_eq!(image("sous-realtime@old+A=1"), "sous-realtime-bench:old");
     }
 

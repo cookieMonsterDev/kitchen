@@ -1,27 +1,27 @@
-//! Runs the scenarios one after another, prints the tables, and writes all raw results.
+//! Runs the scenarios one after another, prints their results, and keeps them in files.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
 use anyhow::{Context, bail};
 use serde_json::{Value, json};
 
 use crate::{
-    docker::{self, Container, docker, docker_json},
+    docker::{self, Container, Containers, docker, docker_json},
     options::{Options, cpus},
-    saturation::{highest_rate, is_generator_busy, is_generator_the_limit, shortfall},
-    scenarios::{HIGHEST_RATE, Metric, Scenario},
-    servers::{API_KEY, REDIS_IMAGE, Server, checkout, own_image},
-    table::table,
+    report::{self, Measured},
+    results::{Results, file_of_run},
+    saturation::{P99_LIMIT_MS, Start, highest_rate, is_generator_busy_near, shortfall},
+    scenarios::{Load, Scenario},
+    servers::{API_KEY, LOAD_IMAGE, REDIS_IMAGE, SERVER_IMAGE, Server},
 };
 
 const DOCKERFILE: &str = "apps/sous-realtime/Dockerfile";
 
 /// For both sides, far above the number of connections.
 const OPEN_FILES: &str = "nofile=1048576:1048576";
+
+/// Of all nodes together.
+const SERVER_MEMORY_MB: u64 = 4096;
 
 /// Far more than it needs.
 const REDIS_MEMORY_MB: u64 = 1024;
@@ -31,10 +31,11 @@ pub struct Runner {
     /// The directory of the cgroup of a container, with `{id}` in place of its ID.
     cgroup_pattern: &'static str,
     server_cpus: Vec<u64>,
-    load_image: String,
     load_threads: usize,
-    output: PathBuf,
-    report: Value,
+    /// By their names. Containers are started by the ID, because another image can get the same name
+    /// at any time.
+    image_ids: BTreeMap<String, String>,
+    results: Results,
     has_failed_runs: bool,
 }
 
@@ -61,174 +62,193 @@ impl Runner {
             bail!("each of the {most_nodes} nodes needs the same number of CPUs");
         }
 
-        let load_image = own_image("load");
-        if options.builds_images {
+        let time = output_of("date", &["-u", "+%Y%m%d%H%M%S"], workspace)?;
+        let default_output = || workspace.join("target/sous-realtime-benchmark").join(&time);
+        let results = Results {
+            directory: options.output.clone().unwrap_or_else(default_output),
+        };
+        let mut built = BTreeMap::new();
+        if results.exist() {
+            eprintln!("Going on with the same images, and what is not measured yet.");
+        } else {
             eprintln!("Building the images …");
-            let current = own_image("server");
-            let mut images = vec![(load_image.as_str(), "bench")];
-            if options.servers.iter().any(|one| one.image == current) {
-                images.push((&current, ""));
+            let mut images = vec![(LOAD_IMAGE, "bench")];
+            if options.servers.iter().any(|one| one.image == SERVER_IMAGE) {
+                images.push((SERVER_IMAGE, "sous-realtime"));
             }
-            let dockerfile = workspace.join(DOCKERFILE);
-            let paths = (dockerfile.to_str(), workspace.to_str());
-            let (dockerfile, context) = paths.0.zip(paths.1).context("the path is not UTF-8")?;
-            let build_argument = format!("CHECKOUT={}", checkout());
-            docker::build(&images, dockerfile, &build_argument, context)?;
+            built = docker::build(&images, &workspace.join(DOCKERFILE), workspace)?;
         }
-        let mut images = vec![load_image.as_str()];
+        let mut images = vec![LOAD_IMAGE];
         images.extend(options.servers.iter().map(|server| server.image.as_str()));
         if most_nodes > 1 {
             images.push(REDIS_IMAGE);
         }
-        let time = output_of("date", &["-u", "+%Y%m%d%H%M%S"], workspace)?;
-        fs::create_dir_all(&options.output)?;
-        let output = options.output.join(format!("{time}.json"));
-        let report = json!({
+        let images = describe_images(&images, &built)?;
+        let image_ids = images.iter().map(|(name, image)| {
+            let id = image["id"].as_str().context("an image has no ID")?;
+            Ok((name.clone(), id.to_owned()))
+        });
+        let image_ids = image_ids.collect::<anyhow::Result<_>>()?;
+        results.add_call(json!({
             "time": time,
+            "arguments": without_output(std::env::args().skip(1)),
             "commit": output_of("git", &["rev-parse", "HEAD"], workspace)?,
             "has_uncommitted_changes":
                 !output_of("git", &["status", "--porcelain"], workspace)?.is_empty(),
             "machine": describe_machine(&info),
-            "server_cpus": options.server_cpus,
-            "load_cpus": options.load_cpus,
-            "redis_cpus": (most_nodes > 1).then_some(&options.redis_cpus),
-            "server_memory_mb": options.server_memory_mb,
-            "payload_bytes": options.payload,
-            "p99_limit_ms": options.p99_limit_ms,
-            "images": describe_images(&images)?,
-            "scenarios": [],
-        });
+            "images": images,
+        }))?;
+        let output = results.directory.strip_prefix(workspace);
+        let output = output.unwrap_or(&results.directory).display();
+        eprintln!("The results go to {output}");
+        eprintln!("After an interruption, add `--output {output}` to the command to go on.");
         Ok(Self {
             options,
             cgroup_pattern,
             server_cpus,
-            load_image,
             load_threads: load_cpus.len(),
-            output,
-            report,
+            image_ids,
+            results,
             has_failed_runs: false,
         })
     }
 
     pub fn run(mut self) -> anyhow::Result<()> {
-        for encoding in self.options.encodings.clone() {
-            for scenario in self.options.scenarios.clone() {
-                if self.options.finds_highest_rate {
-                    self.find_highest_rates(&scenario, &encoding)?;
-                } else {
-                    self.compare(&scenario, &encoding)?;
-                }
-            }
+        let scenarios = std::mem::take(&mut self.options.scenarios);
+        let count = scenarios.len();
+        let (mut measured, mut details) = (Vec::new(), String::new());
+        for (index, scenario) in scenarios.into_iter().enumerate() {
+            eprintln!("{} ({} of {count})", scenario.title(), index + 1);
+            let runs = self.measure(&scenario)?;
+            let one = Measured { scenario, runs };
+            let own = one.details(&self.options.servers);
+            println!("\n{own}");
+            details += &format!("{own}\n");
+            measured.push(one);
+            let documentation = report::documentation(&self.options.servers, &measured);
+            self.results.write(Path::new("details.md"), &details)?;
+            self.results
+                .write(Path::new("documentation.md"), &documentation)?;
         }
-        eprintln!("All results are in {}", self.output.display());
+        eprintln!(
+            "All results are in {}, and the tables for the documentation in documentation.md there",
+            self.results.directory.display()
+        );
         if self.has_failed_runs {
-            bail!("some runs have failed");
+            bail!("some runs have failed. With --output, the same command repeats only those");
         }
         Ok(())
     }
 
-    fn compare(&mut self, scenario: &Scenario, encoding: &str) -> anyhow::Result<()> {
-        let mut runs = Vec::new();
-        for (round, server) in self.turns() {
-            let label = &self.options.servers[server].label;
-            eprintln!(
-                "{}, {encoding}, run {}: {label}",
-                scenario.title(),
-                round + 1
+    /// Runs all servers in turns, except where an earlier call already has. Returns the number of
+    /// the server and the result of each run.
+    fn measure(&mut self, scenario: &Scenario) -> anyhow::Result<Vec<(usize, Value)>> {
+        let mut runs: Vec<(usize, Value)> = Vec::new();
+        for (round, index) in turns(self.options.runs, self.options.servers.len()) {
+            let server = &self.options.servers[index];
+            let (file, setup) = (
+                file_of_run(scenario, round, index),
+                self.setup(server, scenario),
             );
-            let result = self.run_once(&self.options.servers[server], scenario, encoding);
-            runs.push((server, self.record_failure(result)));
-        }
-        let warnings = runs
-            .iter()
-            .filter_map(|(server, run)| self.warning(*server, run));
-        let warnings: Vec<_> = warnings.collect();
-        self.print(scenario, encoding, &scenario.metrics(), &runs, &warnings);
-        self.save(scenario, encoding, &runs)
-    }
-
-    fn find_highest_rates(&mut self, scenario: &Scenario, encoding: &str) -> anyhow::Result<()> {
-        let start = scenario.rate().context("the scenario has no rate")?;
-        let mut searches = Vec::new();
-        for (round, server) in self.turns() {
-            let label = &self.options.servers[server].label;
-            eprintln!(
-                "{} {encoding}, search {}: {label}",
-                scenario.name,
-                round + 1
-            );
-            let mut probes = Vec::new();
-            let found = highest_rate(start, |rate| {
-                let mut probe = scenario.clone();
-                probe.set("--rate", rate);
-                // The machine may pause the containers for a moment, so one failure proves little.
-                let mut is_sustained = false;
-                for _ in 0..2 {
-                    let run = self.run_once(&self.options.servers[server], &probe, encoding)?;
-                    let shortfall = shortfall(&run, self.options.p99_limit_ms);
-                    let verdict = shortfall.as_deref().unwrap_or("sustained");
-                    is_sustained = shortfall.is_none();
-                    eprintln!("  {rate} messages per second: {verdict}");
-                    probes.push(json!({ "rate": rate, "shortfall": shortfall, "run": run }));
-                    if is_sustained {
-                        break;
-                    }
-                }
-                Ok(is_sustained)
-            });
-            let best = |rate| {
-                let mut sustained = probes.iter().filter(|probe| probe["shortfall"].is_null());
-                sustained.find(|probe| probe["rate"] == rate)
-            };
-            let result = found.map(|rate| {
-                let best = rate.and_then(best).map(|probe| probe["run"].clone());
-                json!({
-                    "highest_rate": rate,
-                    "best": best,
-                    "is_generator_the_limit": is_generator_the_limit(&probes, rate),
-                    "probes": probes,
-                })
-            });
-            searches.push((server, self.record_failure(result)));
-        }
-        let mut warnings = Vec::new();
-        for (server, search) in &searches {
-            if search["is_generator_the_limit"] == true {
-                let label = &self.options.servers[*server].label;
-                warnings.push(format!(
-                    "{label}: the generator was busy too, so the server may sustain more"
-                ));
+            if let Some(result) = self.results.find(&file, &setup)? {
+                runs.push((index, result));
+                continue;
             }
+            eprintln!(
+                "  run {} of {}: {}",
+                round + 1,
+                self.options.runs,
+                server.label
+            );
+            let result = if scenario.load == Load::Highest {
+                let mut earlier = runs.iter().rev().filter(|(other, _)| *other == index);
+                let last = earlier.find_map(|(_, search)| search["highest_rate"].as_u64());
+                self.find_highest_rate(server, scenario, last)
+            } else {
+                self.run_once(server, scenario)
+            };
+            let result = match result {
+                Ok(result) => {
+                    self.results.keep(&file, &setup, &result)?;
+                    result
+                }
+                Err(error) => {
+                    eprintln!("  failed: {error:#}");
+                    self.has_failed_runs = true;
+                    json!({ "error": format!("{error:#}") })
+                }
+            };
+            runs.push((index, result));
         }
-        self.print(scenario, encoding, HIGHEST_RATE, &searches, &warnings);
-        self.save(scenario, encoding, &searches)
+        Ok(runs)
     }
 
-    /// The number of the round and the server of each run.
-    fn turns(&self) -> Vec<(usize, usize)> {
-        turns(self.options.runs, self.options.servers.len())
+    /// All that the result of a run depends on, besides the machine.
+    fn setup(&self, server: &Server, scenario: &Scenario) -> Value {
+        let has_redis = scenario.nodes > 1;
+        json!({
+            "scenario": scenario.title(),
+            "server": server.label,
+            "settings_of_nodes": server.settings_of_nodes(scenario),
+            "load_arguments": load_arguments(server, scenario, self.load_threads),
+            "server_image": self.image_ids[&server.image],
+            "load_image": self.image_ids[LOAD_IMAGE],
+            "redis_image": has_redis.then(|| &self.image_ids[REDIS_IMAGE]),
+            "server_cpus": self.options.server_cpus,
+            "load_cpus": self.options.load_cpus,
+            "redis_cpus": has_redis.then_some(&self.options.redis_cpus),
+            "server_memory_mb": SERVER_MEMORY_MB,
+            "p99_limit_ms": (scenario.load == Load::Highest).then_some(P99_LIMIT_MS),
+        })
     }
 
-    fn run_once(
+    /// Begins near the result of an earlier search if there is one.
+    fn find_highest_rate(
         &self,
         server: &Server,
         scenario: &Scenario,
-        encoding: &str,
+        earlier: Option<u64>,
     ) -> anyhow::Result<Value> {
+        let start = match earlier {
+            Some(rate) => Start::near(rate),
+            None => Start::at(scenario.rate().context("the scenario has no rate")?),
+        };
+        let mut probes: Vec<Value> = Vec::new();
+        let highest = highest_rate(start, |rate| {
+            let mut probe = scenario.clone();
+            probe.set("--rate", rate);
+            let run = self.run_once(server, &probe)?;
+            let shortfall = shortfall(&run);
+            let verdict = shortfall.as_deref().unwrap_or("sustained");
+            eprintln!("    {rate} messages per second: {verdict}");
+            let is_sustained = shortfall.is_none();
+            probes.push(json!({ "rate": rate, "shortfall": shortfall, "run": run }));
+            Ok(is_sustained)
+        })?;
+        let mut sustained = probes.iter().filter(|probe| probe["shortfall"].is_null());
+        let best = sustained.find(|probe| probe["rate"].as_u64() == highest);
+        Ok(json!({
+            "highest_rate": highest,
+            "best": best.map(|probe| &probe["run"]),
+            "is_generator_the_limit": is_generator_busy_near(&probes, highest),
+            "probes": probes,
+        }))
+    }
+
+    fn run_once(&self, server: &Server, scenario: &Scenario) -> anyhow::Result<Value> {
         let nodes = scenario.nodes;
         // The first one has only a loopback interface, which all others share.
-        let mut containers: Vec<Container> = Vec::new();
-        let cgroup = |container: &Container| self.cgroup_pattern.replace("{id}", &container.id);
+        let mut containers = Containers::default();
+        let start = |container: &Container| {
+            container.start()?;
+            anyhow::Ok(self.cgroup_pattern.replace("{id}", &container.id))
+        };
         let redis_cgroup = if nodes > 1 {
             let mut arguments = limits(None, &self.options.redis_cpus, REDIS_MEMORY_MB);
-            arguments.extend(strings(&[REDIS_IMAGE, "redis-server"]));
+            arguments.extend(strings(&[&self.image_ids[REDIS_IMAGE], "redis-server"]));
             // The snapshots of its default settings would take time in some runs.
             arguments.extend(strings(&["--save", "", "--appendonly", "no"]));
-            let redis = Container::create("redis", &arguments)?;
-            redis.start()?;
-            let cgroup = cgroup(&redis);
-            containers.push(redis);
-            Some(cgroup)
+            Some(start(containers.create("redis", &arguments)?)?)
         } else {
             None
         };
@@ -236,136 +256,57 @@ impl Runner {
         let mut cgroups = Vec::new();
         for (node, (cpus, role)) in cpus_of_nodes.zip(["server", "server-2"]).enumerate() {
             let cpus = cpus.iter().map(u64::to_string).collect::<Vec<_>>();
-            let memory = self.options.server_memory_mb / nodes as u64;
+            let memory = SERVER_MEMORY_MB / nodes as u64;
             let mut arguments = limits(containers.first(), &cpus.join(","), memory);
             for (name, value) in server.settings(scenario, node) {
                 arguments.push("--env".to_owned());
                 arguments.push(format!("{name}={value}"));
             }
-            arguments.push(server.image.clone());
-            let container = Container::create(role, &arguments)?;
-            container.start()?;
-            cgroups.push(cgroup(&container));
-            containers.push(container);
+            arguments.push(self.image_ids[&server.image].clone());
+            cgroups.push(start(containers.create(role, &arguments)?)?);
         }
 
+        let network = containers.first().context("a server has started")?;
         let mut arguments = strings(&[
             "--network",
-            &format!("container:{}", containers[0].name),
+            &format!("container:{}", network.name),
             "--cpuset-cpus",
             &self.options.load_cpus,
             "--ulimit",
             OPEN_FILES,
             "--volume",
             "/sys/fs/cgroup:/host-cgroup:ro",
-            &self.load_image,
+            &self.image_ids[LOAD_IMAGE],
         ]);
-        let mut load_arguments = scenario.arguments();
-        load_arguments.extend(server.load_arguments(scenario));
-        load_arguments.extend(strings(&[
-            "--api-key",
-            API_KEY,
-            "--cgroup",
-            &cgroups.join(","),
-            "--encoding",
-            encoding,
-            "--payload",
-            &scenario.payload(self.options.payload).to_string(),
-            "--threads",
-            &self.load_threads.to_string(),
-        ]));
+        arguments.extend(load_arguments(server, scenario, self.load_threads));
+        arguments.extend(["--cgroup".to_owned(), cgroups.join(",")]);
         if let Some(cgroup) = redis_cgroup {
-            load_arguments.extend(["--redis-cgroup".to_owned(), cgroup]);
+            arguments.extend(["--redis-cgroup".to_owned(), cgroup]);
         }
-        arguments.extend_from_slice(&load_arguments);
-        let load_container = Container::create("load", &arguments)?;
-        let result = load_container.run().with_context(|| {
-            let logs = containers.iter().map(Container::logs);
-            format!("the logs of the server: {:?}", logs.collect::<Vec<_>>())
-        })?;
-        let mut result: Value = serde_json::from_str(&result)?;
-        result["load_arguments"] = json!(load_arguments);
-        Ok(result)
-    }
-
-    fn record_failure(&mut self, result: anyhow::Result<Value>) -> Value {
-        result.unwrap_or_else(|error| {
-            self.has_failed_runs = true;
-            eprintln!("  failed: {error:#}");
-            json!({ "error": format!("{error:#}") })
-        })
-    }
-
-    fn warning(&self, server: usize, run: &Value) -> Option<String> {
-        let label = &self.options.servers[server].label;
-        if let Some(error) = run["error"].as_str() {
-            return Some(format!("{label}: a run has failed: {error}"));
-        }
-        if is_generator_busy(run) {
-            return Some(format!(
-                "{label}: the generator was the bottleneck of a run"
-            ));
-        }
-        let problems = run["problems"]
-            .as_object()
-            .filter(|problems| !problems.is_empty())?;
-        Some(format!("{label}: {}", json!(problems)))
-    }
-
-    fn print(
-        &self,
-        scenario: &Scenario,
-        encoding: &str,
-        metrics: &[Metric],
-        runs: &[(usize, Value)],
-        warnings: &[String],
-    ) {
-        println!("\n### {}: {}\n", scenario.title(), scenario.description);
-        let options = scenario.arguments()[1..].join(" ");
-        let payload = scenario.payload(self.options.payload);
-        println!("{encoding}, {payload} bytes, `{options}`\n");
-        let servers = self.options.servers.iter().enumerate();
-        let columns: Vec<_> = servers
-            .map(|(index, server)| {
-                let own = runs.iter().filter(|(server, _)| *server == index);
-                (server.label.as_str(), own.map(|(_, run)| run).collect())
-            })
-            .collect();
-        println!("{}", table(metrics, &columns));
-        for warning in warnings {
-            println!("- {warning}");
-        }
-    }
-
-    /// Writes the file after each scenario, so that an interrupted comparison leaves something.
-    fn save(
-        &mut self,
-        scenario: &Scenario,
-        encoding: &str,
-        runs: &[(usize, Value)],
-    ) -> anyhow::Result<()> {
-        let servers = &self.options.servers;
-        let settings = servers.iter().map(|server| server.to_json(scenario));
-        let runs = runs
-            .iter()
-            .map(|(server, run)| json!({ "server": servers[*server].label, "result": run }));
-        let scenario = json!({
-            "scenario": scenario.name,
-            "title": scenario.title(),
-            "nodes": scenario.nodes,
-            "encoding": encoding,
-            "servers": settings.collect::<Vec<_>>(),
-            "runs": runs.collect::<Vec<_>>(),
-        });
-        let scenarios = self.report["scenarios"].as_array_mut();
-        scenarios
-            .context("the report has scenarios")?
-            .push(scenario);
-        fs::write(&self.output, format!("{:#}\n", self.report))?;
-        Ok(())
+        let result = containers.create("load", &arguments)?.run();
+        let result = result.with_context(|| format!("the logs: {:?}", containers.logs()))?;
+        Ok(serde_json::from_str(&result)?)
     }
 }
 
+/// The command line of the load generator, without what is new in each run. Later options replace
+/// earlier ones, so those of the scenario, which `--set` changes, come last.
+fn load_arguments(server: &Server, scenario: &Scenario, threads: usize) -> Vec<String> {
+    let mut arguments = strings(&[
+        scenario.workload.name(),
+        "--api-key",
+        API_KEY,
+        "--encoding",
+        scenario.encoding.name(),
+        "--threads",
+        &threads.to_string(),
+    ]);
+    arguments.extend(server.load_arguments(scenario));
+    arguments.extend(scenario.arguments());
+    arguments
+}
+
+/// The number of the round and the server of each run.
 fn turns(rounds: usize, servers: usize) -> Vec<(usize, usize)> {
     let turns = (0..rounds).flat_map(|round| {
         (0..servers).map(move |turn| {
@@ -448,24 +389,35 @@ fn describe_machine(info: &Value) -> Value {
     })
 }
 
-fn describe_images(images: &[&str]) -> anyhow::Result<Value> {
-    let describe = |image: &str| {
+/// The path of the results may contain the name of a user.
+fn without_output(arguments: impl Iterator<Item = String>) -> Vec<String> {
+    let mut arguments: Vec<_> = arguments.collect();
+    if let Some(option) = arguments.iter().position(|name| name == "--output") {
+        arguments.drain(option..(option + 2).min(arguments.len()));
+    }
+    arguments
+}
+
+/// By their names. For those that were just built, the ID says which image is meant.
+fn describe_images(
+    names: &[&str],
+    built: &BTreeMap<&str, String>,
+) -> anyhow::Result<BTreeMap<String, Value>> {
+    let describe = |name: &&str| {
+        let image = built.get(name).map_or(*name, String::as_str);
         let is_missing = docker(&["image", "inspect", image]).is_err();
         if is_missing {
             docker(&["pull", "--quiet", image])?;
         }
         let details = docker_json(&["image", "inspect", "--format", "{{json .}}", image])?;
-        Ok(json!({
-            "image": image,
+        let description = json!({
             "id": details["Id"],
             "bytes": details["Size"],
             "version": details.pointer("/Config/Labels/org.opencontainers.image.version"),
-        }))
+        });
+        Ok(((*name).to_owned(), description))
     };
-    let is_first = |index: usize| !images[..index].contains(&images[index]);
-    let different = (0..images.len()).filter(|&index| is_first(index));
-    let images = different.map(|index| describe(images[index]));
-    Ok(Value::Array(images.collect::<anyhow::Result<_>>()?))
+    names.iter().map(describe).collect()
 }
 
 fn output_of(program: &str, arguments: &[&str], directory: &Path) -> anyhow::Result<String> {
@@ -487,6 +439,7 @@ fn strings(values: &[&str]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scenarios::Workload;
 
     #[test]
     fn servers_take_turns_in_alternating_order() {
@@ -496,6 +449,36 @@ mod tests {
         };
         assert_eq!(order(3, 2), [0, 1, 1, 0, 0, 1]);
         assert_eq!(order(2, 1), [0, 0]);
+    }
+
+    #[test]
+    fn what_the_command_line_sets_replaces_the_rest() {
+        let server = Server::parse("sous-realtime").unwrap();
+        for mut scenario in Scenario::all(false) {
+            let value = |scenario: &Scenario, name: &str| {
+                let arguments = load_arguments(&server, scenario, 2);
+                let place = arguments.iter().rposition(|one| one == name).unwrap();
+                arguments[place + 1].clone()
+            };
+            let is_activity = scenario.workload == Workload::Activity;
+            let payload = if is_activity { "43" } else { "128" };
+            assert_eq!(value(&scenario, "--payload"), payload);
+            assert_eq!(value(&scenario, "--threads"), "2");
+            scenario.set("--payload", 1024);
+            scenario.set("--threads", 1);
+            assert_eq!(value(&scenario, "--payload"), "1024");
+            assert_eq!(value(&scenario, "--threads"), "1");
+        }
+    }
+
+    #[test]
+    fn keeps_no_paths() {
+        let keep = |line: &str| without_output(line.split(' ').map(str::to_owned));
+        assert_eq!(
+            keep("--quick --output /a --runs 2"),
+            ["--quick", "--runs", "2"]
+        );
+        assert_eq!(keep("--complete"), ["--complete"]);
     }
 
     #[test]
