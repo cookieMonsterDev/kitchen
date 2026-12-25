@@ -18,5 +18,6 @@ sous-realtime is a self-hosted server that keeps connections to the users of you
 
 - [Getting started](../getting-started/) runs a server and sends a first message.
 - [Configuration](../../reference/configuration/) has every setting.
+- [Performance](../../reference/performance/) compares it with Centrifugo.
 - [Design decisions](../../internals/design-decisions/) has the reasons behind it.
 - The [glossary](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-realtime/GLOSSARY.md) defines the terms used here.

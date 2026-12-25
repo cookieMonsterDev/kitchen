@@ -31,7 +31,27 @@ uuid = { workspace = true, features = ["v4", "fast-rng"] }
 
 [dev-dependencies]
 futures-util.workspace = true
+hdrhistogram = { version = "7.6.0", default-features = false }
+httparse = "1.10.1"
+mio = { version = "1.2.6", features = ["net", "os-poll"] }
 reqwest = { workspace = true, features = ["json"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-tungstenite = "0.30.0"
+
+[[bench]]
+name = "load"
+harness = false
+
+[[bench]]
+name = "compare"
+harness = false
+
+# Cargo does not run the unit tests of benchmarks without a harness.
+[[test]]
+name = "load-generator"
+path = "benches/load/unit_tests.rs"
+
+[[test]]
+name = "compare-servers"
+path = "benches/compare/unit_tests.rs"

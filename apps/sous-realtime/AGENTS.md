@@ -6,3 +6,4 @@ These add to the root [AGENTS.md](../../AGENTS.md), which also applies here.
 - Read the [design decisions](../sous-docs/src/content/docs/sous-realtime/internals/design-decisions.md) before changing a design it records, and update it in the same change.
 - Work from the public documentation of Centrifugo and its protocol schema. Never copy or translate its source code.
 - Never log tokens, secrets or the content of messages.
+- After a change to how messages are delivered, run [the comparison](benches/compare/main.rs) before and after it, with nothing else running. Keep an optimization only when it shows a gain.

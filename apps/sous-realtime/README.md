@@ -14,6 +14,7 @@ A self-hosted server that keeps connections to the users of your app and deliver
 
 - [`src/`](src): the server
 - [`Dockerfile`](Dockerfile): the image
+- [`benches/`](benches): the load generator, and the comparison with Centrifugo
 
 The source of the documentation is in [`sous-docs`](../sous-docs/src/content/docs/sous-realtime).
 
@@ -28,6 +29,13 @@ The same end-to-end tests also run against the Docker image:
 ```sh
 docker build -f apps/sous-realtime/Dockerfile -t sous-realtime:test .
 TEST_IMAGE=sous-realtime:test cargo test -p sous-realtime --test e2e
+```
+
+The [comparison with Centrifugo](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/performance/#how-it-was-measured) needs Docker too. It can also compare a change with an earlier build, to which you have given a tag:
+
+```sh
+docker tag sous-realtime-bench:server sous-realtime-bench:before
+cargo bench -p sous-realtime --bench compare -- --servers sous-realtime@before,sous-realtime
 ```
 
 ## Licenses

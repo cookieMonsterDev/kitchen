@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 # Build from the repository root:
 #   docker build -f apps/sous-realtime/Dockerfile -t sous-realtime .
+# The load generator of the benchmarks is the target `bench`.
 
 # Runs on the build machine and cross-compiles, because emulated Rust builds are slow.
 FROM --platform=${BUILDPLATFORM} rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS toolchain
@@ -29,9 +30,25 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p sous-realtime --target "$(cat /rust-target)" \
     && cp "target/$(cat /rust-target)/release/sous-realtime" /sous-realtime
 
+FROM toolchain AS load
+ARG TARGETARCH
+# Cargo gives the file of a benchmark a new name for each version, and prints it on stderr.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target,id=sous-realtime-bench-target-${TARGETARCH} \
+    cargo bench --no-run --locked -p sous-realtime --bench load \
+        --target "$(cat /rust-target)" 2> /build.log \
+        || { cat /build.log >&2; exit 1; } \
+    && cp "$(sed -n 's/^ *Executable .*(\(.*\))$/\1/p' /build.log)" /load
+
 # Has the C library of the same Debian release, the certificates of public authorities and a
 # user without rights, but no shell or package manager.
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd AS runtime
+
+FROM runtime AS bench
+COPY --from=load /load /usr/local/bin/
+ENTRYPOINT ["load"]
+
+FROM runtime
 LABEL org.opencontainers.image.title="sous-realtime" \
       org.opencontainers.image.source="https://github.com/cookieMonsterDev/kitchen" \
       org.opencontainers.image.licenses="MIT"
