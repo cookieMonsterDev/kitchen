@@ -1,26 +1,121 @@
 ---
+import Logo from '@/components/logo.astro';
 import BaseLayout from '@/layouts/base-layout.astro';
 import { APPS, DEFAULT_APP } from '@/lib/apps';
 import { introductionHref } from '@/lib/docs';
-import { logoHref, withBase } from '@/lib/site';
+import { withBase } from '@/lib/site';
 ---
 
 <BaseLayout
-  title="Kitchen | Small Rust apps to host yourself"
-  description="Small Rust apps to host yourself, and their documentation."
+  title="Kitchen | Self-hosted Rust services to cut costs on SaaS"
+  description="Self-hosted Rust services that replace paid cloud functions and managed SaaS, and their documentation."
 >
   <main
     id="main-content"
     tabindex="-1"
     class="landing-hero flex min-h-[calc(100dvh-var(--header-height))] flex-col items-center justify-center px-4 py-20 text-center sm:px-6"
   >
+    {/* Ambient kitchen induction-burner rings, orbiting service nodes, and rising embers. */}
+    <div class="hero-stage" aria-hidden="true">
+      <svg viewBox="0 0 960 600" fill="none" class="hero-canvas" preserveAspectRatio="xMidYMid slice">
+        <defs>
+          <radialGradient id="hero-burner" cx="50%" cy="46%" r="48%">
+            <stop offset="0%" stop-color="var(--primary)" stop-opacity="0.22" />
+            <stop offset="52%" stop-color="var(--primary)" stop-opacity="0.06" />
+            <stop offset="100%" stop-color="var(--primary)" stop-opacity="0" />
+          </radialGradient>
+          <linearGradient id="hero-arc" x1="0%" y1="0%" x2="100%" y2="100%">
+            <stop offset="0%" stop-color="var(--primary)" stop-opacity="0.65" />
+            <stop offset="55%" stop-color="var(--primary)" stop-opacity="0.12" />
+            <stop offset="100%" stop-color="var(--primary)" stop-opacity="0" />
+          </linearGradient>
+        </defs>
+
+        {/* Breathing induction heat halo */}
+        <circle cx="480" cy="270" r="285" fill="url(#hero-burner)" class="hero-heat" />
+
+        {/* Outer induction range ring (slow clockwise rotation + orbiting service nodes) */}
+        <g class="hero-ring-outer">
+          <circle
+            cx="480"
+            cy="270"
+            r="268"
+            stroke="var(--foreground)"
+            stroke-opacity="0.08"
+            stroke-width="1"
+            stroke-dasharray="4 10"
+          />
+          <path
+            d="M480 2a268 268 0 0 1 248 166M748 270a268 268 0 0 1-166 248M480 538a268 268 0 0 1-248-166M212 270a268 268 0 0 1 166-248"
+            stroke="var(--foreground)"
+            stroke-opacity="0.16"
+            stroke-width="1.5"
+            stroke-linecap="round"
+          />
+          <circle cx="728" cy="168" r="6" fill="var(--primary)" fill-opacity="0.22" />
+          <circle cx="728" cy="168" r="2.8" fill="var(--primary)" />
+          <circle cx="232" cy="372" r="5" fill="var(--foreground)" fill-opacity="0.16" />
+          <circle cx="232" cy="372" r="2.2" fill="var(--foreground)" fill-opacity="0.7" />
+        </g>
+
+        {/* Mid induction burner coil (counter-clockwise with glowing ember sweep) */}
+        <g class="hero-ring-mid">
+          <circle
+            cx="480"
+            cy="270"
+            r="196"
+            stroke="var(--primary)"
+            stroke-opacity="0.2"
+            stroke-width="1.25"
+            stroke-dasharray="72 48 26 48"
+            stroke-linecap="round"
+          />
+          <path d="M480 74a196 196 0 0 1 180 120" stroke="url(#hero-arc)" stroke-width="2.2" stroke-linecap="round" />
+          <path d="M480 466a196 196 0 0 1-180-120" stroke="url(#hero-arc)" stroke-width="2.2" stroke-linecap="round" />
+          <circle cx="660" cy="194" r="7" fill="var(--primary)" fill-opacity="0.26" />
+          <circle cx="660" cy="194" r="3" fill="var(--primary)" />
+          <circle cx="300" cy="346" r="5.5" fill="var(--primary)" fill-opacity="0.22" />
+          <circle cx="300" cy="346" r="2.4" fill="var(--primary)" />
+        </g>
+
+        {/* Inner stove burner arcs (gentle clockwise) */}
+        <g class="hero-ring-inner">
+          <circle
+            cx="480"
+            cy="270"
+            r="126"
+            stroke="var(--primary)"
+            stroke-opacity="0.24"
+            stroke-width="1.2"
+            stroke-dasharray="36 28"
+            stroke-linecap="round"
+          />
+          <circle cx="480" cy="144" r="2.5" fill="var(--primary)" fill-opacity="0.85" />
+          <circle cx="480" cy="396" r="2" fill="var(--foreground)" fill-opacity="0.45" />
+        </g>
+
+        {/* Rising kitchen ember motes */}
+        <g class="hero-embers">
+          <circle cx="290" cy="430" r="2.2" fill="var(--primary)" class="hero-ember hero-ember-1" />
+          <circle cx="355" cy="470" r="1.6" fill="var(--foreground)" class="hero-ember hero-ember-2" />
+          <circle cx="420" cy="440" r="2.4" fill="var(--primary)" class="hero-ember hero-ember-3" />
+          <circle cx="540" cy="460" r="2" fill="var(--primary)" class="hero-ember hero-ember-4" />
+          <circle cx="615" cy="435" r="1.7" fill="var(--foreground)" class="hero-ember hero-ember-5" />
+          <circle cx="675" cy="455" r="2.3" fill="var(--primary)" class="hero-ember hero-ember-6" />
+          <circle cx="245" cy="370" r="1.8" fill="var(--primary)" class="hero-ember hero-ember-7" />
+          <circle cx="720" cy="380" r="1.9" fill="var(--primary)" class="hero-ember hero-ember-8" />
+        </g>
+      </svg>
+    </div>
+
     <h1 class="max-w-3xl text-4xl font-semibold tracking-tight text-balance sm:text-6xl">
-      Small Rust apps to host yourself
+      Self-hosted Rust services to cut costs on SaaS
     </h1>
     <p class="text-muted-foreground mt-6 max-w-xl text-lg text-pretty">
-      Each one does a single job in the back of the house, as one binary.
+      Single-binary backends that replace paid cloud functions and managed SaaS — bucket uploads today, with push
+      notifications, realtime, and deep links planned.
     </p>
-    <div class="mt-8 flex flex-wrap items-center justify-center gap-3">
+    <div class="button-group mt-8">
       <a href={withBase(`/docs/${DEFAULT_APP.id}/start/getting-started/`)} class="button button-primary">
         Get started
       </a>
@@ -34,8 +129,8 @@ import { logoHref, withBase } from '@/lib/site';
       </h2>
       <ul class="grid grid-cols-[repeat(auto-fit,minmax(min(22rem,100%),1fr))] gap-3">
         {APPS.map((app) => (
-          <li class="border-border flex items-start gap-4 rounded-lg border p-5">
-            <img src={logoHref(app)} alt="" width="40" height="40" />
+          <li class="logo-trigger border-border bg-background/70 flex items-start gap-4 rounded-lg border p-5 backdrop-blur-xs">
+            <Logo name={app.id} size={40} />
             <div>
               <h3 class="font-semibold">
                 <a href={introductionHref(app)} class="underline underline-offset-4">

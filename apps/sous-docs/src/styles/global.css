@@ -21,23 +21,24 @@
   --color-sidebar-accent: var(--sidebar-accent);
 }
 
-/* The site is dark only. The colors are iron oxide on dark steel: neutrals with a warm brown
-   tint, and one rust orange. Text and focus rings meet WCAG AA, which the browser tests check. */
+/* The site is dark only. The colors are neon ember on dark obsidian steel: deep warm-tinted
+   neutrals and a vivid electric orange accent. Text and focus rings meet WCAG AA, which the
+   browser tests check. */
 :root {
-  --background: oklch(0.165 0.01 45);
-  --foreground: oklch(0.955 0.01 70);
-  --card: oklch(0.21 0.014 45);
-  --popover: oklch(0.225 0.016 45);
-  --primary: oklch(0.7 0.17 42);
-  --primary-foreground: oklch(0.17 0.03 40);
-  --muted: oklch(0.255 0.018 45);
-  --muted-foreground: oklch(0.73 0.025 60);
-  --accent: oklch(0.3 0.035 42);
-  --border: oklch(0.9 0.05 60 / 13%);
-  --input: oklch(0.9 0.05 60 / 40%);
-  --ring: oklch(0.7 0.17 42);
-  --sidebar: oklch(0.19 0.013 45);
-  --sidebar-accent: oklch(0.275 0.028 42);
+  --background: oklch(0.145 0.012 32);
+  --foreground: oklch(0.965 0.008 65);
+  --card: oklch(0.195 0.015 32);
+  --popover: oklch(0.21 0.017 32);
+  --primary: oklch(0.71 0.22 38);
+  --primary-foreground: oklch(0.14 0.03 34);
+  --muted: oklch(0.24 0.018 32);
+  --muted-foreground: oklch(0.75 0.02 55);
+  --accent: oklch(0.28 0.045 36);
+  --border: oklch(0.9 0.06 45 / 14%);
+  --input: oklch(0.9 0.06 45 / 38%);
+  --ring: oklch(0.71 0.22 38);
+  --sidebar: oklch(0.17 0.014 32);
+  --sidebar-accent: oklch(0.26 0.038 36);
 }
 
 @layer base {
@@ -79,18 +80,33 @@ html:not(.js) [data-requires-js] {
   display: inline-flex;
   min-height: 2.75rem;
   align-items: center;
+  justify-content: center;
   border: 1px solid transparent;
   border-radius: 0.5rem;
   padding-inline: 1.25rem;
   font-size: 0.875rem;
   font-weight: 500;
+  white-space: nowrap;
+}
+.button-group {
+  display: inline-grid;
+  grid-auto-flow: row;
+  gap: 0.75rem;
+}
+@media (min-width: 24rem) {
+  .button-group {
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+  }
 }
 .button-primary {
   background: var(--primary);
   color: var(--primary-foreground);
+  box-shadow: 0 0 24px color-mix(in oklch, var(--primary) 32%, transparent);
 }
 .button-primary:hover {
-  background: color-mix(in oklch, var(--primary), var(--foreground) 20%);
+  background: color-mix(in oklch, var(--primary), var(--foreground) 16%);
+  box-shadow: 0 0 30px color-mix(in oklch, var(--primary) 48%, transparent);
 }
 .button-outline {
   border-color: var(--input);
@@ -104,14 +120,108 @@ html:not(.js) [data-requires-js] {
 .landing-hero {
   position: relative;
   isolation: isolate;
+  overflow: hidden;
 }
 .landing-hero::before,
 .landing-hero::after {
   content: '';
   position: absolute;
   inset: 0;
-  z-index: -1;
+  z-index: -2;
   pointer-events: none;
+}
+.hero-stage {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  mask-image: radial-gradient(ellipse 82% 72% at 50% 42%, black 22%, transparent 82%);
+}
+.hero-canvas {
+  width: min(64rem, 125vw);
+  height: auto;
+  max-height: 100%;
+}
+.hero-heat {
+  transform-origin: 480px 270px;
+  animation: hero-heat-pulse 6s ease-in-out infinite;
+}
+.hero-ring-outer {
+  transform-origin: 480px 270px;
+  animation: notfound-spin 64s linear infinite;
+}
+.hero-ring-mid {
+  transform-origin: 480px 270px;
+  animation: notfound-spin-reverse 38s linear infinite;
+}
+.hero-ring-inner {
+  transform-origin: 480px 270px;
+  animation: notfound-spin 24s linear infinite;
+}
+.hero-ember {
+  opacity: 0;
+  animation: hero-ember-rise 9s ease-in-out infinite;
+}
+.hero-ember-1 {
+  animation-duration: 8.5s;
+  animation-delay: -1s;
+}
+.hero-ember-2 {
+  animation-duration: 11s;
+  animation-delay: -4.2s;
+}
+.hero-ember-3 {
+  animation-duration: 9.5s;
+  animation-delay: -2.4s;
+}
+.hero-ember-4 {
+  animation-duration: 10.5s;
+  animation-delay: -6.1s;
+}
+.hero-ember-5 {
+  animation-duration: 12s;
+  animation-delay: -3.5s;
+}
+.hero-ember-6 {
+  animation-duration: 8.8s;
+  animation-delay: -7.2s;
+}
+.hero-ember-7 {
+  animation-duration: 10.2s;
+  animation-delay: -5.3s;
+}
+.hero-ember-8 {
+  animation-duration: 9.2s;
+  animation-delay: -1.8s;
+}
+@keyframes hero-heat-pulse {
+  0%,
+  100% {
+    opacity: 0.78;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.05);
+  }
+}
+@keyframes hero-ember-rise {
+  0% {
+    opacity: 0;
+    transform: translate(0, 0) scale(0.6);
+  }
+  20% {
+    opacity: 0.8;
+  }
+  75% {
+    opacity: 0.45;
+  }
+  100% {
+    opacity: 0;
+    transform: translate(14px, -210px) scale(1.05);
+  }
 }
 .landing-hero::before {
   background-image:
@@ -122,8 +232,8 @@ html:not(.js) [data-requires-js] {
 }
 .landing-hero::after {
   background: radial-gradient(
-    ellipse 55% 40% at 50% 38%,
-    color-mix(in oklch, var(--primary) 16%, transparent),
+    ellipse 58% 42% at 50% 38%,
+    color-mix(in oklch, var(--primary) 22%, transparent),
     transparent 70%
   );
 }
@@ -323,5 +433,81 @@ html:not(:has(.docs-menu[open])) #site-header {
   *::before,
   *::after {
     transition-duration: 0s !important;
+    animation-duration: 0s !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
+/* 404 induction-radar emblem and staggered entrance. */
+.notfound-emblem {
+  display: grid;
+  place-items: center;
+}
+.notfound-orbit-outer {
+  transform-origin: 64px 64px;
+  animation: notfound-spin 24s linear infinite;
+}
+.notfound-orbit-inner {
+  transform-origin: 64px 64px;
+  animation: notfound-spin-reverse 11s linear infinite;
+}
+.notfound-pulse {
+  transform-origin: 64px 64px;
+  animation: notfound-breathe 3.6s ease-in-out infinite;
+}
+.notfound-dot {
+  box-shadow: 0 0 10px var(--primary);
+  animation: notfound-blink 2.2s ease-in-out infinite;
+}
+.notfound-rise {
+  animation: notfound-rise 420ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.notfound-rise-2 {
+  animation-delay: 60ms;
+}
+.notfound-rise-3 {
+  animation-delay: 120ms;
+}
+.notfound-rise-4 {
+  animation-delay: 180ms;
+}
+@keyframes notfound-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@keyframes notfound-spin-reverse {
+  to {
+    transform: rotate(-360deg);
+  }
+}
+@keyframes notfound-breathe {
+  0%,
+  100% {
+    opacity: 0.72;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+@keyframes notfound-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+@keyframes notfound-rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
   }
 }
