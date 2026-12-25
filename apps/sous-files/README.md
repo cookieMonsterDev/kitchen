@@ -6,8 +6,6 @@
 
 A self-hosted server that replaces the cloud functions apps use to confirm bucket uploads. It issues presigned URLs, detects and verifies the uploaded files, processes them with ffmpeg, and reports to your API through webhooks.
 
-> **Status:** complete, but not yet used in production. Most [storage providers](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/#providers) are not tested with a real account.
-
 **[Documentation](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/introduction/)** · [Getting started](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/getting-started/) · [Hosting](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/) · [API](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/api/) · [Glossary](GLOSSARY.md)
 
 ## In this folder
