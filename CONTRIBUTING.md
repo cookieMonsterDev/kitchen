@@ -16,7 +16,7 @@ Coding agents use [AGENTS.md](AGENTS.md) as their operating contract. That file 
 
 - [rustup](https://rustup.rs). [`rust-toolchain.toml`](rust-toolchain.toml) selects the toolchain and components.
 - Docker, for the end-to-end tests of `sous-files` and the benchmark of `sous-realtime`.
-- Node.js 24 or later and pnpm 12, only for the [documentation site](apps/sous-docs/README.md).
+- Node.js 24 or later and pnpm 12, only for the [documentation site](apps/sous-docs/README.md) and the [SDK tests of `sous-realtime`](apps/sous-realtime/tests/sdk/README.md), which also need Python 3.11 or later.
 
 ## Local development
 
