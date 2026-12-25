@@ -620,13 +620,13 @@ const ACTIVITY: &[Metric] = &[
     })
     .documented(),
     Metric::latency(
-        "Time until others know of a begin, median",
+        "Time until others know that it began, median",
         "delivery",
         "p50",
     )
     .documented(),
     Metric::latency(
-        "Time until others know of a begin, 99th percentile",
+        "Time until others know that it began, 99th percentile",
         "delivery",
         "p99",
     )

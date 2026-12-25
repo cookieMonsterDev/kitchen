@@ -18,25 +18,33 @@ pub struct Measured {
     pub runs: Vec<(usize, Value)>,
 }
 
-/// The parts of the documentation in their order.
-const SECTIONS: [&str; 9] = [
+/// The parts of the documentation in their order, for each of the setups.
+const PARTS: [&str; 6] = [
     "The highest rate",
     "The same load",
     "Connections",
     "A reconnect storm",
     "Presence",
     "Activity",
-    "Two nodes with Redis",
-    "Protobuf",
-    "Two nodes with Redis, Protobuf",
+];
+const SETUPS: [&str; 4] = [
+    "",
+    "Two nodes with Redis: ",
+    "Protobuf: ",
+    "Two nodes with Redis and Protobuf: ",
 ];
 
-fn section(scenario: &Scenario) -> &'static str {
-    let is_protobuf = scenario.encoding == Encoding::Protobuf;
+fn setup(scenario: &Scenario) -> &'static str {
+    match (scenario.nodes > 1, scenario.encoding) {
+        (false, Encoding::Json) => "",
+        (true, Encoding::Json) => "Two nodes with Redis: ",
+        (false, Encoding::Protobuf) => "Protobuf: ",
+        (true, Encoding::Protobuf) => "Two nodes with Redis and Protobuf: ",
+    }
+}
+
+fn part(scenario: &Scenario) -> &'static str {
     match scenario.workload {
-        _ if scenario.nodes > 1 && is_protobuf => "Two nodes with Redis, Protobuf",
-        _ if scenario.nodes > 1 => "Two nodes with Redis",
-        _ if is_protobuf => "Protobuf",
         _ if scenario.load == Load::Highest => "The highest rate",
         Workload::Fanout | Workload::Channels | Workload::Publishers => "The same load",
         Workload::Idle | Workload::Connect => "Connections",
@@ -50,9 +58,12 @@ fn section(scenario: &Scenario) -> &'static str {
 /// messages.
 pub fn documentation(servers: &[Server], measured: &[Measured]) -> String {
     let mut text = String::new();
-    for name in SECTIONS {
-        let own = measured.iter().filter(|one| section(&one.scenario) == name);
-        let own: Vec<_> = own.collect();
+    let sections = SETUPS
+        .iter()
+        .flat_map(|setup| PARTS.iter().map(move |part| (*setup, *part)));
+    for section in sections {
+        let is_own = |one: &&Measured| (setup(&one.scenario), part(&one.scenario)) == section;
+        let own: Vec<_> = measured.iter().filter(is_own).collect();
         if own.is_empty() {
             continue;
         }
@@ -65,7 +76,9 @@ pub fn documentation(servers: &[Server], measured: &[Measured]) -> String {
             }
         });
         let groups: Vec<_> = groups.collect();
-        writeln!(text, "## {name}\n\n{}", table(&names(servers), &groups)).unwrap();
+        let (setup, part) = section;
+        let table = table(&names(servers), &groups);
+        writeln!(text, "## {setup}{part}\n\n{table}").unwrap();
         let is_marked = |group: &Group| group.columns.iter().any(|column| column.is_marked);
         if groups.iter().any(is_marked) {
             text += "\\* The load generator was busy too, so the server may do better.\n\n";
@@ -291,7 +304,8 @@ mod tests {
         for mut scenario in Scenario::all(false) {
             for encoding in [Encoding::Json, Encoding::Protobuf] {
                 scenario.encoding = encoding;
-                assert!(SECTIONS.contains(&section(&scenario)));
+                assert!(SETUPS.contains(&setup(&scenario)));
+                assert!(PARTS.contains(&part(&scenario)));
                 let metrics = scenario.metrics().into_iter();
                 let documented = metrics.filter(|metric| metric.place == Place::Documentation);
                 assert!(documented.count() >= 3, "{}", scenario.title());
