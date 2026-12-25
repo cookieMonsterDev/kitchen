@@ -20,6 +20,7 @@
 | App | What it is | Status |
 | --- | --- | --- |
 | [`sous-files`](apps/sous-files) | Confirms, verifies and processes uploads to your bucket | Complete, not yet used in production |
+| [`sous-realtime`](apps/sous-realtime) | Delivers messages to the connected clients of your app in real time | In development |
 | [`sous-docs`](apps/sous-docs) | The [documentation site](https://cookiemonsterdev.github.io/kitchen/) of the apps | Published from `master` |
 
 ## Quick start

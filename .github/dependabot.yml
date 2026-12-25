@@ -31,7 +31,7 @@ updates:
         update-types: [minor, patch]
 
   - package-ecosystem: docker
-    directory: /apps/sous-files
+    directories: [/apps/sous-files, /apps/sous-realtime]
     schedule:
       interval: weekly
     labels: [dependencies]

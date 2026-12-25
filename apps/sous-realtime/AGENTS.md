@@ -1,0 +1,8 @@
+# sous-realtime agent instructions
+
+These add to the root [AGENTS.md](../../AGENTS.md), which also applies here.
+
+- The documentation is in [sous-docs](../sous-docs/src/content/docs/sous-realtime). Update it in the same change.
+- Read the [design decisions](../sous-docs/src/content/docs/sous-realtime/internals/design-decisions.md) before changing a design it records, and update it in the same change.
+- Work from the public documentation of Centrifugo and its protocol schema. Never copy or translate its source code.
+- Never log tokens, secrets or the content of messages.
