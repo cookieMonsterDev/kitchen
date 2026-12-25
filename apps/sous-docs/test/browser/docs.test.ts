@@ -162,8 +162,8 @@ test('code can be copied', async ({ page, context }) => {
   await page.goto('docs/sous-files/guides/hosting/');
   await page.getByRole('button', { name: 'Copy code' }).first().click();
   await expect(page.getByRole('status').filter({ hasText: 'Copied' })).toBeVisible();
-  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
-    'docker build -f apps/sous-files/Dockerfile -t sous-files .',
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toMatch(
+    /^docker pull ghcr\.io\/cookiemonsterdev\/sous-files:\S+$/,
   );
 
   await page.getByRole('button', { name: 'Copy page' }).click();
@@ -173,12 +173,22 @@ test('code can be copied', async ({ page, context }) => {
 
 test('pages fit a width of 320 pixels, and what overflows scrolls with the keyboard', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
-  for (const path of ['', PAGE, 'docs/sous-files/reference/configuration/']) {
+  for (const path of ['', 'missing/', PAGE, 'docs/sous-files/reference/configuration/']) {
     await page.goto(path);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
   }
   const table = page.locator('.prose table').first();
   await expect(table).toHaveAttribute('tabindex', '0');
+});
+
+test('the 404 page keeps the sidebar on desktop and goes back to the previous page', async ({ page }) => {
+  await page.setViewportSize(DESKTOP);
+  await page.goto(PAGE);
+  await page.goto('missing/');
+  await expect(page.locator('#sidebar').getByRole('link', { name: 'Getting started' })).toBeVisible();
+  await expect(page.locator('#missing-path')).toContainText('/missing/');
+  await page.getByRole('button', { name: 'Go back' }).click();
+  await expect(page).toHaveURL(new RegExp(`${PAGE}$`));
 });
 
 test('controls that need JavaScript do not move the page while it loads', async ({ page }) => {
@@ -221,5 +231,13 @@ test.describe('without JavaScript', () => {
     const markdown = await (await page.request.get(href ?? '')).text();
     expect(markdown).toContain('# Processing');
     expect(markdown).toContain('https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/processing/');
+  });
+
+  test('the 404 page keeps navigation links and hides the back button', async ({ page }) => {
+    await page.setViewportSize(DESKTOP);
+    await page.goto('missing/');
+    await expect(page.getByRole('button', { name: 'Go back' })).toBeHidden();
+    await expect(page.getByRole('link', { name: 'Back to home' })).toBeVisible();
+    await expect(page.locator('#sidebar').getByRole('link', { name: 'Introduction' })).toBeVisible();
   });
 });

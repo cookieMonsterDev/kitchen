@@ -6,9 +6,9 @@
 
 A self-hosted server that replaces the cloud functions apps use to confirm bucket uploads. It issues presigned URLs, detects and verifies the uploaded files, processes them with ffmpeg, and reports to your API through webhooks.
 
-> **Status:** complete, but not yet used in production. Most [storage providers](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/#providers) are not tested with a real account.
-
 **[Documentation](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/introduction/)** · [Getting started](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/getting-started/) · [Hosting](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/) · [API](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/api/) · [Glossary](GLOSSARY.md)
+
+Each [release](https://github.com/cookieMonsterDev/kitchen/releases) has a Docker image and programs for Linux and macOS. [Hosting](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/) says how to run them.
 
 ## In this folder
 
@@ -35,6 +35,6 @@ Some tests need the image: those of jobs and of the sandbox around ffmpeg, and t
 
 The source of sous-files is under the [MIT License](../../LICENSE).
 
-The Docker image also contains ffmpeg, built with `--enable-gpl` and libx264. That ffmpeg build is under the [GNU GPL, version 2 or later](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html); the license text is in the image at `/usr/share/doc/ffmpeg/COPYING.GPLv2`. sous-files runs it as a separate program and does not link to it.
+The programs of a release do not contain ffmpeg. The Docker image does, built with `--enable-gpl` and libx264. That ffmpeg build is under the [GNU GPL, version 2 or later](https://www.gnu.org/licenses/old-licenses/gpl-2.0.html); the license text is in the image at `/usr/share/doc/ffmpeg/COPYING.GPLv2`. sous-files runs it as a separate program and does not link to it.
 
 If you distribute the image, the GPL requires you to offer the corresponding source of ffmpeg and of the GPL libraries in it. Each [release](https://github.com/cookieMonsterDev/kitchen/releases) has those of ffmpeg and x264, and the [Dockerfile](Dockerfile) has the build options. For an image of your own, `docker build -f apps/sous-files/Dockerfile --target gpl-sources --output sources .` writes them to `sources/`. The other packages are unmodified ones of Debian, whose sources are at [snapshot.debian.org](https://snapshot.debian.org). Running the image on your own servers is not distribution.

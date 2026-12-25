@@ -1,14 +1,20 @@
 ---
 title: Hosting
-description: Run sous-files on a server with Docker, keep its secrets in files, back it up and upgrade it.
+description: Run sous-files on a server with or without Docker, keep its secrets in files, back it up and upgrade it.
 order: 5
 ---
 
-sous-files is one program with a SQLite file or a [PostgreSQL database](#use-several-machines), and runs best from its Docker image, which includes ffmpeg.
+sous-files is one program with a SQLite file or a [PostgreSQL database](#use-several-machines), and runs best from its Docker image, which includes ffmpeg. It also runs [without Docker](#run-it-without-docker).
 
 ## Get the image
 
-Each [release](https://github.com/cookieMonsterDev/kitchen/releases) has an image for `amd64` and `arm64`, `ghcr.io/cookiemonsterdev/sous-files:<version>`. Name it in the files below, or build your own from the root of the [repository](https://github.com/cookieMonsterDev/kitchen):
+Each [release](https://github.com/cookieMonsterDev/kitchen/releases) has an image for `amd64` and `arm64`:
+
+```sh
+docker pull ghcr.io/cookiemonsterdev/sous-files:1.0.0
+```
+
+Name a version, so that an [upgrade](#upgrade) happens only when you want it. The tag `latest` is the newest release. To build the image yourself, run this in the root of the [repository](https://github.com/cookieMonsterDev/kitchen), and use the name `sous-files` in the files below:
 
 ```sh
 docker build -f apps/sous-files/Dockerfile -t sous-files .
@@ -57,7 +63,7 @@ The page of your [storage provider](../storage/#providers) has its settings, and
 # compose.yaml
 services:
   sous-files:
-    image: sous-files
+    image: ghcr.io/cookiemonsterdev/sous-files:1.0.0
     restart: unless-stopped
     ports: ["127.0.0.1:8080:8080"]
     volumes: ["sous-files-data:/data"]
@@ -87,6 +93,56 @@ volumes:
 
 `GET /health/live` answers while the process runs, and `GET /health/ready` while it can read its database. The image has a health check. [Telemetry](../telemetry/) covers logs, traces and metrics.
 
+## Run it without Docker
+
+Each [release](https://github.com/cookieMonsterDev/kitchen/releases) also has the program for Linux and macOS, on `amd64` and `arm64`. This downloads the one for Linux on `amd64`, checks and installs it:
+
+```sh
+version=1.0.0
+archive="sous-files_${version}_linux_amd64.tar.gz"
+release="https://github.com/cookieMonsterDev/kitchen/releases/download/sous-files-v${version}"
+curl -fLO "$release/$archive" -O "$release/sous-files_${version}_checksums.txt"
+sha256sum --check --ignore-missing "sous-files_${version}_checksums.txt" &&
+  tar -xzf "$archive" sous-files &&
+  sudo install sous-files /usr/local/bin/
+```
+
+With the [GitHub CLI](https://cli.github.com), `gh attestation verify "$archive" --repo cookieMonsterDev/kitchen` also proves that this repository built it.
+
+- **Linux needs glibc 2.39 or later,** as in Debian 13 and Ubuntu 24.04. Use the image on older ones and on Alpine.
+- **ffmpeg is not included.** Nodes that [process files](../processing/#turn-it-on) need `ffmpeg` and `ffprobe` in the `PATH`. Install them below `/usr`, because the sandbox around them allows no other folder. Many distributions have a version that is too old.
+- **macOS is for development.** The [sandbox](../processing/#security) around ffmpeg is incomplete there.
+
+Put `webhook`, `buckets.toml` and `api-keys.toml` from [above](#create-the-secrets) into `/etc/sous-files`, readable only by root. With systemd, this service passes them on and keeps the database in `/var/lib/sous-files`:
+
+```ini
+# /etc/systemd/system/sous-files.service
+[Unit]
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/sous-files
+DynamicUser=yes
+StateDirectory=sous-files
+LoadCredential=webhook:/etc/sous-files/webhook
+LoadCredential=buckets:/etc/sous-files/buckets.toml
+LoadCredential=api-keys:/etc/sous-files/api-keys.toml
+Environment=SOUS_FILES_LISTEN_ADDR=127.0.0.1:8080
+Environment=SOUS_FILES_DATABASE_PATH=/var/lib/sous-files/sous-files.db
+Environment=SOUS_FILES_WEBHOOK_URL=https://api.example.com/webhooks/files
+Environment=SOUS_FILES_WEBHOOK_SECRETS_FILE=%d/webhook
+Environment=SOUS_FILES_BUCKETS_FILE=%d/buckets
+Environment=SOUS_FILES_API_KEYS_FILE=%d/api-keys
+Restart=always
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target
+```
+
+For recipes, add `recipes.toml` in the same way, with one more `LoadCredential` and `SOUS_FILES_RECIPES_FILE`. Start the service with `sudo systemctl enable --now sous-files`. The reverse proxy with TLS and the local disk are as important as with Docker.
+
 ## Run several nodes
 
 Nodes that share a database share the work, and take over from each other after a crash. With SQLite they all run on one machine, with the same volume and the same variables. They do not write faster, but one node is enough for [10,000 requests per second](../../reference/performance/).
@@ -95,8 +151,7 @@ The usual reason for a second node is to keep conversions from slowing down the 
 
 ```yaml
 x-node: &node
-  image: sous-files
-  # … and the rest of the service from above, but not `ports`
+  # … the service from above, but not `ports`
   environment: &variables
     SOUS_FILES_WEBHOOK_URL: https://api.example.com/webhooks/files
     # … and the other variables from above
@@ -155,11 +210,11 @@ docker run --rm --volumes-from "$(docker compose ps --quiet sous-files)" \
     sqlite3 /data/sous-files.db ".backup /backup/sous-files.db"'
 ```
 
-A plain copy of the file can be incomplete. The image has no `sqlite3`, so another container runs it. Without Docker, run the last two commands as the user of the node or as root. To restore the copy, stop all nodes, replace `/data/sous-files.db` with it, delete `sous-files.db-wal` and `sous-files.db-shm` next to it, and give the file to the user `10001`.
+A plain copy of the file can be incomplete. The image has no `sqlite3`, so another container runs it. Without Docker, run the last two commands as root, with the paths of your machine. To restore the copy, stop all nodes, replace the database with it, delete `sous-files.db-wal` and `sous-files.db-shm` next to it, and give the file to the owner of its folder, which is the user `10001` in the image.
 
 ## Upgrade
 
-Build the new image and replace one node after the other: a new version works with the database next to the previous one. A variable that an older version does not know is only logged, so a rollback starts too. Give each node [45 seconds to stop](../../reference/configuration/#stopping-a-node).
+Change the version in the Compose file, or build your image again, and run `docker compose up --detach`. Without Docker, install the new program and restart the service. With several nodes, replace one after the other, with `docker compose up --detach --no-deps <service>` for each: a new version works with the database next to the previous one. A variable that an older version does not know is only logged, so a rollback starts too. Give each node [45 seconds to stop](../../reference/configuration/#stopping-a-node).
 
 ## Rotate secrets
 

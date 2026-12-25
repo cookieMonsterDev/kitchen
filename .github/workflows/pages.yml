@@ -9,6 +9,7 @@ on:
       - '.github/actions/setup-sous-docs/**'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
   group: pages
@@ -27,6 +28,8 @@ jobs:
         working-directory: apps/sous-docs
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: master
       - uses: ./.github/actions/setup-sous-docs
       - run: pnpm build
       - uses: actions/upload-pages-artifact@v5

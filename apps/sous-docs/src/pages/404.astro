@@ -1,19 +1,146 @@
 ---
+import { ArrowLeft, Home } from 'lucide-react';
+import AppSwitcher from '@/components/app-switcher.astro';
+import DocsSidebar from '@/components/docs-sidebar.astro';
 import BaseLayout from '@/layouts/base-layout.astro';
+import { DEFAULT_APP } from '@/lib/apps';
 import { withBase } from '@/lib/site';
+
+const app = DEFAULT_APP;
+const homeHref = withBase('/');
 ---
 
-<BaseLayout title="Page not found | Kitchen" description="This page does not exist.">
-  <main id="main-content" tabindex="-1" class="landing-hero px-6 py-24 text-center">
-    <p class="text-muted-foreground font-mono text-sm">404 · not_found</p>
-    <h1 class="mt-4 text-4xl font-semibold tracking-tight text-balance sm:text-5xl">This one is off the menu</h1>
-    <p class="text-muted-foreground mx-auto mt-6 max-w-md text-lg">
-      The page does not exist, or it has moved. Search the documentation, or start from the home page.
-    </p>
-    <div class="mt-8 flex flex-wrap justify-center gap-3">
-      <a href={withBase('/')} class="button button-primary">
-        Back to the home page
-      </a>
+<BaseLayout title="Page not found | Kitchen" description="This page does not exist." app={app}>
+  <div class="flex">
+    <div id="sidebar" class="docs-column bg-sidebar flex w-60 flex-col px-2 max-lg:hidden">
+      <div class="px-1">
+        <AppSwitcher app={app} />
+      </div>
+      <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-1 [overflow-anchor:none]" data-app={app.id}>
+        <DocsSidebar app={app} />
+      </div>
+      <script is:inline>
+        (() => {
+          const list = document.currentScript.previousElementSibling;
+          const key = `sidebar-scroll:${list.dataset.app}`;
+          list.scrollTop = Number(sessionStorage.getItem(key));
+          addEventListener('pagehide', () => sessionStorage.setItem(key, list.scrollTop));
+        })();
+      </script>
     </div>
-  </main>
+
+    <main
+      id="main-content"
+      tabindex="-1"
+      class="landing-hero flex min-h-[calc(100dvh-var(--header-height))] min-w-0 flex-1 flex-col items-center justify-center px-4 py-16 text-center sm:px-6"
+    >
+      <div class="notfound-emblem mb-6" aria-hidden="true">
+        <svg viewBox="0 0 128 128" width="112" height="112" class="overflow-visible">
+          <defs>
+            <radialGradient id="nf-glow" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="var(--primary)" stop-opacity="0.32" />
+              <stop offset="65%" stop-color="var(--primary)" stop-opacity="0.08" />
+              <stop offset="100%" stop-color="var(--primary)" stop-opacity="0" />
+            </radialGradient>
+          </defs>
+          <circle cx="64" cy="64" r="56" fill="url(#nf-glow)" class="notfound-pulse" />
+          <g class="notfound-orbit-outer">
+            <circle
+              cx="64"
+              cy="64"
+              r="46"
+              fill="none"
+              stroke="var(--border)"
+              stroke-width="1.5"
+              stroke-dasharray="6 6"
+            />
+            <path
+              d="M64 18a46 46 0 0 1 42.6 28.6M110 64a46 46 0 0 1-28.6 42.6M64 110a46 46 0 0 1-42.6-28.6M18 64a46 46 0 0 1 28.6-42.6"
+              fill="none"
+              stroke="var(--foreground)"
+              stroke-opacity="0.35"
+              stroke-width="2.5"
+              stroke-linecap="round"
+            />
+          </g>
+          <g class="notfound-orbit-inner">
+            <circle
+              cx="64"
+              cy="64"
+              r="30"
+              fill="none"
+              stroke="var(--primary)"
+              stroke-opacity="0.7"
+              stroke-width="2"
+              stroke-dasharray="28 16 10 16"
+              stroke-linecap="round"
+            />
+            <circle cx="94" cy="64" r="3" fill="var(--primary)" />
+          </g>
+          <circle
+            cx="64"
+            cy="64"
+            r="17"
+            fill="var(--card)"
+            stroke="var(--primary)"
+            stroke-opacity="0.55"
+            stroke-width="1.5"
+          />
+          <text
+            x="64"
+            y="69"
+            text-anchor="middle"
+            fill="var(--primary)"
+            font-size="14"
+            font-weight="600"
+            font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+          >
+            404
+          </text>
+        </svg>
+      </div>
+
+      <p class="notfound-rise border-border bg-card text-muted-foreground inline-flex max-w-full items-center gap-2 rounded-full border px-3.5 py-1 font-mono text-xs">
+        <span class="notfound-dot size-2 shrink-0 rounded-full bg-primary" aria-hidden="true"></span>
+        <span>404 · not_found</span>
+        <span id="missing-path" class="text-foreground hidden truncate" data-requires-js></span>
+      </p>
+
+      <h1 class="notfound-rise notfound-rise-2 mt-5 max-w-xl text-4xl font-semibold tracking-tight text-balance sm:text-5xl">
+        This one is off the menu
+      </h1>
+
+      <p class="notfound-rise notfound-rise-3 text-muted-foreground mx-auto mt-4 max-w-md text-base text-pretty sm:text-lg">
+        The page does not exist, or it has moved. Use the sidebar, search the docs, or head back.
+      </p>
+
+      <div class="notfound-rise notfound-rise-4 button-group mt-8">
+        <button type="button" id="go-back" class="button button-outline cursor-pointer gap-2" data-requires-js>
+          <ArrowLeft className="size-4" aria-hidden="true" />
+          Go back
+        </button>
+        <a href={homeHref} class="button button-primary gap-2">
+          <Home className="size-4" aria-hidden="true" />
+          Back to home
+        </a>
+      </div>
+    </main>
+  </div>
+
+  <script define:vars={{ homeHref }}>
+    const pathBadge = document.querySelector('#missing-path');
+    if (pathBadge instanceof HTMLElement && location.pathname) {
+      pathBadge.textContent = `· ${location.pathname}`;
+      pathBadge.classList.remove('hidden');
+    }
+
+    const backButton = document.querySelector('#go-back');
+    backButton?.addEventListener('click', () => {
+      if (history.length > 1) {
+        history.back();
+      } else {
+        location.assign(homeHref);
+      }
+    });
+  </script>
 </BaseLayout>

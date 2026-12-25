@@ -68,16 +68,31 @@ The `apps/*` glob in the root `Cargo.toml` picks it up, and the new crate inheri
 - the documentation site, as in [Adding an app](apps/sous-docs/README.md#adding-an-app) there
 - [`labels.yml`](.github/labels.yml), [`pr-labeler.yml`](.github/pr-labeler.yml) and the [issue templates](.github/ISSUE_TEMPLATE)
 
+[CI](.github/workflows/ci.yml) and [Release](.github/workflows/release.yml) discover every crate under `apps/*/Cargo.toml` automatically, so adding a new app needs no edits to those workflows. If the app has end-to-end tests in `apps/<name>/scripts/test-e2e.sh`, CI runs them automatically (add `apps/<name>/scripts/e2e-matrix.json` for multiple matrix legs). If it has a `Dockerfile`, Release publishes a multi-arch image to GHCR (and attaches GPL sources if the Dockerfile defines a `gpl-sources` stage). Optional per-app release overrides live in `apps/<name>/release.json` (`binaries`, `docker`, `targets`), and an optional custom binary smoke check in `apps/<name>/scripts/smoke-binary.sh`.
+
 When two apps need the same dependency, declare it once under `[workspace.dependencies]` in the root `Cargo.toml` and reference it from each app with `<crate>.workspace = true`.
 
 ## Releasing
 
-1. Merge a PR that sets the new version in the `Cargo.toml` of the app, and as `library_version` in its `skills/*/SKILL.md`.
-2. Run the release workflow of the app on `master`, under **Actions**. It refuses a version that already has a release.
+`develop` is the default integration branch. `master` is the release branch. Releases are automated with [semantic-release](https://semantic-release.gitbook.io/) via [`release.yml`](.github/workflows/release.yml).
 
-| App | Workflow | What it publishes |
-| --- | --- | --- |
-| `sous-files` | [`release-sous-files.yml`](.github/workflows/release-sous-files.yml) | The Docker image `ghcr.io/cookiemonsterdev/sous-files` for `amd64` and `arm64`, and a GitHub release with the tag `sous-files-v<version>` and the [sources that the GPL asks for](apps/sous-files/README.md#licenses) |
+1. Merge the release PR **`develop` → `master`** with a **merge commit** (do not squash: semantic-release reads every Conventional Commit since the last tag).
+2. On every push to `master`, [`release.yml`](.github/workflows/release.yml) detects which folders under `apps/` changed (`dorny/paths-filter`) and runs semantic-release for each changed app independently.
+3. A bot PR **`master` → `develop`** back-merges the updated versions and changelogs into `develop`. Merge it with a merge commit too.
+4. You can also trigger a release manually under **Actions → Release** on `master` with `app` (`auto`, `all`, or an app folder name such as `sous-files`) and `dry_run` (`true` to preview the next version without publishing).
+
+For each released Rust app (`apps/<app>/Cargo.toml`), semantic-release:
+
+- Computes the next version from commits touching `apps/<app>/` and creates the tag `<app>-v<version>`
+- Updates `apps/<app>/Cargo.toml`, `Cargo.lock`, any `apps/<app>/skills/*/SKILL.md` (`library_version`), and `apps/<app>/CHANGELOG.md`, committing them with `[skip ci]`
+- Creates a GitHub release with generated release notes
+- Builds and smoke-tests standalone binaries (`linux_amd64`, `linux_arm64`, `darwin_arm64`, `darwin_amd64`), packages `<app>_<version>_<os>_<arch>.tar.gz`, generates `<app>_<version>_checksums.txt`, attests build provenance, and attaches them to the release
+- If `apps/<app>/Dockerfile` exists, builds and publishes the multi-arch Docker image `ghcr.io/cookiemonsterdev/<app>:<version>` (and `:latest`) for `amd64` and `arm64`, and attaches GPL sources when the Dockerfile defines a `gpl-sources` stage
+- Rebuilds and deploys the documentation site so it shows the new version
+
+For `sous-docs`, `docs`, `feat`, `fix`, `perf`, and `refactor` commits touching `apps/sous-docs/` cut a `sous-docs-v<version>` release, update `apps/sous-docs/package.json` and `CHANGELOG.md`, and deploy GitHub Pages.
+
+If `master` has a ruleset that blocks direct pushes from `GITHUB_TOKEN`, configure a `RELEASE_TOKEN` repository secret with permission to bypass that ruleset so semantic-release can push release commits and tags.
 
 Fix a bad release with a new version. Release tags cannot be moved or deleted.
 
@@ -93,7 +108,7 @@ _Avoid_: synonyms not to use
 
 ## Branch names
 
-Branch from **`master`**. Use kebab-case, with a Conventional Commit **type** as the prefix:
+Branch from **`develop`**. Use kebab-case, with a Conventional Commit **type** as the prefix:
 
 ```
 <type>/<short-kebab-description>
@@ -128,18 +143,29 @@ chore: update dependencies
 
 ## Pull requests
 
-1. Create a branch from up-to-date **`master`**.
+1. Create a branch from up-to-date **`develop`**.
 2. Implement the change with tests, and update the docs it affects.
 3. Run the format check, Clippy, and tests.
-4. Open a PR against **`master`**.
+4. Open a PR against **`develop`**.
+
+Releases are not done from topic PRs. Merge `develop` into `master` with a merge commit when you want to publish; see [Releasing](#releasing).
 
 A PR should do **one** thing. Do not mix a feature with a repo-wide reformat. Discuss a large or breaking change in an issue first.
 
 ### CI
 
-[`ci.yml`](.github/workflows/ci.yml) runs the checks above on Linux, the end-to-end tests, the checks of the documentation site, and a scan of the dependencies for known vulnerabilities. Its last job, **Verification gate**, passes only if all others did, and is the only check that a PR needs. A new job must be listed under its `needs`.
+[`ci.yml`](.github/workflows/ci.yml) uses `dorny/paths-filter` and [`.github/scripts/discover-apps.mjs`](.github/scripts/discover-apps.mjs) on pull requests and pushes to run checks only for the apps and lockfiles that changed:
 
-A push to `master` that changes the documentation [publishes](.github/workflows/pages.yml) it.
+- **Commit messages** always runs on pull requests.
+- **Lint and unit** and **E2E** run only for the Rust apps whose `apps/<app>/` changed — or for all Rust apps when shared workspace files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`) change.
+- **Documentation site** runs when `apps/sous-docs/`, any `apps/*/Cargo.toml`, or any Markdown file changes.
+- **Dependency scan (OSV)** runs when any lockfile changes.
+- **CI and release scripts** runs when `.github/` scripts, actions, release tooling, or `ci.yml` change.
+- Weekly scheduled runs and manual dispatches run every check across all apps.
+
+Its last job, **Verification gate**, passes only if every job succeeded or was cleanly skipped for unchanged paths, and is the only check that a PR needs. A new job must be listed under its `needs`.
+
+A push to `master` that changes the documentation (or a release that updates a crate version) [publishes](.github/workflows/pages.yml) it.
 
 ## Code style
 

@@ -6,6 +6,7 @@ import AppSwitcher from '@/components/app-switcher.astro';
 import { DocsSearch, SearchButton } from '@/components/docs-search';
 import DocsSidebar from '@/components/docs-sidebar.astro';
 import GithubLink from '@/components/github-link.astro';
+import Logo from '@/components/logo.astro';
 import { DEFAULT_APP, type App } from '@/lib/apps';
 import { absoluteUrl, withBase } from '@/lib/site';
 
@@ -41,7 +42,7 @@ const previewImage = absoluteUrl(withBase('/og-image.png'));
     <meta property="og:image" content={previewImage} />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="Kitchen: small Rust apps to host yourself" />
+    <meta property="og:image:alt" content="Kitchen: self-hosted Rust services to cut costs on SaaS" />
     <meta name="twitter:card" content="summary_large_image" />
     {/* Without it the text is first drawn in another font, and moves when this one arrives. */}
     <link rel="preload" href={latinFont} as="font" type="font/woff2" crossorigin />
@@ -72,10 +73,10 @@ const previewImage = absoluteUrl(withBase('/og-image.png'));
       </button>
       <a
         href={withBase('/')}
-        class="flex shrink-0 items-center gap-2 rounded-md text-lg font-semibold in-[.js]:max-lg:hidden"
+        class="logo-trigger flex shrink-0 items-center gap-2 rounded-md text-lg font-semibold in-[.js]:max-lg:hidden"
         translate="no"
       >
-        <img src={withBase('/logos/kitchen.svg')} alt="" width="28" height="28" />
+        <Logo name="kitchen" size={28} />
         Kitchen
       </a>
       <div id="search" role="search" class="min-w-0 flex-1 lg:ml-auto lg:flex-none" data-requires-js>

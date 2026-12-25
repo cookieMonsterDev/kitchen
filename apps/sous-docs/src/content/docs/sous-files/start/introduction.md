@@ -6,8 +6,6 @@ order: 1
 
 sous-files is a self-hosted server that replaces the cloud functions apps use to confirm bucket uploads. It issues presigned URLs, detects and verifies the uploaded files, processes them with ffmpeg, and reports to your API through webhooks.
 
-> **Status:** complete, but not yet used in production. Most [storage providers](../../guides/storage/#providers) are not tested with a real account.
-
 ## How it works
 
 1. Your backend [creates an upload](../../reference/api/#create-an-upload), with the ID of its own record of the file, and passes the presigned URL to the browser or app.
