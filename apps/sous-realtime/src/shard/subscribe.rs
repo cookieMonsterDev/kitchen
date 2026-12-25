@@ -4,12 +4,20 @@ use std::{rc::Rc, sync::Arc};
 
 use bytes::Bytes;
 
-use super::{Shard, commands::ORDINARY, connection::Connection, subscribers::Kind};
+use super::{
+    Shard,
+    commands::{ORDINARY, Task},
+    connection::Connection,
+    feeds::{Extra, FEED_READER},
+    subscribers::Interest,
+    tasks::{Renewer, expiry},
+};
 use crate::{
     access::{Extension, Grant, is_over},
     auth::{SubscriptionToken, TokenError},
-    codes::{ClientError, Disconnect, Refusal},
+    codes::{ClientError, Disconnect, Refusal, Unsubscribe},
     config::{Access, JoinLeave, Namespace, is_for_user, split},
+    node::{Feed, activity_channel},
     protocol::{
         Expiry, Publication, Reply, StreamPosition, SubRefreshRequest, SubscribeRequest,
         SubscribeResult,
@@ -28,11 +36,16 @@ pub struct Subscription {
     pub expire_at: Option<u64>,
     /// Whether the server subscribed the client by itself.
     pub is_server_side: bool,
+    pub renewer: Renewer,
     is_present: bool,
     /// Whether others are to learn that the client joins and leaves.
     announces_joins: bool,
     /// Whether they learned that it joined.
     has_joined: bool,
+    /// Whether the grant allows or forbids activities, whatever the settings of a kind say.
+    pub may_act: Option<bool>,
+    /// In a box, because most subscriptions have none and should not need the memory.
+    pub extra: Option<Box<Extra>>,
 }
 
 /// What a subscription has, by the settings of the namespace, the grant and the wishes of the
@@ -41,7 +54,7 @@ struct Features {
     has_presence: bool,
     announces_joins: bool,
     is_recoverable: bool,
-    kind: Kind,
+    interest: Interest,
 }
 
 impl Features {
@@ -59,8 +72,8 @@ impl Features {
             has_presence: overrides.presence.unwrap_or(namespace.presence),
             announces_joins,
             is_recoverable,
-            kind: Kind {
-                takes_joins: announces_joins && (pushes_joins || request.join_leave),
+            interest: Interest {
+                takes_joins: pushes_joins || request.join_leave,
                 is_positioned: is_positioned || is_recoverable,
             },
         }
@@ -126,6 +139,7 @@ impl Shard {
                 self.announce(connection, &request.channel).await;
                 Ok(())
             }
+            Err(refusal) if !request.token.is_empty() => connection.refuse(id, refusal.for_token()),
             Err(refusal) => connection.refuse(id, refusal),
         }
     }
@@ -159,6 +173,16 @@ impl Shard {
                 TokenError::Unavailable => ClientError::INTERNAL,
             })?;
             return Ok(own_grant(connection, channel, token)?);
+        }
+        if let Some(Feed::Activity(followed)) = self.node.feed(channel) {
+            return match connection.is_subscribed(followed) {
+                true => Ok(Grant::default()),
+                // The subscription to the channel may be on its way, for example after a reconnect.
+                false => Err(Refusal::Error(ClientError {
+                    is_temporary: true,
+                    ..ClientError::PERMISSION_DENIED
+                })),
+            };
         }
         if namespace.user_limited_channels
             && let Some(is_allowed) = is_for_user(channel, connection.user_name())
@@ -196,11 +220,39 @@ impl Shard {
         if connection.subscriptions.borrow().len() >= limit {
             return Err(ClientError::LIMIT_EXCEEDED);
         }
-        let features = Features::new(namespace, &grant, request);
-        let place = self.add_subscription(connection, channel, &grant, &features, is_server_side);
-        let result = self
-            .catch_up(connection, namespace, request, place, &features, max_bytes)
-            .await;
+        let mut features = Features::new(namespace, &grant, request);
+        let feed = self.node.feed(channel);
+        if matches!(feed, Some(Feed::Activity(_))) {
+            features.interest = FEED_READER;
+        }
+        let has_token = !is_server_side && !request.token.is_empty();
+        let renewer = Renewer::new(namespace.backend_renews_subscriptions, has_token);
+        let origin = (is_server_side, renewer);
+        let place = self.add_subscription(connection, channel, &grant, &features, origin);
+        let with = |data| SubscribeResult {
+            data,
+            ..SubscribeResult::default()
+        };
+        let result = match feed {
+            Some(Feed::Activity(followed)) => {
+                if !is_server_side && !has_token {
+                    connection.with_subscription(channel, |subscription| {
+                        subscription.extra = Some(Box::new(Extra::Bound));
+                    });
+                }
+                let result = self.follow_activity(connection, channel, place, followed);
+                result.await.map(with)
+            }
+            Some(Feed::Status) => self.watch(connection, request, &grant).map(with),
+            None => {
+                let result =
+                    self.catch_up(connection, namespace, request, place, &features, max_bytes);
+                result.await.map(|result| SubscribeResult {
+                    data: grant.data,
+                    ..result
+                })
+            }
+        };
         if result.is_err() {
             self.end_subscription(connection, channel).await;
         } else if features.has_presence {
@@ -210,14 +262,10 @@ impl Shard {
         if grant.expire_at.is_some() {
             self.schedule_expiry(connection);
         }
-        let expiry = self.expiry(
-            grant.expire_at,
-            namespace.backend_renews_subscriptions || is_server_side,
-        );
+        let expiry = expiry(grant.expire_at, renewer);
         result.map(|result| SubscribeResult {
             expires: expiry.expires,
             ttl: expiry.ttl,
-            data: grant.data,
             ..result
         })
     }
@@ -228,22 +276,28 @@ impl Shard {
         channel: &str,
         grant: &Grant,
         features: &Features,
-        is_server_side: bool,
+        (is_server_side, renewer): (bool, Renewer),
     ) -> usize {
         let mut channels = self.channels.borrow_mut();
         let name = channels.name(channel);
         let name = name.unwrap_or_else(|| self.node.join(channel, self.index));
-        let place = channels.add(&name, connection, features.kind);
+        let place = channels.add(&name, connection, features.interest);
         self.stats.subscriptions.add(1);
-        connection.subscriptions.borrow_mut().push(Subscription {
+        let mut subscriptions = connection.subscriptions.borrow_mut();
+        // Many clients only ever have one or two.
+        subscriptions.reserve_exact(1);
+        subscriptions.push(Subscription {
             channel: name,
             place,
             info: grant.info.clone(),
             expire_at: grant.expire_at,
             is_server_side,
+            renewer,
             is_present: false,
             announces_joins: features.announces_joins,
             has_joined: false,
+            may_act: grant.overrides.activity,
+            extra: None,
         });
         place
     }
@@ -258,7 +312,7 @@ impl Shard {
         features: &Features,
         max_bytes: usize,
     ) -> Result<SubscribeResult, ClientError> {
-        if !features.kind.is_positioned {
+        if !features.interest.is_positioned {
             return Ok(SubscribeResult::default());
         }
         let is_recovering = request.recover && features.is_recoverable;
@@ -355,7 +409,29 @@ impl Shard {
         }
     }
 
+    /// Ends what the client follows only because it was subscribed to the channel, and tells it the
+    /// same reason.
+    pub async fn end_bound_feed(
+        &self,
+        connection: &Connection,
+        channel: &str,
+        reason: &Unsubscribe,
+    ) {
+        if !self.node.config.namespaces.have_activity() {
+            return;
+        }
+        let feed = activity_channel(channel);
+        let is_bound = connection.with_subscription(&feed, |subscription| {
+            matches!(subscription.extra.as_deref(), Some(Extra::Bound))
+        });
+        if is_bound == Some(true) {
+            self.end_subscription(connection, &feed).await;
+            connection.push_unsubscribe(&feed, reason);
+        }
+    }
+
     pub fn remove_subscriber(&self, connection: &Connection, subscription: &Subscription) {
+        self.unwatch(connection, subscription);
         self.stats.subscriptions.subtract(1);
         let channel = &subscription.channel;
         let mut channels = self.channels.borrow_mut();
@@ -364,8 +440,10 @@ impl Shard {
         }
     }
 
-    /// Removes a client from the presence of a channel, and tells the others there.
+    /// Removes a client from the presence of a channel and ends what it does there, and tells the
+    /// others.
     pub async fn leave(&self, connection: &Connection, subscription: Subscription) {
+        self.end_activities(connection, &subscription).await;
         let channel = &subscription.channel;
         if subscription.is_present {
             let _ = self.node.exit(channel, &connection.id.to_string()).await;
@@ -401,11 +479,28 @@ impl Shard {
         let extension = Extension {
             expire_at: grant.expire_at,
             info: Some(grant.info),
-            meta: None,
+            ..Extension::default()
         };
+        let namespace = self.node.namespace(channel)?;
+        let renewer = Renewer::new(namespace.backend_renews_subscriptions, true);
+        connection.with_subscription(channel, |subscription| {
+            subscription.may_act = grant.overrides.activity;
+            subscription.renewer = renewer;
+        });
+        self.end_forbidden_activities(connection, channel, namespace)
+            .await;
         self.extend_subscription(connection, channel, extension)
             .await;
-        Ok(self.expiry(grant.expire_at, false))
+        if self.node.feed(channel) == Some(Feed::Status)
+            && !self.may_still_watch(connection, grant.ids.as_deref())
+        {
+            // The client subscribes again, and then only gets those whom it may still watch.
+            connection.add_task(Task::Unsubscribe(
+                channel.as_str().into(),
+                Unsubscribe::INSUFFICIENT_STATE,
+            ));
+        }
+        Ok(expiry(grant.expire_at, renewer))
     }
 }
 

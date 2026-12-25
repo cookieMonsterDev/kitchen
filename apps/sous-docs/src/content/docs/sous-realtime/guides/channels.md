@@ -39,6 +39,8 @@ Four options decide which clients may do something in the channels of a namespac
 
 Your backend itself can always do everything with the [server API](../../reference/api/).
 
+Subscribers can get the last messages of a channel even if `read_history` is `"nobody"`, because of [recovery](#history-and-recovery).
+
 ## Who may subscribe
 
 The first line that fits the client and the channel decides:
@@ -82,6 +84,8 @@ subscription.on("subscribed", (context) => {
 ```
 
 Recovery is not possible when a missed message is gone from the history, when more than `max_recovered` were missed or they are larger than [`SOUS_REALTIME_MAX_WAITING_BYTES`](../../reference/configuration/#limits) together, or when the epoch has changed. The client always learns about that, as above.
+
+The server cannot know whether a client really had the position from which it wants to go on. So whoever may subscribe can also get up to `max_recovered` earlier messages. Set `recovery = false` where somebody who has just come must not read what was written before.
 
 What is guaranteed:
 

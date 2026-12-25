@@ -8,6 +8,7 @@ mod limits;
 mod namespaces;
 mod origins;
 mod secret;
+mod status;
 mod telemetry;
 mod tokens;
 
@@ -30,10 +31,12 @@ pub use backend::{BackendSettings, EndpointSettings};
 pub use env::safe_hint;
 pub use limits::Limits;
 pub use namespaces::{
-    Access, JoinLeave, Namespace, Namespaces, is_for_user, personal_channel, split,
+    ACTIVITY, Access, ActivityKind, JoinLeave, Namespace, Namespaces, is_for_user,
+    personal_channel, split,
 };
 pub use origins::AllowedOrigins;
 pub use secret::Secret;
+pub use status::{OFFLINE, StatusSettings};
 pub use telemetry::TelemetryConfig;
 pub use tokens::{KeySource, TokenRules, TokenSettings};
 
@@ -50,6 +53,7 @@ pub struct Config {
     pub allowed_origins: AllowedOrigins,
     /// The namespace of the channels that each user has for themselves, if there are any.
     pub personal_namespace: Option<String>,
+    pub statuses: StatusSettings,
     pub tokens: TokenSettings,
     pub backend: BackendSettings,
     pub limits: Limits,
@@ -131,9 +135,10 @@ impl Config {
                 Some(_) => {}
             }
         }
+        let statuses = StatusSettings::read(&mut env);
         let tokens = tokens::read(&mut env);
         let backend: BackendSettings = env.optional_toml("BACKEND").unwrap_or_default();
-        if let Err(problem) = backend.check(&namespaces) {
+        if let Err(problem) = backend.check(&namespaces, &statuses) {
             env.problem("BACKEND", problem);
         }
         let limits = Limits::read(&mut env);
@@ -154,6 +159,7 @@ impl Config {
             allow_anonymous,
             allowed_origins,
             personal_namespace,
+            statuses,
             tokens,
             backend,
             limits,

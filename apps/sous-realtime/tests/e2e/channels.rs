@@ -136,6 +136,33 @@ async fn a_namespace_decides_who_learns_that_others_join() {
         }
         assert_eq!(joins, expected, "{channel}");
     }
+
+    // A token can say otherwise: whether others learn about this client, and whether it learns
+    // about others.
+    let mut other = Client::connect_as(&server.address, "7").await;
+    other.subscribe("always:2").await;
+    assert!(other.push().await["join"].is_object());
+    let with_token = |channel: &str, overrides: Value| {
+        let claims = json!({ "sub": "42", "channel": channel, "override": overrides });
+        json!({ "channel": channel, "token": token(&claims) })
+    };
+    let silent = json!({ "join_leave": { "value": false } });
+    client
+        .result("subscribe", with_token("always:2", silent))
+        .await;
+    let curious = json!({ "force_push_join_leave": { "value": true } });
+    client
+        .result("subscribe", with_token("requested:3", curious))
+        .await;
+    assert_eq!(client.push().await["join"]["info"]["user"], "42");
+    let mut third = Client::connect_as(&server.address, "third").await;
+    for channel in ["always:2", "requested:3"] {
+        third.subscribe(channel).await;
+        let join = client.push().await;
+        assert_eq!(join["channel"], channel);
+        assert_eq!(join["join"]["info"]["user"], "third");
+    }
+    assert_eq!(other.push().await["join"]["info"]["user"], "third");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

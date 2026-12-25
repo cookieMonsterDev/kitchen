@@ -4,7 +4,7 @@ description: The server API for your backend, with every method, field, error co
 order: 1
 ---
 
-Your backend controls sous-realtime with HTTP requests. Paths, fields and codes are those of [Centrifugo](https://centrifugal.dev/docs/server/server_api), so its [server SDKs](https://centrifugal.dev/docs/server/server_sdks) work too. [Compatibility](../compatibility/) lists the differences.
+Your backend controls sous-realtime with HTTP requests. Paths, fields and codes are those of [Centrifugo](https://centrifugal.dev/docs/server/server_api), except for [`status`](#status) and [`status_update`](#status_update), so its [server SDKs](https://centrifugal.dev/docs/server/server_sdks) work too. [Compatibility](../compatibility/) lists the differences.
 
 ## Requests
 
@@ -28,7 +28,7 @@ The status is `200` when the server understood the request, whether it worked or
 { "error": { "code": 102, "message": "unknown channel" } }
 ```
 
-`400` means that the body is not valid or has more than 10,000 calls or 100,000 channels, `401` that the key is missing or unknown, and `413` that the body is larger than [allowed](../configuration/#limits). With the header `X-Centrifugo-Error-Mode: transport`, errors have a status of their own instead of `200`.
+`400` means that the body is not valid or has more than 10,000 calls, 100,000 channels or 10,000 IDs of users, `401` that the key is missing or unknown, and `413` that the body is larger than [allowed](../configuration/#limits). With the header `X-Centrifugo-Error-Mode: transport`, errors have a status of their own instead of `200`.
 
 ## Publish and read
 
@@ -90,7 +90,7 @@ These methods do something to all connections of a `user`. `client`, the ID of a
 
 ### `subscribe`
 
-Subscribes the connections to a `channel`, without asking the client.
+Subscribes the connections to a `channel`, without asking the client. It is not possible for the channel [`status`](../../guides/status/#who-may-watch-whom).
 
 | Field | Meaning |
 | --- | --- |
@@ -98,7 +98,7 @@ Subscribes the connections to a `channel`, without asking the client.
 | `data`, `b64data` | For the client, with the news about the subscription |
 | `expire_at` | The Unix time at which the subscription ends. The whole connection then ends with `3006`, because clients cannot renew a subscription that the server has made. With `backend_renews_subscriptions` in the namespace, your backend is asked first and can give it more time |
 | `recover_since` | A position as in `history`. The client also gets the messages after it, even if the namespace has `recovery = false`. If they are not all there any more, or [too many](../../guides/channels/#history-and-recovery), the client is unsubscribed right after it was subscribed, with the code `2500`, and has to load the state from your backend. The JavaScript SDK reports this with its event `unsubscribed`, which has no code. Without a history in the channel it has no effect. Do not let one client recover much in many channels with one batch, because it can then count as too slow and be disconnected with `3008` |
-| `override` | Changes options of the namespace for this subscription: `{"presence": {"value": true}}`. `presence` is the option of that name. `join_leave` is whether others learn that this client comes and goes, and `force_push_join_leave` whether it learns that of others without asking. `force_recovery` is the option `recovery`, and `force_positioning` only tells the client when it missed something |
+| `override` | Changes options of the namespace for this subscription: `{"presence": {"value": true}}`. `presence` is the option of that name. `join_leave` is whether others learn that this client comes and goes, and `force_push_join_leave` whether it learns that of others without asking. `force_recovery` is the option `recovery`, and `force_positioning` only tells the client when it missed something. `activity` is whether the client may [say what it does](../../guides/activity/#say-what-a-client-does) in the channel |
 
 ### `unsubscribe`
 
@@ -111,6 +111,41 @@ Closes the connections. `disconnect` can have a `code` from 3000 to 4999 and a `
 ### `refresh`
 
 Changes when the connections end: `expire_at` is a Unix time, and without it they have no end. `expired: true` closes them. Together with `expire_at`, `info` replaces what others see of the user.
+
+## Statuses
+
+These methods need [`SOUS_REALTIME_STATUSES`](../configuration/#statuses).
+
+### `status`
+
+Returns the [status](../../guides/status/) of up to 10,000 users, whose IDs are in the list `ids`:
+
+```json
+{
+  "statuses": {
+    "7": { "status": "online", "hidden": true },
+    "42": { "status": "offline", "last_active": 1766650000 }
+  }
+}
+```
+
+It is what is true now. Those who watch a hidden user see `offline`.
+
+### `status_update`
+
+Decides whether others may know the status of a user. It needs `id`, and `hidden`, which is `true` or `false`. The user need not be connected.
+
+## Calls of clients
+
+Clients call these with the method `rpc` of their SDK. All other names go to [your backend](../../guides/authentication/#ask-your-backend).
+
+| Method | Data | Answer |
+| --- | --- | --- |
+| `activity:set` | `channel`, `kind`, and optionally `data` | `lifetime_ms` and `min_interval_ms` |
+| `activity:clear` | `channel` and `kind` | `{}` |
+| `status:set` | `status` | `{}` |
+
+The first two exist while a namespace has [activity](../../guides/activity/), and the last one while there are [statuses](../../guides/status/).
 
 ## Several calls at once
 
@@ -146,15 +181,15 @@ Clients get the same codes as the backend. After a temporary error, the same com
 | --- | --- |
 | `100` | Internal error, for example because your backend or your identity provider did not answer. Temporary |
 | `102` | The namespace of the channel is not configured |
-| `103` | Not allowed. For the backend: the API key does not have this method or namespace |
-| `104` | A batch has a method that does not exist |
+| `103` | Not allowed. For the backend: the API key does not have this method or namespace. Temporary when a client follows the [activity](../../guides/activity/) of a channel before it is subscribed there |
+| `104` | A batch has a method that does not exist, or a client calls one that begins with `activity:` or `status:` and does not exist |
 | `105` | Already subscribed |
-| `106` | Too many subscriptions, or the replies of a batch are too large |
+| `106` | Too many subscriptions or watched users, the data of an activity is too large, or the replies of a batch are |
 | `107` | The request is not valid, for example because a field is missing |
-| `108` | The namespace does not have this feature turned on, or the server does not have it |
-| `109` | The token has expired. SDKs get a new one |
-| `110` | What was allowed has already ended |
-| `111` | Too many commands. Temporary |
+| `108` | The namespace does not have this feature turned on, or the server does not have it. The same goes for an activity or a status that is not configured |
+| `109` | The token has expired, or something that it allows has ended. SDKs get a new one |
+| `110` | What your backend has allowed has already ended |
+| `111` | Too many commands, or an activity was updated too soon. Temporary |
 | `112` | The position in the history is not valid any more |
 
 ## Disconnects
@@ -179,7 +214,7 @@ Clients get the same codes as the backend. After a temporary error, the same com
 
 Your backend can choose its own from 4000 to 4999. SDKs come back after those from 4000 to 4499.
 
-The end of a subscription has a code too. `2000` is one by the backend, and SDKs do not subscribe again. They do after `2500`, when the position in the history was lost, and after `2501`, when the subscription has expired, but only to channels to which the client has subscribed itself.
+The end of a subscription has a code too. `2000` is one by the backend, or that of a feed of [activity](../../guides/activity/#follow-what-others-do) whose channel the client has left, and SDKs do not subscribe again. They do after `2500`, when the position in the history was lost or a client may no longer watch all of the same users, and after `2501`, when the subscription has expired, but only to channels to which the client has subscribed itself.
 
 ## Health
 

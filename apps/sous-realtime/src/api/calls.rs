@@ -8,14 +8,15 @@ use serde_json::value::{RawValue, to_raw_value};
 use super::{
     pattern,
     requests::{
-        Call, ChannelRequest, ChannelsRequest, ControlRequest, Outgoing, PublishRequest, payload,
+        Call, ChannelRequest, ChannelsRequest, ControlRequest, Outgoing, PublishRequest,
+        StatusRequest, StatusUpdateRequest, payload,
     },
 };
 use crate::{
     access::{self, Extension, Grant, Overrides, is_over},
     codes::{ClientError, Disconnect, Unsubscribe},
     config::{ApiKey, ApiMethod, Namespace},
-    node::{Node, Order},
+    node::{Feed, Node, Order, Status},
     protocol::{
         Empty, ErrorReply, HistoryRequest, HistoryResult, PresenceResult, PresenceStatsResult,
         StreamPosition,
@@ -24,9 +25,9 @@ use crate::{
 
 /// A node, and the key with which the backend may use it.
 #[derive(Clone, Copy)]
-pub struct Access<'a> {
-    pub node: &'a Node,
-    pub key: &'a ApiKey,
+pub struct KeyedNode<'a> {
+    pub node: &'a Arc<Node>,
+    pub key: &'a Arc<ApiKey>,
 }
 
 /// An object with either what a call returned, under `name`, or an error.
@@ -71,6 +72,11 @@ struct ChannelInfo {
 }
 
 #[derive(Serialize)]
+struct StatusResult {
+    statuses: BTreeMap<String, Status>,
+}
+
+#[derive(Serialize)]
 struct InfoResult {
     nodes: Vec<NodeResult>,
 }
@@ -87,7 +93,7 @@ struct NodeResult {
     uptime: u32,
 }
 
-impl Access<'_> {
+impl KeyedNode<'_> {
     /// Returns the result as JSON.
     pub async fn call(
         self,
@@ -110,12 +116,14 @@ impl Access<'_> {
             Call::HistoryRemove(request) => json(&self.remove_history(request).await?),
             Call::Channels(request) => json(&self.channels(request).await?),
             Call::Info => json(&self.info().await?),
+            Call::Status(request) => json(&self.status(request).await?),
+            Call::StatusUpdate(request) => json(&self.update_status(request).await?),
         }
     }
 
     /// The settings of a channel that the key allows.
     fn namespace(&self, channel: &str) -> Result<&Namespace, ClientError> {
-        if !self.key.allows_channel(channel) {
+        if !allows_channel(self.node, self.key, channel) {
             return Err(ClientError::PERMISSION_DENIED);
         }
         self.node.namespace(channel)
@@ -168,6 +176,10 @@ impl Access<'_> {
     async fn subscribe(&self, mut request: ControlRequest) -> Result<Empty, ClientError> {
         let channel = request.channel.take().unwrap_or_default();
         self.namespace(&channel)?;
+        if self.node.feed(&channel) == Some(Feed::Status) {
+            // Nothing here says whom the client is to watch.
+            return Err(ClientError::NOT_AVAILABLE);
+        }
         let target = request.take_target()?;
         let expire_at = end(request.expire_at);
         if is_over(expire_at) {
@@ -182,6 +194,7 @@ impl Access<'_> {
             info: payload(request.info, request.b64info)?,
             data: payload(request.data, request.b64data)?,
             expire_at,
+            ids: None,
             overrides,
         };
         let order = Order::Subscribe {
@@ -235,7 +248,7 @@ impl Access<'_> {
             Order::Refresh(Extension {
                 expire_at,
                 info: info.map(|info| payload(Some(info), None)).transpose()?,
-                meta: None,
+                ..Extension::default()
             })
         };
         self.node.control(request.take_target()?, order).await?;
@@ -297,10 +310,10 @@ impl Access<'_> {
             "" => None,
             pattern => Some(pattern::compile(pattern).ok_or(ClientError::BAD_REQUEST)?),
         };
-        let key = self.key.clone();
+        let (node, key) = (Arc::clone(self.node), Arc::clone(self.key));
         let filter = move |channel: &str| {
-            let matches = regex.as_ref().is_none_or(|regex| regex.is_match(channel));
-            matches && key.allows_channel(channel)
+            let is_wanted = regex.as_ref().is_none_or(|regex| regex.is_match(channel));
+            is_wanted && allows_channel(&node, &key, channel)
         };
         let channels = self.node.channels(Arc::new(filter)).await?;
         let info = |(channel, num_clients)| (channel, ChannelInfo { num_clients });
@@ -327,12 +340,52 @@ impl Access<'_> {
         })
     }
 
+    /// The statuses of some users, also of those who are hidden from others.
+    async fn status(&self, request: StatusRequest) -> Result<StatusResult, ClientError> {
+        self.require_statuses()?;
+        let ids = request.ids.unwrap_or_default().0;
+        let statuses = ids.into_iter().map(|id| {
+            let status = self.node.statuses.current(&id);
+            (id, status)
+        });
+        Ok(StatusResult {
+            statuses: statuses.collect(),
+        })
+    }
+
+    async fn update_status(&self, request: StatusUpdateRequest) -> Result<Empty, ClientError> {
+        self.require_statuses()?;
+        let id = request.id.filter(|id| !id.is_empty());
+        let (Some(id), Some(is_hidden)) = (id, request.hidden) else {
+            return Err(ClientError::BAD_REQUEST);
+        };
+        self.node.statuses.hide(&id, is_hidden);
+        Ok(Empty {})
+    }
+
+    fn require_statuses(&self) -> Result<(), ClientError> {
+        self.require_every_namespace()?;
+        match self.node.statuses.is_enabled() {
+            true => Ok(()),
+            false => Err(ClientError::NOT_AVAILABLE),
+        }
+    }
+
     /// Refuses a key that is limited to namespaces what reaches beyond them.
     fn require_every_namespace(&self) -> Result<(), ClientError> {
         match self.key.allows_every_namespace() {
             true => Ok(()),
             false => Err(ClientError::PERMISSION_DENIED),
         }
+    }
+}
+
+/// The activity in a channel belongs to the namespace of that one, and statuses to none.
+fn allows_channel(node: &Node, key: &ApiKey, channel: &str) -> bool {
+    match node.feed(channel) {
+        Some(Feed::Activity(source)) => key.allows_channel(source),
+        Some(Feed::Status) => key.allows_every_namespace(),
+        None => key.allows_channel(channel),
     }
 }
 

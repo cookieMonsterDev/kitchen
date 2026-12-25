@@ -1,12 +1,16 @@
 //! What the shards of a node share: the channels with their history and presence, and the way to
 //! reach other shards.
 
+mod activity;
+mod agenda;
 mod broadcast;
 mod channels;
 mod control;
+mod feed;
 mod inbox;
 mod memory;
 mod stats;
+mod status;
 mod stripes;
 #[cfg(test)]
 pub mod testing;
@@ -32,20 +36,26 @@ use crate::{
     auth::Auth,
     backend::Backend,
     codes::ClientError,
-    config::{AllowedOrigins, Limits, Namespace, Namespaces, Timeouts},
+    config::{
+        ActivityKind, AllowedOrigins, Limits, Namespace, Namespaces, StatusSettings, Timeouts,
+    },
     protocol::{
         ClientInfo, HistoryRequest, HistoryResult, Presence, PresenceResult, PresenceStatsResult,
         Publication, Push, StreamPosition,
     },
     shard::SessionId,
 };
+use activity::{Activities, Changes};
+pub use activity::{Actor, Entry};
 pub use broadcast::Broadcast;
 use channels::Channels;
 pub use control::{Control, Order, Target};
+pub use feed::{Feed, STATUS_CHANNEL, activity_channel};
 use inbox::Outbox;
 pub use inbox::{Arrival, ChannelFilter, Inbox, ShardMessage};
 use memory::Memory;
 pub use stats::{Counter, CountersBy, Stats};
+pub use status::{Status, Statuses, to_json as status_json};
 pub use users::User;
 use users::Users;
 
@@ -68,6 +78,7 @@ pub struct NodeConfig {
     pub allow_anonymous: bool,
     pub allowed_origins: AllowedOrigins,
     pub personal_namespace: Option<String>,
+    pub statuses: StatusSettings,
     pub timeouts: Timeouts,
     pub limits: Limits,
 }
@@ -121,6 +132,14 @@ pub struct Node {
     started_at: Instant,
     memory: Memory,
     pub channels: Channels,
+    activities: Activities,
+    pub statuses: Statuses,
+    /// The users whose statuses somebody watches, as if they were channels.
+    pub watched: Channels,
+    /// The settings of all [`Feed::Activity`].
+    activity_feed: Namespace,
+    /// The settings of [`Feed::Status`].
+    status_feed: Namespace,
     shards: Vec<Outbox>,
     is_congested: AtomicBool,
     /// Tells those who wait that the node is no longer congested.
@@ -140,6 +159,14 @@ impl Node {
             users: Users::default(),
             connects: Semaphore::new(config.limits.connects_in_progress.get()),
             memory: Memory::new(config.limits.idle_channels),
+            activities: Activities::default(),
+            statuses: Statuses::new(&config.statuses),
+            watched: Channels::default(),
+            activity_feed: Namespace::default(),
+            status_feed: Namespace {
+                subscribe: config.statuses.watch,
+                ..Namespace::default()
+            },
             config,
             auth,
             backend,
@@ -155,12 +182,34 @@ impl Node {
 
     /// Finds the settings of a channel.
     pub fn namespace(&self, channel: &str) -> Result<&Namespace, ClientError> {
+        let feed = self.feed(channel);
+        let channel = match feed {
+            Some(Feed::Activity(channel)) => channel,
+            _ => channel,
+        };
         let max_len = self.config.limits.channel_name_bytes.get();
         if channel.is_empty() || channel.len() > max_len || !channel.is_ascii() {
             return Err(ClientError::BAD_REQUEST);
         }
+        if feed == Some(Feed::Status) {
+            return Ok(&self.status_feed);
+        }
         let namespace = self.config.namespaces.of(channel);
-        namespace.ok_or(ClientError::UNKNOWN_CHANNEL)
+        let namespace = namespace.ok_or(ClientError::UNKNOWN_CHANNEL)?;
+        match feed {
+            Some(_) if namespace.activity.is_empty() => Err(ClientError::NOT_AVAILABLE),
+            Some(_) => Ok(&self.activity_feed),
+            None => Ok(namespace),
+        }
+    }
+
+    /// The feed with this name. While the app uses no activity or no statuses, their names are like
+    /// any other.
+    pub fn feed<'a>(&self, channel: &'a str) -> Option<Feed<'a>> {
+        Feed::of(channel).filter(|feed| match feed {
+            Feed::Activity(_) => self.config.namespaces.have_activity(),
+            Feed::Status => self.statuses.is_enabled(),
+        })
     }
 
     /// Publishes a message to the channel, whoever sent it. Returns where it is in the history, or
@@ -174,6 +223,9 @@ impl Node {
         publication: Publication,
         options: PublishOptions,
     ) -> Result<StreamPosition, ClientError> {
+        if self.feed(channel).is_some() {
+            return Err(ClientError::NOT_AVAILABLE);
+        }
         let has_history = namespace.has_history() && !options.skip_history;
         if !has_history && options.idempotency_key.is_none() {
             self.broadcast(channel, publication.into(), StreamPosition::default());
@@ -343,17 +395,85 @@ impl Node {
     /// Sends a push to every subscriber of the channel. `position` is zero without a history.
     fn broadcast(&self, channel: &str, push: Push, position: StreamPosition) {
         self.channels.with(channel, |shards| {
-            let broadcast = Arc::new(Broadcast::new(channel, push, position));
-            for shard in shards {
-                let message = ShardMessage::Broadcast(Arc::clone(&broadcast));
-                let waiting = self.shards[usize::from(*shard)].send(message);
-                if waiting > MAX_WAITING_BYTES {
-                    self.is_congested.store(true, SeqCst);
-                    // The shard may have caught up before it could see the change.
-                    self.relieve();
-                }
-            }
+            self.send(shards, Broadcast::new(channel, push, position));
         });
+    }
+
+    fn send(&self, shards: &[ShardIndex], broadcast: Broadcast) {
+        let broadcast = Arc::new(broadcast);
+        for shard in shards {
+            let message = ShardMessage::Broadcast(Arc::clone(&broadcast));
+            let waiting = self.shards[usize::from(*shard)].send(message);
+            if waiting > MAX_WAITING_BYTES {
+                self.is_congested.store(true, SeqCst);
+                // The shard may have caught up before it could see the change.
+                self.relieve();
+            }
+        }
+    }
+
+    /// Begins, renews or changes what a connection does in a channel, whose kind is given with its
+    /// settings.
+    pub async fn set_activity(
+        &self,
+        channel: &str,
+        kind: (&str, &ActivityKind),
+        connection: Uuid,
+        entry: Arc<Entry>,
+    ) -> Result<(), ClientError> {
+        self.activities.set(channel, kind, connection, entry);
+        Ok(())
+    }
+
+    /// Ends what a connection does in a channel: one kind, or everything.
+    pub async fn clear_activity(
+        &self,
+        channel: &str,
+        kind: Option<&str>,
+        actor: &Actor,
+        connection: Uuid,
+    ) -> Result<(), ClientError> {
+        self.activities.clear(channel, kind, actor, connection);
+        Ok(())
+    }
+
+    /// What is going on in a channel, as JSON, and the number of the last message about it. The
+    /// shard has to [`Self::join`] the feed before that, so that nothing is lost in between.
+    pub async fn activity(&self, channel: &str) -> Result<(Bytes, u64), ClientError> {
+        let (state, number) = self.activities.state(channel);
+        Ok((state.to_json(), number))
+    }
+
+    /// Tells those who follow a feed what changes there, again and again. The node needs this once,
+    /// on any thread.
+    pub async fn run_feeds(&self) {
+        let position = |offset| StreamPosition {
+            offset,
+            ..StreamPosition::default()
+        };
+        let push = |data: Bytes| {
+            Push::from(Publication {
+                data,
+                ..Publication::default()
+            })
+        };
+        let tell_activity = |channel: &str, number, changes: &Changes| {
+            let feed = activity_channel(channel);
+            self.channels.with(&feed, |shards| {
+                let push = push(changes.to_json());
+                self.send(shards, Broadcast::new(&feed, push, position(number)));
+            });
+        };
+        let tell_status = |user: &str, number, status: &Status| {
+            self.watched.with(user, |shards| {
+                let push = push(status::to_json([(user, status)]));
+                self.send(shards, Broadcast::about(user, push, position(number)));
+            });
+        };
+        tokio::join!(
+            self.activities.run(tell_activity, || self.admit()),
+            self.statuses.run(tell_status, || self.admit()),
+        );
     }
 
     /// Whether messages arrive faster than a shard can pass them on. Whoever brings further ones
@@ -516,6 +636,28 @@ mod tests {
         publish().await;
         node.relieve();
         assert!(!node.is_congested());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn many_changes_at_once_wait_for_the_shards() {
+        const USERS: u32 = 50_000;
+        let (node, mut inboxes) = node("[default]", 1);
+        for number in 0..USERS {
+            let user = Arc::from(number.to_string());
+            node.watched.join(&user, 0);
+            node.statuses.enter(&user, Uuid::from_u128(1), None);
+        }
+        let telling = Arc::clone(&node);
+        tokio::spawn(async move { telling.run_feeds().await });
+        let (mut messages, mut told) = (Vec::new(), 0);
+        while told < USERS as usize {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(node.waiting_bytes() < 2 * MAX_WAITING_BYTES);
+            inboxes[0].try_receive(&mut messages, usize::MAX);
+            assert!(!messages.is_empty());
+            told += messages.drain(..).len();
+            node.relieve();
+        }
     }
 
     const HISTORY: &str = r#"

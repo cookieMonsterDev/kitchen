@@ -24,6 +24,7 @@ use super::{
     schedule::Pace,
     stream::Stream,
     subscribe::Subscription,
+    tasks::Renewer,
 };
 use crate::{
     backend::{Caller, ClientHeaders},
@@ -88,6 +89,7 @@ pub struct Identity {
     pub info: RefCell<Bytes>,
     pub meta: RefCell<Bytes>,
     pub expire_at: Cell<Option<u64>>,
+    pub renewer: Cell<Renewer>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,13 +186,18 @@ impl Connection {
         }
     }
 
+    /// What others see of the client in every channel.
+    pub fn conn_info(&self) -> Bytes {
+        let info = self.identity.get().map(|identity| identity.info.borrow());
+        info.map_or_else(Bytes::new, |info| info.clone())
+    }
+
     /// What others see of the client. `channel_info` belongs to its subscription.
     pub fn info(&self, channel_info: Bytes) -> ClientInfo {
-        let info = self.identity.get().map(|identity| identity.info.borrow());
         ClientInfo {
             user: self.user_name().to_owned(),
             client: self.id.to_string(),
-            conn_info: info.map_or_else(Bytes::new, |info| info.clone()),
+            conn_info: self.conn_info(),
             chan_info: channel_info,
         }
     }

@@ -249,6 +249,7 @@ async fn reads_what_a_connection_gets() {
         "sub": "42",
         "info": {"name": "Ann"},
         "meta": {"plan": "free"},
+        "hidden": true,
         "channels": ["news", "chat:1", "news"],
         "unknown": [1],
     });
@@ -258,6 +259,7 @@ async fn reads_what_a_connection_gets() {
             info: r#"{"name":"Ann"}"#.into(),
             meta: r#"{"plan":"free"}"#.into(),
             expire_at: None,
+            is_hidden: Some(true),
         },
         data: Default::default(),
         subscriptions: vec![
@@ -287,11 +289,11 @@ async fn reads_the_options_of_subscriptions_by_the_server() {
     let options = Grant {
         info: vec![0, 1].into(),
         data: r#"{"x":1}"#.into(),
-        expire_at: None,
         overrides: Overrides {
             presence: Some(true),
             ..Overrides::default()
         },
+        ..Grant::default()
     };
     let expected = [
         ("a".to_owned(), options),
@@ -310,6 +312,7 @@ async fn reads_what_a_subscription_gets() {
         "exp": expire_at,
         "info": {"name": "Ann"},
         "b64data": "AAE=",
+        "ids": ["7", "8"],
         "override": {"join_leave": {"value": true}},
     });
     let expected = SubscriptionToken {
@@ -319,6 +322,7 @@ async fn reads_what_a_subscription_gets() {
             info: r#"{"name":"Ann"}"#.into(),
             data: vec![0, 1].into(),
             expire_at: Some(expire_at),
+            ids: Some(vec!["7".to_owned(), "8".to_owned()]),
             overrides: Overrides {
                 join_leave: Some(true),
                 ..Overrides::default()

@@ -62,8 +62,6 @@ mod tests {
             epoch: text("e"),
             offset: 5,
             data: payload(),
-            positioned: true,
-            recoverable: true,
             join_leave: true,
             tags_filter: Some(Empty {}),
             flag: 2,
@@ -76,6 +74,7 @@ mod tests {
             bytes(6, "e"),
             number(7, 5),
             bytes(8, payload()),
+            // These two are wishes that nothing here needs.
             number(9, 1),
             number(10, 1),
             number(11, 1),

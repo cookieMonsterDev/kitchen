@@ -14,25 +14,14 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::protocol::{Encoding, Publication, Push, Reply};
-
-    /// SplitMix64, with a fixed seed so that a failure repeats.
-    struct Random(u64);
+    use crate::{
+        protocol::{Encoding, Publication, Push, Reply},
+        random::Random,
+    };
 
     impl Random {
-        fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mixed = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            mixed ^ (mixed >> 31)
-        }
-
-        fn below(&mut self, limit: usize) -> usize {
-            (self.next() % limit as u64) as usize
-        }
-
         fn byte(&mut self) -> u8 {
-            self.next() as u8
+            self.below(256) as u8
         }
 
         fn mutate(&mut self, bytes: &mut Vec<u8>) {

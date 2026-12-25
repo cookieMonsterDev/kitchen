@@ -29,7 +29,7 @@ regex = "1.13.2"
 reqwest = { workspace = true, features = ["json", "rustls"] }
 rustix = { workspace = true, features = ["process", "system", "thread"] }
 rustls-pki-types = "1.16.0"
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha1 = "0.11.0"
 sha2.workspace = true
@@ -41,7 +41,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "json", "env-filter", "smallvec", "tracing-log"] }
-uuid = { workspace = true, features = ["v4", "fast-rng"] }
+uuid = { workspace = true, features = ["v4", "fast-rng", "serde"] }
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }

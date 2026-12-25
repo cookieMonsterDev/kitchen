@@ -1,15 +1,19 @@
 use std::sync::OnceLock;
 
+use super::feed::STATUS_CHANNEL;
 use crate::{
     frame::{Frame, Wire},
     protocol::{NotJson, Push, Reply, StreamPosition},
 };
 
-/// A message for all subscribers of a channel. It is encoded at most once for each [`Wire`], and
-/// all connections send the same bytes.
+/// A message for all subscribers of a channel, or for all watchers of a user. It is encoded at most
+/// once for each [`Wire`], and all connections send the same bytes.
 pub struct Broadcast {
     message: Reply,
-    /// Where the channel is after it. Zero for what is not in the history.
+    /// The user whom it is about, if it is for the watchers.
+    user: Option<Box<str>>,
+    /// Where the channel is after it. Zero for what is not in the history. In a feed it is the number
+    /// of the message, without an epoch.
     pub position: StreamPosition,
     /// About how much memory it takes.
     size: usize,
@@ -28,10 +32,24 @@ impl Broadcast {
                 }),
                 ..Reply::default()
             },
+            user: None,
             position,
             size: size_of::<Self>() + channel.len() + payload,
             frames: Default::default(),
         }
+    }
+
+    /// A status for the watchers of a user. They get it in the channel for statuses.
+    pub fn about(user: &str, push: Push, position: StreamPosition) -> Self {
+        Self {
+            user: Some(user.into()),
+            ..Self::new(STATUS_CHANNEL, push, position)
+        }
+    }
+
+    /// The user whom it is about, if it is for the watchers and not for the subscribers of a channel.
+    pub fn user(&self) -> Option<&str> {
+        self.user.as_deref()
     }
 
     pub fn channel(&self) -> &str {

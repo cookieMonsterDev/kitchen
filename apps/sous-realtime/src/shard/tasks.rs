@@ -8,7 +8,6 @@ use super::{
     Shard,
     commands::{Job, Task},
     connection::Connection,
-    subscribe::Subscription,
 };
 use crate::{
     access::{Extension, Grant, unix_seconds},
@@ -116,7 +115,7 @@ impl Shard {
             Order::Refresh(extension) => {
                 self.extend_connection(connection, extension.clone()).await;
                 connection.push(Push {
-                    refresh: Some(self.expiry(extension.expire_at, self.node.backend.refreshes())),
+                    refresh: Some(expiry(extension.expire_at, connection.renewer())),
                     ..Push::default()
                 });
                 Ok(())
@@ -136,7 +135,6 @@ impl Shard {
         let position = since.cloned().unwrap_or_default();
         let request = SubscribeRequest {
             channel: channel.to_owned(),
-            recoverable: since.is_some(),
             recover: since.is_some(),
             offset: position.offset,
             epoch: position.epoch,
@@ -205,28 +203,8 @@ impl Shard {
 
     async fn end_and_tell(&self, connection: &Connection, channel: &str, reason: &Unsubscribe) {
         self.end_subscription(connection, channel).await;
-        connection.push(Push {
-            channel: channel.to_owned(),
-            unsubscribe: Some(UnsubscribePush {
-                code: reason.code,
-                reason: reason.reason.to_owned(),
-            }),
-            ..Push::default()
-        });
-    }
-
-    /// What a client is told about the time that is left. It has nothing to do when the server
-    /// refreshes by itself.
-    pub fn expiry(&self, expire_at: Option<u64>, is_refreshed_by_server: bool) -> Expiry {
-        let Some(expire_at) = expire_at.filter(|_| !is_refreshed_by_server) else {
-            return Expiry::default();
-        };
-        let left = expire_at.saturating_sub(unix_seconds());
-        Expiry {
-            expires: true,
-            // SDKs expect at least a second.
-            ttl: u32::try_from(left.max(1)).unwrap_or(u32::MAX),
-        }
+        connection.push_unsubscribe(channel, reason);
+        self.end_bound_feed(connection, channel, reason).await;
     }
 
     /// Sets the timer for whatever of the connection expires first.
@@ -234,11 +212,11 @@ impl Shard {
         let now = unix_seconds();
         let identity = connection.identity.get();
         let own = identity.and_then(|identity| identity.expire_at.get());
-        let own = own.map(|time| check_time(time, self.node.backend.refreshes()));
+        let own = own.map(|time| connection.renewer().check_time(time));
         let subscriptions = connection.subscriptions.borrow();
         let subscriptions = subscriptions.iter().filter_map(|subscription| {
             let expire_at = subscription.expire_at?;
-            Some(check_time(expire_at, self.asks_backend(subscription)))
+            Some(subscription.renewer.check_time(expire_at))
         });
         if let Some(next) = own.into_iter().chain(subscriptions).min() {
             let after = Duration::from_secs(next.saturating_sub(now));
@@ -246,18 +224,13 @@ impl Shard {
         }
     }
 
-    fn asks_backend(&self, subscription: &Subscription) -> bool {
-        let namespace = self.node.namespace(&subscription.channel);
-        namespace.is_ok_and(|namespace| namespace.backend_renews_subscriptions)
-    }
-
     async fn check_expiry(&self, connection: &Connection) -> Result<(), Disconnect> {
         let now = unix_seconds();
-        let is_asked = self.node.backend.refreshes();
+        let renewer = connection.renewer();
         let identity = connection.identity.get();
         let own = identity.and_then(|identity| identity.expire_at.get());
-        if own.is_some_and(|time| check_time(time, is_asked) <= now) {
-            if !is_asked {
+        if own.is_some_and(|time| renewer.check_time(time) <= now) {
+            if renewer != Renewer::Backend {
                 return Err(Disconnect::EXPIRED);
             }
             let renewal = self.node.backend.refresh(&connection.caller()).await;
@@ -269,24 +242,21 @@ impl Shard {
             let subscriptions = connection.subscriptions.borrow();
             let due = subscriptions.iter().filter_map(|subscription| {
                 let expire_at = subscription.expire_at?;
-                let is_asked = self.asks_backend(subscription);
-                let is_due = check_time(expire_at, is_asked) <= now;
-                is_due.then(|| (Arc::clone(&subscription.channel), is_asked))
+                let renewer = subscription.renewer;
+                let is_due = renewer.check_time(expire_at) <= now;
+                is_due.then(|| (Arc::clone(&subscription.channel), renewer))
             });
             due.collect()
         };
         // The client is not heard before the backend has answered, so several questions go out at
         // once.
         let caller = connection.caller();
-        let extensions = due.into_iter().map(async |(channel, is_asked)| {
-            let renewal = match is_asked {
-                true => {
-                    self.node
-                        .backend
-                        .refresh_subscription(&caller, &channel)
-                        .await
-                }
-                false => Renewal::Over,
+        let extensions = due.into_iter().map(async |(channel, renewer)| {
+            let renewal = if renewer == Renewer::Backend {
+                let backend = &self.node.backend;
+                backend.refresh_subscription(&caller, &channel).await
+            } else {
+                Renewal::Over
             };
             (channel, extension(renewal))
         });
@@ -305,6 +275,25 @@ impl Shard {
     }
 }
 
+impl Connection {
+    fn renewer(&self) -> Renewer {
+        let identity = self.identity.get();
+        identity.map_or(Renewer::Nobody, |identity| identity.renewer.get())
+    }
+
+    /// Tells the client that a subscription has ended.
+    pub fn push_unsubscribe(&self, channel: &str, reason: &Unsubscribe) {
+        self.push(Push {
+            channel: channel.to_owned(),
+            unsubscribe: Some(UnsubscribePush {
+                code: reason.code,
+                reason: reason.reason.to_owned(),
+            }),
+            ..Push::default()
+        });
+    }
+}
+
 /// What the answer of the backend gives, or `None` when that is nothing.
 fn extension(renewal: Renewal) -> Option<Extension> {
     match renewal {
@@ -317,12 +306,47 @@ fn extension(renewal: Renewal) -> Option<Extension> {
     }
 }
 
-/// When something that expires needs attention: the backend is asked at once, but a client gets
-/// time to refresh it.
-fn check_time(expire_at: u64, is_asked: bool) -> u64 {
-    if is_asked {
-        expire_at
-    } else {
-        expire_at.saturating_add(GRACE)
+/// Who can give more time to a connection or a subscription.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Renewer {
+    /// It is asked once the time is over.
+    Backend,
+    /// It brings a new token.
+    Client,
+    /// What has ended has to start again, and whoever allowed it decides again.
+    Nobody,
+}
+
+impl Renewer {
+    pub fn new(is_backend_asked: bool, has_token: bool) -> Self {
+        if is_backend_asked {
+            Self::Backend
+        } else if has_token {
+            Self::Client
+        } else {
+            Self::Nobody
+        }
+    }
+
+    /// When something that expires needs attention. Only a client gets time to renew it.
+    fn check_time(self, expire_at: u64) -> u64 {
+        match self {
+            Self::Client => expire_at.saturating_add(GRACE),
+            Self::Backend | Self::Nobody => expire_at,
+        }
+    }
+}
+
+/// What a client is told about the time that is left. SDKs give up when they are to renew something
+/// without a token, so they only learn about it when they have one.
+pub fn expiry(expire_at: Option<u64>, renewer: Renewer) -> Expiry {
+    let Some(expire_at) = expire_at.filter(|_| renewer == Renewer::Client) else {
+        return Expiry::default();
+    };
+    let left = expire_at.saturating_sub(unix_seconds());
+    Expiry {
+        expires: true,
+        // SDKs expect at least a second.
+        ttl: u32::try_from(left.max(1)).unwrap_or(u32::MAX),
     }
 }

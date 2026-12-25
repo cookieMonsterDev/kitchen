@@ -13,6 +13,7 @@ use tokio::time::timeout;
 use super::{
     Shard,
     connection::{Connection, Identity, Link, Phase},
+    tasks::{Renewer, expiry},
 };
 use crate::{
     access::{Admission, Credentials, Extension, Grant, is_over},
@@ -42,6 +43,7 @@ impl Shard {
         }
         let turn = timeout(TURN_TIMEOUT, self.node.connects.acquire()).await;
         let _turn = turn.map_err(|_| Disconnect::TOO_MANY_REQUESTS)?;
+        let has_token = !request.token.is_empty();
         match self.admit(connection, request).await {
             Ok(result) => {
                 connection.phase.set(Phase::Connected);
@@ -57,6 +59,7 @@ impl Shard {
                 }
                 Ok(())
             }
+            Err(refusal) if has_token => connection.refuse(id, refusal.for_token()),
             Err(refusal) => connection.refuse(id, refusal),
         }
     }
@@ -74,8 +77,10 @@ impl Shard {
         if is_over(expire_at) {
             return Err(ClientError::EXPIRED.into());
         }
-        let expiry = self.expiry(expire_at, self.node.backend.refreshes());
-        self.identify(connection, admission.credentials)?;
+        let renewer = Renewer::new(self.node.backend.refreshes(), !request.token.is_empty());
+        let is_hidden = admission.credentials.is_hidden;
+        self.identify(connection, admission.credentials, renewer)?;
+        let expiry = expiry(expire_at, renewer);
         self.node
             .backend
             .keep_after_connect(&mut connection.headers.borrow_mut(), &request);
@@ -88,13 +93,20 @@ impl Shard {
             subscriptions.push((channel, Grant::default()));
         }
         let subs = self.subscribe_all(connection, request.subs, subscriptions);
+        let subs = subs.await?;
+        // Only now it is sure that the client gets in.
+        if let Some(user) = connection.user() {
+            self.node
+                .statuses
+                .enter(&user.name, connection.id, is_hidden);
+        }
         let mut result = ConnectResult {
             client: connection.id.to_string(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             expires: expiry.expires,
             ttl: expiry.ttl,
             data: admission.data,
-            subs: subs.await?,
+            subs,
             ping: self.node.config.timeouts.ping_interval.as_secs() as u32,
             pong: true,
             ..ConnectResult::default()
@@ -113,11 +125,14 @@ impl Shard {
     ) -> Result<Admission, Refusal> {
         if !request.token.is_empty() {
             let admission = self.node.auth.admission(&request.token).await;
-            return admission.map_err(|error| match error {
+            let mut admission = admission.map_err(|error| match error {
                 TokenError::Expired => ClientError::TOKEN_EXPIRED.into(),
                 TokenError::Invalid => Disconnect::INVALID_TOKEN.into(),
-                TokenError::Unavailable => ClientError::INTERNAL.into(),
-            });
+                TokenError::Unavailable => Refusal::from(ClientError::INTERNAL),
+            })?;
+            // The token may be from before the user was hidden, so it does not show them again.
+            admission.credentials.is_hidden.take_if(|hidden| !*hidden);
+            return Ok(admission);
         }
         if self.node.backend.admits() {
             let backend = &self.node.backend;
@@ -133,6 +148,7 @@ impl Shard {
         &self,
         connection: &Connection,
         credentials: Credentials,
+        renewer: Renewer,
     ) -> Result<(), Disconnect> {
         let name = &credentials.user;
         let user = if name.is_empty() {
@@ -151,6 +167,7 @@ impl Shard {
             info: RefCell::new(credentials.info),
             meta: RefCell::new(credentials.meta),
             expire_at: Cell::new(credentials.expire_at),
+            renewer: Cell::new(renewer),
         };
         let _ = connection.identity.set(Box::new(identity));
         Ok(())
@@ -161,6 +178,10 @@ impl Shard {
         let Some(user) = connection.user() else {
             return;
         };
+        // Until then the client was not let in, so it has no status.
+        if connection.phase.get() != Phase::New {
+            self.node.statuses.leave(&user.name, connection.id);
+        }
         self.node.users.leave(user);
         let mut users = self.users.borrow_mut();
         if let Some(connections) = users.get_mut(&user.name) {
@@ -225,9 +246,14 @@ impl Shard {
             expire_at,
             info: Some(credentials.info),
             meta: None,
+            is_hidden: credentials.is_hidden,
         };
+        let renewer = Renewer::new(self.node.backend.refreshes(), true);
+        if let Some(identity) = connection.identity.get() {
+            identity.renewer.set(renewer);
+        }
         self.extend_connection(connection, extension).await;
-        let expiry = self.expiry(expire_at, self.node.backend.refreshes());
+        let expiry = expiry(expire_at, renewer);
         Ok(RefreshResult {
             expires: expiry.expires,
             ttl: expiry.ttl,
@@ -241,6 +267,11 @@ impl Shard {
         identity.expire_at.set(extension.expire_at);
         if let Some(meta) = extension.meta {
             identity.meta.replace(meta);
+        }
+        if let Some(is_hidden) = extension.is_hidden
+            && let Some(user) = &identity.user
+        {
+            self.node.statuses.hide(&user.name, is_hidden);
         }
         if let Some(info) = extension.info
             && identity.info.replace(info.clone()) != info

@@ -63,8 +63,12 @@ async fn refuses_connections_without_a_good_token() {
     let expired = token(&json!({ "sub": "42", "exp": seconds_from_now(-1) }));
     // The client is told to get a new one.
     assert_eq!(refusal(&server, &expired).await, 109);
-    let ended = json!({ "sub": "42", "exp": seconds_from_now(9), "expire_at": 1 });
-    assert_eq!(refusal(&server, &token(&ended)).await, 110);
+    for ended in [
+        json!({ "sub": "42", "exp": seconds_from_now(9), "expire_at": 1 }),
+        json!({ "sub": "42", "subs": { "news": { "expire_at": 1 } } }),
+    ] {
+        assert_eq!(refusal(&server, &token(&ended)).await, 109);
+    }
     let for_a_subscription = token(&json!({ "sub": "42", "channel": "news" }));
     assert_eq!(refusal(&server, "").await, 3501);
     for token in ["hunter2", &forged, &for_a_subscription] {
@@ -136,7 +140,7 @@ async fn a_token_opens_a_channel() {
     let expired = channel_token("news", json!({ "exp": seconds_from_now(-1) }));
     assert_eq!(client.error("subscribe", expired).await, 109);
     let ended = channel_token("news", json!({ "expire_at": 1 }));
-    assert_eq!(client.error("subscribe", ended).await, 110);
+    assert_eq!(client.error("subscribe", ended).await, 109);
     let invalid = json!({ "channel": "news", "token": "hunter2" });
     assert_eq!(client.error("subscribe", invalid).await, 103);
 }

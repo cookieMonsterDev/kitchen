@@ -24,6 +24,7 @@ use crate::{
 const NAMESPACES: &str = "
     [default]
     [chat]
+    [chat.activity.dance]
     [with_history]
     history_size = 10
     history_ttl = '1m'
@@ -390,6 +391,9 @@ async fn a_request_has_a_limited_number_of_commands_and_channels() {
     let commands = |count: usize| json!({ "commands": vec![json!({}); count] }).to_string();
     assert_eq!(server.post("batch", commands(10_000)).await.0, 200);
     assert_eq!(server.post("batch", commands(10_001)).await.0, 400);
+    let ids = |count: usize| json!({ "ids": vec!["a"; count] }).to_string();
+    assert_eq!(server.post("status", ids(10_000)).await.0, 200);
+    assert_eq!(server.post("status", ids(10_001)).await.0, 400);
 
     let publication = |count: usize| json!({ "channels": vec!["?:"; count], "data": 1 });
     let request = publication(100_001).to_string();
@@ -491,10 +495,12 @@ async fn controls_the_connections_of_a_user() {
         info: Bytes::from(r#"{"name":"Ann"}"#),
         data: Bytes::from_static(b"x"),
         expire_at: Some(4_000_000_000),
+        ids: None,
         overrides: Overrides {
             presence: Some(true),
             join_leave: Some(false),
             force_recovery: Some(true),
+            activity: Some(true),
             ..Overrides::default()
         },
     };
@@ -517,7 +523,7 @@ async fn controls_the_connections_of_a_user() {
                 "Recover_Since": {"Offset": 7, "epoch": "e"},
                 "Override": {
                     "presence": {"value": true}, "Join_Leave": {"Value": false},
-                    "force_positioning": null,
+                    "force_positioning": null, "activity": {"value": true},
                 },
             }),
             one.clone(),
@@ -562,7 +568,7 @@ async fn controls_the_connections_of_a_user() {
             Order::Refresh(Extension {
                 expire_at: Some(4_000_000_000),
                 info: Some(Bytes::from(r#"{"a":1}"#)),
-                meta: None,
+                ..Extension::default()
             }),
         ),
         (
@@ -716,21 +722,30 @@ async fn list_channels(inbox: &mut Inbox, channels: &[(&str, u32)]) {
 
 #[tokio::test]
 async fn lists_the_channels_that_the_pattern_and_the_key_allow() {
-    let channels = [("news", 1), ("chat:1", 2), ("chat:22", 3), ("binary:1", 4)];
+    let channels = [
+        ("news", 1),
+        ("chat:1", 2),
+        ("chat:22", 3),
+        ("binary:1", 4),
+        ("activity:chat:1", 5),
+        ("status", 6),
+    ];
     let count = |clients: u32| json!({"num_clients": clients});
     let all = json!({
         "news": count(1), "chat:1": count(2), "chat:22": count(3), "binary:1": count(4),
+        "activity:chat:1": count(5), "status": count(6),
     });
     let chat = json!({"chat:1": count(2), "chat:22": count(3)});
+    let with_feed = json!({"chat:1": count(2), "chat:22": count(3), "activity:chat:1": count(5)});
     for (limits, body, expected) in [
         ("", json!({}), all.clone()),
         ("", json!({"pattern": ""}), all),
         ("", json!({"Pattern": "chat:*"}), chat.clone()),
         ("", json!({"pattern": "nobody:*"}), json!({})),
-        ("namespaces = ['chat']", json!({}), chat),
+        ("namespaces = ['chat']", json!({}), with_feed),
         (
             "namespaces = ['chat']",
-            json!({"pattern": "*:1"}),
+            json!({"pattern": "chat:1"}),
             json!({"chat:1": count(2)}),
         ),
         (
@@ -822,7 +837,7 @@ async fn answers_the_commands_of_a_batch_in_order() {
 }
 
 /// A request to every method that would succeed with a key that has no limits.
-fn valid_requests() -> [(ApiMethod, Value); 11] {
+fn valid_requests() -> [(ApiMethod, Value); 13] {
     let channel = |name: &str| json!({"channel": name});
     [
         (ApiMethod::Publish, json!({"channel": "chat:1", "data": 1})),
@@ -839,6 +854,8 @@ fn valid_requests() -> [(ApiMethod, Value); 11] {
         (ApiMethod::History, channel("with_history:1")),
         (ApiMethod::HistoryRemove, channel("with_history:1")),
         (ApiMethod::Info, json!({})),
+        (ApiMethod::Status, json!({"ids": ["42"]})),
+        (ApiMethod::StatusUpdate, json!({"id": "42", "hidden": true})),
     ]
 }
 
@@ -888,6 +905,8 @@ async fn a_key_may_reach_only_its_namespaces() {
             ApiMethod::Disconnect
                 | ApiMethod::Refresh
                 | ApiMethod::Info
+                | ApiMethod::Status
+                | ApiMethod::StatusUpdate
                 | ApiMethod::Presence
                 | ApiMethod::PresenceStats
         );
@@ -900,6 +919,14 @@ async fn a_key_may_reach_only_its_namespaces() {
             !is_allowed(&mut server, ApiMethod::Publish, &request).await,
             "{channel}"
         );
+    }
+    // A feed belongs to the namespace that it is about.
+    let subscribe = json!({"channel": "activity:chat:1", "user": "42"});
+    assert!(is_allowed(&mut server, ApiMethod::Subscribe, &subscribe).await);
+    for channel in ["activity:a", "activity", "status"] {
+        let subscribe = json!({"channel": channel, "user": "42"});
+        let is_allowed = is_allowed(&mut server, ApiMethod::Subscribe, &subscribe).await;
+        assert!(!is_allowed, "{channel}");
     }
     let body = json!({"channels": ["a", "chat:1"], "data": 1});
     let expected = json!({"result": {"responses": [denied(), {"result": {}}]}});

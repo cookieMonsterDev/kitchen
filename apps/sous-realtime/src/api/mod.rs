@@ -31,7 +31,7 @@ use crate::{
     protocol::ErrorReply,
     telemetry::Telemetry,
 };
-use calls::{Access, Answer};
+use calls::{Answer, KeyedNode};
 use requests::{BatchRequest, Command, MAX_CHANNELS};
 
 /// Calls of one batch that are made at the same time. Each can have a large answer.
@@ -117,12 +117,12 @@ async fn answer(
     let Ok(call) = requests::read(method, &body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let access = Access {
+    let keyed = KeyedNode {
         node: &node,
         key: &caller.key,
     };
     let result = match call {
-        Some(call) => access.call(method, call).await,
+        Some(call) => keyed.call(method, call).await,
         None => Err(ClientError::BAD_REQUEST),
     };
     match result {
@@ -173,7 +173,7 @@ async fn batch(State(node): State<Arc<Node>>, caller: Caller, body: Bytes) -> Re
     if commands.iter().map(Command::channels).sum::<usize>() > MAX_CHANNELS {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let access = Access {
+    let keyed = KeyedNode {
         node: &node,
         key: &caller.key,
     };
@@ -189,7 +189,7 @@ async fn batch(State(node): State<Arc<Node>>, caller: Caller, body: Bytes) -> Re
                 result: Err(ClientError::LIMIT_EXCEEDED),
             },
             Some((method, call)) => {
-                let result = access.call(method, call).await;
+                let result = keyed.call(method, call).await;
                 let len = result.as_ref().map_or(0, |answer| answer.get().len());
                 used_bytes.fetch_add(len, Relaxed);
                 let name = method.name();

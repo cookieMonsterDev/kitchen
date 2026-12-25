@@ -58,10 +58,12 @@ pub enum ApiMethod {
     HistoryRemove,
     Channels,
     Info,
+    Status,
+    StatusUpdate,
 }
 
 impl ApiMethod {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Publish,
         Self::Broadcast,
         Self::Subscribe,
@@ -74,6 +76,8 @@ impl ApiMethod {
         Self::HistoryRemove,
         Self::Channels,
         Self::Info,
+        Self::Status,
+        Self::StatusUpdate,
     ];
 
     pub fn name(self) -> &'static str {
@@ -90,6 +94,8 @@ impl ApiMethod {
             Self::HistoryRemove => "history_remove",
             Self::Channels => "channels",
             Self::Info => "info",
+            Self::Status => "status",
+            Self::StatusUpdate => "status_update",
         }
     }
 }

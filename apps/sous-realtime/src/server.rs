@@ -42,6 +42,7 @@ pub async fn run(config: Config, telemetry: &Telemetry) -> anyhow::Result<()> {
         allow_anonymous: config.allow_anonymous,
         allowed_origins: config.allowed_origins,
         personal_namespace: config.personal_namespace,
+        statuses: config.statuses,
         timeouts: config.timeouts,
         limits: config.limits,
     };
@@ -53,6 +54,8 @@ pub async fn run(config: Config, telemetry: &Telemetry) -> anyhow::Result<()> {
     let api = Api::new(Arc::clone(&node), config.api_keys, telemetry);
     let cleaned = Arc::clone(&node);
     tokio::spawn(async move { cleaned.clean_up().await });
+    let feeding = Arc::clone(&node);
+    tokio::spawn(async move { feeding.run_feeds().await });
     let stop = CancellationToken::new();
     let mut shards = JoinSet::new();
     for (index, (listener, inbox)) in (0..).zip(listeners.into_iter().zip(inboxes)) {

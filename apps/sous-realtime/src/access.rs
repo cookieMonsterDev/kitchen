@@ -31,6 +31,8 @@ pub struct Credentials {
     pub meta: Bytes,
     /// The Unix time in seconds at which they end, unless they are refreshed.
     pub expire_at: Option<u64>,
+    /// Whether others may not know the status of the user. `None` changes nothing.
+    pub is_hidden: Option<bool>,
 }
 
 /// Lets a client subscribe to a channel. The JSON is that of subscription tokens and of the answers
@@ -45,6 +47,8 @@ pub struct Grant {
     pub data: Bytes,
     /// The Unix time in seconds at which the subscription ends, unless it is refreshed.
     pub expire_at: Option<u64>,
+    /// The users whose status the client may see, if that is what it subscribes to.
+    pub ids: Option<Vec<String>>,
     pub overrides: Overrides,
 }
 
@@ -62,6 +66,9 @@ pub struct Overrides {
     pub force_positioning: Option<bool>,
     #[serde(deserialize_with = "bool_value")]
     pub force_recovery: Option<bool>,
+    /// Whether the client may say what it does in the channel.
+    #[serde(deserialize_with = "bool_value")]
+    pub activity: Option<bool>,
 }
 
 /// New credentials for a connection, or a longer time for a subscription.
@@ -72,6 +79,8 @@ pub struct Extension {
     pub info: Option<Bytes>,
     /// Replaces the earlier one. Only connections have it.
     pub meta: Option<Bytes>,
+    /// Changes whether others may not know the status of the user. Only connections have it.
+    pub is_hidden: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -82,6 +91,7 @@ struct GrantFields {
     data: Option<Box<RawValue>>,
     b64data: Option<String>,
     expire_at: Option<u64>,
+    ids: Option<Vec<String>>,
     r#override: Option<Overrides>,
 }
 
@@ -93,6 +103,7 @@ impl TryFrom<GrantFields> for Grant {
             info: payload(fields.info, fields.b64info)?,
             data: payload(fields.data, fields.b64data)?,
             expire_at: end(fields.expire_at),
+            ids: fields.ids,
             overrides: fields.r#override.unwrap_or_default(),
         })
     }
@@ -163,7 +174,11 @@ mod tests {
                 "info": {"name": "Ann"},
                 "b64data": "AAE=",
                 "expire_at": 1700000000,
-                "override": {"presence": {"value": true}, "join_leave": {}, "force_recovery": null}
+                "ids": ["7"],
+                "override": {
+                    "presence": {"value": true}, "join_leave": {}, "force_recovery": null,
+                    "activity": {"value": false}
+                }
             }"#,
         )
         .unwrap();
@@ -171,9 +186,11 @@ mod tests {
             info: Bytes::from_static(br#"{"name": "Ann"}"#),
             data: Bytes::from_static(&[0, 1]),
             expire_at: Some(1_700_000_000),
+            ids: Some(vec!["7".to_owned()]),
             overrides: Overrides {
                 presence: Some(true),
                 join_leave: Some(false),
+                activity: Some(false),
                 ..Overrides::default()
             },
         };

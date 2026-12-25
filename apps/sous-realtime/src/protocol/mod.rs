@@ -401,10 +401,6 @@ pub struct SubscribeRequest {
     #[prost(bytes = "bytes", tag = "8")]
     #[serde(with = "json::raw")]
     pub data: Bytes,
-    #[prost(bool, tag = "9")]
-    pub positioned: bool,
-    #[prost(bool, tag = "10")]
-    pub recoverable: bool,
     #[prost(bool, tag = "11")]
     pub join_leave: bool,
     /// A filter by tags, which this server does not have. It only notices that there is one.

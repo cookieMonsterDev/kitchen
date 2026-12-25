@@ -81,6 +81,7 @@ struct ConnectFields {
     channels: Option<Vec<String>>,
     subs: Option<BTreeMap<String, Option<Grant>>>,
     meta: Option<Box<RawValue>>,
+    hidden: Option<bool>,
 }
 
 impl TryFrom<ConnectFields> for ConnectResult {
@@ -93,6 +94,7 @@ impl TryFrom<ConnectFields> for ConnectResult {
                 info: payload(fields.info, fields.b64info)?,
                 meta: payload(fields.meta, None)?,
                 expire_at: end(fields.expire_at),
+                is_hidden: fields.hidden,
             },
             data: payload(fields.data, fields.b64data)?,
             subscriptions: chosen_channels(fields.channels, fields.subs),
@@ -116,6 +118,7 @@ struct RefreshFields {
     info: Option<Box<RawValue>>,
     b64info: Option<String>,
     meta: Option<Box<RawValue>>,
+    hidden: Option<bool>,
 }
 
 impl TryFrom<RefreshFields> for RefreshResult {
@@ -128,6 +131,7 @@ impl TryFrom<RefreshFields> for RefreshResult {
                 expire_at: end(fields.expire_at),
                 info: not_empty(payload(fields.info, fields.b64info)?),
                 meta: not_empty(payload(fields.meta, None)?),
+                is_hidden: fields.hidden,
             },
         })
     }

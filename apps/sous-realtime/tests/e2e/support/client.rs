@@ -91,6 +91,16 @@ impl Client {
         code.unwrap_or_else(|| panic!("{method}: {reply}"))
     }
 
+    /// Calls an RPC method. Returns its data, or the code of the error.
+    pub async fn rpc(&mut self, method: &str, data: Value) -> Result<Value, u64> {
+        let request = json!({ "method": method, "data": data });
+        let mut reply = self.call("rpc", request).await;
+        match reply["error"]["code"].as_u64() {
+            Some(code) => Err(code),
+            None => Ok(reply["rpc"]["data"].take()),
+        }
+    }
+
     pub async fn send(&mut self, command: Value) {
         self.send_text(command.to_string()).await;
     }

@@ -41,7 +41,7 @@ What tells the server which connection a request belongs to, when a client sends
 _Avoid_: using it for a connection
 
 **Expiry**:
-The end of the time for which a connection or a subscription was allowed. It can be refreshed before.
+The end of the time for which a connection or a subscription was allowed. The client can renew it with a new token, or the backend can. Without either, it has to start again.
 _Avoid_: timeout
 
 ## Channels
@@ -93,6 +93,40 @@ _Avoid_: roster
 **Personal channel**:
 A channel for one user, to which the server subscribes all connections of that user.
 _Avoid_: private channel
+
+## Activity and status
+
+**Activity**:
+What somebody is doing in a channel right now. It ends by itself when nobody renews it, and is never stored.
+_Avoid_: event, indicator
+
+**Kind**:
+A sort of activity, with a name and settings that the app chose, such as `typing`.
+_Avoid_: type
+
+**Actor**:
+Who has an activity: a user with all their connections, or one anonymous connection.
+_Avoid_: author
+
+**Status**:
+Whether and how a user is there, combined from all their connections. The app names the statuses, except `offline`.
+_Avoid_: presence (that is about one channel), state
+
+**Hidden**:
+Said of a user whom others see as offline, whatever the truth is.
+_Avoid_: invisible
+
+**Feed**:
+A channel whose messages come from the server itself: the activity of another channel, or statuses.
+_Avoid_: system channel
+
+**Follow**:
+To subscribe to the feed with the activity of a channel.
+_Avoid_: observe
+
+**Watch**:
+To subscribe to the statuses of some users.
+_Avoid_: follow (that is for activity)
 
 ## Protocol
 

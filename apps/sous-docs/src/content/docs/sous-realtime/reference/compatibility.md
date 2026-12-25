@@ -8,7 +8,7 @@ sous-realtime implements the client protocol and the server API of Centrifugo fr
 
 ## SDKs
 
-[More than 270 tests](https://github.com/cookieMonsterDev/kitchen/tree/master/apps/sous-realtime/tests/sdk) use the server with unmodified SDKs. The same tests also pass with Centrifugo, so they expect what it does.
+[More than 270 tests](https://github.com/cookieMonsterDev/kitchen/tree/master/apps/sous-realtime/tests/sdk) use the server with unmodified SDKs. The same tests also pass with Centrifugo, so they expect what it does. The exceptions are those for what is [only here](#only-here).
 
 | SDK | Version | What it uses |
 | --- | --- | --- |
@@ -40,18 +40,23 @@ The other official SDKs speak the same protocol and should work, but are not tes
 | Filters by tags on a subscription | Missing. The error `107` answers them, as in Centrifugo without the option |
 | Map subscriptions, shared polling | Missing. The error `103` answers them |
 
+## Only here
+
+[Activity](../../guides/activity/) and [status](../../guides/status/) are not in the free Centrifugo. They need no SDK of their own, because clients use them with RPC calls and ordinary subscriptions. The server SDKs have no functions for `status` and `status_update` of the server API, so call these with an ordinary HTTP request.
+
 ## Channels and access
 
 | Feature | |
 | --- | --- |
 | Namespaces, user-limited channels with `#` | Same. The characters cannot be changed |
-| Private channels with `$` | The `$` means nothing. A channel needs a token when the option [`subscribe`](../../guides/channels/#who-may-do-what) of its namespace lets nobody in, which is the default |
+| Private channels with `$` | The `$` means nothing. A channel needs a token when the option [`subscribe`](../../guides/channels/#who-may-do-what) of its namespace lets nobody in, which is the default. The name of a namespace cannot have a `$`, so rename channels such as `$chat:1` |
 | Personal channels | Same, with a setting of its own. A user gets none when the name of the channel would not be possible, or would stand for several users because of a comma. `single_connection` is missing |
 | Tokens with HMAC, RSA, ECDSA and Ed25519, and JWKS | Same algorithms. A HMAC secret needs at least 32 bytes and an RSA key 2048 bits. Templates in the JWKS address and `user_id_claim` are missing |
-| Claims of tokens | Same, without `caps`. When a token has both `channels` and `subs`, both count |
+| Claims of tokens | Same, without `caps`. When a token has both `channels` and `subs`, both count. When a channel in `subs` has an `expire_at`, the client connects again at that time, with a new token |
 | Questions to the backend (proxy events) through HTTP | Same format. All RPC methods go to one endpoint, and all namespaces to the same one |
 | Backend that answers with a status | `401` and `403` refuse. Every other status except `200` is a failure |
 | The same through gRPC, and `subscribe_stream` | Missing |
+| `expire_at` in the answer about `connect` or `subscribe`, without the questions `refresh` or `sub_refresh` | The connection or the subscription ends at that time, and the SDK starts it again. In Centrifugo the client needs a token then |
 | A connect question without a result | Always closed with `3501`. Centrifugo can let the client in as anonymous |
 | Redirects of the backend | Not followed |
 | Origins | Same patterns. A page from the same host is allowed without a setting when the browser says so |

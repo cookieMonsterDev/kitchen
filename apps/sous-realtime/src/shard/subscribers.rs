@@ -28,12 +28,12 @@ struct Subscriber {
     connection: Rc<Connection>,
     /// Publications up to this offset are not for this subscriber.
     after: u64,
-    kind: Kind,
+    interest: Interest,
 }
 
 /// What a subscriber wants to know.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Kind {
+pub struct Interest {
     pub takes_joins: bool,
     /// Whether the client keeps its position in the history, and so must not miss a publication
     /// without being told.
@@ -52,12 +52,17 @@ impl Channels {
 
     /// Adds a subscriber, and returns its place. A positioned one gets no publications until
     /// [`Self::set_position`].
-    pub fn add(&mut self, channel: &Arc<str>, connection: &Rc<Connection>, kind: Kind) -> usize {
+    pub fn add(
+        &mut self,
+        channel: &Arc<str>,
+        connection: &Rc<Connection>,
+        interest: Interest,
+    ) -> usize {
         let channel = self.0.entry(Arc::clone(channel)).or_default();
         channel.group(connection.wire).insert(Subscriber {
             connection: Rc::clone(connection),
-            after: if kind.is_positioned { NONE } else { 0 },
-            kind,
+            after: if interest.is_positioned { NONE } else { 0 },
+            interest,
         })
     }
 
@@ -97,14 +102,15 @@ impl Channels {
         outdated
     }
 
-    /// Queues a message for the subscribers that want it, and calls `then` for each. Returns those
-    /// that cannot get it, because their positions belong to another epoch.
+    /// Queues a message for the subscribers of `channel` that want it, and calls `then` for each.
+    /// Returns those that cannot get it, because their positions belong to another epoch.
     pub fn broadcast(
         &mut self,
+        channel: &str,
         broadcast: &Broadcast,
         mut then: impl FnMut(&Rc<Connection>),
     ) -> Vec<Rc<Connection>> {
-        let Some(channel) = self.0.get_mut(broadcast.channel()) else {
+        let Some(channel) = self.0.get_mut(channel) else {
             return Vec::new();
         };
         let position = &broadcast.position;
@@ -122,7 +128,7 @@ impl Channels {
         };
         for group in &channel.groups {
             let wanted = group.subscribers.iter().filter(|(_, subscriber)| {
-                offset > subscriber.after && (subscriber.kind.takes_joins || !is_join)
+                offset > subscriber.after && (subscriber.interest.takes_joins || !is_join)
             });
             let mut frame = None;
             for (_, subscriber) in wanted {
@@ -177,7 +183,7 @@ impl Channel {
             .iter_mut()
             .flat_map(|group| &mut group.subscribers);
         subscribers
-            .filter(|(_, subscriber)| subscriber.kind.is_positioned && subscriber.after != NONE)
+            .filter(|(_, subscriber)| subscriber.interest.is_positioned && subscriber.after != NONE)
             .map(|(_, subscriber)| {
                 subscriber.after = NONE;
                 Rc::clone(&subscriber.connection)
@@ -233,7 +239,8 @@ mod tests {
     /// The places of the connections that get the message, and of those whose position is lost.
     fn broadcast(channels: &mut Channels, broadcast: &Broadcast) -> (Vec<usize>, Vec<usize>) {
         let mut receivers = Vec::new();
-        let outdated = channels.broadcast(broadcast, |connection| receivers.push(connection.place));
+        let receive = |connection: &Rc<Connection>| receivers.push(connection.place);
+        let outdated = channels.broadcast(CHANNEL, broadcast, receive);
         let outdated = outdated.iter().map(|connection| connection.place);
         (receivers, outdated.collect())
     }
@@ -243,12 +250,12 @@ mod tests {
         run_on_a_shard(async {
             let mut channels = Channels::default();
             let name = Arc::from(CHANNEL);
-            let kind = Kind {
+            let interest = Interest {
                 takes_joins: false,
                 is_positioned: true,
             };
-            let positioned = channels.add(&name, &connection(1).await, kind);
-            channels.add(&name, &connection(2).await, Kind::default());
+            let positioned = channels.add(&name, &connection(1).await, interest);
+            channels.add(&name, &connection(2).await, Interest::default());
 
             // It has not read the history yet, which will have this one.
             let result = broadcast(&mut channels, &publication(4, "a"));
@@ -283,13 +290,13 @@ mod tests {
         run_on_a_shard(async {
             let mut channels = Channels::default();
             let name = Arc::from(CHANNEL);
-            let kind = Kind {
+            let interest = Interest {
                 takes_joins: false,
                 is_positioned: true,
             };
-            let first = channels.add(&name, &connection(1).await, kind);
+            let first = channels.add(&name, &connection(1).await, interest);
             channels.set_position(CHANNEL, (Wire::WebSocketJson, first), 7, "a");
-            channels.add(&name, &connection(2).await, Kind::default());
+            channels.add(&name, &connection(2).await, Interest::default());
 
             let result = broadcast(&mut channels, &publication(1, "b"));
             assert_eq!(result, (vec![2], vec![1]));
@@ -298,9 +305,9 @@ mod tests {
             assert_eq!(result, (vec![2], vec![]));
 
             // A new subscriber can be the first to see the epoch, too.
-            let third = channels.add(&name, &connection(3).await, kind);
+            let third = channels.add(&name, &connection(3).await, interest);
             channels.set_position(CHANNEL, (Wire::WebSocketJson, third), 2, "b");
-            let fourth = channels.add(&name, &connection(4).await, kind);
+            let fourth = channels.add(&name, &connection(4).await, interest);
             let subscriber = (Wire::WebSocketJson, fourth);
             let outdated = channels.set_position(CHANNEL, subscriber, 1, "c");
             let outdated: Vec<_> = outdated.iter().map(|connection| connection.place).collect();

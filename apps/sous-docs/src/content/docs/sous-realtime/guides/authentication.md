@@ -58,11 +58,14 @@ client.connect();
 | `meta` | JSON for your backend, which gets it with the questions that have [`include_meta`](../../reference/configuration/#backend). Other clients do not see it, but whoever has the token can read it |
 | `channels` | A list of [channels to which the server subscribes](../channels/#channels-that-the-server-chooses) the client |
 | `subs` | More of these channels, with options: an object with an object for each channel, such as `{"news": {"info": {}, "data": {}}}` |
+| `hidden` | Whether others see the user as [offline](../status/#hide-somebody). Without it nothing changes, and `false` only counts when the client renews its token |
 | `aud`, `iss` | Checked against `SOUS_REALTIME_TOKEN_AUDIENCE` and `SOUS_REALTIME_TOKEN_ISSUER`, if they are set |
+
+When a client renews its token, the new times, `info` and `hidden` apply. The new token must have the same `sub`, and its `meta`, `channels` and `subs` change nothing.
 
 ### Token for a subscription
 
-A token can also let a user subscribe to one channel. It has `sub` with the same user, and `channel`. `exp`, `expire_at` and `info` work as above, `data` is JSON for the client, and `override` changes [options of the namespace](../../reference/configuration/#namespaces) for this subscription, such as `{"presence": {"value": true}}`.
+A token can also let a user subscribe to one channel. It has `sub` with the same user, and `channel`. `exp`, `expire_at` and `info` work as above, `data` is JSON for the client, and `override` changes [options of the namespace](../../reference/configuration/#namespaces) for this subscription, such as `{"presence": {"value": true}}`. For the channel `status`, `ids` lists [whom the user may watch](../status/#who-may-watch-whom). A renewed token changes the times, `info`, and in `override` only `activity`. It can take `ids` away.
 
 ```js
 const subscription = client.newSubscription("chat:room-1", {
@@ -111,8 +114,8 @@ url = "https://app.example.com/realtime/rpc"
 | --- | --- | --- |
 | `connect` | A client without a token connects | The table |
 | `refresh` | The time of a connection is over | The table |
-| `rpc` | A client calls an RPC method | The table |
-| `subscribe` | A client without a token subscribes | `subscribe = "backend"` in the [namespace](../../reference/configuration/#namespaces) |
+| `rpc` | A client calls an RPC method, except [those of the server](../../reference/api/#calls-of-clients) | The table |
+| `subscribe` | A client without a token subscribes | `subscribe = "backend"` in the [namespace](../../reference/configuration/#namespaces), and [`SOUS_REALTIME_WATCH_STATUSES=backend`](../status/#who-may-watch-whom) for the channel `status` |
 | `publish` | A client publishes | `publish = "backend"` in the namespace |
 | `sub_refresh` | The time of a subscription is over | `backend_renews_subscriptions = true` in the namespace |
 
@@ -140,16 +143,18 @@ Answer with the status `401` or `403` to refuse, or with `200` and one of these:
 | `{"error": {"code": 1000, "message": "…"}}` | The command fails with this error |
 | `{"disconnect": {"code": 4500, "reason": "…"}}` | The connection ends. The client comes back after codes below 3500 and between 4000 and 4499 |
 
-A refused command fails with the error `103`, and a refused `connect` closes the connection. The questions `refresh` and `sub_refresh` belong to no command. There, a refusal, an `error` and a `disconnect` mean the same as `"expired": true`, and the client comes back.
+A refused command fails with the error `103`. When that was `connect`, SDKs close the connection and do not come back by themselves. The questions `refresh` and `sub_refresh` belong to no command. There, a refusal, an `error` and a `disconnect` mean the same as `"expired": true`, and the client comes back.
 
 | Question | Fields of the result |
 | --- | --- |
-| `connect` | `user`, `info`, `meta`, `data`, `channels`, `subs` and `expire_at`, as in a [token](#claims-of-a-connection). A result is required, and one without a `user` lets the client in as anonymous |
-| `subscribe` | `info`, `data`, `expire_at` and `override`, as in a [token for a subscription](#token-for-a-subscription) |
+| `connect` | `user`, `info`, `meta`, `data`, `channels`, `subs`, `hidden` and `expire_at`, as in a [token](#claims-of-a-connection), but here `"hidden": false` counts too. A result is required, and one without a `user` lets the client in as anonymous |
+| `subscribe` | `info`, `data`, `expire_at`, `override` and `ids`, as in a [token for a subscription](#token-for-a-subscription) |
 | `publish` | `data` replaces what the client sent. `skip_history`, `tags`, `idempotency_key`, `version` and `version_epoch` are those of the [server API](../../reference/api/#publish) |
 | `rpc` | `data` for the client |
-| `refresh` | `expire_at`, which is required, or `"expired": true` to end the connection. `info` and `meta` replace the earlier ones |
+| `refresh` | `expire_at`, which is required, or `"expired": true` to end the connection. `info`, `meta` and `hidden` replace the earlier ones |
 | `sub_refresh` | `expire_at`, or `"expired": true` to end the subscription. `info` replaces the earlier one |
+
+What your backend allows until `expire_at` has to start again after that: the connection or the subscription ends, the SDK comes back by itself, and your backend gets the question `connect` or `subscribe` again. With `refresh` or `sub_refresh` it goes on without an interruption instead.
 
 ### Headers
 

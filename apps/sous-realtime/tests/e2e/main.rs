@@ -1,5 +1,6 @@
 //! Black-box tests of the running server. They rely only on what sous-docs promises.
 
+mod activity;
 mod backend;
 mod channels;
 mod connections;
@@ -7,6 +8,7 @@ mod control;
 mod history;
 mod limits;
 mod publications;
+mod status;
 mod support;
 mod telemetry;
 mod tokens;

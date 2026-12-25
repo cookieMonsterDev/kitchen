@@ -5,7 +5,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering::SeqCst},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use crate::support::{
-    CONTENT_MARKER, Client, Server, ServerConfig, seconds_from_now, serve, wait_until,
+    CONTENT_MARKER, Client, Server, ServerConfig, seconds_from_now, serve, token, wait_until,
 };
 
 const NAMESPACES: &str = "[default]
@@ -35,8 +35,23 @@ type Questions = Arc<Mutex<Vec<(String, Value)>>>;
 /// What the backend says to a question.
 type Answers = fn(&str, &Value) -> Response;
 
+/// All events.
+const EVERYTHING: [&str; 6] = [
+    "connect",
+    "refresh",
+    "subscribe",
+    "sub_refresh",
+    "publish",
+    "rpc",
+];
+
 /// Runs a server that asks this backend about everything.
 async fn start(answers: Answers) -> (Server, Questions) {
+    start_with(NAMESPACES, &EVERYTHING, answers).await
+}
+
+/// Runs a server that asks this backend about these events.
+async fn start_with(namespaces: &str, events: &[&str], answers: Answers) -> (Server, Questions) {
     let questions = Questions::default();
     let answer = async move |State(questions): State<Questions>,
                              Path(event): Path<String>,
@@ -54,15 +69,7 @@ async fn start(answers: Answers) -> (Server, Questions) {
     };
     let router = Router::new().route("/{event}", axum::routing::post(answer));
     let backend = serve(router.with_state(Arc::clone(&questions))).await;
-    let endpoints = [
-        "connect",
-        "refresh",
-        "subscribe",
-        "sub_refresh",
-        "publish",
-        "rpc",
-    ];
-    let endpoints = endpoints.map(|event| {
+    let endpoints = events.iter().map(|event| {
         format!(
             "[{event}]\nurl = \"{backend}/{event}\"\ntimeout = \"5s\"\n\
              forward_claimed_headers = [\"X-Tenant\"]\n\
@@ -70,8 +77,8 @@ async fn start(answers: Answers) -> (Server, Questions) {
         )
     });
     let config = ServerConfig::new()
-        .set("NAMESPACES", NAMESPACES)
-        .set("BACKEND", endpoints.concat())
+        .set("NAMESPACES", namespaces)
+        .set("BACKEND", endpoints.collect::<String>())
         .set("ALLOW_ANONYMOUS", false);
     (config.start().await, questions)
 }
@@ -269,6 +276,42 @@ async fn the_backend_decides_how_long_clients_stay() {
         client.closed().await,
         (3005, "connection expired".to_owned())
     );
+}
+
+/// A client without a token cannot renew anything, and SDKs give up when they should.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_allowed_for_a_time_has_to_start_again() {
+    let namespaces = "[default]\nsubscribe = \"backend\"";
+    let (server, _) = start_with(namespaces, &["connect", "subscribe"], |event, _| {
+        let mut result = json!({ "expire_at": seconds_from_now(2) });
+        if event == "connect" {
+            result = json!({ "user": "42", "expire_at": seconds_from_now(4) });
+        }
+        answer(json!({ "result": result }))
+    })
+    .await;
+    // This one got a token since, so it has time to bring the next one.
+    let (mut with_token, _) = Client::connect_with(&server.address, connect()).await;
+    with_token.subscribe("news").await;
+    let mut claims = json!({ "sub": "42", "exp": seconds_from_now(1) });
+    let request = json!({ "token": token(&claims) });
+    with_token.result("refresh", request).await;
+    claims["channel"] = "news".into();
+    let request = json!({ "channel": "news", "token": token(&claims) });
+    with_token.result("sub_refresh", request).await;
+
+    let (mut client, result) = Client::connect_with(&server.address, connect()).await;
+    let start = Instant::now();
+    assert_eq!(result["expires"], Value::Null, "{result}");
+    let news = json!({ "channel": "news" });
+    let result = client.result("subscribe", news.clone()).await;
+    assert_eq!(result, json!({}));
+    assert_eq!(client.push().await["unsubscribe"]["code"], 2501);
+    client.result("subscribe", news).await;
+    assert_eq!(client.closed().await.0, 3005);
+    assert!(start.elapsed() < Duration::from_secs(6));
+    server.publish("news", 1).await;
+    assert_eq!(with_token.publication().await.1, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

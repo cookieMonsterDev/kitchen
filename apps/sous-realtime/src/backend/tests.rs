@@ -322,6 +322,7 @@ async fn reads_who_is_admitted() {
         "channels": ["news", "chat:1"],
         "subs": {"chat:1": {"info": 1, "override": {"presence": {"value": true}}}, "chat:2": null},
         "meta": {"role": "admin"},
+        "hidden": false,
         "caps": [{"channels": ["pro"]}],
     }});
     let (url, _) = answering(200, answer.to_string()).await;
@@ -343,6 +344,7 @@ async fn reads_who_is_admitted() {
             info: payload(r#"{"name":"Ann"}"#),
             meta: payload(r#"{"role":"admin"}"#),
             expire_at: Some(LATER),
+            is_hidden: Some(false),
         },
         data: payload(r#"{"a":1}"#),
         subscriptions: vec![
@@ -461,11 +463,13 @@ async fn reads_the_data_of_an_rpc_answer() {
 
 #[tokio::test]
 async fn a_refresh_gives_more_time_or_ends_the_connection() {
-    let extended = json!({"result": {"expire_at": LATER, "info": 1, "meta": {"a": 1}}});
+    let extended =
+        json!({"result": {"expire_at": LATER, "info": 1, "meta": {"a": 1}, "hidden": true}});
     let extension = Extension {
         expire_at: Some(LATER),
         info: Some(payload("1")),
         meta: Some(payload(r#"{"a":1}"#)),
+        is_hidden: Some(true),
     };
     // A subscription can get a time without an end, but a connection cannot.
     let endless = Some(Extension::default());

@@ -30,6 +30,8 @@ pub enum Call<'a> {
     HistoryRemove(ChannelRequest),
     Channels(ChannelsRequest),
     Info,
+    Status(StatusRequest),
+    StatusUpdate(StatusUpdateRequest),
 }
 
 /// Reads the request of the method. `None` stands for `null`.
@@ -50,6 +52,8 @@ impl<'de> DeserializeSeed<'de> for ApiMethod {
             Self::HistoryRemove => Option::deserialize(json)?.map(Call::HistoryRemove),
             Self::Channels => Option::deserialize(json)?.map(Call::Channels),
             Self::Info => Option::deserialize(json)?.map(|IgnoredAny| Call::Info),
+            Self::Status => Option::deserialize(json)?.map(Call::Status),
+            Self::StatusUpdate => Option::deserialize(json)?.map(Call::StatusUpdate),
         })
     }
 }
@@ -159,6 +163,9 @@ const MAX_COMMANDS: usize = 10_000;
 
 /// Channels in all broadcasts of one request, for the same reason.
 pub const MAX_CHANNELS: usize = 100_000;
+
+/// Users about whom one request asks. Each takes a lock for a moment.
+const MAX_IDS: usize = 10_000;
 
 /// A list with up to `MAX` elements.
 #[derive(Default)]
@@ -299,6 +306,7 @@ object! {
         force_push_join_leave: Option<BoolValue>,
         force_positioning: Option<BoolValue>,
         force_recovery: Option<BoolValue>,
+        activity: Option<BoolValue>,
     }
 }
 
@@ -317,6 +325,7 @@ impl From<OverrideFields> for Overrides {
             force_push_join_leave: value(fields.force_push_join_leave),
             force_positioning: value(fields.force_positioning),
             force_recovery: value(fields.force_recovery),
+            activity: value(fields.activity),
         }
     }
 }
@@ -351,6 +360,19 @@ object! {
 object! {
     ChannelsRequest {
         pattern: Option<String>,
+    }
+}
+
+object! {
+    StatusRequest {
+        ids: Option<List<String, MAX_IDS>>,
+    }
+}
+
+object! {
+    StatusUpdateRequest {
+        id: Option<String>,
+        hidden: Option<bool>,
     }
 }
 

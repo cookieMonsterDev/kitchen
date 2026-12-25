@@ -199,6 +199,8 @@ impl Shard {
         request: &ChannelRequest,
     ) -> Result<Empty, Refusal> {
         self.end_subscription(connection, &request.channel).await;
+        self.end_bound_feed(connection, &request.channel, &Unsubscribe::SERVER)
+            .await;
         Ok(Empty {})
     }
 
@@ -256,7 +258,10 @@ impl Shard {
         connection: &Connection,
         request: &RpcRequest,
     ) -> Result<RpcResult, Refusal> {
-        let data = self.node.backend.rpc(&connection.caller(), request).await?;
+        let data = match self.call_own_method(connection, request).await {
+            Some(result) => result?,
+            None => self.node.backend.rpc(&connection.caller(), request).await?,
+        };
         Ok(RpcResult { data })
     }
 }

@@ -28,11 +28,13 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Everything starts closed.** A namespace that forgets an option lets too few in, which somebody notices, and not too many, which nobody does.
 
-**A history brings recovery with it.** Whoever keeps messages wants clients that come back to get them. So this is on with every history, and the client does not have to ask for it.
+**A history brings recovery with it.** Whoever keeps messages wants clients that come back to get them. So this is on with every history, and the client does not have to ask for it. The price is that every subscriber can get the last messages, also those from before it came, because the server cannot check which one a client really had. `recovery = false` prevents that.
 
 **A connection without a user is a normal one.** Not every app has users. What identifies such a client in the presence is the ID of its connection.
 
 **The status `401` or `403` of the backend refuses.** Most web frameworks answer with these when a session is over, without any code for sous-realtime. Any other unusual status counts as a failure, which must not end anything.
+
+**What the backend allowed for a time starts again after it.** A client without a token has nothing to renew, and SDKs give up for good when they are told to. So such a client is not told. Its connection or subscription ends on time with a code after which SDKs come back, and the backend decides again.
 
 **Impossible combinations stop the start**, such as access to a history that is not kept. Otherwise the option would do nothing, and nobody would know why.
 
@@ -95,6 +97,38 @@ Choices that are not obvious from the code, with the reason for each.
 **A client that is too slow is disconnected at 1 MiB**, unless the settings say otherwise, and at four times as much without WebSocket, because the HTTP server takes output only from time to time. What waits for it is dropped, and it gets a code that lets it come back. The server writes to it once more before it gives up, and only counts what waited before the new message. So a large message does not disconnect a client by itself, but the next one does if more than 1 MiB still waits then. Pings do not count as messages here. A reply with the history ends with the message before the one that would exceed this limit, but has at least one. A client that needs more asks again, and one that missed more cannot recover.
 
 **Positions of idle channels have a limit.** A client can invent names, and a channel with a history remembers its position for 30 days. The oldest of these are forgotten when there are more than 250,000. That is safe, because the channel then gets a new epoch, and clients learn that they cannot recover.
+
+## Activity and status
+
+**The app names everything.** There is no kind of activity and no status in the code, except `offline`, which only the server can notice. A chat needs other names than a workshop with machines, and some apps have no users at all.
+
+**Clients use what every SDK already has.** They say something with an RPC call, and learn about others through a subscription. So nobody has to write an SDK, or wait for one.
+
+**Activity is a channel beside the channel.** Most subscribers of a large channel need not know who is typing there, and get nothing about it. It also shows clients that know nothing about activity no messages that they cannot read.
+
+**Only the server ends an activity for sure.** Its lifetime runs there, because a client that is gone cannot say so. It also ends with the subscription and the connection, without waiting for the lifetime.
+
+**A message says what has changed, and never everything.** With 50 people typing, the whole list after each change would be long. A client that comes later first gets what the others were told last, together with the number of that message, and then every message with a higher number. So it can neither miss a change nor see one twice.
+
+**Changes wait for a tenth of a second.** Somebody who types causes many changes, which then share one message, and what begins and ends within that time causes none. A person does not notice the delay.
+
+**The names in a message are limited, the count is not.** Otherwise the size of a message would grow with the size of the channel, and the work with its square. The ones who began first are named, so that the list stays as it is while others come.
+
+**One task looks after all lifetimes.** It sleeps until the next one is over. A timer for each activity would cost more than the activity itself, because most are renewed or cleared before.
+
+**A renewal costs no message and no timer.** It only moves the end of the activity, also when another device of the user has said something else since. The task sees that when the earlier end has come, and looks again later.
+
+**Who watches a status names the users.** Without a list, every client would get the changes of all users. The server keeps those who watch by user, in the same way as the subscribers of a channel, so a change goes only to them.
+
+**A short absence is not reported.** A phone that changes the network is gone for a moment, and everybody who watches would see it go and come back. So the status of a connection counts for some seconds after its end, also while the user has other devices.
+
+**Nobody may watch anybody by default.** Whether somebody is there can be private, and the server cannot know who may see it.
+
+**A new connection takes the place of one that has just ended**, with its status. The server cannot tell a reconnect from another device. If every new connection began with the first status, somebody who is away would seem to be back whenever the phone changes the network. When several have ended, it takes the place of the last one. That can be the wrong one, but others only see the combination, which stays the same. If the client then says that it has another status, the server knows whose place it should have had, and the two swap. That is one reason why a client says its status again after it has connected.
+
+**The token of a client that connects cannot show somebody who is hidden.** SDKs use the one that they have, which can be older than the wish to hide. When they renew it, they ask the app for another one, so only then `false` in it counts.
+
+**Hidden looks like offline for others**, with the last active time that the user had at the moment of hiding. An answer such as "hidden", or without a time, would tell for as long as it lasts what the user wanted to hide. Only whoever watches at that moment can notice that the delay before `offline` was missing. To keep a user visible for some seconds after the wish to hide would be worse.
 
 ## Security
 

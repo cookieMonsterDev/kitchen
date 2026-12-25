@@ -9,6 +9,8 @@ mod healthcheck;
 mod node;
 mod outgoing;
 mod protocol;
+#[cfg(test)]
+mod random;
 mod rate;
 mod server;
 mod shard;

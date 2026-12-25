@@ -185,6 +185,17 @@ pub enum Refusal {
     Disconnect(Disconnect),
 }
 
+impl Refusal {
+    /// The answer to a client that came with a token. SDKs only ask the app for another one when
+    /// they hear that the token is over, and give up when it is something in the token.
+    pub fn for_token(self) -> Self {
+        if self == ClientError::EXPIRED.into() {
+            return ClientError::TOKEN_EXPIRED.into();
+        }
+        self
+    }
+}
+
 impl From<ClientError> for Refusal {
     fn from(error: ClientError) -> Self {
         Self::Error(error)

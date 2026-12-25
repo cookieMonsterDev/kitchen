@@ -1,7 +1,13 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, str::FromStr, time::Duration};
 
 use regex::Regex;
-use serde::{Deserialize, Deserializer, de::Error};
+use serde::{
+    Deserialize, Deserializer,
+    de::{
+        Error,
+        value::{self, StrDeserializer},
+    },
+};
 
 use super::duration;
 
@@ -15,6 +21,9 @@ const BOUNDARY: char = ':';
 const USER_BOUNDARY: char = '#';
 
 const USER_SEPARATOR: char = ',';
+
+/// The namespace of the feeds with activity.
+pub const ACTIVITY: &str = "activity";
 
 /// The settings of the channels with one prefix.
 #[derive(Clone, Debug, Deserialize)]
@@ -47,6 +56,8 @@ pub struct Namespace {
     pub max_recovered: usize,
     /// The most publications that a client gets with one request for the history.
     pub max_history_page: usize,
+    /// What subscribers can tell each other that they are doing, by the name of the kind.
+    pub activity: BTreeMap<String, ActivityKind>,
     /// Whether the backend decides how long a subscription lasts. Clients do it otherwise, with
     /// new tokens.
     pub backend_renews_subscriptions: bool,
@@ -70,8 +81,51 @@ impl Default for Namespace {
             recovery: true,
             max_recovered: 300,
             max_history_page: 300,
+            activity: BTreeMap::new(),
             backend_renews_subscriptions: false,
         }
+    }
+}
+
+/// Something that subscribers can be doing in a channel.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ActivityKind {
+    /// Which subscribers may do it.
+    pub set: Access,
+    /// How long it lasts when the client does not renew it.
+    #[serde(deserialize_with = "duration::deserialize")]
+    pub lifetime: Duration,
+    /// Time between two updates of one connection.
+    #[serde(deserialize_with = "duration::deserialize")]
+    pub min_interval: Duration,
+    /// The largest data of an update.
+    pub max_data_bytes: usize,
+    /// Of how many a message says who they are. It always has the number of all.
+    pub max_listed: usize,
+}
+
+impl Default for ActivityKind {
+    fn default() -> Self {
+        Self {
+            set: Access::Subscribers,
+            lifetime: Duration::from_secs(10),
+            min_interval: Duration::from_millis(100),
+            max_data_bytes: 1024,
+            max_listed: 10,
+        }
+    }
+}
+
+impl ActivityKind {
+    fn check(&self) -> Result<(), &'static str> {
+        if matches!(self.set, Access::Everyone | Access::Backend) {
+            return Err("set must be \"nobody\", \"subscribers\" or \"users\"");
+        }
+        if self.lifetime <= self.min_interval {
+            return Err("lifetime must be longer than min_interval");
+        }
+        Ok(())
     }
 }
 
@@ -89,6 +143,16 @@ pub enum Access {
     Everyone,
     /// The backend is asked each time.
     Backend,
+}
+
+impl FromStr for Access {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        // The error of Serde would quote the text. This is for actions that need no subscription.
+        Self::deserialize(StrDeserializer::<value::Error>::new(text))
+            .map_err(|_| "expected nobody, users, everyone or backend")
+    }
 }
 
 impl Access {
@@ -194,6 +258,12 @@ impl Namespaces {
     pub fn iter(&self) -> impl Iterator<Item = (&String, &Namespace)> {
         self.0.iter()
     }
+
+    pub fn have_activity(&self) -> bool {
+        self.0
+            .values()
+            .any(|namespace| !namespace.activity.is_empty())
+    }
 }
 
 /// The name of the namespace of a channel, and the rest of its name.
@@ -236,8 +306,19 @@ pub fn resolve(entries: BTreeMap<String, Namespace>) -> Result<Namespaces, Strin
         namespace
             .check()
             .map_err(|problem| format!("namespace {name}: {problem}"))?;
+        for (kind, settings) in &namespace.activity {
+            settings
+                .check()
+                .map_err(|problem| format!("namespace {name}: activity {kind}: {problem}"))?;
+        }
     }
-    Ok(Namespaces(entries))
+    let namespaces = Namespaces(entries);
+    if namespaces.have_activity() && namespaces.get(ACTIVITY).is_some() {
+        return Err(format!(
+            "namespace {ACTIVITY}: the name belongs to the feeds of the namespaces with activity"
+        ));
+    }
+    Ok(namespaces)
 }
 
 #[cfg(test)]
@@ -304,6 +385,12 @@ mod tests {
                 "[a]\nhistory_size = 1\nhistory_ttl = \"2s\"\nposition_ttl = \"1s\"",
                 "not be shorter",
             ),
+            (
+                "[a.activity.x]\nset = \"everyone\"",
+                "a: activity x: set must",
+            ),
+            ("[a.activity.x]\nlifetime = \"100ms\"", "must be longer"),
+            ("[activity]\n[a.activity.x]", "namespace activity"),
         ] {
             let result = resolve(toml::from_str(toml).unwrap());
             assert!(result.unwrap_err().contains(problem), "{toml}");

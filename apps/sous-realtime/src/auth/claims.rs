@@ -72,6 +72,8 @@ struct ConnectionClaims {
     meta: Option<Box<RawValue>>,
     channels: Option<Vec<String>>,
     subs: Option<BTreeMap<String, Option<Grant>>>,
+    /// Whether others may not know the status of the user.
+    hidden: Option<bool>,
     /// Only there in a token for a subscription.
     channel: Option<String>,
 }
@@ -90,6 +92,7 @@ pub fn admission(claims: &[u8], expire_at: Option<u64>) -> Result<Admission, Tok
             info,
             meta,
             expire_at,
+            is_hidden: claims.hidden,
         },
         subscriptions: access::chosen_channels(claims.channels, claims.subs),
         ..Admission::default()

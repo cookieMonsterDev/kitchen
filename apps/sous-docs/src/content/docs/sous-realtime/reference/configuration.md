@@ -13,7 +13,7 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SOUS_REALTIME_NAMESPACES` | none | [Namespaces](#namespaces), in TOML. Without them there are no channels |
-| `SOUS_REALTIME_PERSONAL_CHANNEL_NAMESPACE` | none | A namespace in which each user gets a [channel of their own](../../guides/channels/#channels-that-the-server-chooses). Its other settings must not let every client subscribe, or read the history or the presence. The options that end with `_for_subscriber` are for that |
+| `SOUS_REALTIME_PERSONAL_CHANNEL_NAMESPACE` | none | A namespace in which each user gets a [channel of their own](../../guides/channels/#channels-that-the-server-chooses), which its other settings must not open to others |
 | `SOUS_REALTIME_API_KEYS` | none | [API keys](#api-keys), in TOML. Without them the server API refuses every request |
 | `SOUS_REALTIME_BACKEND` | none | [Questions to your backend](#backend), in TOML |
 | `SOUS_REALTIME_ALLOW_ANONYMOUS` | `false` | Whether clients may connect without a token |
@@ -32,6 +32,18 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | `SOUS_REALTIME_TOKEN_AUDIENCE` | What the claim `aud` must contain |
 | `SOUS_REALTIME_TOKEN_ISSUER` | What the claim `iss` must be |
 
+## Statuses
+
+[Status](../../guides/status/) explains them.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SOUS_REALTIME_STATUSES` | none | The names that a status can have, with commas between them, such as `online,away`. The first is that of a user who comes online, and earlier ones win when the connections of a user differ. `offline` is not one of them. Without names there are no statuses |
+| `SOUS_REALTIME_STATUS_OFFLINE_DELAY_SECONDS` | `10` | Time for which the status of a connection still counts after it has ended, so that others do not notice a reconnect. Without another connection, the user is `offline` then |
+| `SOUS_REALTIME_WATCH_STATUSES` | `nobody` | Who may watch any user without a token: `nobody`, `users`, `everyone`, or `backend` to ask yours with the question `subscribe`. It needs `SOUS_REALTIME_STATUSES` |
+| `SOUS_REALTIME_MAX_WATCHED_STATUSES` | `100` | Users that one connection can watch |
+| `SOUS_REALTIME_MAX_REMEMBERED_STATUSES` | `250000` | Users of whom the node remembers while they are offline when they were active, and whether they are hidden. When there are more, it forgets those that have been offline for the longest time |
+
 ## Limits
 
 | Variable | Default | Meaning |
@@ -46,7 +58,7 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | `SOUS_REALTIME_MAX_CHANNEL_NAME_BYTES` | `255` | The name of a channel, which must be ASCII |
 | `SOUS_REALTIME_MAX_WAITING_BYTES` | `1048576` | What may wait for a client that does not read fast enough. Then it is disconnected with the code `3008`, and the SDKs come back. For clients without WebSocket, four times as much may wait. A reply with messages from the history has at most about this much data too, but at least one message |
 | `SOUS_REALTIME_MAX_IDLE_CHANNELS` | `250000` | Channels without subscribers and messages whose position the node remembers. When there are more, it forgets those that were idle for the longest time, and clients that come back there cannot recover |
-| `SOUS_REALTIME_MAX_API_REQUEST_BYTES` | `33554432` | A request to the server API. When the replies to a batch have reached it, the other calls of the batch are not made. A request can also have at most 10,000 calls and 100,000 channels |
+| `SOUS_REALTIME_MAX_API_REQUEST_BYTES` | `33554432` | A request to the server API. When the replies to a batch have reached it, the other calls of the batch are not made. There are [more limits](../api/#requests) |
 
 ## Server
 
@@ -85,7 +97,7 @@ The name of a namespace has ASCII letters, digits, `-`, `_` and `.`. Durations l
 | --- | --- | --- |
 | `subscribe` | `nobody` | [Who may](../../guides/channels/#who-may-do-what) subscribe without a token: `nobody`, `users`, `everyone` or `backend` |
 | `publish` | `nobody` | Who may publish: `nobody`, `subscribers`, `users`, `everyone` or `backend` |
-| `read_history` | `nobody` | Who may read the history: `nobody`, `subscribers`, `users` or `everyone` |
+| `read_history` | `nobody` | Who may read the history: `nobody`, `subscribers`, `users` or `everyone`. Subscribers can also get messages with `recovery` |
 | `read_presence` | `nobody` | Who may see who is in a channel, with the same values |
 | `user_limited_channels` | `false` | Whether the users after a `#` in the name may subscribe, and nobody else |
 | `name_pattern` | none | A regular expression that the name after the namespace must match when a client subscribes |
@@ -94,11 +106,32 @@ The name of a namespace has ASCII letters, digits, `-`, `_` and `.`. Durations l
 | `history_ttl` | none | How long it keeps them. `history_size` and `history_ttl` need each other |
 | `position_ttl` | `720h` | How long the position of a channel is known after it was last used. Before its first message, it is only `history_ttl` |
 | `max_history_page` | `300` | The most messages that a client gets with one request for the history. It gets fewer when they are larger than [`SOUS_REALTIME_MAX_WAITING_BYTES`](#limits) |
-| `recovery` | `true` | Whether clients that come back get what they missed, if there is a history |
+| `recovery` | `true` | Whether clients that come back get what they missed, if there is a history. [Every subscriber can use it](../../guides/channels/#history-and-recovery) to get earlier messages |
 | `max_recovered` | `300` | The most messages that a client can recover. Together, they can also not be larger than [`SOUS_REALTIME_MAX_WAITING_BYTES`](#limits) |
 | `presence` | `false` | Whether the server knows who is in a channel |
 | `join_leave` | `never` | Which subscribers learn that others come and go: `never` anybody, those that ask for it with `requested`, or `always` all |
 | `backend_renews_subscriptions` | `false` | Whether your [backend](#backend) decides how long a subscription lasts, instead of new tokens of the client |
+| `activity` | none | What clients can [say that they are doing](#activity) |
+
+### Activity
+
+Each kind of [activity](../../guides/activity/) is a table with a name that you choose. All its options have a default:
+
+```toml
+[board.activity.cursor]
+lifetime = "5s"
+max_data_bytes = 64
+
+[board.activity.drawing]
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `set` | `subscribers` | Which subscribers of the channel may do it: `subscribers` for all, `users` for those with a user, or `nobody` without a token that allows it |
+| `lifetime` | `10s` | How long it lasts when the client does not renew it |
+| `min_interval` | `100ms` | Time between two updates with one subscription. One may come early, so that a client can stop and start again at once. Those who follow never get more than one message in 100 milliseconds, however many updates there are |
+| `max_data_bytes` | `1024` | The largest `data` of an update. With `0` there is none |
+| `max_listed` | `10` | How many of those who do it are named in a message. The others are only counted |
 
 ## API keys
 
@@ -121,7 +154,7 @@ key=$(openssl rand -hex 32)
 printf %s "$key" | openssl dgst -sha256 -r | cut -d' ' -f1
 ```
 
-`methods` limits a key to some [methods](../api/), and `namespaces` to the channels in some namespaces. A key with `namespaces` cannot use `disconnect`, `refresh` and `info`, which concern more than channels. What a key may not do fails with the error `103`.
+`methods` limits a key to some [methods](../api/), and `namespaces` to the channels in some namespaces. A key with `namespaces` cannot use `disconnect`, `refresh`, `info`, `status` and `status_update`, which concern more than channels. What a key may not do fails with the error `103`.
 
 ## Backend
 

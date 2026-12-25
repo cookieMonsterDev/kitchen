@@ -13,7 +13,7 @@ use axum::http::{
 use reqwest::Url;
 use serde::{Deserialize, Deserializer, de::Error};
 
-use super::{Access, Namespaces, duration};
+use super::{Access, Namespaces, StatusSettings, duration};
 use crate::outgoing;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -65,8 +65,11 @@ pub struct EndpointSettings {
 }
 
 impl BackendSettings {
-    /// Finds a namespace that leaves to the backend what no endpoint answers.
-    pub fn check(&self, namespaces: &Namespaces) -> Result<(), String> {
+    /// Finds something that is left to the backend, but that no endpoint answers.
+    pub fn check(&self, namespaces: &Namespaces, statuses: &StatusSettings) -> Result<(), String> {
+        if statuses.watch == Access::Backend && self.subscribe.is_none() {
+            return Err("has no endpoint for subscribe, which WATCH_STATUSES needs".to_owned());
+        }
         for (name, namespace) in namespaces.iter() {
             for (question, is_asked, endpoint) in [
                 (
@@ -275,17 +278,27 @@ mod tests {
             .map(|question| format!("[{question}]\nurl = \"http://a\"\n"));
         let everything = read(&everything.concat()).ok().unwrap();
         let nothing = BackendSettings::default();
+        let nobody = StatusSettings::default();
         for (question, setting) in [
             ("subscribe", "subscribe = \"backend\""),
             ("publish", "publish = \"backend\""),
             ("sub_refresh", "backend_renews_subscriptions = true"),
         ] {
             let namespaces = namespaces(&format!("[a]\n[chat]\n{setting}"));
-            let problem = nothing.check(&namespaces).unwrap_err();
+            let problem = nothing.check(&namespaces, &nobody).unwrap_err();
             let expected = format!("has no endpoint for {question}, which namespace chat needs");
             assert_eq!(problem, expected);
-            assert_eq!(everything.check(&namespaces), Ok(()));
+            assert_eq!(everything.check(&namespaces, &nobody), Ok(()));
         }
-        assert_eq!(nothing.check(&namespaces("[default]")), Ok(()));
+        let namespaces = namespaces("[default]");
+        assert_eq!(nothing.check(&namespaces, &nobody), Ok(()));
+
+        let watched = StatusSettings {
+            watch: Access::Backend,
+            ..StatusSettings::default()
+        };
+        let problem = nothing.check(&namespaces, &watched).unwrap_err();
+        assert!(problem.contains("WATCH_STATUSES"), "{problem}");
+        assert_eq!(everything.check(&namespaces, &watched), Ok(()));
     }
 }

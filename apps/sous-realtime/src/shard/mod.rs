@@ -4,6 +4,7 @@
 mod commands;
 mod connect;
 mod connection;
+mod feeds;
 mod front_door;
 mod output;
 mod schedule;
@@ -79,6 +80,8 @@ pub struct Shard {
     /// The places of the connections of each user.
     users: RefCell<HashMap<Arc<str>, Vec<usize>>>,
     channels: RefCell<Channels>,
+    /// The users whose statuses clients of this shard watch, as if they were channels.
+    watched: RefCell<Channels>,
     /// The connections with new output.
     schedule: RefCell<Schedule>,
     /// Tells the delivery that a connection was scheduled without a message in the inbox.
@@ -134,6 +137,7 @@ impl Shard {
             connections: RefCell::default(),
             users: RefCell::default(),
             channels: RefCell::default(),
+            watched: RefCell::default(),
             schedule: RefCell::default(),
             has_replies: Notify::new(),
             held_back: RefCell::default(),
@@ -332,14 +336,16 @@ impl Shard {
 
     fn broadcast(&self, broadcast: &Broadcast, now: Moment) {
         let mut schedule = self.schedule.borrow_mut();
-        let outdated = self
-            .channels
-            .borrow_mut()
-            .broadcast(broadcast, |connection| {
-                if connection.can_flush() {
-                    schedule.add(connection, now);
-                }
-            });
+        let (channels, name) = match broadcast.user() {
+            Some(user) => (&self.watched, user),
+            None => (&self.channels, broadcast.channel()),
+        };
+        let mut channels = channels.borrow_mut();
+        let outdated = channels.broadcast(name, broadcast, |connection| {
+            if connection.can_flush() {
+                schedule.add(connection, now);
+            }
+        });
         self.resynchronize(broadcast.channel(), &outdated);
     }
 
@@ -592,6 +598,37 @@ mod tests {
             client.read_to_end(&mut end).await.unwrap();
             assert_eq!(end[..4], [0x88, 2, 0x03, 0xE8]);
             assert!(shards[0].stats.disconnects.get().is_empty());
+        });
+    }
+
+    #[test]
+    fn nothing_is_left_of_somebody_whom_nobody_watches_any_more() {
+        run_on_a_shard(async {
+            let (shards, _inboxes) = shards(1);
+            let shard = &shards[0];
+            let mut clients = Vec::new();
+            for ids in [r#""a","b""#, r#""b""#] {
+                let (mut client, stream) = sockets().await;
+                shard.place(arrival(stream));
+                let watch = format!(
+                    r#"{{"id":2,"subscribe":{{"channel":"status","data":{{"ids":[{ids}]}}}}}}"#
+                );
+                assert!(gets_a_reply(&mut client, CONNECT).await);
+                assert!(gets_a_reply(&mut client, &watch).await);
+                clients.push(client);
+            }
+            assert_eq!(shard.node.watched.len(), 2);
+            let mut second = clients.pop().unwrap();
+            drop(clients);
+            let unsubscribe = r#"{"id":3,"unsubscribe":{"channel":"status"}}"#;
+            // This is the last one for `b`, or becomes it a moment later.
+            assert!(gets_a_reply(&mut second, unsubscribe).await);
+            let is_over = async {
+                while shard.node.watched.len() > 0 {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            };
+            assert!(timeout(Duration::from_secs(5), is_over).await.is_ok());
         });
     }
 
