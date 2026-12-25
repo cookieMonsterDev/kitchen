@@ -42,6 +42,13 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false }
 uuid = "1.30.0"
 
+# They make the programs faster, but take longer to build. They are here and not in a Dockerfile, so
+# that the released programs are as fast as the Docker images. The published measurements of
+# sous-realtime were made with them.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
 # Cargo strips macros in release builds, and macOS then refuses to load those of sqlx. This was
 # needed with Rust 1.96 on macOS 27. Remove it when `cargo bench` works without it.
 [profile.release.build-override]

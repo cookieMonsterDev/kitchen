@@ -20,26 +20,24 @@ COPY . .
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
 
+# Cargo goes by the times of files to find what has changed since its last build. That may have been
+# of another checkout with newer files, so each build first gives all files a new time. The cache is
+# locked, because another build could otherwise still write to it after that.
 FROM toolchain AS server
 ARG TARGETARCH
-# Cargo goes by the times of files, so a cache is only for one checkout of the sources. Builds of
-# several checkouts on one machine need a name for each.
-ARG CHECKOUT
-# The slow optimizations are only worth it for the image of this app, not for the workspace.
-ENV CARGO_PROFILE_RELEASE_LTO=fat \
-    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=sous-realtime-target-${TARGETARCH}${CHECKOUT} \
-    cargo build --release --locked -p sous-realtime --target "$(cat /rust-target)" \
+    --mount=type=cache,target=/src/target,id=sous-realtime-server-${TARGETARCH},sharing=locked \
+    find apps -type f -exec touch {} + \
+    && cargo build --release --locked -p sous-realtime --target "$(cat /rust-target)" \
     && cp "target/$(cat /rust-target)/release/sous-realtime" /sous-realtime
 
 FROM toolchain AS load
 ARG TARGETARCH
-ARG CHECKOUT
 # Cargo gives the file of a benchmark a new name for each version, and prints it on stderr.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=sous-realtime-bench-target-${TARGETARCH}${CHECKOUT} \
-    cargo bench --no-run --locked -p sous-realtime --bench load \
+    --mount=type=cache,target=/src/target,id=sous-realtime-load-${TARGETARCH},sharing=locked \
+    find apps -type f -exec touch {} + \
+    && cargo bench --no-run --locked -p sous-realtime --bench load \
         --target "$(cat /rust-target)" 2> /build.log \
         || { cat /build.log >&2; exit 1; } \
     && cp "$(sed -n 's/^ *Executable .*(\(.*\))$/\1/p' /build.log)" /load
@@ -52,7 +50,7 @@ FROM runtime AS bench
 COPY --from=load /load /usr/local/bin/
 ENTRYPOINT ["load"]
 
-FROM runtime
+FROM runtime AS sous-realtime
 LABEL org.opencontainers.image.title="sous-realtime" \
       org.opencontainers.image.source="https://github.com/cookieMonsterDev/kitchen" \
       org.opencontainers.image.licenses="MIT"
