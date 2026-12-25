@@ -13,7 +13,7 @@ metadata:
     hosting skills.
   type: core
   library: 'sous-files'
-  library_version: '1.0.0'
+  library_version: '0.1.0'
 sources:
   - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/start/introduction.md'
   - 'cookieMonsterDev/kitchen:apps/sous-files/GLOSSARY.md'
