@@ -83,11 +83,7 @@ impl Connection {
             .timeout(REQUEST_TIMEOUT)
             .build()
             .context("cannot create the HTTP client for telemetry")?;
-        let headers = config
-            .headers
-            .iter()
-            .map(|(name, value)| (name.clone(), value.expose().to_owned()))
-            .collect();
+        let headers = config.headers.iter().cloned().collect();
         Ok(Self { http, headers })
     }
 
@@ -181,10 +177,7 @@ mod tests {
     use axum::{Router, http::StatusCode};
 
     use super::*;
-    use crate::{
-        config::Secret,
-        telemetry::testing::{Logs, serve},
-    };
+    use crate::telemetry::testing::{Logs, serve};
 
     #[test]
     fn knows_the_exporters_otlp_and_none() {
@@ -203,7 +196,7 @@ mod tests {
         let (logs, _guards) = Logs::collect();
 
         let connection = Connection::new(&TelemetryConfig {
-            headers: vec![("x-token".to_owned(), Secret::new("hunter2"))],
+            headers: vec![("x-token".to_owned(), "hunter2".to_owned())],
         });
         let connection = connection.unwrap();
         for (kind, url) in [("traces", &*url), ("logs", "http://127.0.0.1:1")] {

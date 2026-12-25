@@ -99,7 +99,8 @@ fn rules(env: &mut EnvReader, prefix: &str) -> Option<TokenRules> {
     }
     let mut keys = KeySource::Fixed(keys);
     if let Some(url) = jwks_url {
-        match http_url(&url) {
+        // Other servers fill a template such as `{{name}}` with a part of a claim.
+        match outgoing::http_url(&url).filter(|_| !url.contains("{{")) {
             Some(url) => keys = KeySource::Jwks(url),
             None => {
                 let problem = "must be an http or https URL without placeholders";
@@ -112,13 +113,6 @@ fn rules(env: &mut EnvReader, prefix: &str) -> Option<TokenRules> {
         audience,
         issuer,
     })
-}
-
-/// Refuses a template such as `{{name}}`, which other servers fill with a part of a claim.
-fn http_url(text: &str) -> Option<Url> {
-    let url = Url::parse(text).ok()?;
-    let is_supported = outgoing::is_http(&url) && !text.contains("{{");
-    is_supported.then_some(url)
 }
 
 #[cfg(test)]

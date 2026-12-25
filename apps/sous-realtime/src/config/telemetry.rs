@@ -1,12 +1,14 @@
 use axum::http::{HeaderName, HeaderValue};
 use percent_encoding::percent_decode_str;
 
-use super::{Secret, env::EnvReader};
+use super::env::EnvReader;
 
 /// What the `OTEL_*` variables, which the SDK reads itself, do not cover.
+///
+/// It cannot be printed, because the headers can hold secrets.
 pub struct TelemetryConfig {
     /// Headers for the collector.
-    pub headers: Vec<(String, Secret)>,
+    pub headers: Vec<(String, String)>,
 }
 
 /// Returns `None` when telemetry is off.
@@ -29,12 +31,12 @@ pub fn read(env: &mut EnvReader) -> Option<TelemetryConfig> {
     is_enabled.then_some(TelemetryConfig { headers })
 }
 
-fn parse_header(header: &str) -> Option<(String, Secret)> {
+fn parse_header(header: &str) -> Option<(String, String)> {
     let (name, value) = header.split_once('=')?;
     let name = HeaderName::from_bytes(name.trim().as_bytes()).ok()?;
     let value = percent_decode_str(value.trim()).decode_utf8().ok()?;
     let is_valid = !value.is_empty() && HeaderValue::from_str(&value).is_ok();
-    is_valid.then(|| (name.to_string(), Secret::new(value)))
+    is_valid.then(|| (name.to_string(), value.into_owned()))
 }
 
 #[cfg(test)]
@@ -44,12 +46,7 @@ mod tests {
     /// Returns the headers when telemetry is on, and the problems.
     fn load(variables: &[(&str, &str)]) -> (Option<Vec<(String, String)>>, String) {
         let mut env = EnvReader::of(variables);
-        let headers = read(&mut env).map(|config| {
-            let headers = config.headers.into_iter();
-            headers
-                .map(|(name, value)| (name, value.expose().to_owned()))
-                .collect()
-        });
+        let headers = read(&mut env).map(|config| config.headers);
         let (problems, unknown_variables) = env.finish();
         assert!(unknown_variables.is_empty(), "{unknown_variables:?}");
         (headers, problems.concat())

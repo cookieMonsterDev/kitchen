@@ -105,9 +105,7 @@ impl BackendSettings {
 // The part before the comma of these errors is not shown, because it could quote the value.
 
 fn url<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Url, D::Error> {
-    Url::parse(&String::deserialize(deserializer)?)
-        .ok()
-        .filter(outgoing::is_http)
+    outgoing::http_url(&String::deserialize(deserializer)?)
         .ok_or_else(|| D::Error::custom("invalid, expected a URL with http or https"))
 }
 

@@ -40,8 +40,9 @@ use super::{
 use crate::{
     api::Api,
     codes::{ClientError, Disconnect},
-    config::{self, RedisSettings, Secret, TelemetryConfig, WebhookSettings},
+    config::{self, RedisSettings, TelemetryConfig, WebhookSettings},
     node::{Event, Inbox, Node, PublishOptions, Subject, testing},
+    outgoing,
     webhooks::Webhooks,
 };
 
@@ -60,9 +61,9 @@ async fn records_requests_and_backend_calls_as_spans() {
     assert_eq!(server.call(probe("live")).await, StatusCode::OK);
     let answered = telemetry.record_backend_call("connect", async {
         info!("the backend was asked");
-        Ok::<_, ()>(current_traceparent())
+        Ok::<_, ()>(outgoing::json_headers())
     });
-    let sent_traceparent = answered.await.unwrap();
+    let sent_headers = answered.await.unwrap();
     let failed = telemetry.record_backend_call("rpc", async { Err::<(), _>(()) });
     assert!(failed.await.is_err());
     telemetry.shutdown().await;
@@ -81,7 +82,7 @@ async fn records_requests_and_backend_calls_as_spans() {
     assert_eq!(call.kind(), SpanKind::Client);
     let (trace_id, span_id) = (hex::encode(&call.trace_id), hex::encode(&call.span_id));
     let traceparent = format!("00-{trace_id}-{span_id}-01");
-    assert_eq!(sent_traceparent, Some(traceparent));
+    assert_eq!(sent_headers["traceparent"], traceparent);
     assert_ne!(trace_id, TRACE_ID);
 
     let has_failed = |name: &str| {
@@ -434,7 +435,7 @@ fn probe(name: &str) -> Request<Body> {
 
 fn exporters_to(url: &str) -> Exporters {
     let connection = Connection::new(&TelemetryConfig {
-        headers: vec![("x-token".to_owned(), Secret::new("collector-token"))],
+        headers: vec![("x-token".to_owned(), "collector-token".to_owned())],
     })
     .unwrap();
     Exporters {

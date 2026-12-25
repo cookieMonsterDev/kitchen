@@ -8,7 +8,6 @@ mod limits;
 mod namespaces;
 mod origins;
 mod redis;
-mod secret;
 mod status;
 mod telemetry;
 mod tokens;
@@ -38,7 +37,6 @@ pub use namespaces::{
 };
 pub use origins::AllowedOrigins;
 pub use redis::RedisSettings;
-pub use secret::Secret;
 pub use status::{OFFLINE, StatusSettings};
 pub use telemetry::TelemetryConfig;
 pub use tokens::{KeySource, TokenRules, TokenSettings};

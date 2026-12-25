@@ -29,13 +29,13 @@ const NAMESPACES: &str = "[default]
     backend_renews_subscriptions = true
     [server]";
 
-/// The questions so far, each with the name of its event.
+/// The questions so far, each with its method.
 type Questions = Arc<Mutex<Vec<(String, Value)>>>;
 
 /// What the backend says to a question.
 type Answers = fn(&str, &Value) -> Response;
 
-/// All events.
+/// What the server can ask about.
 const EVERYTHING: [&str; 6] = [
     "connect",
     "refresh",
@@ -50,28 +50,28 @@ async fn start(answers: Answers) -> (Server, Questions) {
     start_with(NAMESPACES, &EVERYTHING, answers).await
 }
 
-/// Runs a server that asks this backend about these events.
-async fn start_with(namespaces: &str, events: &[&str], answers: Answers) -> (Server, Questions) {
+/// Runs a server that asks this backend about some of it.
+async fn start_with(namespaces: &str, methods: &[&str], answers: Answers) -> (Server, Questions) {
     let questions = Questions::default();
     let answer = async move |State(questions): State<Questions>,
-                             Path(event): Path<String>,
+                             Path(method): Path<String>,
                              headers: HeaderMap,
                              Json(question): Json<Value>| {
         assert_eq!(headers["x-key"], CONTENT_MARKER);
         assert_eq!(headers["x-tenant"], "a");
-        let answer = answers(&event, &question);
-        questions.lock().unwrap().push((event, question));
+        let answer = answers(&method, &question);
+        questions.lock().unwrap().push((method, question));
         if answer.status() == StatusCode::ACCEPTED {
             sleep(Duration::from_millis(100)).await;
             return Json(json!({ "result": {} })).into_response();
         }
         answer
     };
-    let router = Router::new().route("/{event}", axum::routing::post(answer));
+    let router = Router::new().route("/{method}", axum::routing::post(answer));
     let backend = serve(router.with_state(Arc::clone(&questions))).await;
-    let endpoints = events.iter().map(|event| {
+    let endpoints = methods.iter().map(|method| {
         format!(
-            "[{event}]\nurl = \"{backend}/{event}\"\ntimeout = \"5s\"\n\
+            "[{method}]\nurl = \"{backend}/{method}\"\ntimeout = \"5s\"\n\
              forward_claimed_headers = [\"X-Tenant\"]\n\
              headers.X-Key = \"{CONTENT_MARKER}\"\n"
         )
@@ -110,7 +110,7 @@ async fn a_few_questions_about_subscriptions_that_expire_go_out_at_once() {
         .route("/sub_refresh", axum::routing::post(refresh));
     let backend = serve(router).await;
     let endpoints = ["subscribe", "sub_refresh"]
-        .map(|event| format!("[{event}]\nurl = \"{backend}/{event}\"\ntimeout = \"5s\"\n"));
+        .map(|method| format!("[{method}]\nurl = \"{backend}/{method}\"\ntimeout = \"5s\"\n"));
     let namespaces = "[default]
         subscribe = \"backend\"
         backend_renews_subscriptions = true";
@@ -140,7 +140,7 @@ fn slow() -> Response {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_backend_decides_what_clients_may_do() {
-    let (server, questions) = start(|event, question| match event {
+    let (server, questions) = start(|method, question| match method {
         "connect" => answer(json!({ "result": {
             "user": "42", "info": "Ann", "data": { "theme": "dark" }, "channels": ["server:1"],
         } })),
@@ -190,7 +190,10 @@ async fn the_backend_decides_what_clients_may_do() {
     assert_eq!(client.closed().await, (4500, "banned".to_owned()));
 
     let questions = questions.lock().unwrap();
-    let events: Vec<_> = questions.iter().map(|(event, _)| event.as_str()).collect();
+    let methods: Vec<_> = questions
+        .iter()
+        .map(|(method, _)| method.as_str())
+        .collect();
     let expected = [
         "connect",
         "subscribe",
@@ -200,7 +203,7 @@ async fn the_backend_decides_what_clients_may_do() {
         "rpc",
         "publish",
     ];
-    assert_eq!(events, expected);
+    assert_eq!(methods, expected);
     let question = json!({
         "client": result["client"], "transport": "websocket", "protocol": "json",
         "encoding": "json", "user": "42", "channel": "news", "data": 7,
@@ -210,7 +213,7 @@ async fn the_backend_decides_what_clients_may_do() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn commands_are_answered_in_order_while_the_backend_thinks() {
-    let (server, _) = start(|event, _| match event {
+    let (server, _) = start(|method, _| match method {
         "rpc" => answer(json!({ "result": { "data": 1 } })),
         _ => slow(),
     })
@@ -240,9 +243,9 @@ async fn commands_are_answered_in_order_while_the_backend_thinks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_backend_decides_how_long_clients_stay() {
     static STAYS: Mutex<bool> = Mutex::new(true);
-    let (server, questions) = start(|event, _| {
+    let (server, questions) = start(|method, _| {
         let soon = seconds_from_now(2);
-        match event {
+        match method {
             "connect" => answer(json!({ "result": { "user": "42", "expire_at": soon } })),
             "subscribe" => answer(json!({ "result": { "expire_at": soon } })),
             "refresh" if *STAYS.lock().unwrap() => {
@@ -264,7 +267,7 @@ async fn the_backend_decides_how_long_clients_stay() {
         let questions = questions.lock().unwrap();
         questions
             .iter()
-            .filter(|(event, _)| event == "refresh")
+            .filter(|(method, _)| method == "refresh")
             .count()
             >= 2
     };
@@ -282,9 +285,9 @@ async fn the_backend_decides_how_long_clients_stay() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_was_allowed_for_a_time_has_to_start_again() {
     let namespaces = "[default]\nsubscribe = \"backend\"";
-    let (server, _) = start_with(namespaces, &["connect", "subscribe"], |event, _| {
+    let (server, _) = start_with(namespaces, &["connect", "subscribe"], |method, _| {
         let mut result = json!({ "expire_at": seconds_from_now(2) });
-        if event == "connect" {
+        if method == "connect" {
             result = json!({ "user": "42", "expire_at": seconds_from_now(4) });
         }
         answer(json!({ "result": result }))
@@ -316,9 +319,9 @@ async fn what_was_allowed_for_a_time_has_to_start_again() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backend_that_is_down_ends_nothing() {
-    let (server, questions) = start(|event, _| {
+    let (server, questions) = start(|method, _| {
         let soon = seconds_from_now(2);
-        match event {
+        match method {
             "connect" => answer(json!({ "result": { "user": "42", "expire_at": soon } })),
             "subscribe" => answer(json!({ "result": { "expire_at": soon } })),
             _ => StatusCode::BAD_GATEWAY.into_response(),
@@ -329,7 +332,7 @@ async fn a_backend_that_is_down_ends_nothing() {
     client.subscribe("short:1").await;
     let has_asked = |name: &str| {
         let questions = questions.lock().unwrap();
-        questions.iter().any(|(event, _)| event == name)
+        questions.iter().any(|(method, _)| method == name)
     };
     while !has_asked("refresh") || !has_asked("sub_refresh") {
         sleep(Duration::from_millis(50)).await;

@@ -1,6 +1,6 @@
 use std::{num::NonZeroUsize, time::Duration};
 
-use super::{Access, env::EnvReader};
+use super::{Access, env::EnvReader, limits::size};
 
 /// The statuses of users.
 #[derive(Clone, Debug)]
@@ -47,7 +47,8 @@ impl StatusSettings {
         }
         let is_repeated = |(index, name)| names[..index].contains(name);
         if names.len() > MAX_NAMES || names.iter().enumerate().any(is_repeated) {
-            env.problem("STATUSES", "must be at most 100 different names");
+            let problem = format!("must be at most {MAX_NAMES} different names");
+            env.problem("STATUSES", problem);
         }
         let watch = env.parsed("WATCH_STATUSES", Access::Nobody);
         if watch == Access::Subscribers {
@@ -73,10 +74,6 @@ impl StatusSettings {
             webhooks,
         }
     }
-}
-
-fn size(default: usize) -> NonZeroUsize {
-    NonZeroUsize::new(default).expect("a default is not zero")
 }
 
 #[cfg(test)]

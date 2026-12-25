@@ -30,7 +30,7 @@ use crate::{
     telemetry::testing::{Logs, serve},
 };
 
-const EVENTS: [&str; 6] = [
+const METHODS: [&str; 6] = [
     "connect",
     "refresh",
     "subscribe",
@@ -81,7 +81,7 @@ fn backend(url: &str, settings: &str) -> Backend {
 
 fn backend_with_limit(url: &str, settings: &str, max_requests_in_progress: u32) -> Backend {
     let settings = format!("max_requests_in_progress = {max_requests_in_progress}\n{settings}");
-    let endpoints = EVENTS.map(|event| format!("[{event}]\nurl = \"{url}\"\n{settings}\n"));
+    let endpoints = METHODS.map(|method| format!("[{method}]\nurl = \"{url}\"\n{settings}\n"));
     let settings: BackendSettings = toml::from_str(&endpoints.concat()).unwrap();
     Backend::new(settings, &Telemetry::default()).unwrap()
 }
@@ -557,11 +557,25 @@ async fn passes_on_errors_and_disconnects_of_the_backend() {
 }
 
 #[tokio::test]
+async fn a_client_whose_requests_are_never_answered_gets_no_more_time() {
+    for status in [302, 303, 307, 400, 406, 431] {
+        let (url, _) = answering(status, "").await;
+        let (refusals, renewals) = outcomes(&backend(&url, "")).await;
+        // A faulty backend must not send clients away for good.
+        let (temporary_errors, _) = undecided(ClientError::INTERNAL);
+        assert_eq!(refusals, temporary_errors, "{status}");
+        assert_eq!(renewals, [Renewal::Over, Renewal::Over], "{status}");
+    }
+}
+
+#[tokio::test]
 async fn anything_unexpected_is_a_temporary_error() {
     let too_large = format!(r#"{{"result":{{"data":"{}"}}}}"#, "a".repeat(1024 * 1024));
     for (status, answer) in [
         (500, "{}"),
         (404, "{}"),
+        (408, "{}"),
+        (429, "{}"),
         (201, "{}"),
         (204, ""),
         (200, ""),
@@ -609,10 +623,8 @@ async fn follows_no_redirects() {
     let redirect =
         move || async move { (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, target)]) };
     let url = serve(Router::new().fallback(any(redirect))).await;
-    assert_eq!(
-        outcomes(&backend(&url, "")).await,
-        undecided(ClientError::INTERNAL)
-    );
+    let (refusals, _) = outcomes(&backend(&url, "")).await;
+    assert_eq!(refusals, undecided(ClientError::INTERNAL).0);
     assert!(asked.take().is_none());
 }
 
@@ -974,7 +986,7 @@ async fn logs_the_cause_of_a_failure_without_secrets() {
             panic!("there is one line: {lines:?}");
         };
         assert!(
-            line.contains(" WARN ") && line.contains("event=\"connect\""),
+            line.contains(" WARN ") && line.contains("method=\"connect\""),
             "{line}"
         );
         assert!(line.contains(cause), "{line}");
@@ -1001,7 +1013,7 @@ async fn logs_only_some_of_many_failures() {
     assert!(lines[0].contains("not_logged=0"), "{lines:?}");
     // The other endpoints have not failed yet.
     let _ = backend.rpc(&caller, &rpc("")).await;
-    assert!(log.lines()[0].contains("event=\"rpc\""));
+    assert!(log.lines()[0].contains("method=\"rpc\""));
 
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(10)).await;

@@ -20,10 +20,6 @@ use crate::{
 /// no result either.
 pub type Answer<T> = Result<Option<T>, Refusal>;
 
-/// Says what is wrong with an answer, without quoting it.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Invalid(pub String);
-
 #[derive(Deserialize)]
 struct AnswerFields<'a> {
     #[serde(borrow)]
@@ -32,7 +28,8 @@ struct AnswerFields<'a> {
     disconnect: Option<Disconnect>,
 }
 
-pub fn read<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<Answer<T>, Invalid> {
+/// The error says what is wrong with the answer, without quoting it.
+pub fn read<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<Answer<T>, String> {
     let answer: AnswerFields = read_object(body)?;
     if let Some(disconnect) = answer.disconnect {
         return Ok(Err(disconnect.into()));
@@ -44,18 +41,18 @@ pub fn read<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<Answer<T>, Invalid
     Ok(Ok(result.transpose()?))
 }
 
-fn read_object<'a, T: Deserialize<'a>>(json: &'a [u8]) -> Result<T, Invalid> {
+fn read_object<'a, T: Deserialize<'a>>(json: &'a [u8]) -> Result<T, String> {
     // Serde would also take a list of the values of the fields. A backend in PHP easily sends an
     // empty one, and it must not be taken for a permission.
     if !json.trim_ascii_start().starts_with(b"{") {
-        return Err(Invalid("expected an object".to_owned()));
+        return Err("expected an object".to_owned());
     }
     serde_json::from_slice(json).map_err(|error| {
         let message = error.to_string();
         // The position does not count from the start of the answer.
         let message = message.rsplit_once(" at line ").map(|(message, _)| message);
         let hint = message.and_then(safe_hint);
-        Invalid(hint.unwrap_or_else(|| "not valid JSON for this answer".to_owned()))
+        hint.unwrap_or_else(|| "not valid JSON for this answer".to_owned())
     })
 }
 

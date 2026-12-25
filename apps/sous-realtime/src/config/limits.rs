@@ -58,7 +58,7 @@ impl Limits {
     }
 }
 
-fn size(default: usize) -> NonZeroUsize {
+pub fn size(default: usize) -> NonZeroUsize {
     NonZeroUsize::new(default).expect("a default is not zero")
 }
 

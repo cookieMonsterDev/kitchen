@@ -1,7 +1,6 @@
 use std::{cell::OnceCell, time::Duration};
 
 use anyhow::Context;
-use axum::http::{HeaderValue, header::CONTENT_TYPE};
 use reqwest::{Client, StatusCode};
 use serde::de::DeserializeOwned;
 use tokio::{
@@ -11,7 +10,7 @@ use tokio::{
 use tracing::warn;
 
 use super::{
-    answer::{self, Answer, Invalid},
+    answer::{self, Answer},
     headers::ClientHeaders,
     question::Question,
 };
@@ -19,7 +18,7 @@ use crate::{
     codes::{ClientError, Refusal},
     config::EndpointSettings,
     outgoing::{self, RequestError, Throttle},
-    telemetry::{Telemetry, current_traceparent},
+    telemetry::Telemetry,
 };
 
 /// Some servers close a connection that was idle for 5 seconds. A request that is sent at that
@@ -28,25 +27,19 @@ const MAX_IDLE_TIME: Duration = Duration::from_secs(4);
 
 const LOG_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Whether the backend refuses with this status.
+pub type Refuses = fn(StatusCode) -> bool;
+
 /// Where the backend answers one kind of question.
 pub struct Endpoint {
-    /// Names the kind in the log.
-    event: &'static str,
+    /// Names the kind in the telemetry.
+    method: &'static str,
+    refuses: Refuses,
     pub settings: EndpointSettings,
     /// For the requests in progress. Who waits for one gets it in the order in which they came.
     turns: Semaphore,
     log: Throttle,
     telemetry: Telemetry,
-}
-
-/// The backend did not decide, for a reason that is in the log. It may do so later.
-#[derive(Debug)]
-pub struct Unavailable;
-
-impl From<Unavailable> for Refusal {
-    fn from(_: Unavailable) -> Self {
-        ClientError::INTERNAL.into()
-    }
 }
 
 /// Why there is no answer. It is logged, so it contains no URL, no headers and no contents.
@@ -56,8 +49,6 @@ enum Cause {
     NoTurn,
     #[error("no answer in time")]
     Timeout,
-    #[error("unexpected status {0}")]
-    Status(StatusCode),
     #[error("an invalid answer: {0}")]
     Invalid(String),
     #[error(transparent)]
@@ -70,22 +61,18 @@ impl From<reqwest::Error> for Cause {
     }
 }
 
-impl From<Invalid> for Cause {
-    fn from(Invalid(hint): Invalid) -> Self {
-        Self::Invalid(hint)
-    }
-}
-
 impl Endpoint {
     pub fn new(
-        event: &'static str,
+        method: &'static str,
+        refuses: Refuses,
         settings: EndpointSettings,
         telemetry: Telemetry,
     ) -> anyhow::Result<Self> {
         // Finds out at startup if there can be none.
         http_client().context("cannot create the HTTP client")?;
         Ok(Self {
-            event,
+            method,
+            refuses,
             turns: Semaphore::new(settings.max_requests_in_progress.get() as usize),
             settings,
             log: Throttle::new(LOG_INTERVAL),
@@ -93,12 +80,13 @@ impl Endpoint {
         })
     }
 
-    /// Asks the backend as soon as there is a turn, and waits for the answer.
+    /// Asks the backend as soon as there is a turn, and waits for the answer. Fails when the backend
+    /// did not decide, for a reason that is in the log. It may do so later.
     pub async fn ask<T: DeserializeOwned>(
         &self,
         headers: &ClientHeaders,
         question: &Question<'_>,
-    ) -> Result<Answer<T>, Unavailable> {
+    ) -> Result<Answer<T>, Refusal> {
         let deadline = Instant::now() + self.settings.timeout;
         let exchange = async {
             let turn = timeout_at(deadline, self.turns.acquire()).await;
@@ -106,13 +94,13 @@ impl Endpoint {
             let answer = timeout_at(deadline, self.send(headers, question)).await;
             answer.map_err(|_| Cause::Timeout)?
         };
-        let call = self.telemetry.record_backend_call(self.event, exchange);
+        let call = self.telemetry.record_backend_call(self.method, exchange);
         call.await.map_err(|cause| {
             if let Some(not_logged) = self.log.pass() {
-                let event = self.event;
-                warn!(event, %cause, not_logged, "the backend did not answer a question");
+                let method = self.method;
+                warn!(method, %cause, not_logged, "the backend did not answer a question");
             }
-            Unavailable
+            ClientError::INTERNAL.into()
         })
     }
 
@@ -123,24 +111,20 @@ impl Endpoint {
     ) -> Result<Answer<T>, Cause> {
         let mut all_headers = self.settings.headers.clone();
         headers.pass_on(&self.settings, &mut all_headers);
-        all_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        if let Some(trace) = current_traceparent().and_then(|trace| trace.parse().ok()) {
-            all_headers.insert("traceparent", trace);
-        }
+        all_headers.extend(outgoing::json_headers());
         let request = http_client()?
             .post(self.settings.url.clone())
             .headers(all_headers)
             .json(question);
         let response = request.send().await?;
         let status = response.status();
-        match status {
-            StatusCode::OK => Ok(answer::read(&outgoing::read_body(response).await?)?),
-            // Web frameworks refuse a request in this way, before the code of the app can answer.
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                Ok(Err(ClientError::PERMISSION_DENIED.into()))
-            }
-            _ => Err(Cause::Status(status)),
+        if (self.refuses)(status) {
+            return Ok(Err(ClientError::PERMISSION_DENIED.into()));
         }
+        if status != StatusCode::OK {
+            return Err(RequestError::Status(status).into());
+        }
+        answer::read(&outgoing::read_body(response).await?).map_err(Cause::Invalid)
     }
 }
 

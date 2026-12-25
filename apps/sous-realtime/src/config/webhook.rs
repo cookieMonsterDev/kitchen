@@ -39,8 +39,7 @@ pub fn read(
         }
         return None;
     }
-    let url = url.and_then(|url| Url::parse(&url).ok());
-    let url = url.filter(outgoing::is_http);
+    let url = url.as_deref().and_then(outgoing::http_url);
     if url.is_none() {
         env.problem("WEBHOOK_URL", "must be a URL with http or https");
     }

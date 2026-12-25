@@ -7,8 +7,8 @@ use crate::config::EndpointSettings;
 type Headers = Box<[(HeaderName, HeaderValue)]>;
 
 /// The most that the headers of a client may take together. Some HTTP servers refuse a request with
-/// 8 KB of headers or 100 of them, and this server needs some for its own. A client could otherwise
-/// keep the backend from answering, and so from ending the connection.
+/// 8 KB of headers or 100 of them, and this server needs some for its own. The backend could then
+/// answer nothing about the client.
 const MAX_BYTES: usize = 6 * 1024;
 const MAX_COUNT: usize = 50;
 

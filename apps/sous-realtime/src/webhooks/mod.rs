@@ -7,10 +7,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use aws_lc_rs::hmac;
-use axum::http::{
-    HeaderMap, HeaderValue, StatusCode,
-    header::{CONTENT_TYPE, RETRY_AFTER},
-};
+use axum::http::header::RETRY_AFTER;
 use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
 use reqwest::{Client, Response, Url};
 use serde_json::{Value, json};
@@ -22,7 +19,7 @@ use crate::{
     config::WebhookSettings,
     node::{Counter, Event, Subject},
     outgoing::{self, RequestError, Throttle},
-    telemetry::{Telemetry, current_traceparent},
+    telemetry::Telemetry,
 };
 
 /// Time for the answer.
@@ -46,18 +43,9 @@ pub struct Webhooks {
 /// Nobody knows whether the backend has the events.
 #[derive(Debug)]
 pub struct Failure {
-    cause: Cause,
+    cause: RequestError,
     /// How long the backend asks to wait.
     pub retry_after: Option<Duration>,
-}
-
-/// It is logged, so it contains no URL.
-#[derive(Debug, thiserror::Error)]
-enum Cause {
-    #[error("unexpected status {0}")]
-    Status(StatusCode),
-    #[error(transparent)]
-    Request(#[from] RequestError),
 }
 
 /// Several events in the form of one.
@@ -123,21 +111,16 @@ impl Webhooks {
         let id = format!("msg_{}", Uuid::new_v4().simple());
         let timestamp = unix_seconds();
         let signature = signature::sign(&self.keys, &id, timestamp, &body);
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        for (name, value) in [
-            ("webhook-id", Some(id)),
-            ("webhook-timestamp", Some(timestamp.to_string())),
-            ("webhook-signature", Some(signature)),
-            ("traceparent", current_traceparent()),
-        ] {
-            if let Some(value) = value.and_then(|value| value.parse().ok()) {
-                headers.insert(name, value);
-            }
-        }
-        let request = self.client.post(self.url.clone()).headers(headers);
-        let response = request.body(body).send().await.map_err(|error| Failure {
-            cause: RequestError::from(error).into(),
+        let request = self
+            .client
+            .post(self.url.clone())
+            .headers(outgoing::json_headers())
+            .header("webhook-id", id)
+            .header("webhook-timestamp", timestamp)
+            .header("webhook-signature", signature)
+            .body(body);
+        let response = request.send().await.map_err(|error| Failure {
+            cause: error.into(),
             retry_after: None,
         })?;
         let status = response.status();
@@ -148,7 +131,7 @@ impl Webhooks {
             return Ok(());
         }
         Err(Failure {
-            cause: Cause::Status(status),
+            cause: RequestError::Status(status),
             retry_after,
         })
     }

@@ -9,7 +9,7 @@ mod tests;
 
 use std::collections::{BTreeMap, HashSet};
 
-use axum::http::{HeaderMap, HeaderName};
+use axum::http::{HeaderMap, HeaderName, StatusCode};
 use bytes::Bytes;
 use serde::{Deserialize, de::DeserializeOwned};
 use uuid::Uuid;
@@ -23,7 +23,7 @@ use crate::{
     telemetry::Telemetry,
 };
 use answer::{Answer, ConnectResult, RefreshResult, RpcResult};
-use endpoint::Endpoint;
+use endpoint::{Endpoint, Refuses};
 pub use headers::ClientHeaders;
 use question::Question;
 
@@ -77,17 +77,17 @@ pub enum Renewal {
 
 impl Backend {
     pub fn new(settings: BackendSettings, telemetry: &Telemetry) -> anyhow::Result<Self> {
-        let endpoint = |event, settings: Option<EndpointSettings>| {
+        let endpoint = |method, refuses: Refuses, settings: Option<EndpointSettings>| {
             settings
-                .map(|settings| Endpoint::new(event, settings, telemetry.clone()))
+                .map(|settings| Endpoint::new(method, refuses, settings, telemetry.clone()))
                 .transpose()
         };
-        let connect = endpoint("connect", settings.connect)?;
-        let refresh = endpoint("refresh", settings.refresh)?;
-        let subscribe = endpoint("subscribe", settings.subscribe)?;
-        let sub_refresh = endpoint("sub_refresh", settings.sub_refresh)?;
-        let publish = endpoint("publish", settings.publish)?;
-        let rpc = endpoint("rpc", settings.rpc)?;
+        let connect = endpoint("connect", refuses, settings.connect)?;
+        let refresh = endpoint("refresh", refuses_more_time, settings.refresh)?;
+        let subscribe = endpoint("subscribe", refuses, settings.subscribe)?;
+        let sub_refresh = endpoint("sub_refresh", refuses_more_time, settings.sub_refresh)?;
+        let publish = endpoint("publish", refuses, settings.publish)?;
+        let rpc = endpoint("rpc", refuses, settings.rpc)?;
 
         let later = [&refresh, &subscribe, &sub_refresh, &publish, &rpc];
         let later_request_headers = header_names(&later, |settings| &settings.forward_headers);
@@ -212,7 +212,7 @@ async fn ask<'a, T: DeserializeOwned>(
     let endpoint = endpoint.as_ref().ok_or(ClientError::NOT_AVAILABLE)?;
     let mut question = Question::new(caller, payload, &endpoint.settings)?;
     fill(&mut question);
-    Ok(endpoint.ask(&caller.headers, &question).await?)
+    endpoint.ask(&caller.headers, &question).await
 }
 
 fn renewal(answer: Result<Answer<RefreshResult>, Refusal>) -> Renewal {
@@ -224,6 +224,22 @@ fn renewal(answer: Result<Answer<RefreshResult>, Refusal>) -> Renewal {
         Ok(_) => Renewal::Over,
         Err(_) => Renewal::Unknown,
     }
+}
+
+/// Web frameworks refuse a request in this way, before the code of the app can answer.
+fn refuses(status: StatusCode) -> bool {
+    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+}
+
+/// Whether the backend gives no more time. It would answer the same request like that each time, for
+/// example with the way to a login page, or because it cannot read a header that the client has
+/// chosen. The client would then stay for ever. Only what can be over soon does not refuse.
+fn refuses_more_time(status: StatusCode) -> bool {
+    let can_be_over_soon = matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+    );
+    (status.is_redirection() || status.is_client_error()) && !can_be_over_soon
 }
 
 /// The names in one of the lists of all these endpoints.

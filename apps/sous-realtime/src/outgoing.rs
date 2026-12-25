@@ -7,9 +7,12 @@ use std::{
     time::Duration,
 };
 
-use reqwest::{Client, ClientBuilder, Response, Url, redirect::Policy};
+use axum::http::{HeaderMap, HeaderValue, header::CONTENT_TYPE};
+use reqwest::{Client, ClientBuilder, Response, StatusCode, Url, redirect::Policy};
 use tokio::time::Instant;
 use uuid::Uuid;
+
+use crate::telemetry::current_traceparent;
 
 /// What the server calls itself.
 const SENDER: &str = concat!("sous-realtime/", env!("CARGO_PKG_VERSION"));
@@ -17,9 +20,11 @@ const SENDER: &str = concat!("sous-realtime/", env!("CARGO_PKG_VERSION"));
 /// The largest answer that is read.
 const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 
-/// Why there is no answer. It can be logged, because it contains nothing of the request.
+/// Why there is no useful answer. It can be logged, because it contains nothing of the request.
 #[derive(Debug, thiserror::Error)]
 pub enum RequestError {
+    #[error("unexpected status {0}")]
+    Status(StatusCode),
     #[error("an answer of more than {MAX_ANSWER_BYTES} bytes")]
     TooLarge,
     #[error("{0}")]
@@ -40,8 +45,20 @@ pub fn client() -> ClientBuilder {
         .redirect(Policy::none())
 }
 
-pub fn is_http(url: &Url) -> bool {
-    matches!(url.scheme(), "http" | "https")
+/// Reads a URL to which the server can send requests.
+pub fn http_url(text: &str) -> Option<Url> {
+    let url = Url::parse(text).ok()?;
+    matches!(url.scheme(), "http" | "https").then_some(url)
+}
+
+/// The headers of a request with JSON that continues the current trace.
+pub fn json_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Some(trace) = current_traceparent().and_then(|trace| trace.parse().ok()) {
+        headers.insert("traceparent", trace);
+    }
+    headers
 }
 
 pub async fn read_body(mut response: Response) -> Result<Vec<u8>, RequestError> {
