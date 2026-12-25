@@ -144,7 +144,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A message is stored and sent in one step.** A script gives it an offset, adds it to the history and sends it to the nodes. So all nodes get the messages of a channel in the same order. A node that finds a gap in the offsets, or was interrupted, reads the history and passes on what is missing before it goes on.
 
-**Each message goes to Redis on its own.** To collect those that come at the same time and send them together saved at most 4% of the CPU time of a node close to its limit, and nothing below that.
+**Each message goes to Redis on its own.** To collect those that come at the same time and send them together saved at most 4% of the CPU time of a node close to its limit, and nothing below that. The price is that [Redis has more to do](../../reference/performance/#two-nodes-with-redis).
 
 **A message goes only to nodes with subscribers.** A node listens in Redis to each channel that has some on this node, and to nothing else. When a client subscribes, the node first listens and then reads the history, so nothing is lost in between.
 
