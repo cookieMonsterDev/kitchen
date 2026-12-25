@@ -21,16 +21,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  unit:
-    name: Lint and unit
+  commits:
+    name: Commit messages
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Check commit messages
-        if: github.event_name == 'pull_request'
         env:
           COMMITS: ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
         run: |
@@ -38,34 +38,103 @@ jobs:
             git log -1 --format=%B "${commit}" > "${RUNNER_TEMP}/message"
             .githooks/commit-msg "${RUNNER_TEMP}/message"
           done
+
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust_apps: ${{ steps.plan.outputs.rust_apps }}
+      has_rust_changes: ${{ steps.plan.outputs.has_rust_changes }}
+      e2e_matrix: ${{ steps.plan.outputs.e2e_matrix }}
+      has_e2e: ${{ steps.plan.outputs.has_e2e }}
+      docs: ${{ steps.plan.outputs.docs }}
+      security: ${{ steps.plan.outputs.security }}
+      ci_scripts: ${{ steps.plan.outputs.ci_scripts }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: manifest
+        name: Derive path filters from workspace apps
+        run: node .github/scripts/discover-apps.mjs --ci-filters
+      - uses: dorny/paths-filter@v4
+        id: filter
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        with:
+          filters: ${{ steps.manifest.outputs.filters }}
+      - id: plan
+        name: Resolve CI jobs for changed apps
+        env:
+          FILTER_CHANGES: ${{ steps.filter.outputs.changes }}
+        run: node .github/scripts/discover-apps.mjs --ci-plan
+
+  ci-scripts:
+    name: CI and release scripts
+    needs: [changes]
+    if: needs.changes.outputs.ci_scripts == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/setup@v3
+        with:
+          working-directory: .github/release
+          runtime: node@26
+          cache: true
+          install: false
+      - run: pnpm install --frozen-lockfile
+        working-directory: .github/release
+      - run: node --test --test-isolation=none .github/scripts/*.test.mjs .github/release/*.test.mjs
+
+  unit:
+    name: Lint and unit
+    needs: [changes]
+    if: needs.changes.outputs.has_rust_changes == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
       # Reads rust-toolchain.toml.
       - run: rustup toolchain install
       - run: cargo fmt --check
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - name: Lint and test changed apps
+        env:
+          RUST_APPS: ${{ needs.changes.outputs.rust_apps }}
+        run: |
+          set -euo pipefail
+          mapfile -t apps < <(jq -r '.[]' <<<"${RUST_APPS}")
+          pkg_args=()
+          for app in "${apps[@]}"; do
+            pkg_args+=(-p "${app}")
+          done
+          cargo clippy --locked "${pkg_args[@]}" --all-targets -- -D warnings
+          cargo test --locked "${pkg_args[@]}"
 
   e2e:
-    name: E2E sous-files (${{ matrix.server }}, ${{ matrix.database }}, ${{ matrix.os }})
+    name: E2E ${{ matrix.app }} (${{ matrix.label }}, ${{ matrix.os }})
+    needs: [changes]
+    if: needs.changes.outputs.has_e2e == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    # The image is built and tested for both of its architectures.
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { server: program, database: SQLite, os: ubuntu-latest, arguments: '' }
-          - { server: image, database: SQLite, os: ubuntu-latest, arguments: --image }
-          - { server: image, database: SQLite, os: ubuntu-24.04-arm, arguments: --image }
-          - { server: image, database: PostgreSQL, os: ubuntu-latest, arguments: --image --postgres }
+        include: ${{ fromJSON(needs.changes.outputs.e2e_matrix) }}
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - run: apps/sous-files/scripts/test-e2e.sh ${{ matrix.arguments }}
+      - run: ${{ matrix.script }} ${{ matrix.arguments }}
 
   docs:
     name: Documentation site
+    needs: [changes]
+    if: needs.changes.outputs.docs == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -88,6 +157,8 @@ jobs:
 
   security:
     name: Dependency scan (OSV)
+    needs: [changes]
+    if: needs.changes.outputs.security == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -96,7 +167,7 @@ jobs:
       - run: |
           docker run --rm -v "${GITHUB_WORKSPACE}:/src:ro" -w /src \
             ghcr.io/google/osv-scanner:v2.7.1@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde \
-            scan source --lockfile=Cargo.lock --lockfile=apps/sous-docs/pnpm-lock.yaml
+            scan source --lockfile=Cargo.lock --lockfile=apps/sous-docs/pnpm-lock.yaml --lockfile=.github/release/pnpm-lock.yaml
 
   # The only check that the ruleset of `master` requires. A new job needs no change in the
   # settings: list it under `needs`. Without `always()` this job would be skipped when another
@@ -104,12 +175,17 @@ jobs:
   verification-gate:
     name: Verification gate
     if: always()
-    needs: [unit, e2e, docs, security]
+    needs: [commits, changes, ci-scripts, unit, e2e, docs, security]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - env:
+          EVENT: ${{ github.event_name }}
           NEEDS: ${{ toJSON(needs) }}
         run: |
           echo "${NEEDS}" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
-          echo "${NEEDS}" | jq -e 'all(.[]; .result == "success")' > /dev/null
+          echo "${NEEDS}" | jq -e --arg event "${EVENT}" '
+            .changes.result == "success"
+            and ($event != "pull_request" or .commits.result == "success")
+            and all(.[]; .result == "success" or .result == "skipped")
+          ' > /dev/null
