@@ -1,0 +1,6 @@
+[
+  { "label": "program, SQLite", "os": "ubuntu-latest", "arguments": "" },
+  { "label": "image, SQLite", "os": "ubuntu-latest", "arguments": "--image" },
+  { "label": "image, SQLite", "os": "ubuntu-24.04-arm", "arguments": "--image" },
+  { "label": "image, PostgreSQL", "os": "ubuntu-latest", "arguments": "--image --postgres" }
+]
