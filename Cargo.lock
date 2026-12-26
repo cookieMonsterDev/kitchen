@@ -1169,6 +1169,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kitchen-webhooks"
+version = "0.0.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "jiff",
+]
+
+[[package]]
 name = "landlock"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2177,6 +2186,7 @@ dependencies = [
  "kitchen-config",
  "kitchen-http",
  "kitchen-telemetry",
+ "kitchen-webhooks",
  "landlock",
  "libc",
  "opentelemetry",
@@ -2221,6 +2231,7 @@ dependencies = [
  "kitchen-config",
  "kitchen-http",
  "kitchen-telemetry",
+ "kitchen-webhooks",
  "mio",
  "opentelemetry",
  "opentelemetry-proto",

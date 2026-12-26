@@ -3,13 +3,13 @@
 
 mod payload;
 mod retry;
-mod signature;
 #[cfg(test)]
 mod tests;
 
 use std::{sync::Arc, time::Duration};
 
 use jiff::Timestamp;
+use kitchen_webhooks::parse_retry_after;
 use reqwest::{
     Response, StatusCode,
     header::{CONTENT_TYPE, RETRY_AFTER, USER_AGENT},
@@ -136,12 +136,8 @@ struct Failure {
 impl Endpoint {
     async fn send(&self, delivery: Delivery) -> Result<StatusCode, Failure> {
         let timestamp = Timestamp::now().as_second();
-        let signature = signature::sign(
-            &self.config.keys,
-            &delivery.event_id,
-            timestamp,
-            &delivery.payload,
-        );
+        let body = delivery.payload.as_bytes();
+        let signature = self.config.keys.sign(&delivery.event_id, timestamp, body);
         let mut request = self
             .http
             .post(self.config.url.clone())
@@ -194,7 +190,7 @@ fn retry_after(response: &Response) -> Option<Duration> {
         return None;
     }
     let value = response.headers().get(RETRY_AFTER)?.to_str().ok()?;
-    retry::parse_retry_after(value, Timestamp::now())
+    parse_retry_after(value, Timestamp::now())
 }
 
 /// The status decides the outcome, so a failure to read the body does not matter.

@@ -292,7 +292,6 @@ mod tests {
         assert_eq!(bucket.endpoint.as_str(), expected);
         assert_eq!(bucket.public_endpoint, bucket.endpoint);
         assert_eq!(config.api_keys[0].id, "web");
-        assert_eq!(config.webhook.keys[0].len(), 24);
     }
 
     #[test]

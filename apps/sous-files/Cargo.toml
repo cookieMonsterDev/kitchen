@@ -19,6 +19,7 @@ jiff = { workspace = true, features = ["std", "serde"] }
 kitchen-config.workspace = true
 kitchen-http.workspace = true
 kitchen-telemetry.workspace = true
+kitchen-webhooks.workspace = true
 opentelemetry = { workspace = true, features = ["trace", "metrics"] }
 percent-encoding.workspace = true
 rand = "0.10.5"

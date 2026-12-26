@@ -10,6 +10,7 @@ use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
 use jiff::Timestamp;
 use kitchen_telemetry::testing::{Collector, export_logs, traceparent_of};
+use kitchen_webhooks::SigningKeys;
 use opentelemetry_proto::tonic::trace::v1::{span::SpanKind, status::StatusCode as SpanStatus};
 use sha2::{Digest, Sha256};
 use tracing::info;
@@ -203,7 +204,7 @@ async fn measures_redis_and_the_backend() {
     let nobody = "127.0.0.1:1";
     let settings = WebhookSettings {
         url: format!("http://{nobody}/private").parse().unwrap(),
-        keys: vec![vec![1; 32]],
+        keys: SigningKeys::parse("whsec_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=").unwrap(),
     };
     let webhooks = Webhooks::new(settings, telemetry.clone()).unwrap();
     let redis = RedisSettings {
