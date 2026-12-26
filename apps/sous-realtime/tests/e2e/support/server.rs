@@ -19,6 +19,9 @@ use super::{CONTENT_MARKER, PATIENCE, TOKEN_SECRET};
 
 pub const API_KEY: &str = "e2e-api-key-secret";
 
+/// Time for Docker to start a container, which can take long while other tests use all CPUs.
+const CONTAINER_START_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Longer than the default shutdown timeout.
 const STOP_TIMEOUT: Duration = Duration::from_secs(40);
 
@@ -269,6 +272,15 @@ impl Server {
     }
 }
 
+/// How long to wait for a server that has just been started.
+fn start_patience() -> Duration {
+    if image().is_some() {
+        CONTAINER_START_TIMEOUT + PATIENCE
+    } else {
+        PATIENCE
+    }
+}
+
 /// The status of a `GET`, or `None` when nothing answers.
 async fn status(address: &str, path: &str) -> Option<u16> {
     // On a new connection. The server may drop one that has never brought an API key.
@@ -328,7 +340,7 @@ impl Node {
     /// Returns whether the health check succeeds, or else the port was taken by something else in the
     /// meantime.
     async fn wait_until(&mut self, health_check: &str) -> bool {
-        let deadline = Instant::now() + PATIENCE;
+        let deadline = Instant::now() + start_patience();
         while status(&self.address, health_check).await != Some(200) {
             if let Some(status) = self.process.try_wait().unwrap() {
                 self.is_stopped = true;
@@ -406,7 +418,7 @@ pub fn run_to_exit(variables: &[(&str, &str)]) -> Output {
 fn output_of(mut command: Command) -> Output {
     let process = command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut process = process.spawn().unwrap();
-    let deadline = Instant::now() + PATIENCE;
+    let deadline = Instant::now() + start_patience();
     while process.try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
             process.kill().unwrap();
