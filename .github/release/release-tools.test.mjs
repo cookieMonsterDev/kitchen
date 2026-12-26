@@ -171,7 +171,7 @@ describe('formatArtifactsNotes', () => {
 });
 
 describe('semantic-release integration (dry-run)', () => {
-  it('scopes commits per app and computes independent versions without package.json', async () => {
+  it('scopes commits per app, starts at 1.0.0 without a tag and computes independent versions', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'kitchen-sr-integration-'));
     try {
       const originDir = path.join(dir, 'origin.git');
@@ -254,21 +254,39 @@ describe('semantic-release integration (dry-run)', () => {
         plugins: cfg.plugins.filter((p) => !(Array.isArray(p) && p[0] === '@semantic-release/github')),
       });
 
-      const noFilesRelease = await semanticRelease(
-        { ...stripGithub(createReleaseConfig(workDir, sousFilesApp)), dryRun: true, ci: false },
-        { cwd: workDir, env: cleanEnv, ...silentStreams },
-      );
+      const dryRunRelease = (app) =>
+        semanticRelease(
+          { ...stripGithub(createReleaseConfig(workDir, app)), dryRun: true, ci: false },
+          { cwd: workDir, env: cleanEnv, ...silentStreams },
+        );
+
+      const noFilesRelease = await dryRunRelease(sousFilesApp);
       assert.equal(noFilesRelease, false, 'sous-files should not release when only sous-realtime changed');
 
-      const realtimeRelease = await semanticRelease(
-        { ...stripGithub(createReleaseConfig(workDir, sousRealtimeApp)), dryRun: true, ci: false },
-        { cwd: workDir, env: cleanEnv, ...silentStreams },
-      );
+      const realtimeRelease = await dryRunRelease(sousRealtimeApp);
       assert.ok(realtimeRelease, 'sous-realtime should release');
       assert.equal(realtimeRelease.nextRelease.version, '1.0.0');
       assert.equal(realtimeRelease.nextRelease.gitTag, 'sous-realtime-v1.0.0');
       assert.match(realtimeRelease.nextRelease.notes, /add realtime server/);
       assert.match(realtimeRelease.nextRelease.notes, /ghcr\.io\/cookiemonsterdev\/sous-realtime:1\.0\.0/);
+
+      // The first release of the documentation site is 1.0.0 too, even from a patch-level commit.
+      mkdirSync(path.join(workDir, 'apps/sous-docs'));
+      writeFileSync(path.join(workDir, 'apps/sous-docs/package.json'), '{\n  "version": "0.0.0"\n}\n');
+      git(['add', 'apps/sous-docs']);
+      git(['commit', '-m', 'docs(sous-docs): add introduction']);
+      git(['push', 'origin', 'master']);
+
+      const sousDocsApp = {
+        name: 'sous-docs',
+        kind: 'docs',
+        dir: 'apps/sous-docs',
+        hasGplSources: false,
+        release: { docker: false, binaries: false },
+      };
+      const docsRelease = await dryRunRelease(sousDocsApp);
+      assert.ok(docsRelease, 'sous-docs should release');
+      assert.equal(docsRelease.nextRelease.gitTag, 'sous-docs-v1.0.0');
 
       // Now add a fix to sous-files and verify it bumps to 1.0.1.
       writeFileSync(path.join(workDir, 'apps/sous-files/README.md'), '# files\n');
@@ -276,10 +294,7 @@ describe('semantic-release integration (dry-run)', () => {
       git(['commit', '-m', 'fix(sous-files): handle truncated upload']);
       git(['push', 'origin', 'master']);
 
-      const filesPatch = await semanticRelease(
-        { ...stripGithub(createReleaseConfig(workDir, sousFilesApp)), dryRun: true, ci: false },
-        { cwd: workDir, env: cleanEnv, ...silentStreams },
-      );
+      const filesPatch = await dryRunRelease(sousFilesApp);
       assert.ok(filesPatch, 'sous-files should release patch');
       assert.equal(filesPatch.nextRelease.version, '1.0.1');
       assert.equal(filesPatch.nextRelease.gitTag, 'sous-files-v1.0.1');
