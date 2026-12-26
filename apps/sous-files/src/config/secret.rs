@@ -1,6 +1,8 @@
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, de::Error};
+use serde::{Deserialize, Deserializer};
+
+use super::env::expected;
 
 /// Text that must not reach logs or error messages.
 #[derive(Clone)]
@@ -27,7 +29,7 @@ impl<'de> Deserialize<'de> for Secret {
         // The original error would quote a secret given as a number.
         match String::deserialize(deserializer) {
             Ok(text) if !text.is_empty() => Ok(Self(text)),
-            _ => Err(D::Error::custom("a secret must be a non-empty string")),
+            _ => Err(expected("a non-empty string")),
         }
     }
 }

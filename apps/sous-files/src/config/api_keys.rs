@@ -71,12 +71,11 @@ pub fn resolve<'a>(
             if !hashes.insert(secret_sha256) {
                 return Err(format!("key {id}: another key has the same secret"));
             }
-            let unknown = entry
-                .buckets
-                .iter()
-                .find(|alias| !bucket_aliases.clone().any(|known| known == *alias));
-            if let Some(alias) = unknown {
-                return Err(format!("key {id}: bucket {alias} is not configured"));
+            let is_configured = |alias| bucket_aliases.clone().any(|known| known == alias);
+            if !entry.buckets.iter().all(is_configured) {
+                let aliases: Vec<_> = bucket_aliases.clone().map(String::as_str).collect();
+                let aliases = aliases.join(", ");
+                return Err(format!("key {id}: buckets may only contain {aliases}"));
             }
             Ok(ApiKey {
                 id,

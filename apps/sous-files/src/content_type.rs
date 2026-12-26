@@ -44,7 +44,7 @@ impl ContentTypePattern {
 }
 
 impl TryFrom<String> for ContentTypePattern {
-    type Error = String;
+    type Error = &'static str;
 
     fn try_from(text: String) -> Result<Self, Self::Error> {
         let checked = text.replace("/*", "/any");
@@ -52,9 +52,8 @@ impl TryFrom<String> for ContentTypePattern {
             Some(essence) if essence.len() == checked.len() => {
                 Ok(Self(essence.replace("/any", "/*")))
             }
-            _ => Err(format!(
-                "{text:?} is not a content type such as image/png or image/*"
-            )),
+            // Configuration shows only what follows `, expected `.
+            _ => Err("invalid, expected a content type such as image/png or image/*"),
         }
     }
 }
