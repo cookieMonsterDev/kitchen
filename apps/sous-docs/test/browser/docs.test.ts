@@ -262,6 +262,81 @@ test('the 404 page keeps the sidebar on desktop and goes back to the previous pa
   await expect(page).toHaveURL(new RegExp(`${PAGE}$`));
 });
 
+test('header controls share standardized heights on desktop and touch-sized heights on mobile', async ({ page }) => {
+  await page.setViewportSize(DESKTOP);
+  await page.goto(PAGE);
+  const banner = page.getByRole('banner');
+  const searchDesktop = await banner.getByRole('button', { name: 'Search documentation' }).boundingBox();
+  const githubDesktop = await banner.getByRole('link', { name: 'GitHub repository' }).boundingBox();
+  expect(searchDesktop?.height).toBe(36);
+  expect(githubDesktop?.height).toBe(36);
+
+  await page.setViewportSize(MOBILE);
+  const menuMobile = await banner.getByRole('button', { name: 'Open documentation menu' }).boundingBox();
+  const searchMobile = await banner.getByRole('button', { name: 'Search documentation' }).boundingBox();
+  const githubMobile = await banner.getByRole('link', { name: 'GitHub repository' }).boundingBox();
+  expect(menuMobile?.height).toBe(44);
+  expect(searchMobile?.height).toBe(44);
+  expect(githubMobile?.height).toBe(44);
+});
+
+test('search input prevents mobile auto-zoom, disables spellcheck, and closes via icon button', async ({ page }) => {
+  await page.setViewportSize(MOBILE);
+  await page.goto(PAGE);
+  const trigger = page.getByRole('button', { name: 'Search documentation' });
+  await trigger.click();
+
+  const input = page.getByRole('combobox', { name: 'Search terms' });
+  await expect(input).toHaveAttribute('spellcheck', 'false');
+  await expect(input).toHaveAttribute('autocomplete', 'off');
+  const fontSize = await input.evaluate((el) => Number.parseFloat(getComputedStyle(el).fontSize));
+  expect(fontSize).toBeGreaterThanOrEqual(16);
+
+  await page.getByRole('button', { name: 'Close search' }).click();
+  await expect(input).toBeHidden();
+  await expect(trigger).toBeFocused();
+});
+
+test('overflowing tables show horizontal scroll fade cues and code blocks use Geist Mono', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto('docs/sous-files/reference/configuration/');
+
+  const wrap = page.locator('.prose .table-scroll-wrap').first();
+  const table = wrap.locator('table');
+  await expect(table).toHaveAttribute('tabindex', '0');
+  await expect(wrap).toHaveAttribute('data-scroll-fade-left', 'false');
+  await expect(wrap).toHaveAttribute('data-scroll-fade-right', 'true');
+
+  await table.evaluate((el) => {
+    el.scrollLeft = 80;
+    el.dispatchEvent(new Event('scroll'));
+  });
+  await expect(wrap).toHaveAttribute('data-scroll-fade-left', 'true');
+
+  const codeBlock = page.locator('pre.astro-code').first();
+  await expect(codeBlock).toHaveAttribute('translate', 'no');
+  const fontFamily = await codeBlock.evaluate((el) => getComputedStyle(el).fontFamily);
+  expect(fontFamily).toContain('Geist Mono Variable');
+});
+
+test('reduced motion collapses transitions and keeps the mobile menu usable', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.setViewportSize(MOBILE);
+  await page.goto(PAGE);
+
+  const opener = page.getByRole('button', { name: 'Open documentation menu' });
+  await opener.click();
+  const menu = page.getByRole('dialog', { name: 'Documentation menu' });
+  await expect(menu).toBeVisible();
+  const duration = await menu
+    .locator('.docs-menu-panel')
+    .evaluate((el) => Number.parseFloat(getComputedStyle(el).transitionDuration));
+  expect(duration).toBeLessThanOrEqual(0.001);
+
+  await page.getByRole('button', { name: 'Close documentation menu' }).click();
+  await expect(menu).toBeHidden();
+});
+
 test('controls that need JavaScript do not move the page while it loads', async ({ page }) => {
   await page.addInitScript(() => {
     const shifts: number[] = [];

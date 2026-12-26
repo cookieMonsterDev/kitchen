@@ -11,7 +11,7 @@ const current = Astro.props.app;
 ---
 
 <details class="app-switcher relative mb-6">
-  <summary class="border-border hover:bg-sidebar-accent flex cursor-pointer list-none items-center gap-3 rounded-lg border px-3.5 py-3 transition-colors [&::-webkit-details-marker]:hidden">
+  <summary class="border-border hover:border-border-strong hover:bg-sidebar-accent flex cursor-pointer list-none items-center gap-3 rounded-lg border px-3.5 py-2.5 transition-[background-color,border-color] duration-150 ease-out [&::-webkit-details-marker]:hidden">
     <span class="min-w-0 flex-1">
       <span class="sr-only">App:</span>
       <span class="block text-sm font-medium" translate="no">
@@ -23,7 +23,7 @@ const current = Astro.props.app;
   </summary>
   <nav
     aria-label="Apps"
-    class="border-border bg-popover absolute inset-x-0 top-full z-10 mt-1 rounded-lg border p-1 shadow-xl shadow-black/40"
+    class="border-border bg-popover absolute inset-x-0 top-full z-10 mt-1 max-h-80 overflow-y-auto overscroll-contain rounded-lg border p-1 shadow-[inset_0_1px_0_oklch(1_0_0/6%),0_16px_40px_oklch(0_0_0/50%)]"
   >
     <ul>
       {APPS.map((app) => (
