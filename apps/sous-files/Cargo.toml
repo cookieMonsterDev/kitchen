@@ -6,48 +6,48 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-anyhow = "1.0.105"
-async-trait = "0.1.92"
-axum = { version = "0.8.9", default-features = false, features = ["json", "matched-path"] }
-base64 = "0.23.1"
-bytes = "1.12.2"
-futures-util = "0.3.34"
-hex = "0.4.3"
+anyhow.workspace = true
+async-trait.workspace = true
+axum = { workspace = true, features = ["json", "matched-path"] }
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+hex.workspace = true
 hmac = "0.13.0"
-hyper = { version = "1.13.1", features = ["http1", "server"] }
-hyper-util = { version = "0.1.22", features = ["server-graceful", "service", "tokio"] }
-jiff = { version = "1.1.1", default-features = false, features = ["std", "serde"] }
-opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
-opentelemetry-appender-tracing = "0.33.1"
-opentelemetry-http = { version = "0.33.1", default-features = false, features = ["reqwest"] }
-opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "logs"] }
-opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs"] }
-percent-encoding = "2.3.2"
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["server-graceful", "service", "tokio"] }
+jiff = { workspace = true, features = ["std", "serde"] }
+opentelemetry = { workspace = true, features = ["trace", "metrics"] }
+opentelemetry-appender-tracing.workspace = true
+opentelemetry-http = { workspace = true, features = ["reqwest"] }
+opentelemetry-otlp = { workspace = true, features = ["http-proto", "logs"] }
+opentelemetry_sdk = { workspace = true, features = ["trace", "metrics", "logs"] }
+percent-encoding.workspace = true
 rand = "0.10.5"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "http2"] }
-rustix = { version = "1.1.7", features = ["fs", "net", "process"] }
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
-sha2 = "0.11.3"
+reqwest = { workspace = true, features = ["rustls", "stream", "http2"] }
+rustix = { workspace = true, features = ["fs", "net", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "any", "sqlite-bundled", "postgres", "migrate", "macros"] }
-tempfile = "3.27.0"
-thiserror = "2.0.24"
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "net", "time", "sync", "io-util", "fs", "process"] }
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net", "time", "sync", "io-util", "fs", "process"] }
 tokio-io-timeout = "1.2.1"
-tokio-util = { version = "0.7.20", features = ["rt", "io"] }
-toml = "1.2.3"
-tracing = "0.1.45"
-tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "json", "env-filter", "smallvec", "tracing-log"] }
+tokio-util = { workspace = true, features = ["rt", "io"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "json", "env-filter", "smallvec", "tracing-log"] }
 url = { version = "2.5.9", features = ["serde"] }
-uuid = { version = "1.30.0", features = ["v7"] }
+uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
-axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+axum = { workspace = true, features = ["http1", "tokio"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
-opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
-prost = "0.14.6"
-reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
-tokio = { version = "1.55.0", features = ["test-util"] }
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
+prost.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

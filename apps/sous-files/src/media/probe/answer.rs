@@ -362,7 +362,7 @@ pub fn picture(color: &Layer, alpha: Option<&Layer>) -> Picture {
 pub fn ratio(text: &str) -> Option<f64> {
     let (dividend, divisor) = text.split_once(['/', ':'])?;
     let (dividend, divisor): (f64, f64) = (dividend.parse().ok()?, divisor.parse().ok()?);
-    (divisor != 0.0).then(|| dividend / divisor)
+    (divisor != 0.0).then_some(dividend / divisor)
 }
 
 #[cfg(test)]
