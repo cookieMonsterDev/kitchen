@@ -18,6 +18,7 @@ use axum::{
     routing::{any, post},
 };
 use kitchen_telemetry::testing::{Collector, export_logs, traceparent_of};
+use kitchen_webhooks::SigningKeys;
 use serde_json::{Value as Json, json};
 use tokio::time::timeout;
 use tower::ServiceExt;
@@ -246,7 +247,7 @@ impl Journey {
         let keeper = lease_keeper(&store, &shutdown);
         let webhook = WebhookConfig {
             url: format!("{outside_url}/hooks").parse().unwrap(),
-            keys: vec![vec![1; 32]],
+            keys: SigningKeys::parse("whsec_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=").unwrap(),
             max_concurrent_deliveries: 1,
         };
         let checks = checks::run(

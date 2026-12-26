@@ -1,22 +1,19 @@
 //! Tells the backend of the app what has happened, in signed requests as Standard Webhooks describes
 //! them.
 
-mod signature;
-
 use std::time::Duration;
 
 use anyhow::Context;
-use aws_lc_rs::hmac;
 use axum::http::header::RETRY_AFTER;
-use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
+use jiff::Timestamp;
 use kitchen_http::Throttle;
+use kitchen_webhooks::{SigningKeys, parse_retry_after};
 use reqwest::{Client, Response, Url};
 use serde_json::{Value, json};
 use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
-    access::unix_seconds,
     config::WebhookSettings,
     node::{Counter, Event, Subject},
     outgoing::{self, RequestError},
@@ -31,7 +28,7 @@ const LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// Where the backend learns what has happened.
 pub struct Webhooks {
     url: Url,
-    keys: Vec<hmac::Key>,
+    keys: SigningKeys,
     client: Client,
     log: Throttle,
     telemetry: Telemetry,
@@ -74,11 +71,9 @@ fn message(event: &Event) -> Value {
 impl Webhooks {
     pub fn new(settings: WebhookSettings, telemetry: Telemetry) -> anyhow::Result<Self> {
         let client = outgoing::client().timeout(TIMEOUT).build();
-        let keys = settings.keys.iter();
-        let keys = keys.map(|key| hmac::Key::new(hmac::HMAC_SHA256, key));
         Ok(Self {
             url: settings.url,
-            keys: keys.collect(),
+            keys: settings.keys,
             client: client.context("cannot create the HTTP client for webhooks")?,
             log: Throttle::new(LOG_INTERVAL),
             telemetry,
@@ -108,10 +103,11 @@ impl Webhooks {
     }
 
     async fn request(&self, events: &[Event]) -> Result<(), Failure> {
-        let body = batch(events, Timestamp::now()).to_string().into_bytes();
+        let now = Timestamp::now();
+        let body = batch(events, now).to_string().into_bytes();
         let id = format!("msg_{}", Uuid::new_v4().simple());
-        let timestamp = unix_seconds();
-        let signature = signature::sign(&self.keys, &id, timestamp, &body);
+        let timestamp = now.as_second();
+        let signature = self.keys.sign(&id, timestamp, &body);
         let request = self
             .client
             .post(self.url.clone())
@@ -140,39 +136,12 @@ impl Webhooks {
 
 fn retry_after(response: &Response) -> Option<Duration> {
     let value = response.headers().get(RETRY_AFTER)?.to_str().ok()?;
-    time_until(value, Timestamp::now())
-}
-
-/// Reads what the header can say: a number of seconds, or a date.
-fn time_until(value: &str, now: Timestamp) -> Option<Duration> {
-    if let Ok(seconds) = value.parse() {
-        return Some(Duration::from_secs(seconds));
-    }
-    let date = DateTimeParser::new().parse_timestamp(value).ok()?;
-    date.duration_since(now).try_into().ok()
+    parse_retry_after(value, Timestamp::now())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn reads_how_long_to_wait() {
-        let now = "2026-12-25T12:00:00Z".parse().unwrap();
-        for (value, seconds) in [
-            ("120", Some(120)),
-            ("Fri, 25 Dec 2026 12:01:00 GMT", Some(60)),
-            ("Fri, 25 Dec 2026 11:59:00 GMT", None),
-            ("-1", None),
-            ("later", None),
-        ] {
-            assert_eq!(
-                time_until(value, now),
-                seconds.map(Duration::from_secs),
-                "{value}"
-            );
-        }
-    }
 
     #[test]
     fn events_have_the_form_of_standard_webhooks() {

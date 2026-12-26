@@ -10,6 +10,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use jiff::{SignedDuration, Timestamp};
+use kitchen_webhooks::SigningKeys;
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -18,7 +19,7 @@ use tokio::{
 };
 use url::Url;
 
-use super::{Endpoint, deliver, retry::MAX_TRIES, run, signature, transport_reason};
+use super::{Endpoint, deliver, retry::MAX_TRIES, run, transport_reason};
 use crate::{
     config::WebhookConfig,
     http_client,
@@ -34,6 +35,9 @@ use crate::{
 
 const PATIENCE: Duration = Duration::from_secs(10);
 const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
+const SECRETS: &str = "whsec_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE= \
+                       whsec_AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
 
 /// Its spacing and escapes would not survive being parsed and serialized again.
 const PAYLOAD: &str = r#"{ "type" : "upload.completed", "data": {"album": "été \u00e9"} }"#;
@@ -54,7 +58,8 @@ async fn delivers_an_event_with_a_verifiable_signature() {
     assert_eq!(request.header("user-agent"), user_agent);
     let timestamp: i64 = request.header("webhook-timestamp").parse().unwrap();
     assert!((Timestamp::now().as_second() - timestamp).abs() < 60);
-    let signature = signature::sign(&config(&receiver.url).keys, &event_id, timestamp, PAYLOAD);
+    let keys = config(&receiver.url).keys;
+    let signature = keys.sign(&event_id, timestamp, PAYLOAD.as_bytes());
     assert_eq!(request.header("webhook-signature"), signature);
 
     request.answer(StatusCode::NO_CONTENT);
@@ -224,7 +229,7 @@ async fn failure_reason(url: &Url) -> String {
 fn config(url: &Url) -> WebhookConfig {
     WebhookConfig {
         url: url.clone(),
-        keys: vec![vec![1; 32], vec![2; 32]],
+        keys: SigningKeys::parse(SECRETS).unwrap(),
         max_concurrent_deliveries: 2,
     }
 }
