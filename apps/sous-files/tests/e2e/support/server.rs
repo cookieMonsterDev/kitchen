@@ -131,7 +131,8 @@ impl ServerConfig {
         self.spawn().expect_exit(start_patience())
     }
 
-    fn spawn(self) -> Server {
+    /// Runs the server without waiting until it is ready.
+    pub fn spawn(self) -> Server {
         let (buckets, api_keys) = (toml(&self.buckets), toml(&self.api_keys));
         let config = self.set("BUCKETS", buckets).set("API_KEYS", api_keys);
         Server::spawn(config.volume.as_deref(), &config.variables)
@@ -278,7 +279,7 @@ impl Server {
         panic!("{problem}:\n{}", self.output());
     }
 
-    async fn wait_until_ready(&mut self) {
+    pub async fn wait_until_ready(&mut self) {
         let deadline = Instant::now() + start_patience();
         while self.status("/health/ready").await != Some(200) {
             if let Some(status) = self.process.try_wait().unwrap() {
@@ -290,7 +291,16 @@ impl Server {
         }
     }
 
-    fn output(&self) -> String {
+    /// Waits until a server that has just been started has written this to its log.
+    pub async fn wait_until_logged(&self, text: &str) {
+        let deadline = Instant::now() + start_patience();
+        while !self.output().contains(text) {
+            assert!(Instant::now() < deadline, "the server did not log: {text}");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub fn output(&self) -> String {
         ["stdout", "stderr"]
             .map(|name| fs::read_to_string(self.output.path().join(name)).unwrap())
             .concat()

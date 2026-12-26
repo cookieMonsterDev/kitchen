@@ -86,10 +86,13 @@ impl Database {
 
     /// Keeps the servers from writing until the connection is closed.
     pub async fn lock(&self) -> AnyConnection {
-        let (_, location) = self.variable();
         let (url, statement) = match self {
-            Self::Postgres(_) => (location, "BEGIN; LOCK TABLE uploads IN EXCLUSIVE MODE"),
-            _ => (format!("sqlite://{location}"), "BEGIN IMMEDIATE"),
+            // The lock that every write of a server takes, also when it starts.
+            Self::Postgres(url) => (
+                url.to_string(),
+                "BEGIN; SELECT pg_advisory_xact_lock(7291846350)",
+            ),
+            _ => (format!("sqlite://{}", self.variable().1), "BEGIN IMMEDIATE"),
         };
         install_default_drivers();
         let mut connection = AnyConnection::connect(&url).await.unwrap();

@@ -143,6 +143,30 @@ async fn goes_on_after_the_database_was_locked() {
     client.wait_until_delivered(id, &COMPLETION_EVENTS).await;
 }
 
+/// Otherwise nobody could see why it is not ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn says_once_that_its_start_waits_for_the_database() {
+    const WARNING: &str = "waiting to open the database, because another node is writing to it";
+    let database = Database::new();
+    if matches!(database, Database::Volume(_)) {
+        return; // Its files are out of reach, and the program is the same.
+    }
+    let receiver = WebhookReceiver::start().await;
+    // It creates the file that the test locks.
+    Server::start(&database, &receiver).await.stop();
+
+    let lock = database.lock().await;
+    let mut server = ServerConfig::new(&database, &receiver).spawn();
+    server.wait_until_logged(WARNING).await;
+    // Longer than the next attempt to get the lock.
+    sleep(Duration::from_secs(6)).await;
+    assert_ne!(server.status("/health/ready").await, Some(200));
+    lock.close().await.unwrap();
+    server.wait_until_ready().await;
+    assert_eq!(server.output().matches(WARNING).count(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
 async fn goes_on_after_the_database_was_unavailable() {

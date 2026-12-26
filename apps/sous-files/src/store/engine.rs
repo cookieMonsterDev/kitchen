@@ -10,6 +10,7 @@ use sqlx::{
     migrate::Migrator,
 };
 use tokio::time::{Instant, sleep, timeout};
+use tracing::warn;
 
 use super::StoreError;
 use crate::config::DatabaseConfig;
@@ -18,6 +19,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a starting node waits for another one that prepares the database.
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long it waits before it says so. Nodes that start together often wait for a moment. An attempt
+/// can wait for the lock for 5 seconds itself, so it mostly says it after the first of them.
+const SILENT_WAIT: Duration = Duration::from_secs(3);
 
 /// With the writer, these are the 17 connections that the hosting guide names.
 const READERS: u32 = 16;
@@ -87,12 +92,19 @@ impl Engine {
 
     /// Applies all pending migrations, while other nodes may be doing the same.
     pub async fn prepare(self, options: &AnyConnectOptions) -> Result<(), StoreError> {
-        let deadline = Instant::now() + PREPARE_TIMEOUT;
+        let start = Instant::now();
+        let mut is_wait_logged = false;
         loop {
             match self.migrate(options).await {
                 Err(StoreError::Database(error))
-                    if self.is_locked(&error) && Instant::now() < deadline =>
+                    if self.is_locked(&error) && start.elapsed() < PREPARE_TIMEOUT =>
                 {
+                    if !is_wait_logged && start.elapsed() > SILENT_WAIT {
+                        warn!(
+                            "waiting to open the database, because another node is writing to it"
+                        );
+                        is_wait_logged = true;
+                    }
                     sleep(Duration::from_millis(20)).await;
                 }
                 result => return result,
