@@ -617,6 +617,22 @@ html:not(:has(.docs-menu[open])) #site-header {
   }
 }
 
+/* Inline SVG data-flow diagrams on each app's introduction page (zero JS, respects reduced motion). */
+.diagram-flow {
+  animation: diagram-dash 1.8s linear infinite;
+}
+.diagram-flow-slow {
+  animation-duration: 2.6s;
+}
+.diagram-pulse {
+  animation: notfound-blink 2.4s ease-in-out infinite;
+}
+@keyframes diagram-dash {
+  to {
+    stroke-dashoffset: -22;
+  }
+}
+
 /* 404 induction-radar emblem and staggered entrance. */
 .notfound-emblem {
   display: grid;

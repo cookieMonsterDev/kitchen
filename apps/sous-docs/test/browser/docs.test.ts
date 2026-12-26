@@ -321,6 +321,25 @@ test('overflowing tables show horizontal scroll fade cues and code blocks use Ge
   expect(fontFamily).toContain('Geist Mono Variable');
 });
 
+test('introduction pages show accessible SVG data-flow diagrams that fit 320 pixels', async ({ page }) => {
+  for (const [appId, title] of [
+    ['sous-files', /sous-files upload and processing flow/i],
+    ['sous-realtime', /sous-realtime data flow/i],
+  ] as const) {
+    const path = `docs/${appId}/start/introduction/`;
+    await page.setViewportSize(DESKTOP);
+    await page.goto(path);
+    const diagram = page.locator('figure.intro-diagram svg[role="img"]');
+    await expect(diagram).toBeVisible();
+    await expect(diagram).toHaveAccessibleName(title);
+    await expectAccessible(page);
+
+    await page.setViewportSize({ width: 320, height: 800 });
+    await expect(diagram).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  }
+});
+
 test('reduced motion collapses transitions and keeps the mobile menu usable', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await page.setViewportSize(MOBILE);
@@ -387,6 +406,14 @@ test.describe('without JavaScript', () => {
     await expect(page.getByRole('button', { name: 'Go back' })).toBeHidden();
     await expect(page.getByRole('link', { name: 'Back to home' })).toBeVisible();
     await expect(page.locator('#sidebar').getByRole('link', { name: 'Introduction' })).toBeVisible();
+  });
+
+  test('introduction data-flow diagrams render without JavaScript', async ({ page }) => {
+    for (const appId of ['sous-files', 'sous-realtime']) {
+      await page.setViewportSize(DESKTOP);
+      await page.goto(`docs/${appId}/start/introduction/`);
+      await expect(page.locator('figure.intro-diagram svg[role="img"]')).toBeVisible();
+    }
   });
 
   test('the benchmark page hides chart placeholders and keeps every table readable', async ({ page }) => {
