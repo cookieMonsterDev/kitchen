@@ -24,7 +24,7 @@ opentelemetry-otlp = { workspace = true, features = ["http-proto", "logs"] }
 opentelemetry_sdk = { workspace = true, features = ["trace", "metrics", "logs"] }
 percent-encoding.workspace = true
 rand = "0.10.5"
-reqwest = { workspace = true, features = ["rustls", "stream", "http2"] }
+reqwest = { workspace = true, features = ["rustls", "stream"] }
 rustix = { workspace = true, features = ["fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true

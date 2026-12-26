@@ -46,6 +46,8 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 
 A node speaks plain HTTP/1.1. API keys and presigned URLs cross that connection, so put a reverse proxy with TLS in front of it unless the network is private. A proxy that buffers requests also protects a node from clients that hold connections open: it accepts 4096 of them, and closes one that sends no complete request for 75 seconds or reads nothing for 30 seconds. While all 4096 are taken, health probes get no answer either, so let the proxy limit the connections of each client. Keep idle connections of the proxy open for less than 75 seconds.
 
+The servers that a node talks to must accept HTTP/1.1 too: the buckets, the webhook endpoint and the receiver of telemetry. Nearly all do, also next to HTTP/2.
+
 ## Database
 
 Nodes that share a database [share the work](../../guides/hosting/#run-several-nodes) and may start together.

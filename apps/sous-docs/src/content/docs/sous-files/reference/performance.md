@@ -4,7 +4,7 @@ description: How many requests one node answers, what limits it, and how that wa
 order: 3
 ---
 
-One node answers 10,000 requests per second, the target of sous-files, on a machine with 6 processor cores that also runs the load generator. It needs about one of them and 46 MiB of memory. While buckets hang, a node needs more: up to 260 MiB with 10 of them, over TLS and with thousands of files waiting for a check.
+One node answers 10,000 requests per second, the target of sous-files, on a machine with 6 processor cores that also runs the load generator. It needs about one of them and 46 MiB of memory. While buckets hang, a node needs more: about 230 MiB with 10 of them, over TLS and with 5,000 files waiting for a check.
 
 ## Results
 
@@ -32,6 +32,35 @@ The results above are those of SQLite. [PostgreSQL](../../guides/hosting/#use-se
 | 0.5 ms, as in one data center | 3 | 2,000 | 3.0 / 7.2 | 73 / 141 | 51 / 119 | 270 / 383 |
 
 With 10% of the requests creating uploads, the last row is 200 uploads per second, or 17 million a day. At 300 per second the nodes fell behind. More nodes answer more reads, but do not write more.
+
+## HTTP/1.1 and HTTP/2
+
+sous-files talks to buckets and to the webhook endpoint over HTTP/1.1. This compares it with HTTP/2, on HTTPS servers that allow 100 requests at a time on an HTTP/2 connection, with a round trip of 30 ms and 20 ms for an answer. One node, medians of 6 runs of 4 seconds each, after a warm-up of 2 and with 5,000 waiting uploads:
+
+| Requests per second | Version | Create | From the report to `upload.completed` | Completed per second | Memory |
+| --- | --- | --- | --- | --- | --- |
+| 2,000 | HTTP/2 | 56 / 61 | 130 / 138 | 199 | 37 MiB |
+| 2,000 | HTTP/1.1 | 57 / 62 | 131 / 141 | 198 | 41 MiB |
+| 10,000 | HTTP/2 | 268 / 289 | 3070 / 3189 | 508 | 51 MiB |
+| 10,000 | HTTP/1.1 | 57 / 62 | 132 / 160 | 989 | 53 MiB |
+
+At 10,000, the node falls behind with HTTP/2, so files wait longer the longer the load lasts.
+
+The HTTP client alone, medians of 5 runs each:
+
+| What | HTTP/2 | HTTP/2, large files on a second connection | HTTP/1.1 |
+| --- | --- | --- | --- |
+| Webhooks per second, 256 at a time | 2,867 | 2,833 | 7,253 |
+| Small request next to 8 large files | 37 / 62 | 31 / 34 | 31 / 34 |
+| The same, with 0.1% of the packets lost | 130 / 272 | 31 / 35 | 31 / 34 |
+| The same, when the files fill a network of 1 Gbit/s | 71 / 101 | 48 / 57 | 175 / 736 |
+| Speed of the 8 files together | 1.5 Gbit/s | 1.7 Gbit/s | 8.3 Gbit/s |
+
+The speed over HTTP/2 is what the default flow-control windows of the client and the test server allow: a few megabytes for each round trip. Larger windows were not measured.
+
+HTTP/1.1 is clearly worse in one case, when large files fill the network. [Another machine for conversions](../../guides/hosting/#use-several-machines) avoids that. Otherwise it costs slightly more time and memory at a low load, and more memory while buckets hang: with 10 of them, HTTP/2 needed about 150 MiB.
+
+The HTTPS server and the round trip, made with `tc netem`, are not part of the benchmark below.
 
 ## Files that nobody reports
 
