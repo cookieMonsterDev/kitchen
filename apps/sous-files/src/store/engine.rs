@@ -22,6 +22,15 @@ const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 /// With the writer, these are the 17 connections that the hosting guide names.
 const READERS: u32 = 16;
 
+/// A connection to PostgreSQL that was not used for longer than this is tested first, because the
+/// server or the network may have closed it. Under load, each query would wait for that test.
+pub const UNTESTED_IDLE_TIME: Duration = Duration::from_secs(1);
+
+/// For connections that write. PostgreSQL would otherwise wait for a lock without end, and keep the
+/// transaction of a node that disappeared.
+const POSTGRES_TIME_LIMITS: &str =
+    "SET lock_timeout = '5s'; SET idle_in_transaction_session_timeout = '5s'";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
     Sqlite,
@@ -49,18 +58,20 @@ impl Engine {
     /// The start of a transaction that writes. No other one runs until it ends, also on other
     /// nodes. A transaction that started as a read could not wait for that later.
     ///
-    /// PostgreSQL would allow more at a time. Its lock, whose number is arbitrary, ends that. If
-    /// the node that has it disappears, PostgreSQL ends its transaction soon.
+    /// PostgreSQL would allow more at a time. Its lock, whose number is arbitrary, ends that.
     pub fn begin_write(self) -> &'static str {
         match self {
             Self::Sqlite => "BEGIN IMMEDIATE",
             Self::Postgres => {
-                "BEGIN ISOLATION LEVEL READ COMMITTED; \
-                 SET LOCAL lock_timeout = '5s'; \
-                 SET LOCAL idle_in_transaction_session_timeout = '5s'; \
-                 SELECT pg_advisory_xact_lock(7291846350)"
+                "BEGIN ISOLATION LEVEL READ COMMITTED; SELECT pg_advisory_xact_lock(7291846350)"
             }
         }
+    }
+
+    /// Whether nodes that want to write get their turns in order. Those that share a SQLite file
+    /// can only try again and again.
+    pub fn queues_writers(self) -> bool {
+        self == Self::Postgres
     }
 
     /// During a rolling update an older node can restart after a newer one has migrated, so
@@ -92,10 +103,12 @@ impl Engine {
     async fn migrate(self, options: &AnyConnectOptions) -> Result<(), StoreError> {
         let connected = timeout(CONNECT_TIMEOUT, AnyConnection::connect_with(options));
         let mut connection = connected.await.map_err(|_| timed_out())??;
-        if self == Self::Sqlite {
+        let settings = match self {
             // The file keeps this mode. SQLite never waits for another node that turns it on.
-            connection.execute("PRAGMA journal_mode = WAL").await?;
-        }
+            Self::Sqlite => "PRAGMA journal_mode = WAL",
+            Self::Postgres => POSTGRES_TIME_LIMITS,
+        };
+        connection.execute(settings).await?;
         let mut transaction = connection.begin_with(self.begin_write()).await?;
         self.migrator().run(&mut *transaction).await?;
         transaction.commit().await?;
@@ -110,26 +123,37 @@ impl Engine {
 
     /// The connection for writes. They run one at a time, so more would only wait.
     pub async fn writer(self, options: AnyConnectOptions) -> sqlx::Result<AnyPool> {
-        let pool = match self {
+        let settings = match self {
             // The writer waits for its turn itself.
-            Self::Sqlite => self.pool(1).after_connect(|connection, _| {
-                Box::pin(async {
-                    let settings = "PRAGMA busy_timeout = 0; PRAGMA synchronous = FULL";
-                    connection.execute(settings).await?;
-                    Ok(())
-                })
-            }),
-            Self::Postgres => self.pool(1),
+            Self::Sqlite => "PRAGMA busy_timeout = 0; PRAGMA synchronous = FULL",
+            Self::Postgres => POSTGRES_TIME_LIMITS,
         };
+        let pool = self.pool(1).after_connect(move |connection, _| {
+            Box::pin(async move {
+                connection.execute(settings).await?;
+                Ok(())
+            })
+        });
         pool.connect_with(options).await
     }
 
     fn pool(self, connections: u32) -> AnyPoolOptions {
-        AnyPoolOptions::new()
+        let pool = AnyPoolOptions::new()
             .max_connections(connections)
             .acquire_timeout(CONNECT_TIMEOUT)
-            // There is no network on which a connection to SQLite could be lost.
-            .test_before_acquire(self == Self::Postgres)
+            .test_before_acquire(false);
+        match self {
+            // There is no network on which a connection could be lost.
+            Self::Sqlite => pool,
+            Self::Postgres => pool.before_acquire(|connection, usage| {
+                Box::pin(async move {
+                    if usage.idle_for > UNTESTED_IDLE_TIME {
+                        connection.ping().await?;
+                    }
+                    Ok(true)
+                })
+            }),
+        }
     }
 
     /// Whether another node had the lock for writing too long.

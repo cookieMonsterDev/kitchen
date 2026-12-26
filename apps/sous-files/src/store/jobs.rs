@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -9,7 +9,8 @@ use super::{
     Lease, Leased, Queue, Store, StoreError,
     events::insert_events,
     row::{decode, json, number, optional_json, optional_timestamp, to_json},
-    uploads::{record_media, upload_of_job},
+    uploads::{record_media, upload_of_job, uploads_of_jobs},
+    value_rows,
 };
 use crate::{
     model::{
@@ -76,18 +77,24 @@ impl Store {
                         .bind(i64::from(limit))
                         .fetch_all(&mut *connection)
                         .await?;
-                    let mut taken = Vec::with_capacity(rows.len());
-                    for row in &rows {
-                        let upload = upload_of_job(connection, row.try_get("upload_id")?).await?;
-                        let item = work_from_row(row, upload)?;
-                        let lease = Lease {
-                            queue: Queue::Jobs,
-                            id: item.id.clone(),
-                            token: token.clone(),
-                        };
-                        taken.push(Leased { lease, item });
-                    }
-                    Ok(taken)
+                    let upload_ids: BTreeSet<&str> = rows
+                        .iter()
+                        .map(|row| row.try_get("upload_id"))
+                        .collect::<sqlx::Result<_>>()?;
+                    let uploads = uploads_of_jobs(connection, &upload_ids).await?;
+                    rows.iter()
+                        .map(|row| {
+                            let upload = uploads.get(row.try_get::<&str, _>("upload_id")?);
+                            let upload = upload.ok_or(sqlx::Error::RowNotFound)?;
+                            let item = work_from_row(row, upload.clone())?;
+                            let lease = Lease {
+                                queue: Queue::Jobs,
+                                id: item.id.clone(),
+                                token: token.clone(),
+                            };
+                            Ok(Leased { lease, item })
+                        })
+                        .collect()
                 })
             })
             .await
@@ -246,21 +253,27 @@ pub async fn insert_jobs(
     upload_id: &str,
     jobs: &[NewJob],
 ) -> sqlx::Result<()> {
-    let now = Timestamp::now().as_millisecond();
-    for job in jobs {
-        sqlx::query(
-            "INSERT INTO jobs (id, upload_id, bucket, name, spec, class, status, attempts, \
-             due_at) SELECT $1, id, bucket, $2, $3, $4, 'pending', 0, $5 FROM uploads WHERE id = $6",
-        )
-        .bind(&job.id)
-        .bind(&job.name)
-        .bind(to_json(&job.spec))
-        .bind(job.class.as_str())
-        .bind(now)
-        .bind(upload_id)
-        .execute(&mut *connection)
-        .await?;
+    if jobs.is_empty() {
+        return Ok(());
     }
+    let query = format!(
+        "INSERT INTO jobs (id, upload_id, bucket, name, spec, class, status, attempts, due_at) \
+         SELECT job.column1, uploads.id, uploads.bucket, job.column2, job.column3, job.column4, \
+             'pending', 0, $1 \
+         FROM uploads, (VALUES {}) AS job WHERE uploads.id = $2",
+        value_rows(3, jobs.len(), 4)
+    );
+    let mut query = sqlx::query(AssertSqlSafe(query))
+        .bind(Timestamp::now().as_millisecond())
+        .bind(upload_id);
+    for job in jobs {
+        query = query
+            .bind(&job.id)
+            .bind(&job.name)
+            .bind(to_json(&job.spec))
+            .bind(job.class.as_str());
+    }
+    query.execute(connection).await?;
     Ok(())
 }
 

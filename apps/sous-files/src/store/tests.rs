@@ -11,7 +11,9 @@ use jiff::Timestamp;
 use sqlx::{Executor, Row};
 
 use super::{
-    CheckReason, CreateOutcome, Engine, JobWork, Leased, RetryOutcome, Store, WaitingLimits,
+    CheckReason, CreateOutcome, Engine, JobWork, Leased, RetryOutcome, Store, StoreError,
+    WaitingLimits,
+    engine::UNTESTED_IDLE_TIME,
     jobs::TAKE_JOBS,
     run_on,
     testing::{TestDatabase, new_job},
@@ -103,18 +105,80 @@ async fn answers_a_ping() {
 async fn gives_up_a_connection_that_gets_no_answer() {
     let database = TestDatabase::new();
     let store = database.open().await;
-    let result: sqlx::Result<()> = run_on(&store.reader, async |_| {
+    let mut connection = store.reader.acquire().await.unwrap();
+    let result: sqlx::Result<()> = run_on(&mut connection, async |_| {
         tokio::time::pause();
         std::future::pending().await
     })
     .await;
     tokio::time::resume();
+    drop(connection);
     assert!(matches!(result, Err(sqlx::Error::Io(_))), "{result:?}");
     // Its closing runs in the background.
     while store.reader.size() > 0 {
         tokio::task::yield_now().await;
     }
     store.ping().await.unwrap();
+}
+
+/// Ends all connections of the nodes, like a server that restarts.
+async fn end_connections(database: &TestDatabase) {
+    let query = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+        WHERE datname = current_database() AND pid <> pg_backend_pid()";
+    database.connect().await.execute(query).await.unwrap();
+}
+
+#[tokio::test]
+async fn replaces_idle_connections_that_the_server_ended() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    if store.engine != Engine::Postgres {
+        return;
+    }
+    let first = new_upload("a.png");
+    create(&store, &first).await;
+    read(&store, &first.id).await;
+    end_connections(&database).await;
+    tokio::time::sleep(UNTESTED_IDLE_TIME + Duration::from_millis(100)).await;
+
+    read(&store, &first.id).await;
+    create(&store, &new_upload("b.png")).await;
+}
+
+#[tokio::test]
+async fn replaces_the_connection_of_a_write_that_failed() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    if store.engine != Engine::Postgres {
+        return;
+    }
+    create(&store, &new_upload("a.png")).await;
+    end_connections(&database).await;
+
+    let lost = store.create_upload(new_upload("b.png"), NO_LIMITS).await;
+    assert!(matches!(lost, Err(StoreError::Database(_))), "{lost:?}");
+    create(&store, &new_upload("b.png")).await;
+}
+
+#[tokio::test]
+async fn closes_right_after_a_write() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    create(&store, &new_upload("a.png")).await;
+    let closed = tokio::time::timeout(Duration::from_secs(5), store.close());
+    closed.await.expect("the writer gives its connection back");
+}
+
+#[tokio::test]
+async fn refuses_writes_once_it_closes() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let write = || store.writer.run((), |(), _| Box::pin(async { Ok(()) }));
+    write().await.unwrap();
+    let writes = async { while write().await.is_ok() {} };
+    let closed = async { tokio::join!(writes, store.close()) };
+    let closed = tokio::time::timeout(Duration::from_secs(5), closed);
+    closed.await.expect("the writes end");
 }
 
 #[tokio::test]
@@ -193,12 +257,12 @@ async fn returns_a_created_upload() {
     let database = TestDatabase::new();
     let store = database.open().await;
     let new = new_upload("a.png");
-    assert!(matches!(
-        create(&store, &new).await,
-        CreateOutcome::Created(_)
-    ));
+    let CreateOutcome::Created(created) = create(&store, &new).await else {
+        panic!("the key is free");
+    };
 
     let (upload, events) = read(&store, &new.id).await;
+    assert_eq!(format!("{created:?}"), format!("{upload:?}"));
     assert_eq!(upload.key, "a.png");
     assert_eq!(upload.external_id, new.external_id);
     assert_eq!(upload.metadata, new.metadata);
@@ -1232,6 +1296,23 @@ async fn takes_the_jobs_of_one_bucket_the_longest_waiting_first() {
         assert_eq!(taken[0].item.upload.key, expected);
     }
     assert!(take_jobs(&store, LEASE).await.is_empty());
+}
+
+#[tokio::test]
+async fn takes_each_job_with_its_own_upload() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let mut expected = Vec::new();
+    for key in ["a.png", "b.png"] {
+        let upload_id = upload_with_jobs(&store, key, &["web", "small"]).await;
+        let (jobs, _) = jobs_and_events(&store, &upload_id).await;
+        expected.extend(jobs.into_iter().map(|job| (job.id, upload_id.clone())));
+    }
+    let taken = take_jobs(&store, LEASE).await.into_iter();
+    let mut taken: Vec<_> = taken.map(|job| (job.item.id, job.item.upload.id)).collect();
+    taken.sort();
+    expected.sort();
+    assert_eq!(taken, expected);
 }
 
 #[tokio::test]

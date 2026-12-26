@@ -15,7 +15,7 @@ mod writer;
 
 use std::{sync::Arc, time::Duration};
 
-use sqlx::{AnyConnection, AnyPool, migrate::MigrateError};
+use sqlx::{Any, AnyConnection, AnyPool, migrate::MigrateError, pool::PoolConnection};
 use tokio::{sync::Notify, time::timeout};
 
 use crate::config::DatabaseConfig;
@@ -85,7 +85,7 @@ impl Store {
         &self,
         work: impl AsyncFnOnce(&mut AnyConnection) -> sqlx::Result<T>,
     ) -> Result<T, StoreError> {
-        Ok(run_on(&self.reader, work).await?)
+        Ok(run_on(&mut self.reader.acquire().await?, work).await?)
     }
 
     pub async fn close(&self) {
@@ -94,13 +94,28 @@ impl Store {
     }
 }
 
-/// Runs `work` on a connection of `pool`. If it takes too long, the connection is given up.
+/// The numbers of `count` values in a query, such as `$3, $4`.
+fn placeholders(first: usize, count: usize) -> String {
+    let numbers: Vec<_> = (first..first + count)
+        .map(|number| format!("${number}"))
+        .collect();
+    numbers.join(", ")
+}
+
+/// The rows of a `VALUES` list, such as `($3, $4), ($5, $6)`.
+fn value_rows(first: usize, rows: usize, columns: usize) -> String {
+    let rows: Vec<_> = (0..rows)
+        .map(|row| format!("({})", placeholders(first + row * columns, columns)))
+        .collect();
+    rows.join(", ")
+}
+
+/// Runs `work`. If it takes too long, the connection is given up.
 async fn run_on<T>(
-    pool: &AnyPool,
+    connection: &mut PoolConnection<Any>,
     work: impl AsyncFnOnce(&mut AnyConnection) -> sqlx::Result<T>,
 ) -> sqlx::Result<T> {
-    let mut connection = pool.acquire().await?;
-    let result = timeout(ANSWER_TIMEOUT, work(&mut connection)).await;
+    let result = timeout(ANSWER_TIMEOUT, work(connection)).await;
     result.unwrap_or_else(|_| {
         connection.close_on_drop();
         Err(engine::timed_out())
