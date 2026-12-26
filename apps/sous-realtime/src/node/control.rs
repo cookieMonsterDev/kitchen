@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Barrier;
 use tokio_util::task::TaskTracker;
 
 use super::{Node, ShardMessage};
@@ -74,8 +75,9 @@ impl Node {
 
     /// Lets all clients that are here now connect again, so that what they may do is checked again.
     pub(super) fn send_clients_away(&self) {
+        let barrier = Arc::new(Barrier::new(self.shards.len()));
         for shard in &self.shards {
-            shard.send(ShardMessage::SendClientsAway);
+            shard.send(ShardMessage::SendClientsAway(Arc::clone(&barrier)));
         }
     }
 }

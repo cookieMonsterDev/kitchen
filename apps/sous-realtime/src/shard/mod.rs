@@ -31,7 +31,7 @@ use slab::Slab;
 use tokio::{
     net::{TcpListener, TcpStream, tcp::OwnedReadHalf},
     select,
-    sync::Notify,
+    sync::{Barrier, Notify},
     task::{JoinSet, spawn_local, yield_now},
     time::{Instant, MissedTickBehavior, interval, sleep, timeout},
 };
@@ -312,8 +312,8 @@ impl Shard {
                         let _ = answer.send(self.take_request(session, message));
                     }
                     ShardMessage::Control(control, _taken) => self.control(&control),
-                    ShardMessage::SendClientsAway => {
-                        spawn_local(Rc::clone(&self).send_clients_away());
+                    ShardMessage::SendClientsAway(barrier) => {
+                        spawn_local(Rc::clone(&self).send_clients_away(barrier));
                     }
                     ShardMessage::ListChannels(pattern, answers) => {
                         for (channel, subscribers) in self.channels.borrow().iter() {
@@ -437,13 +437,15 @@ impl Shard {
         }
     }
 
-    /// Lets the clients connect again that are here now, some at a time.
-    async fn send_clients_away(self: Rc<Self>) {
+    /// Lets the clients connect again that are here now, some at a time. It begins when all shards are
+    /// at the barrier.
+    async fn send_clients_away(self: Rc<Self>, barrier: Arc<Barrier>) {
         let connections: Vec<_> = {
             let connections = self.connections.borrow();
             let connections = connections.iter();
             connections.map(|(_, one)| Rc::clone(one)).collect()
         };
+        barrier.wait().await;
         let slices = (SEND_AWAY_TIME.as_millis() / CLOSE_INTERVAL.as_millis()) as usize;
         for some in connections.chunks(connections.len().div_ceil(slices).max(1)) {
             for connection in some {
@@ -684,6 +686,33 @@ mod tests {
                 }
             };
             assert!(timeout(Duration::from_secs(5), is_over).await.is_ok());
+        });
+    }
+
+    #[test]
+    fn a_client_that_comes_back_at_once_is_not_sent_away_again() {
+        run_on_a_shard(async {
+            let (shards, _inboxes) = shards(2);
+            let barrier = Arc::new(Barrier::new(2));
+            let send_away = |shard: &Rc<Shard>| {
+                let sent = Rc::clone(shard).send_clients_away(Arc::clone(&barrier));
+                spawn_local(sent)
+            };
+            let (mut client, stream) = sockets().await;
+            shards[0].place(arrival(stream));
+            assert!(gets_a_reply(&mut client, CONNECT).await);
+            send_away(&shards[0]);
+            assert!(
+                !has_output(&mut client).await,
+                "the other shard is not ready"
+            );
+            send_away(&shards[1]);
+            read_until(&mut client, "insufficient state").await;
+
+            let (mut client, stream) = sockets().await;
+            shards[1].place(arrival(stream));
+            assert!(gets_a_reply(&mut client, CONNECT).await);
+            assert!(!has_output(&mut client).await);
         });
     }
 

@@ -9,7 +9,7 @@ use std::sync::{
 use bytes::Bytes;
 use tokio::{
     net::TcpStream,
-    sync::{mpsc, oneshot},
+    sync::{Barrier, mpsc, oneshot},
 };
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
@@ -36,8 +36,9 @@ pub enum ShardMessage {
     Request(SessionId, Bytes, oneshot::Sender<bool>),
     /// The shard drops the token once its connections know of the order.
     Control(Arc<Control>, TaskTrackerToken),
-    /// All clients have to connect again.
-    SendClientsAway,
+    /// All clients have to connect again. The shards wait for each other before they close the first
+    /// connection, because its client can come back to another shard at once, and may then stay.
+    SendClientsAway(Arc<Barrier>),
     /// Asks for the channels on the shard whose names fit, and the number of subscribers.
     ListChannels(Arc<ChannelPattern>, mpsc::UnboundedSender<(String, u32)>),
 }
