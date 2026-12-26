@@ -41,7 +41,7 @@ impl Azure<'_> {
         let (blob_type, block_blob) = BLOB_TYPE;
         PresignedRequest {
             method: "PUT",
-            url: self.presign_create(key, &[], signed_at + lifetime),
+            url: self.presign_create(key, signed_at + lifetime).url(&[]),
             headers: BTreeMap::from([
                 ("content-type", conditions.content_type.to_owned()),
                 (blob_type, block_blob.to_owned()),
@@ -76,7 +76,7 @@ impl Azure<'_> {
         };
         let query = [("versionid", version_id.as_str())];
         self.http
-            .get(self.url(&self.config.endpoint, &query, &grant))
+            .get(self.sign(&self.config.endpoint, &grant).url(&query))
     }
 
     pub fn store_request(&self, key: &str) -> RequestBuilder {
@@ -105,38 +105,54 @@ impl Azure<'_> {
             version_id: None,
             expires_at: Timestamp::now() + REQUEST_LIFETIME,
         };
-        let url = self.url(&self.config.endpoint, query, &grant);
+        let url = self.sign(&self.config.endpoint, &grant).url(query);
         self.http.request(method, url)
     }
 
-    /// A URL for clients.
-    fn presign_create(&self, key: &str, query: &[(&str, &str)], expires_at: Timestamp) -> String {
+    /// For clients.
+    fn presign_create(&self, key: &str, expires_at: Timestamp) -> SignedBlob {
         let grant = Grant {
             permission: Permission::Create,
             blob: &self.blob(key),
             version_id: None,
             expires_at,
         };
-        self.url(&self.config.public_endpoint, query, &grant)
+        self.sign(&self.config.public_endpoint, &grant)
     }
 
-    fn url(&self, endpoint: &Url, query: &[(&str, &str)], grant: &Grant<'_>) -> String {
+    fn sign(&self, endpoint: &Url, grant: &Grant<'_>) -> SignedBlob {
         let signer = Signer {
             account: &self.config.access_key_id,
             account_key: self.config.secret_access_key.expose(),
         };
-        let query: String = query
-            .iter()
-            .map(|(name, value)| format!("{name}={}&", encode(value)))
-            .collect();
         // The endpoint of a local server has a path, which is the name of the account.
         let endpoint = endpoint.as_str().trim_end_matches('/');
-        let path = encode_path(grant.blob);
-        format!("{endpoint}/{path}?{query}{}", signer.sign(grant))
+        SignedBlob {
+            address: format!("{endpoint}/{}", encode_path(grant.blob)),
+            signature: signer.sign(grant),
+        }
     }
 
     fn blob(&self, key: &str) -> String {
         format!("{}/{key}", self.config.name)
+    }
+}
+
+/// One signature is enough for all operations that its permission allows on the blob.
+struct SignedBlob {
+    address: String,
+    /// As query parameters.
+    signature: String,
+}
+
+impl SignedBlob {
+    fn url(&self, query: &[(&str, &str)]) -> String {
+        let Self { address, signature } = self;
+        let query: String = query
+            .iter()
+            .map(|(name, value)| format!("{name}={}&", encode(value)))
+            .collect();
+        format!("{address}?{query}{signature}")
     }
 }
 

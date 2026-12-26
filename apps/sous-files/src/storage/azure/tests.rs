@@ -88,6 +88,31 @@ fn presigns_a_put_that_cannot_replace_a_file() {
     assert!(request.url.starts_with(start), "{}", request.url);
 }
 
+#[test]
+fn presigns_each_part_as_a_block() {
+    let bucket = azurite();
+    let multipart = Multipart {
+        id: "mp_1:text/plain".to_owned(),
+        part_size: 5,
+    };
+    let conditions = PutConditions {
+        content_type: "text/plain",
+        size: 10,
+        checksum_sha256: None,
+    };
+    let signed_at = "2026-01-02T03:04:05Z".parse().unwrap();
+    let whole_file = bucket.presign_put("a/b c", conditions, signed_at, HOUR);
+    let parts = bucket.presign_parts("a/b c", &multipart, 10, signed_at, HOUR);
+    // In base64, `mp_1-00001` and `mp_1-00002`.
+    let blocks = ["bXBfMS0wMDAwMQ%3D%3D", "bXBfMS0wMDAwMg%3D%3D"];
+    let urls = blocks.map(|block| {
+        let query = format!("?comp=block&blockid={block}&");
+        whole_file.url.replace('?', &query)
+    });
+    let parts: Vec<_> = parts.into_iter().map(|part| part.url).collect();
+    assert_eq!(parts, urls);
+}
+
 #[tokio::test]
 async fn reads_the_version_by_its_id_if_it_has_one() {
     let (bucket, requests) = scripted_azure(200, "hello").await;

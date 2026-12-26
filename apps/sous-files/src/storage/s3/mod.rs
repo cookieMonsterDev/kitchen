@@ -16,13 +16,13 @@ use reqwest::{
 
 use super::{
     PresignedRequest, PutConditions, REQUEST_LIFETIME, Refusal, SHA256_HEADER, StorageError,
-    StoredFile, send, stored_file,
+    StoredFile, send, signing::encode_path, stored_file,
 };
 use crate::{
     config::{BucketConfig, Provider},
     model::FileVersion,
 };
-use signer::Signer;
+use signer::{Credentials, Signer};
 
 pub use protocol::Protocol;
 
@@ -54,17 +54,25 @@ impl S3<'_> {
         {
             headers.insert(SHA256_HEADER, checksum.to_owned());
         }
-        self.presign_bytes(key, &[], headers, size, signed_at, lifetime)
+        let signer = self.signer(signed_at);
+        self.presign_bytes(
+            &signer,
+            &self.encoded_path(key),
+            &[],
+            headers,
+            size,
+            lifetime,
+        )
     }
 
     /// Presigns a `PUT` of exactly `size` bytes.
     fn presign_bytes(
         &self,
-        key: &str,
+        signer: &Signer,
+        encoded_path: &str,
         query: &[(&str, &str)],
         mut headers: BTreeMap<&'static str, String>,
         size: u64,
-        signed_at: Timestamp,
         lifetime: Duration,
     ) -> PresignedRequest {
         if self.is_google() {
@@ -73,15 +81,14 @@ impl S3<'_> {
         } else {
             headers.insert("content-length", size.to_string());
         }
-        let url = self.signer().presign(
+        let url = signer.presign(
             &signer::Request {
                 method: "PUT",
                 endpoint: &self.config.public_endpoint,
-                path: &self.path(key),
+                encoded_path,
                 query,
                 headers: &headers,
             },
-            signed_at,
             lifetime,
         );
         headers.remove("content-length");
@@ -160,17 +167,17 @@ impl S3<'_> {
         let signed = signer::Request {
             method: method.as_str(),
             endpoint: &self.config.endpoint,
-            path: &self.path(key),
+            encoded_path: &self.encoded_path(key),
             query,
             headers,
         };
-        let time = Timestamp::now();
+        let signer = self.signer(Timestamp::now());
         // Google accepts a presigned `POST` only for uploads of its own kind.
         let (url, signature) = if self.is_google() && method == Method::POST {
-            let (url, signature) = self.signer().sign(&signed, time);
+            let (url, signature) = signer.sign(&signed);
             (url, signature.to_vec())
         } else {
-            let url = self.signer().presign(&signed, time, REQUEST_LIFETIME);
+            let url = signer.presign(&signed, REQUEST_LIFETIME);
             (url, Vec::new())
         };
         let mut request = self.http.request(method, url);
@@ -183,19 +190,20 @@ impl S3<'_> {
         request
     }
 
-    fn signer(&self) -> Signer<'_> {
-        Signer {
+    fn signer(&self, time: Timestamp) -> Signer {
+        let credentials = Credentials {
             dialect: self.protocol.dialect,
             region: &self.config.region,
             access_key_id: &self.config.access_key_id,
             secret_access_key: self.config.secret_access_key.expose(),
-        }
+        };
+        Signer::new(&credentials, time)
     }
 
     /// The bucket is part of the path, because not every self-hosted provider has a host
     /// name for each bucket.
-    fn path(&self, key: &str) -> String {
-        format!("/{}/{key}", self.config.name)
+    fn encoded_path(&self, key: &str) -> String {
+        encode_path(&format!("/{}/{key}", self.config.name))
     }
 
     fn is_google(&self) -> bool {

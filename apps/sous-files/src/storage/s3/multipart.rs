@@ -59,10 +59,19 @@ impl S3<'_> {
         lifetime: Duration,
     ) -> Vec<PresignedRequest> {
         let Multipart { id, part_size } = multipart;
+        let signer = self.signer(signed_at);
+        let encoded_path = self.encoded_path(key);
         let presign = |number: u64| {
             let bytes = (size - (number - 1) * part_size).min(*part_size);
             let query = [("partNumber", &*number.to_string()), ("uploadId", id)];
-            self.presign_bytes(key, &query, BTreeMap::new(), bytes, signed_at, lifetime)
+            self.presign_bytes(
+                &signer,
+                &encoded_path,
+                &query,
+                BTreeMap::new(),
+                bytes,
+                lifetime,
+            )
         };
         (1..=part_count(multipart, size)).map(presign).collect()
     }
