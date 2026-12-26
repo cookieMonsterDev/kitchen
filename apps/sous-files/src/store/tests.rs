@@ -6,18 +6,17 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use jiff::Timestamp;
 use sqlx::{Executor, Row};
 
 use super::{
-    CheckReason, CreateOutcome, Engine, JobWork, Leased, RetryOutcome, Store, StoreError,
-    WaitingLimits,
+    CreateOutcome, Engine, JobWork, Leased, RetryOutcome, Store, StoreError, WaitingLimits, Worker,
     engine::UNTESTED_IDLE_TIME,
     jobs::TAKE_JOBS,
     run_on,
-    testing::{TestDatabase, new_job},
-    uploads::{REQUEST_CHECK, of_keys},
+    testing::{CheckReason, TestDatabase, new_job},
+    uploads::{DUE_CHECKS, REQUEST_CHECK, of_keys},
 };
 use crate::{
     model::{
@@ -55,7 +54,7 @@ async fn read(store: &Store, id: &str) -> (Upload, Vec<Event>) {
 
 async fn take(store: &Store, reason: CheckReason) -> Vec<Leased<Upload>> {
     store
-        .take_checks("photos", reason, 10, LEASE)
+        .take_checks_for(reason, "photos", 10, LEASE)
         .await
         .unwrap()
 }
@@ -549,11 +548,47 @@ async fn takes_only_due_checks_and_leases_them() {
     assert!(take(&store, CheckReason::Schedule).await.is_empty());
 
     store.request_check("web", &later.id).await.unwrap();
-    assert!(take(&store, CheckReason::Schedule).await.is_empty());
-    assert_eq!(
-        take_one(&store, CheckReason::Signal).await.item.id,
-        later.id
-    );
+    let taken = store.take_checks("photos", 10, 10, LEASE).await.unwrap();
+    assert_eq!(taken.signalled.len(), 1);
+    assert_eq!(taken.signalled[0].item.id, later.id);
+    assert!(taken.scheduled.is_empty());
+}
+
+#[tokio::test]
+async fn takes_signalled_checks_first_and_of_each_kind_the_longest_waiting() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let now = Timestamp::now();
+    for (key, waits_seconds) in [("b.png", 20), ("c.png", 10), ("a.png", 30)] {
+        let first_check_at = now - Duration::from_secs(waits_seconds);
+        let upload = NewUpload {
+            first_check_at,
+            ..new_upload(key)
+        };
+        create(&store, &upload).await;
+    }
+    for key in ["d.png", "e.png"] {
+        create(&store, &new_upload(key)).await;
+        let request = store.request_checks("photos", vec![key.to_owned()]);
+        request.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    for (limits, signalled, scheduled) in [
+        ((1, 5), vec!["d.png"], vec![]),
+        ((3, 1), vec!["e.png"], vec!["a.png"]),
+        ((3, 0), vec![], vec![]),
+        ((1, 5), vec![], vec!["b.png"]),
+        ((5, 5), vec![], vec!["c.png"]),
+    ] {
+        let taken = store.take_checks("photos", limits.0, limits.1, LEASE);
+        let taken = taken.await.unwrap();
+        let keys_of = |checks: &[Leased<Upload>]| -> Vec<String> {
+            checks.iter().map(|check| check.item.key.clone()).collect()
+        };
+        assert_eq!(keys_of(&taken.signalled), signalled, "{limits:?}");
+        assert_eq!(keys_of(&taken.scheduled), scheduled, "{limits:?}");
+    }
 }
 
 #[tokio::test]
@@ -562,7 +597,7 @@ async fn takes_a_check_over_when_its_lease_ends() {
     let store = database.open().await;
     create(&store, &new_upload("a.png")).await;
     let crashed = store
-        .take_checks("photos", CheckReason::Schedule, 1, Duration::ZERO)
+        .take_checks_for(CheckReason::Schedule, "photos", 1, Duration::ZERO)
         .await
         .unwrap()
         .pop()
@@ -604,12 +639,12 @@ async fn remembers_a_signal_during_a_check() {
         "the running check keeps its lease"
     );
 
-    let in_an_hour = Timestamp::now() + Duration::from_secs(3600);
-    store
-        .postpone_check(&check.lease, Some(in_an_hour))
-        .await
-        .unwrap();
-    take_one(&store, CheckReason::Signal).await;
+    let in_an_hour = Some(Timestamp::now() + Duration::from_secs(3600));
+    let postponed = store.postpone_check(&check.lease, in_an_hour);
+    assert_eq!(woken_by(&store, postponed).await.1, [checks_of("photos")]);
+    let check = take_one(&store, CheckReason::Signal).await;
+    let postponed = store.postpone_check(&check.lease, in_an_hour);
+    assert_eq!(woken_by(&store, postponed).await.1, []);
 }
 
 #[tokio::test]
@@ -649,20 +684,125 @@ async fn requests_checks_of_all_uploads_that_need_a_file() {
     assert!(take(&store, CheckReason::Signal).await.is_empty());
 }
 
+fn checks_of(bucket: &str) -> Worker {
+    Worker::Checks {
+        bucket: bucket.to_owned(),
+    }
+}
+
+fn jobs_of(bucket: &str, class: JobClass) -> Worker {
+    Worker::Jobs {
+        bucket: bucket.to_owned(),
+        class,
+    }
+}
+
+/// Runs `change`, and returns its result with the workers that it wakes.
+async fn woken_by<T>(store: &Store, change: impl Future<Output = T>) -> (T, Vec<Worker>) {
+    let workers = [
+        checks_of("photos"),
+        checks_of("videos"),
+        jobs_of("photos", JobClass::Image),
+        jobs_of("photos", JobClass::Video),
+        jobs_of("videos", JobClass::Image),
+        Worker::Deliveries,
+    ];
+    let waiting = workers.map(|worker| {
+        let wanted = store.wanted(worker.clone()).notified_owned();
+        (worker, wanted)
+    });
+    let result = change.await;
+    let woken = waiting
+        .into_iter()
+        .filter_map(|(worker, wanted)| wanted.now_or_never().map(|()| worker));
+    (result, woken.collect())
+}
+
 #[tokio::test]
-async fn wakes_the_checks_only_for_keys_that_need_one() {
+async fn wakes_the_checks_only_of_the_bucket_that_needs_one() {
     let database = TestDatabase::new();
     let store = database.open().await;
-    create(&store, &new_upload("a.png")).await;
-    for (keys, is_woken) in [
-        (vec![], false),
-        (vec!["unknown".to_owned()], false),
-        (vec!["a.png".to_owned()], true),
+    let upload = new_upload("a.png");
+    create(&store, &upload).await;
+    for (keys, woken) in [
+        (vec![], vec![]),
+        (vec!["unknown".to_owned()], vec![]),
+        (vec!["a.png".to_owned()], vec![checks_of("photos")]),
     ] {
-        let mut wanted = Box::pin(store.checks_wanted.notified());
-        assert!(futures_util::poll!(&mut wanted).is_pending());
-        store.request_checks("photos", keys).await.unwrap();
-        assert_eq!(futures_util::poll!(&mut wanted).is_ready(), is_woken);
+        let request = store.request_checks("photos", keys);
+        assert_eq!(woken_by(&store, request).await.1, woken);
+    }
+
+    let request = || store.request_check("web", &upload.id);
+    let (found, woken) = woken_by(&store, request()).await;
+    assert!(found.unwrap().is_some());
+    assert_eq!(woken, [checks_of("photos")]);
+
+    let check = take_one(&store, CheckReason::Signal).await;
+    let file = file();
+    let completed = store.complete_upload(&check.lease, &file, vec![], vec![]);
+    assert!(completed.await.unwrap());
+    let (found, woken) = woken_by(&store, request()).await;
+    assert!(found.unwrap().is_some());
+    assert!(woken.is_empty(), "a completed upload needs no check");
+}
+
+#[tokio::test]
+async fn wakes_the_checks_after_a_rejection_only_to_delete_the_file() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let rejection = Rejection {
+        code: "size_mismatch".to_owned(),
+        message: "too small".to_owned(),
+    };
+    for (key, deletes_file, expected) in [
+        ("kept.png", false, vec![Worker::Deliveries]),
+        (
+            "deleted.png",
+            true,
+            vec![checks_of("photos"), Worker::Deliveries],
+        ),
+    ] {
+        create(&store, &new_upload(key)).await;
+        let lease = take_one(&store, CheckReason::Schedule).await.lease;
+        let reject = || {
+            let event = event(EventType::UploadRejected);
+            store.reject_upload(&lease, &rejection, deletes_file, event)
+        };
+        let (is_recorded, woken) = woken_by(&store, reject()).await;
+        assert!(is_recorded.unwrap());
+        assert_eq!(woken, expected, "{key}");
+
+        let (is_recorded, woken) = woken_by(&store, reject()).await;
+        assert!(!is_recorded.unwrap(), "the lease has ended");
+        assert!(woken.is_empty(), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn wakes_only_the_workers_that_a_job_and_its_events_need() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let image_jobs = || jobs_of("photos", JobClass::Image);
+    let (_, woken) = woken_by(&store, upload_with_jobs(&store, "a.png", &["web", "a"])).await;
+    assert_eq!(woken, [image_jobs(), Worker::Deliveries]);
+
+    let job = take_jobs(&store, LEASE).await.pop().unwrap();
+    for (is_recorded, expected) in [(true, vec![Worker::Deliveries]), (false, vec![])] {
+        let finished = finish(&store, &job, Err(job_error()));
+        assert_eq!(woken_by(&store, finished).await, (is_recorded, expected));
+    }
+    for expected in [vec![image_jobs()], vec![]] {
+        let retried = store.retry_job("web", &job.item.id);
+        let (outcome, woken) = woken_by(&store, retried).await;
+        let is_retried = matches!(outcome.unwrap(), RetryOutcome::Retried(_));
+        assert_eq!((is_retried, woken), (!expected.is_empty(), expected));
+    }
+
+    let event_id = take_delivery(&store).await.unwrap().item.event_id;
+    for (api_key_id, expected) in [("web", vec![Worker::Deliveries]), ("other", vec![])] {
+        let redelivered = store.redeliver(api_key_id, &event_id);
+        assert_eq!(woken_by(&store, redelivered).await.1, expected);
     }
 }
 
@@ -936,11 +1076,17 @@ async fn keeps_a_redelivery_requested_during_the_last_try() {
         .redeliver("web", &last_try.item.event_id)
         .await
         .unwrap();
-    store
-        .record_undelivered(&last_try.lease, "status 500".to_owned(), None)
-        .await
-        .unwrap();
-    assert_eq!(take_delivery(&store).await.unwrap().item.tries, 1);
+    let undelivered = store.record_undelivered(&last_try.lease, "status 500".to_owned(), None);
+    let (is_recorded, woken) = woken_by(&store, undelivered).await;
+    assert!(is_recorded.unwrap());
+    assert_eq!(woken, [Worker::Deliveries]);
+
+    let next_try = take_delivery(&store).await.unwrap();
+    assert_eq!(next_try.item.tries, 1);
+    let undelivered = store.record_undelivered(&next_try.lease, "status 500".to_owned(), None);
+    let (is_recorded, woken) = woken_by(&store, undelivered).await;
+    assert!(is_recorded.unwrap());
+    assert_eq!(woken, []);
 }
 
 #[tokio::test]
@@ -1326,6 +1472,25 @@ async fn counts_an_upload_with_waiting_jobs_as_unfinished_once() {
         assert!(finish(&store, &job, Ok(vec![])).await);
     }
     assert!(unfinished().await.is_empty());
+}
+
+#[tokio::test]
+async fn finds_due_checks_through_the_index() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let plan = query_plan(&store, DUE_CHECKS).await;
+    let expected: &[_] = match store.engine {
+        Engine::Sqlite => {
+            &["INDEX uploads_check_queue (bucket=? AND check_requested=? AND due_at<?)"]
+        }
+        Engine::Postgres => &[
+            "((bucket = $1) AND (check_requested = 1) AND (due_at <= $2))",
+            "((bucket = $1) AND (check_requested = 0) AND (due_at <= $2))",
+        ],
+    };
+    assert!(expected.iter().all(|part| plan.contains(part)), "{plan}");
+    let others = ["SCAN uploads", "Seq Scan"];
+    assert!(!others.iter().any(|part| plan.contains(part)), "{plan}");
 }
 
 #[tokio::test]

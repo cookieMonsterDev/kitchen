@@ -26,7 +26,8 @@ pub struct Shutdown {
 
 /// Runs until `shutdown.stop`, then waits for the work that is under way.
 ///
-/// `take` leases at most the given number of items. `wanted` wakes the loop early.
+/// `concurrency` is at least 1. `take` leases at most the given number of items. `wanted` wakes
+/// the loop early.
 pub async fn run<T, Work>(
     name: &'static str,
     concurrency: usize,
@@ -42,24 +43,21 @@ pub async fn run<T, Work>(
         // Created before work is taken, so that it catches a wake-up in the meantime.
         let wanted = wanted.notified();
         let free = concurrency - running.len();
-        let taken = if free == 0 {
+        let taken = take(free as u32).await.unwrap_or_else(|error| {
+            warn!(worker = name, %error, "cannot take work");
             Vec::new()
-        } else {
-            take(free as u32).await.unwrap_or_else(|error| {
-                warn!(worker = name, %error, "cannot take work");
-                Vec::new()
-            })
-        };
+        });
         let is_full = taken.len() == free;
         for item in taken {
             running.spawn(work(item));
         }
         tokio::select! {
             () = shutdown.stop.cancelled() => {}
-            () = wanted => {}
-            // Otherwise there is room already, and nothing more was due.
+            // Without room, nothing could be taken. Once there is some, the loop looks for work
+            // that became due in the meantime.
             Some(result) = running.join_next(), if is_full => log_panic(name, result),
-            () = sleep(POLL_INTERVAL) => {}
+            () = wanted, if !is_full => {}
+            () = sleep(POLL_INTERVAL), if !is_full => {}
         }
         while let Some(result) = running.try_join_next() {
             log_panic(name, result);
@@ -115,5 +113,66 @@ impl LeaseKeeper {
                 },
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        pin::pin,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+        task::{Context, Wake, Waker},
+    };
+
+    use super::*;
+
+    #[derive(Default)]
+    struct WakeCounter(AtomicUsize);
+
+    impl Wake for WakeCounter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_worker_sleeps_until_it_has_room_for_what_became_due() {
+        let (wanted, finished) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (due, started) = (Mutex::new(vec!["first"]), Mutex::new(vec![]));
+        let mut worker = pin!(run(
+            "test",
+            1,
+            Arc::clone(&wanted),
+            Shutdown::default(),
+            async |limit| {
+                let mut due = due.lock().unwrap();
+                let count = due.len().min(limit as usize);
+                Ok(due.drain(..count).collect())
+            },
+            |item| {
+                started.lock().unwrap().push(item);
+                let finished = Arc::clone(&finished);
+                async move { finished.notified().await }
+            },
+        ));
+        let wakes = Arc::new(WakeCounter::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut context = Context::from_waker(&waker);
+        assert!(worker.as_mut().poll(&mut context).is_pending());
+        assert_eq!(*started.lock().unwrap(), ["first"]);
+
+        due.lock().unwrap().push("second");
+        wanted.notify_waiters();
+        sleep(3 * POLL_INTERVAL).await;
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+
+        finished.notify_one();
+        sleep(Duration::from_millis(1)).await;
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert!(worker.as_mut().poll(&mut context).is_pending());
+        assert_eq!(*started.lock().unwrap(), ["first", "second"]);
     }
 }

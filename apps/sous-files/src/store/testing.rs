@@ -1,14 +1,16 @@
+use std::time::Duration;
+
 use sqlx::{AnyConnection, Connection, Postgres, migrate::MigrateDatabase};
 use tempfile::TempDir;
 use tokio::sync::OnceCell;
 use url::Url;
 use uuid::Uuid;
 
-use super::{Engine, Store};
+use super::{Engine, Leased, Store, StoreError};
 use crate::{
     config::{DatabaseConfig, Secret},
     media::{ImageFormat, OutputFormat},
-    model::{JobClass, NewJob, new_id},
+    model::{JobClass, NewJob, Upload, new_id},
     recipes::JobSpec,
 };
 
@@ -58,6 +60,38 @@ impl TestDatabase {
         if let DatabaseConfig::Postgres(url) = &self.config {
             Postgres::create_database(url.expose()).await.unwrap();
         }
+    }
+}
+
+/// What asked for a check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckReason {
+    Signal,
+    Schedule,
+}
+
+impl Store {
+    /// Leases due checks that this asked for. No signalled one may be due when scheduled ones are
+    /// wanted, because it would come first.
+    pub async fn take_checks_for(
+        &self,
+        reason: CheckReason,
+        bucket: &str,
+        limit: u32,
+        lease_duration: Duration,
+    ) -> Result<Vec<Leased<Upload>>, StoreError> {
+        let scheduled_limit = match reason {
+            CheckReason::Signal => 0,
+            CheckReason::Schedule => limit,
+        };
+        let taken = self
+            .take_checks(bucket, limit, scheduled_limit, lease_duration)
+            .await?;
+        if reason == CheckReason::Signal {
+            return Ok(taken.signalled);
+        }
+        assert!(taken.signalled.is_empty(), "a signalled check is due");
+        Ok(taken.scheduled)
     }
 }
 

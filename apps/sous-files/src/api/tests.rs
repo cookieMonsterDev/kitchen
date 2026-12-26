@@ -20,8 +20,8 @@ use crate::{
     model::{EventType, JobClass, JobError, Multipart, NewJob, NewUpload, Upload},
     storage::{Bucket, testing::scripted_bucket},
     store::{
-        CheckReason, CreateOutcome,
-        testing::{TestDatabase, new_job},
+        CreateOutcome,
+        testing::{CheckReason, TestDatabase, new_job},
     },
     testing::{LEASE, NO_LIMITS, api_key, bucket_config, file, new_upload, upload_settings},
     webhooks::{job_events, upload_event},
@@ -172,7 +172,7 @@ impl Node {
         let event_id = event.id.clone();
         let checks = self
             .store
-            .take_checks("photos", CheckReason::Schedule, 1, LEASE)
+            .take_checks_for(CheckReason::Schedule, "photos", 1, LEASE)
             .await
             .unwrap();
         let is_recorded = self
@@ -690,7 +690,7 @@ async fn a_bucket_event_starts_the_check_of_its_upload() {
     node.record(Duration::ZERO).await;
     let take = || {
         node.store
-            .take_checks("photos", CheckReason::Signal, 10, LEASE)
+            .take_checks_for(CheckReason::Signal, "photos", 10, LEASE)
     };
     for (key, count) in [
         ("ann/dog.png", 0),

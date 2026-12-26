@@ -3,12 +3,11 @@
 use std::{num::NonZeroU32, time::Duration};
 
 use jiff::Timestamp;
-use tracing::warn;
 
 use crate::{
     model::{Upload, UploadStatus},
     rate::RateLimiter,
-    store::{CheckReason, Leased, Store, StoreError},
+    store::{Leased, Store, StoreError, TakenChecks},
 };
 
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -75,34 +74,21 @@ impl DueChecks {
     }
 
     pub async fn take(&self, limit: u32) -> Result<Vec<Leased<Upload>>, StoreError> {
-        let mut taken = self.take_for(CheckReason::Signal, limit).await?;
-        let free = limit - taken.len() as u32;
-        match self.take_scheduled(free).await {
-            Ok(scheduled) => taken.extend(scheduled),
-            // The signalled checks are leased already, so they must run.
-            Err(error) => warn!(%error, "cannot take scheduled checks"),
-        }
+        let TakenChecks {
+            signalled: mut taken,
+            scheduled,
+        } = self
+            .store
+            .take_checks(
+                &self.bucket,
+                limit,
+                self.rate.available().min(limit),
+                self.lease_duration,
+            )
+            .await?;
+        self.rate.take(scheduled.len() as u32);
+        taken.extend(scheduled);
         Ok(taken)
-    }
-
-    async fn take_scheduled(&self, limit: u32) -> Result<Vec<Leased<Upload>>, StoreError> {
-        let limit = limit.min(self.rate.available());
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let taken = self.take_for(CheckReason::Schedule, limit).await?;
-        self.rate.take(taken.len() as u32);
-        Ok(taken)
-    }
-
-    async fn take_for(
-        &self,
-        reason: CheckReason,
-        limit: u32,
-    ) -> Result<Vec<Leased<Upload>>, StoreError> {
-        self.store
-            .take_checks(&self.bucket, reason, limit, self.lease_duration)
-            .await
     }
 }
 

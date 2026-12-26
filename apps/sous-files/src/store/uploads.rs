@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     time::Duration,
 };
 
@@ -9,7 +9,7 @@ use sqlx::{AnyConnection, AssertSqlSafe, Connection, Row, any::AnyRow};
 use uuid::Uuid;
 
 use super::{
-    Lease, Leased, Queue, Store, StoreError,
+    Lease, Leased, Queue, Store, StoreError, Worker,
     events::{events_of, insert_events},
     jobs::{insert_jobs, jobs_of},
     placeholders,
@@ -28,6 +28,17 @@ const COLUMNS: &str = "id, bucket, key, content_type, size, \
 pub(super) const REQUEST_CHECK: &str = "UPDATE uploads SET check_requested = 1, \
     due_at = CASE WHEN lease_token IS NULL THEN $1 ELSE due_at END \
     WHERE holds_key = 1 AND status IN ('pending', 'expired')";
+
+/// The checks of bucket `$1` that are due at `$2`: up to `$3`, signalled ones first, and of the
+/// others at most `$4`.
+pub(super) const DUE_CHECKS: &str = "SELECT id FROM ( \
+        SELECT * FROM (SELECT id, check_requested, due_at FROM uploads \
+            WHERE bucket = $1 AND check_requested = 1 AND due_at <= $2 \
+            ORDER BY due_at LIMIT $3) AS signalled \
+        UNION ALL SELECT * FROM (SELECT id, check_requested, due_at FROM uploads \
+            WHERE bucket = $1 AND check_requested = 0 AND due_at <= $2 \
+            ORDER BY due_at LIMIT $4) AS scheduled) AS due \
+    ORDER BY check_requested DESC, due_at LIMIT $3";
 
 /// `$2` is the bucket, and the keys follow.
 pub(super) fn of_keys(count: usize) -> String {
@@ -60,11 +71,11 @@ pub struct UploadDetails {
     pub events: Vec<Event>,
 }
 
-/// Which due checks to take.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CheckReason {
-    Signal,
-    Schedule,
+/// Due checks that were taken, by what asked for them.
+#[derive(Debug)]
+pub struct TakenChecks {
+    pub signalled: Vec<Leased<Upload>>,
+    pub scheduled: Vec<Leased<Upload>>,
 }
 
 /// When to look at an upload again after a check.
@@ -168,7 +179,7 @@ impl Store {
         id: &str,
     ) -> Result<Option<Upload>, StoreError> {
         let ids = (api_key_id.to_owned(), id.to_owned());
-        let upload = self
+        let (upload, is_requested) = self
             .writer
             .run(ids, |(api_key_id, id), connection| {
                 Box::pin(async move {
@@ -180,15 +191,16 @@ impl Store {
                     .bind(api_key_id)
                     .fetch_optional(&mut *connection)
                     .await?;
-                    match updated {
-                        Some(row) => upload_from_row(&row).map(Some),
-                        None => find_upload(connection, api_key_id, id).await,
-                    }
+                    Ok(match updated {
+                        Some(row) => (Some(upload_from_row(&row)?), true),
+                        None => (find_upload(connection, api_key_id, id).await?, false),
+                    })
                 })
             })
             .await?;
-        if upload.is_some() {
-            self.checks_wanted.notify_waiters();
+        if let Some(upload) = upload.as_ref().filter(|_| is_requested) {
+            let bucket = upload.bucket.clone();
+            self.wake(&Worker::Checks { bucket });
         }
         Ok(upload)
     }
@@ -214,7 +226,8 @@ impl Store {
             })
             .await?;
         if requested > 0 {
-            self.checks_wanted.notify_waiters();
+            let bucket = bucket.to_owned();
+            self.wake(&Worker::Checks { bucket });
         }
         Ok(())
     }
@@ -229,47 +242,55 @@ impl Store {
             .await
     }
 
-    /// Leases due checks of a bucket, the longest waiting first, and counts a try for each.
+    /// Leases up to `limit` due checks of a bucket and counts a try for each: signalled ones
+    /// first, then at most `scheduled_limit` others. Of each kind, the longest waiting come first.
     /// This includes rejected uploads whose file is to be deleted.
     pub async fn take_checks(
         &self,
         bucket: &str,
-        reason: CheckReason,
         limit: u32,
+        scheduled_limit: u32,
         lease_duration: Duration,
-    ) -> Result<Vec<Leased<Upload>>, StoreError> {
+    ) -> Result<TakenChecks, StoreError> {
         self.writer
             .run(bucket.to_owned(), move |bucket, connection| {
                 Box::pin(async move {
                     let now = Timestamp::now();
-                    let token = Uuid::now_v7().simple().to_string();
+                    // The result shows only new values, so the token tells what asked for a check.
+                    let new_token = || Uuid::now_v7().simple().to_string();
+                    let (signal_token, schedule_token) = (new_token(), new_token());
                     let rows = sqlx::query(AssertSqlSafe(format!(
-                        "UPDATE uploads SET lease_token = $4, due_at = $5, \
-                         check_requested = 0, tries = tries + 1 \
-                         WHERE id IN (SELECT id FROM uploads \
-                             WHERE bucket = $6 AND check_requested = $1 AND due_at <= $2 \
-                             ORDER BY due_at LIMIT $3) \
-                         RETURNING {COLUMNS}"
+                        "UPDATE uploads SET \
+                         lease_token = CASE check_requested WHEN 1 THEN $5 ELSE $6 END, \
+                         due_at = $7, check_requested = 0, tries = tries + 1 \
+                         WHERE id IN ({DUE_CHECKS}) RETURNING {COLUMNS}, lease_token"
                     )))
-                    .bind(i64::from(reason == CheckReason::Signal))
+                    .bind(bucket)
                     .bind(now.as_millisecond())
                     .bind(i64::from(limit))
-                    .bind(&token)
+                    .bind(i64::from(scheduled_limit))
+                    .bind(&signal_token)
+                    .bind(&schedule_token)
                     .bind((now + lease_duration).as_millisecond())
-                    .bind(bucket)
                     .fetch_all(connection)
                     .await?;
-                    rows.iter()
-                        .map(|row| {
-                            let item = upload_from_row(row)?;
-                            let lease = Lease {
-                                queue: Queue::Checks,
-                                id: item.id.clone(),
-                                token: token.clone(),
-                            };
-                            Ok(Leased { lease, item })
-                        })
-                        .collect()
+                    let checks = rows.iter().map(|row| {
+                        let item = upload_from_row(row)?;
+                        let lease = Lease {
+                            queue: Queue::Checks,
+                            id: item.id.clone(),
+                            token: row.try_get("lease_token")?,
+                        };
+                        Ok(Leased { lease, item })
+                    });
+                    let checks = checks.collect::<sqlx::Result<Vec<_>>>()?;
+                    let (signalled, scheduled) = checks
+                        .into_iter()
+                        .partition(|check| check.lease.token == signal_token);
+                    Ok(TakenChecks {
+                        signalled,
+                        scheduled,
+                    })
                 })
             })
             .await
@@ -345,9 +366,7 @@ impl Store {
             events: vec![event],
             ..CheckEnd::new(changes, next_check)
         };
-        let is_recorded = self.end_check(lease, end).await?;
-        self.checks_wanted.notify_waiters();
-        Ok(is_recorded)
+        self.end_check(lease, end).await
     }
 
     /// Reports that a rejected file is gone and schedules the next deletion, if any.
@@ -374,10 +393,10 @@ impl Store {
             jobs,
             events,
         } = end;
-        let has_jobs = !jobs.is_empty();
+        let job_classes: HashSet<_> = jobs.iter().map(|job| job.class).collect();
         let has_events = !events.is_empty();
         let input = (lease.clone(), json, jobs, events);
-        let is_ended = self
+        let ended = self
             .writer
             .run(input, move |(lease, json, jobs, events), connection| {
                 Box::pin(async move {
@@ -396,9 +415,10 @@ impl Store {
                     };
                     let query = AssertSqlSafe(format!(
                         "UPDATE uploads SET {changes} {finished_at} lease_token = NULL, \
-                         due_at = {due_at} WHERE id = $3 AND lease_token = $4"
+                         due_at = {due_at} WHERE id = $3 AND lease_token = $4 \
+                         RETURNING bucket, check_requested"
                     ));
-                    let mut query = sqlx::query(query)
+                    let mut query = sqlx::query_as::<_, (String, i64)>(query)
                         .bind(now)
                         .bind(next_check_at.map(Timestamp::as_millisecond))
                         .bind(&lease.id)
@@ -406,23 +426,30 @@ impl Store {
                     if let Some(json) = json {
                         query = query.bind(json);
                     }
-                    let updated = query.execute(&mut *connection).await?;
-                    if updated.rows_affected() == 0 {
-                        return Ok(false);
+                    let ended = query.fetch_optional(&mut *connection).await?;
+                    if ended.is_some() {
+                        insert_jobs(connection, &lease.id, jobs).await?;
+                        insert_events(connection, &lease.id, events).await?;
                     }
-                    insert_jobs(connection, &lease.id, jobs).await?;
-                    insert_events(connection, &lease.id, events).await?;
-                    Ok(true)
+                    Ok(ended)
                 })
             })
             .await?;
-        if has_jobs {
-            self.jobs_wanted.notify_waiters();
+        let Some((bucket, check_requested)) = ended else {
+            return Ok(false);
+        };
+        for class in job_classes {
+            let bucket = bucket.clone();
+            self.wake(&Worker::Jobs { bucket, class });
         }
         if has_events {
-            self.deliveries_wanted.notify_waiters();
+            self.wake(&Worker::Deliveries);
         }
-        Ok(is_ended)
+        // It is due already then, for a deletion or because of a signal during the check.
+        if check_requested == 1 {
+            self.wake(&Worker::Checks { bucket });
+        }
+        Ok(true)
     }
 }
 

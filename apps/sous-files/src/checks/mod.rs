@@ -16,7 +16,7 @@ use crate::{
     model::{EventType, File, NewJob, Rejection, Upload, UploadStatus},
     recipes::Recipes,
     storage::{Bucket, Buckets, Parts, StorageError},
-    store::{Lease, Leased, Store, StoreError},
+    store::{Lease, Leased, Store, StoreError, Worker},
     telemetry::{Outcome, Telemetry, Work},
     webhooks::{file_ready, upload_event},
     worker::{self, LeaseKeeper, Shutdown},
@@ -75,7 +75,9 @@ pub async fn run(
         worker::run(
             "checks",
             CONCURRENCY,
-            Arc::clone(&keeper.store.checks_wanted),
+            keeper.store.wanted(Worker::Checks {
+                bucket: alias.clone(),
+            }),
             shutdown.clone(),
             async move |limit| due_checks.take(limit).await,
             start_check,
@@ -311,7 +313,10 @@ mod tests {
         config::{BucketConfig, Provider},
         model::{EventStatus, Multipart, NewUpload},
         storage::testing::{MemoryBucket, scripted_bucket},
-        store::{CheckReason, UploadDetails, testing::TestDatabase},
+        store::{
+            UploadDetails,
+            testing::{CheckReason, TestDatabase},
+        },
         testing::{
             LEASE, NO_LIMITS, bucket_config, file, lease_keeper, new_upload, recipe,
             upload_settings, url_of,
@@ -375,7 +380,7 @@ mod tests {
             let mut taken = self
                 .checker
                 .store
-                .take_checks("photos", reason, 10, LEASE)
+                .take_checks_for(reason, "photos", 10, LEASE)
                 .await
                 .unwrap();
             assert!(taken.len() <= 1);

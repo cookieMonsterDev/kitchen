@@ -23,7 +23,10 @@ use super::{Endpoint, deliver, retry::MAX_TRIES, run, signature, transport_reaso
 use crate::{
     config::WebhookConfig,
     model::{Delivery, Event, EventStatus, EventType, NewEvent, NewUpload, new_id},
-    store::{CheckReason, Store, testing::TestDatabase},
+    store::{
+        Store,
+        testing::{CheckReason, TestDatabase},
+    },
     telemetry::Telemetry,
     testing::{LEASE, NO_LIMITS, file, lease_keeper, new_upload, serve, url_of},
     worker::Shutdown,
@@ -373,7 +376,7 @@ async fn record_event(store: &Store) -> String {
     let upload_id = upload.id.clone();
     store.create_upload(upload, NO_LIMITS).await.unwrap();
     let checks = store
-        .take_checks("photos", CheckReason::Schedule, 1, LEASE)
+        .take_checks_for(CheckReason::Schedule, "photos", 1, LEASE)
         .await;
     let event = NewEvent {
         id: new_id("evt"),
