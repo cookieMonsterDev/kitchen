@@ -8,7 +8,7 @@ This repo is a Cargo workspace. Every folder under `apps/` is a separate binary 
 
 The exception is [`apps/sous-docs`](apps/sous-docs), the [documentation site](https://cookiemonsterdev.github.io/kitchen/). It is not a crate and has no glossary. The documentation for the users of every app is there, not in the folder of the app.
 
-Folders under `packages/` are library crates with code that apps share. See [Packages](#packages).
+Folders under `packages/` are library crates with code that apps share. See [Packages](#packages), and each has a `README.md` that says what is in it.
 
 Rules shared by all apps stay in the root files.
 
