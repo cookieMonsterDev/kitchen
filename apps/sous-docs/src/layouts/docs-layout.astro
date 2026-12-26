@@ -5,10 +5,12 @@ import { ChevronDown } from 'lucide-react';
 import AppSwitcher from '@/components/app-switcher.astro';
 import { CopyCode } from '@/components/copy-code';
 import DocsSidebar from '@/components/docs-sidebar.astro';
+import MarkdownCharts from '@/components/markdown-charts.astro';
 import PrevNext from '@/components/prev-next.astro';
 import TableOfContents from '@/components/table-of-contents.astro';
 import BaseLayout from '@/layouts/base-layout.astro';
 import { appOf, markdownHref, neighbors, type DocsEntry } from '@/lib/docs';
+import { hasChartContainers } from '@/lib/rehype-chart';
 
 interface Props {
   entry: DocsEntry;
@@ -19,6 +21,9 @@ const { entry } = Astro.props;
 const app = appOf(entry);
 const { prev, next } = neighbors(await getCollection('docs'), entry);
 const headings = Astro.props.headings.filter((heading) => heading.depth === 2 || heading.depth === 3);
+// Rendered up front so the chart script (and ApexCharts) ships only with pages that have a chart.
+const content = await Astro.slots.render('default');
+const hasCharts = hasChartContainers(content);
 ---
 
 <BaseLayout
@@ -65,7 +70,8 @@ const headings = Astro.props.headings.filter((heading) => heading.depth === 2 ||
           <TableOfContents headings={headings} />
         </nav>
       </details>
-      <slot />
+      <Fragment set:html={content} />
+      {hasCharts && <MarkdownCharts />}
       <PrevNext prev={prev} next={next} />
     </main>
     <div class="docs-column w-60 overflow-y-auto overscroll-contain px-3 max-xl:hidden">

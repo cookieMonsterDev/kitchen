@@ -4,6 +4,7 @@ import { expect, test, type Page } from '@playwright/test';
 const DESKTOP = { width: 1440, height: 900 };
 const MOBILE = { width: 390, height: 844 };
 const PAGE = 'docs/sous-files/guides/processing/';
+const PERFORMANCE_PAGE = 'docs/sous-files/reference/performance/';
 
 async function expectAccessible(page: Page) {
   const { violations } = await new AxeBuilder({ page }).analyze();
@@ -191,6 +192,66 @@ test('pages fit a width of 320 pixels, and what overflows scrolls with the keybo
   await expect(table).toHaveAttribute('tabindex', '0');
 });
 
+test('benchmark charts render SVG, stay accessible, and do not overflow at 320 pixels', async ({ page }) => {
+  await page.setViewportSize(DESKTOP);
+  await page.goto(PERFORMANCE_PAGE);
+
+  const containers = page.locator('.chart-container[data-chart]');
+  await expect(containers).toHaveCount(6);
+
+  const count = await containers.count();
+  for (let index = 0; index < count; index++) {
+    const container = containers.nth(index);
+    await container.scrollIntoViewIfNeeded();
+    await expect(container).toHaveAttribute('id', /^chart-[0-9a-f]{12}$/);
+    await expect(container).toHaveAttribute('role', 'figure');
+    const label = await container.getAttribute('aria-label');
+    expect(label?.trim().length ?? 0).toBeGreaterThan(0);
+    await expect(container.locator('svg.apexcharts-svg')).toBeVisible();
+  }
+  await expectAccessible(page);
+
+  // Legend series can be toggled with the keyboard.
+  const firstLegendButton = containers.first().locator('.apexcharts-legend-series[role="button"]').first();
+  await firstLegendButton.focus();
+  await expect(firstLegendButton).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(firstLegendButton).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('Enter');
+  await expect(firstLegendButton).toHaveAttribute('aria-pressed', 'false');
+
+  // Keyboard navigation and narrow viewport layout with rendered charts.
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto(PERFORMANCE_PAGE);
+  for (let index = 0; index < count; index++) {
+    const container = containers.nth(index);
+    await container.scrollIntoViewIfNeeded();
+    await expect(container.locator('svg.apexcharts-svg')).toBeVisible();
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  await expect(page.locator('.prose table').first()).toHaveAttribute('tabindex', '0');
+  await expectAccessible(page);
+
+  // Pages without charts do not include chart containers or request chart/ApexCharts scripts.
+  let hasLoadedChartScript = false;
+  page.on('request', (request) => {
+    const url = request.url();
+    if (url.includes('apexcharts') || url.includes('markdown-charts')) hasLoadedChartScript = true;
+  });
+  for (const path of [PAGE, 'docs/sous-realtime/reference/performance/']) {
+    await page.goto(path);
+    await page.waitForLoadState('networkidle');
+    await expect(page.locator('.chart-container')).toHaveCount(0);
+    const hasScriptTag = await page.evaluate(() =>
+      [...document.querySelectorAll('script[src]')].some((script) =>
+        (script.getAttribute('src') ?? '').includes('markdown-charts'),
+      ),
+    );
+    expect(hasScriptTag).toBe(false);
+  }
+  expect(hasLoadedChartScript).toBe(false);
+});
+
 test('the 404 page keeps the sidebar on desktop and goes back to the previous page', async ({ page }) => {
   await page.setViewportSize(DESKTOP);
   await page.goto(PAGE);
@@ -249,5 +310,23 @@ test.describe('without JavaScript', () => {
     await expect(page.getByRole('button', { name: 'Go back' })).toBeHidden();
     await expect(page.getByRole('link', { name: 'Back to home' })).toBeVisible();
     await expect(page.locator('#sidebar').getByRole('link', { name: 'Introduction' })).toBeVisible();
+  });
+
+  test('the benchmark page hides chart placeholders and keeps every table readable', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.goto(PERFORMANCE_PAGE);
+    const containers = page.locator('.chart-container');
+    await expect(containers).toHaveCount(6);
+    for (let index = 0; index < 6; index++) {
+      await expect(containers.nth(index)).toBeHidden();
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+    await expect(page.locator('.prose table').first()).toContainText('15,000');
+    await expect(page.locator('.prose table').nth(1)).toContainText('270 / 383');
+
+    const href = await page.getByRole('link', { name: 'View Markdown' }).getAttribute('href');
+    const markdown = await (await page.request.get(href ?? '')).text();
+    expect(markdown).toContain('[Chart: Grouped bar chart of SQLite median latency');
+    expect(markdown).not.toContain('```chart');
   });
 });
