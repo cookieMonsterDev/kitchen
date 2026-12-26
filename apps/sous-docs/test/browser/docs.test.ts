@@ -87,6 +87,8 @@ test('the app switcher leads to the introduction of an app', async ({ page }) =>
   const app = switcher.getByRole('navigation', { name: 'Apps' }).getByRole('link', { name: /^sous-files/ });
 
   await switcher.locator('summary').click();
+  await expect(switcher.locator('summary svg.logo-sous-files')).toBeVisible();
+  await expect(app.locator('svg.logo-sous-files')).toBeVisible();
   await expect(app).toHaveAttribute('aria-current', 'true');
   await expectAccessible(page);
   await page.keyboard.press('Escape');

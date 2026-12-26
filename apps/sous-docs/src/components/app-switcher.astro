@@ -1,5 +1,6 @@
 ---
 import { ChevronDown } from 'lucide-react';
+import Logo from '@/components/logo.astro';
 import { APPS, type App } from '@/lib/apps';
 import { introductionHref } from '@/lib/docs';
 
@@ -11,13 +12,14 @@ const current = Astro.props.app;
 ---
 
 <details class="app-switcher relative mb-6">
-  <summary class="border-border hover:border-border-strong hover:bg-sidebar-accent flex cursor-pointer list-none items-center gap-3 rounded-lg border px-3.5 py-2.5 transition-[background-color,border-color] duration-150 ease-out [&::-webkit-details-marker]:hidden">
+  <summary class="logo-trigger border-border hover:border-border-strong hover:bg-sidebar-accent flex cursor-pointer list-none items-center gap-2.5 rounded-lg border px-3 py-2.5 transition-[background-color,border-color] duration-150 ease-out [&::-webkit-details-marker]:hidden">
+    <Logo name={current.id} size={28} />
     <span class="min-w-0 flex-1">
       <span class="sr-only">App:</span>
-      <span class="block text-sm font-medium" translate="no">
+      <span class="block truncate text-sm font-medium" translate="no">
         {current.id}
       </span>
-      <span class="text-muted-foreground block text-xs">{current.blurb}</span>
+      <span class="text-muted-foreground block truncate text-xs">{current.blurb}</span>
     </span>
     <ChevronDown className="chevron text-muted-foreground" aria-hidden="true" />
   </summary>
@@ -25,18 +27,21 @@ const current = Astro.props.app;
     aria-label="Apps"
     class="border-border bg-popover absolute inset-x-0 top-full z-10 mt-1 max-h-80 overflow-y-auto overscroll-contain rounded-lg border p-1 shadow-[inset_0_1px_0_oklch(1_0_0/6%),0_16px_40px_oklch(0_0_0/50%)]"
   >
-    <ul>
+    <ul class="flex flex-col gap-0.5">
       {APPS.map((app) => (
         <li>
           <a
             href={introductionHref(app)}
             aria-current={app.id === current.id ? 'true' : undefined}
-            class="hover:bg-accent aria-[current=true]:bg-sidebar-accent block rounded-md px-2.5 py-2"
+            class="logo-trigger hover:bg-accent aria-[current=true]:bg-sidebar-accent flex items-center gap-2.5 rounded-md px-2 py-2 transition-colors"
           >
-            <span class="block text-sm font-medium" translate="no">
-              {app.id}
+            <Logo name={app.id} size={28} />
+            <span class="min-w-0 flex-1">
+              <span class="block truncate text-sm font-medium" translate="no">
+                {app.id}
+              </span>
+              <span class="text-muted-foreground block truncate text-xs">{app.blurb}</span>
             </span>
-            <span class="text-muted-foreground block text-xs">{app.blurb}</span>
           </a>
         </li>
       ))}
