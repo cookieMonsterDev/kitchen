@@ -55,6 +55,29 @@
     return twoDecimalFormat.format(number);
   }
 
+  type TooltipContext = {
+    seriesIndex?: number;
+    dataPointIndex?: number;
+    w?: { config?: { series?: Array<{ ranges?: Array<[number, number] | null> }> } };
+  };
+
+  /** Shows the median plus the min–max range when the series carries per-point `ranges`. */
+  function formatTooltipValue(value: unknown, context?: TooltipContext): string {
+    const base = formatValue(value);
+    const seriesIndex = context?.seriesIndex;
+    const pointIndex = context?.dataPointIndex;
+    if (seriesIndex === undefined || pointIndex === undefined) return base;
+    const range = context?.w?.config?.series?.[seriesIndex]?.ranges?.[pointIndex];
+    if (!Array.isArray(range) || range.length !== 2) return base;
+    const [low, high] = range;
+    if (typeof low !== 'number' || typeof high !== 'number' || !Number.isFinite(low) || !Number.isFinite(high)) {
+      return base;
+    }
+    const formattedLow = formatValue(low);
+    const formattedHigh = formatValue(high);
+    return formattedLow === formattedHigh ? base : `${base} (${formattedLow}–${formattedHigh})`;
+  }
+
   /** Axis ticks: 0, 200K, 1.5M, 10. */
   function formatTick(value: unknown): string {
     const number = Number(value);
@@ -95,7 +118,7 @@
       },
       plotOptions: { bar: { dataLabels: { position: 'top' } } },
       stroke: { show: true, width: 2, colors: ['transparent'] },
-      tooltip: { theme: 'dark', y: { formatter: formatValue } },
+      tooltip: { theme: 'dark', y: { formatter: formatTooltipValue } },
       xaxis: { min: 0, labels: { formatter: formatTick, style: { colors: palette.mutedText } } },
       yaxis: { labels: { maxWidth: 180, style: { colors: [palette.text], fontSize: '13px' } } },
       responsive: [
@@ -121,7 +144,7 @@
     return {
       ...options,
       chart: { ...chart, toolbar: { show: false } },
-      tooltip: { ...tooltip, y: { ...tooltipY, formatter: formatValue } },
+      tooltip: { ...tooltip, y: { ...tooltipY, formatter: formatTooltipValue } },
     };
   }
 

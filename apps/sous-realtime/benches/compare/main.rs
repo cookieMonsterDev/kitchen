@@ -23,8 +23,8 @@
 //!
 //! The directory of the results has:
 //!
-//! - `documentation.md`, the tables for the page about performance, and how many deliveries were lost
-//!   or duplicated;
+//! - `documentation.md`, the charts and tables for the page about performance, and how many
+//!   deliveries were lost or duplicated;
 //! - `details.md`, all metrics of each scenario;
 //! - `comparison.json`, the machine, the commit and the images of each call;
 //! - a file for each run, with its settings and all that the generator has measured.
@@ -63,6 +63,7 @@ use std::path::Path;
 
 use crate::{options::Options, runner::Runner};
 
+mod charts;
 mod docker;
 mod options;
 mod report;

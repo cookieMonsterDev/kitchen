@@ -23,7 +23,162 @@ The tables show the median of 5 runs, with the lowest and the highest in parenth
 
 How many messages per second each server sustains: all of them arrive, and 99 of 100 within 100 ms. A rate gets a second try, because the machine sometimes pauses for a moment. The results are at most 5% too low, except where the load generator was the limit.
 
-| | sous-realtime | Centrifugo | Ratio |
+```chart
+{
+  "chart": {
+    "height": 320,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of messages per second, higher is better. Highest: One channel (1k subs): sous-realtime (57,327 messages/s), 1,000 channels (10 subs): sous-realtime (91,102 messages/s), 100 ch (publishers): sous-realtime (513,521 messages/s). * marks scenarios where the load generator was busy too. The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        57327,
+        91102,
+        513521
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          54660,
+          57327
+        ],
+        [
+          86862,
+          91102
+        ],
+        [
+          489621,
+          538585
+        ]
+      ]
+    },
+    {
+      "data": [
+        2872,
+        39825,
+        245874
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        null,
+        [
+          39825,
+          41770
+        ],
+        [
+          245872,
+          257874
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Higher is better. * Load generator was busy too."
+  },
+  "title": {
+    "text": "Messages per second"
+  },
+  "xaxis": {
+    "categories": [
+      "One channel (1k subs) *",
+      "1,000 channels (10 subs)",
+      "100 ch (publishers)"
+    ],
+    "max": 700000,
+    "title": {
+      "text": "messages per second"
+    }
+  }
+}
+```
+
+```chart
+{
+  "chart": {
+    "height": 320,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of deliveries per CPU second, higher is better. Highest: One channel (1k subs): sous-realtime (28,800,000 deliveries/CPU-s), 1,000 channels (10 subs): sous-realtime (457,008 deliveries/CPU-s), 100 ch (publishers): sous-realtime (2,710,000 deliveries/CPU-s). * marks scenarios where the load generator was busy too. The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        28800000,
+        457008,
+        2710000
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          27600000,
+          29000000
+        ],
+        [
+          434413,
+          457761
+        ],
+        [
+          2610000,
+          2870000
+        ]
+      ]
+    },
+    {
+      "data": [
+        1440000,
+        209302,
+        1250000
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          1440000,
+          1450000
+        ],
+        [
+          207579,
+          209806
+        ],
+        [
+          1240000,
+          1300000
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Higher is better. * Load generator was busy too."
+  },
+  "title": {
+    "text": "Deliveries per CPU second"
+  },
+  "xaxis": {
+    "categories": [
+      "One channel (1k subs) *",
+      "1,000 channels (10 subs)",
+      "100 ch (publishers)"
+    ],
+    "max": 40000000,
+    "title": {
+      "text": "deliveries per CPU second"
+    }
+  }
+}
+```
+
+| Metric | sous-realtime | Centrifugo | Ratio |
 | --- | --- | --- | --- |
 | **One channel with 1,000 subscribers, at the highest rate** | | | |
 | Messages per second | 57,327 (54,660–57,327) \* | 2,872 | 20.0 |
@@ -49,7 +204,334 @@ The advantage is largest in one large channel, where all clients get the same me
 
 A light load is a small part of what Centrifugo sustains, a heavy one half to two thirds of it.
 
-| | sous-realtime | Centrifugo | Ratio |
+```chart
+{
+  "chart": {
+    "height": 504,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of median latency in milliseconds, lower is better. Lowest: 1 ch × 1k, 200/s: sous-realtime (0.455 ms), 1 ch × 1k, 1,500/s: sous-realtime (0.988 ms), 1k ch × 10, 4,000/s: sous-realtime (0.034 ms), 1k ch × 10, 20,000/s: sous-realtime (0.036 ms), 100 ch pub, 4,000/s: sous-realtime (0.031 ms), 100 ch pub, 140,000/s: sous-realtime (1.37 ms). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        0.455,
+        0.988,
+        0.034,
+        0.036,
+        0.031,
+        1.37
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          0.444,
+          0.481
+        ],
+        [
+          0.954,
+          1.005
+        ],
+        [
+          0.033,
+          0.036
+        ],
+        [
+          0.036,
+          0.037
+        ],
+        null,
+        [
+          1.35,
+          1.4
+        ]
+      ]
+    },
+    {
+      "data": [
+        0.681,
+        3.72,
+        0.044,
+        0.043,
+        0.035,
+        9.7
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          0.673,
+          0.705
+        ],
+        [
+          3.55,
+          4.02
+        ],
+        [
+          0.043,
+          0.045
+        ],
+        [
+          0.042,
+          0.043
+        ],
+        [
+          0.034,
+          0.035
+        ],
+        [
+          9.23,
+          9.83
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "Median latency (ms)"
+  },
+  "xaxis": {
+    "categories": [
+      "1 ch × 1k, 200/s",
+      "1 ch × 1k, 1,500/s",
+      "1k ch × 10, 4,000/s",
+      "1k ch × 10, 20,000/s",
+      "100 ch pub, 4,000/s",
+      "100 ch pub, 140,000/s"
+    ],
+    "max": 15,
+    "title": {
+      "text": "milliseconds"
+    }
+  }
+}
+```
+
+```chart
+{
+  "chart": {
+    "height": 504,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of 99th percentile latency in milliseconds, lower is better. Lowest: 1 ch × 1k, 200/s: sous-realtime (0.826 ms), 1 ch × 1k, 1,500/s: sous-realtime (2.33 ms), 1k ch × 10, 4,000/s: ranges overlap, 1k ch × 10, 20,000/s: sous-realtime (0.062 ms), 100 ch pub, 4,000/s: ranges overlap, 100 ch pub, 140,000/s: sous-realtime (3.31 ms). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        0.826,
+        2.33,
+        0.063,
+        0.062,
+        0.047,
+        3.31
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          0.796,
+          0.836
+        ],
+        [
+          2.28,
+          2.37
+        ],
+        [
+          0.053,
+          0.16
+        ],
+        [
+          0.06,
+          0.096
+        ],
+        [
+          0.045,
+          0.069
+        ],
+        [
+          3.3,
+          3.35
+        ]
+      ]
+    },
+    {
+      "data": [
+        1.56,
+        13.47,
+        0.08,
+        0.466,
+        0.053,
+        31.38
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          1.32,
+          2.28
+        ],
+        [
+          12.87,
+          86.72
+        ],
+        [
+          0.071,
+          0.113
+        ],
+        [
+          0.218,
+          1.061
+        ],
+        [
+          0.05,
+          0.059
+        ],
+        [
+          28.05,
+          41.66
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "99th percentile latency (ms)"
+  },
+  "xaxis": {
+    "categories": [
+      "1 ch × 1k, 200/s",
+      "1 ch × 1k, 1,500/s",
+      "1k ch × 10, 4,000/s",
+      "1k ch × 10, 20,000/s",
+      "100 ch pub, 4,000/s",
+      "100 ch pub, 140,000/s"
+    ],
+    "max": 45,
+    "title": {
+      "text": "milliseconds"
+    }
+  }
+}
+```
+
+```chart
+{
+  "chart": {
+    "height": 504,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of CPUs used, lower is better. Lowest: 1 ch × 1k, 200/s: sous-realtime (0.29 CPUs), 1 ch × 1k, 1,500/s: sous-realtime (0.76 CPUs), 1k ch × 10, 4,000/s: sous-realtime (0.19 CPUs), 1k ch × 10, 20,000/s: sous-realtime (0.81 CPUs), 100 ch pub, 4,000/s: sous-realtime (0.13 CPUs), 100 ch pub, 140,000/s: sous-realtime (1.52 CPUs). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        0.29,
+        0.76,
+        0.19,
+        0.81,
+        0.13,
+        1.52
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        null,
+        [
+          0.74,
+          0.78
+        ],
+        [
+          0.18,
+          0.19
+        ],
+        [
+          0.79,
+          0.82
+        ],
+        [
+          0.12,
+          0.13
+        ],
+        null
+      ]
+    },
+    {
+      "data": [
+        0.47,
+        1.98,
+        0.3,
+        1.23,
+        0.19,
+        1.88
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          0.47,
+          0.5
+        ],
+        [
+          1.97,
+          1.98
+        ],
+        [
+          0.29,
+          0.31
+        ],
+        [
+          1.22,
+          1.24
+        ],
+        [
+          0.19,
+          0.2
+        ],
+        [
+          1.88,
+          1.92
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "CPUs used"
+  },
+  "xaxis": {
+    "categories": [
+      "1 ch × 1k, 200/s",
+      "1 ch × 1k, 1,500/s",
+      "1k ch × 10, 4,000/s",
+      "1k ch × 10, 20,000/s",
+      "100 ch pub, 4,000/s",
+      "100 ch pub, 140,000/s"
+    ],
+    "max": 3,
+    "title": {
+      "text": "CPU cores"
+    }
+  }
+}
+```
+
+| Metric | sous-realtime | Centrifugo | Ratio |
 | --- | --- | --- | --- |
 | **One channel with 1,000 subscribers, 200 messages per second** | | | |
 | Latency, median | 455 µs (444–481) | 681 µs (673–705) | 0.67 |
@@ -86,7 +568,129 @@ Centrifugo needs 1.2 to 2.6 times the CPU time. With small channels, the ranges 
 
 ## Connections
 
-| | sous-realtime | Centrifugo | Ratio |
+```chart
+{
+  "chart": {
+    "height": 320,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of memory per idle connection in KiB per connection, lower is better. Lowest: Total: sous-realtime (5.8 KiB), Process: sous-realtime (2 KiB), System: sous-realtime (3.8 KiB). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        5.8,
+        2,
+        3.8
+      ],
+      "name": "sous-realtime"
+    },
+    {
+      "data": [
+        25.9,
+        21.9,
+        4
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          25.6,
+          25.9
+        ],
+        [
+          21.7,
+          22
+        ],
+        [
+          3.9,
+          4
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "Memory per idle connection (KiB)"
+  },
+  "xaxis": {
+    "categories": [
+      "Total",
+      "Process",
+      "System"
+    ],
+    "max": 35,
+    "title": {
+      "text": "KiB per connection"
+    }
+  }
+}
+```
+
+```chart
+{
+  "chart": {
+    "height": 210,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of new connections per CPU second, higher is better. Highest: Open, subscribe and close: sous-realtime (49,953 connections/CPU-s). * marks scenarios where the load generator was busy too. The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "65%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        49953
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          49349,
+          50033
+        ]
+      ]
+    },
+    {
+      "data": [
+        23208
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          23143,
+          23291
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Higher is better. * Load generator was busy too."
+  },
+  "title": {
+    "text": "New connections per CPU second"
+  },
+  "xaxis": {
+    "categories": [
+      "Open, subscribe and close *"
+    ],
+    "max": 65000,
+    "title": {
+      "text": "connections per CPU second"
+    }
+  }
+}
+```
+
+| Metric | sous-realtime | Centrifugo | Ratio |
 | --- | --- | --- | --- |
 | **20,000 idle connections, each with one subscription** | | | |
 | Memory, for each | 5.8 KiB | 25.9 KiB (25.6–25.9) | 0.22 |
@@ -104,7 +708,143 @@ Centrifugo needs 1.2 to 2.6 times the CPU time. With small channels, the ranges 
 
 All clients lose their connection at once. When they come back, each one gets the messages that it has missed.
 
-| | sous-realtime | Centrifugo | Ratio |
+```chart
+{
+  "chart": {
+    "height": 320,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of reconnect time in milliseconds, lower is better. Lowest: Median: sous-realtime (73.92 ms), 99th percentile: sous-realtime (100.73 ms), Last client: sous-realtime (101.18 ms). * marks scenarios where the load generator was busy too. The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        73.92,
+        100.73,
+        101.18
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          73.34,
+          74.3
+        ],
+        [
+          99.2,
+          101.18
+        ],
+        [
+          99.58,
+          101.63
+        ]
+      ]
+    },
+    {
+      "data": [
+        182.53,
+        252.54,
+        253.18
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          159.36,
+          199.29
+        ],
+        [
+          242.81,
+          293.63
+        ],
+        [
+          243.46,
+          294.14
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better. * Load generator was busy too."
+  },
+  "title": {
+    "text": "Reconnect time (ms)"
+  },
+  "xaxis": {
+    "categories": [
+      "Median *",
+      "99th percentile *",
+      "Last client *"
+    ],
+    "max": 350,
+    "title": {
+      "text": "milliseconds"
+    }
+  }
+}
+```
+
+```chart
+{
+  "chart": {
+    "height": 210,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of peak process memory in MiB, lower is better. Lowest: Reconnect storm: sous-realtime (36.2 MiB). * marks scenarios where the load generator was busy too. The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "65%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        36.2
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          34.2,
+          38
+        ]
+      ]
+    },
+    {
+      "data": [
+        331.7
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          307.3,
+          355.2
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better. * Load generator was busy too."
+  },
+  "title": {
+    "text": "Peak process memory (MiB)"
+  },
+  "xaxis": {
+    "categories": [
+      "Reconnect storm *"
+    ],
+    "max": 450,
+    "title": {
+      "text": "MiB"
+    }
+  }
+}
+```
+
+| Metric | sous-realtime | Centrifugo | Ratio |
 | --- | --- | --- | --- |
 | **1,000 channels with 10 subscribers each, 1,000 messages per second, and all clients come back after 5 seconds** | | | |
 | Time until a client is back, median | 73.92 ms (73.34–74.30) \* | 182.53 ms (159.36–199.29) | 0.40 |
@@ -121,7 +861,110 @@ Real clients come back over a longer time, because the SDKs wait for a random mo
 
 Clients subscribe and unsubscribe, and the server keeps track of who is there. Meanwhile, a backend asks for it. The latency of a change is the time until the client has the answer to its own command. The others in the channel are not told, because neither server does that by default.
 
-| | sous-realtime | Centrifugo | Ratio |
+```chart
+{
+  "chart": {
+    "height": 504,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of presence latency in microseconds, lower is better. Lowest: Change (median): sous-realtime (20 µs), Change (p99): ranges overlap, presence (median): sous-realtime (27 µs), presence (p99): ranges overlap, presence_stats (median): sous-realtime (20 µs), presence_stats (p99): ranges overlap. The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        20,
+        30,
+        27,
+        39,
+        20,
+        28
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          20,
+          21
+        ],
+        [
+          30,
+          87
+        ],
+        [
+          27,
+          28
+        ],
+        [
+          36,
+          133
+        ],
+        [
+          19,
+          20
+        ],
+        [
+          28,
+          102
+        ]
+      ]
+    },
+    {
+      "data": [
+        26,
+        52,
+        30,
+        48,
+        35,
+        54
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        null,
+        [
+          48,
+          67
+        ],
+        null,
+        [
+          45,
+          67
+        ],
+        null,
+        [
+          49,
+          68
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "Presence latency (µs)"
+  },
+  "xaxis": {
+    "categories": [
+      "Change (median)",
+      "Change (p99)",
+      "presence (median)",
+      "presence (p99)",
+      "presence_stats (median)",
+      "presence_stats (p99)"
+    ],
+    "max": 75,
+    "title": {
+      "text": "microseconds"
+    }
+  }
+}
+```
+
+| Metric | sous-realtime | Centrifugo | Ratio |
 | --- | --- | --- | --- |
 | **200 channels with 20 subscribers each, 4,000 of them come or go per second, and the server API is asked 2,000 times** | | | |
 | Latency of a change, median | 20 µs (20–21) | 26 µs | 0.77 |
@@ -136,7 +979,120 @@ Clients subscribe and unsubscribe, and the server keeps track of who is there. M
 
 The free version of Centrifugo has no activity, so clients publish it themselves. The servers [do not do the same](#how-activity-is-compared).
 
-| | sous-realtime | Centrifugo | Ratio |
+```chart
+{
+  "chart": {
+    "height": 210,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of messages to a client per second, lower is better. Lowest: 1k channels, 5 active: sous-realtime (0.55 messages/s). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "65%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        0.55
+      ],
+      "name": "sous-realtime"
+    },
+    {
+      "data": [
+        1.05
+      ],
+      "name": "Centrifugo"
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "Messages to a client per second"
+  },
+  "xaxis": {
+    "categories": [
+      "1k channels, 5 active"
+    ],
+    "max": 1.5,
+    "title": {
+      "text": "messages per client per second"
+    }
+  }
+}
+```
+
+```chart
+{
+  "chart": {
+    "height": 260,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of time until others know in milliseconds, lower is better. Lowest: Median: Centrifugo (0.059 ms), 99th percentile: Centrifugo (0.114 ms). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        126.27,
+        151.55
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          126.02,
+          126.46
+        ],
+        [
+          151.29,
+          151.68
+        ]
+      ]
+    },
+    {
+      "data": [
+        0.059,
+        0.114
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          0.059,
+          0.062
+        ],
+        [
+          0.093,
+          0.144
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "Time until others know (ms)"
+  },
+  "xaxis": {
+    "categories": [
+      "Median",
+      "99th percentile"
+    ],
+    "max": 200,
+    "title": {
+      "text": "milliseconds"
+    }
+  }
+}
+```
+
+| Metric | sous-realtime | Centrifugo | Ratio |
 | --- | --- | --- | --- |
 | **1,000 channels with 20 subscribers each, 5 of them active, 1,000 steps per second** | | | |
 | Messages to a client per second | 0.55 | 1.05 | 0.53 |
@@ -155,7 +1111,151 @@ Centrifugo is better in some points. Redis has less to do for it, because sous-r
 
 ### Highest rate with two nodes
 
-| | sous-realtime | Centrifugo | Ratio |
+```chart
+{
+  "chart": {
+    "height": 320,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of messages per second (Two nodes with Redis), higher is better. Highest: One channel (1k subs): sous-realtime (29,664 messages/s), 1,000 channels (10 subs): sous-realtime (43,620 messages/s), 100 ch (publishers): sous-realtime (120,520 messages/s). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        29664,
+        43620,
+        120520
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          28284,
+          29664
+        ],
+        [
+          41589,
+          43620
+        ],
+        [
+          114912,
+          120520
+        ]
+      ]
+    },
+    {
+      "data": [
+        4584,
+        30843,
+        105374
+      ],
+      "name": "Centrifugo"
+    }
+  ],
+  "subtitle": {
+    "text": "Higher is better."
+  },
+  "title": {
+    "text": "Messages per second, Two nodes with Redis"
+  },
+  "xaxis": {
+    "categories": [
+      "One channel (1k subs)",
+      "1,000 channels (10 subs)",
+      "100 ch (publishers)"
+    ],
+    "max": 200000,
+    "title": {
+      "text": "messages per second"
+    }
+  }
+}
+```
+
+```chart
+{
+  "chart": {
+    "height": 320,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of deliveries per CPU second (Two nodes with Redis), higher is better. Highest: One channel (1k subs): sous-realtime (17,500,000 deliveries/CPU-s), 1,000 channels (10 subs): sous-realtime (260,825 deliveries/CPU-s), 100 ch (publishers): sous-realtime (723,346 deliveries/CPU-s). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        17500000,
+        260825,
+        723346
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          16400000,
+          17600000
+        ],
+        [
+          252210,
+          263097
+        ],
+        [
+          689293,
+          724439
+        ]
+      ]
+    },
+    {
+      "data": [
+        2370000,
+        198100,
+        560425
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          2360000,
+          2380000
+        ],
+        [
+          197844,
+          198787
+        ],
+        [
+          556026,
+          566358
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Higher is better."
+  },
+  "title": {
+    "text": "Deliveries per CPU second, Two nodes with Redis"
+  },
+  "xaxis": {
+    "categories": [
+      "One channel (1k subs)",
+      "1,000 channels (10 subs)",
+      "100 ch (publishers)"
+    ],
+    "max": 25000000,
+    "title": {
+      "text": "deliveries per CPU second"
+    }
+  }
+}
+```
+
+| Metric | sous-realtime | Centrifugo | Ratio |
 | --- | --- | --- | --- |
 | **One channel with 1,000 subscribers, at the highest rate** | | | |
 | Messages per second | 29,664 (28,284–29,664) | 4,584 | 6.47 |
@@ -178,7 +1278,337 @@ Centrifugo is better in some points. Redis has less to do for it, because sous-r
 
 ### Same load with two nodes
 
-| | sous-realtime | Centrifugo | Ratio |
+```chart
+{
+  "chart": {
+    "height": 504,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of median latency (Two nodes with Redis) in milliseconds, lower is better. Lowest: 1 ch × 1k, 200/s: sous-realtime (0.512 ms), 1 ch × 1k, 2,500/s: sous-realtime (1.07 ms), 1k ch × 10, 4,000/s: ranges overlap, 1k ch × 10, 20,000/s: sous-realtime (0.086 ms), 100 ch pub, 4,000/s: Centrifugo (0.064 ms), 100 ch pub, 60,000/s: sous-realtime (1.07 ms). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        0.512,
+        1.07,
+        0.072,
+        0.086,
+        0.069,
+        1.07
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          0.487,
+          0.523
+        ],
+        [
+          1.06,
+          1.12
+        ],
+        null,
+        [
+          0.086,
+          0.088
+        ],
+        [
+          0.069,
+          0.071
+        ],
+        [
+          1.05,
+          1.13
+        ]
+      ]
+    },
+    {
+      "data": [
+        0.66,
+        2.73,
+        0.071,
+        0.175,
+        0.064,
+        1.75
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          0.653,
+          0.67
+        ],
+        [
+          2.64,
+          2.78
+        ],
+        [
+          0.07,
+          0.072
+        ],
+        [
+          0.174,
+          0.179
+        ],
+        [
+          0.063,
+          0.064
+        ],
+        [
+          1.7,
+          1.81
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "Median latency, Two nodes with Redis (ms)"
+  },
+  "xaxis": {
+    "categories": [
+      "1 ch × 1k, 200/s",
+      "1 ch × 1k, 2,500/s",
+      "1k ch × 10, 4,000/s",
+      "1k ch × 10, 20,000/s",
+      "100 ch pub, 4,000/s",
+      "100 ch pub, 60,000/s"
+    ],
+    "max": 4,
+    "title": {
+      "text": "milliseconds"
+    }
+  }
+}
+```
+
+```chart
+{
+  "chart": {
+    "height": 504,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of 99th percentile latency (Two nodes with Redis) in milliseconds, lower is better. Lowest: 1 ch × 1k, 200/s: ranges overlap, 1 ch × 1k, 2,500/s: sous-realtime (2.35 ms), 1k ch × 10, 4,000/s: ranges overlap, 1k ch × 10, 20,000/s: sous-realtime (0.564 ms), 100 ch pub, 4,000/s: ranges overlap, 100 ch pub, 60,000/s: sous-realtime (2.95 ms). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        0.893,
+        2.35,
+        0.127,
+        0.564,
+        0.101,
+        2.95
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          0.849,
+          2.291
+        ],
+        [
+          2.16,
+          2.44
+        ],
+        [
+          0.11,
+          0.179
+        ],
+        [
+          0.157,
+          1.624
+        ],
+        [
+          0.095,
+          0.141
+        ],
+        [
+          2.87,
+          3.07
+        ]
+      ]
+    },
+    {
+      "data": [
+        1.3,
+        7.58,
+        0.151,
+        3.48,
+        0.111,
+        10.1
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          1.21,
+          2.12
+        ],
+        [
+          6.85,
+          30.7
+        ],
+        [
+          0.138,
+          0.206
+        ],
+        [
+          2.59,
+          4.76
+        ],
+        [
+          0.101,
+          0.183
+        ],
+        [
+          8.03,
+          20.91
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "99th percentile latency, Two nodes with Redis (ms)"
+  },
+  "xaxis": {
+    "categories": [
+      "1 ch × 1k, 200/s",
+      "1 ch × 1k, 2,500/s",
+      "1k ch × 10, 4,000/s",
+      "1k ch × 10, 20,000/s",
+      "100 ch pub, 4,000/s",
+      "100 ch pub, 60,000/s"
+    ],
+    "max": 15,
+    "title": {
+      "text": "milliseconds"
+    }
+  }
+}
+```
+
+```chart
+{
+  "chart": {
+    "height": 504,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of CPUs used (Two nodes with Redis), lower is better. Lowest: 1 ch × 1k, 200/s: sous-realtime (0.29 CPUs), 1 ch × 1k, 2,500/s: sous-realtime (0.84 CPUs), 1k ch × 10, 4,000/s: sous-realtime (0.28 CPUs), 1k ch × 10, 20,000/s: ranges overlap, 100 ch pub, 4,000/s: ranges overlap, 100 ch pub, 60,000/s: sous-realtime (1.57 CPUs). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        0.29,
+        0.84,
+        0.28,
+        1.16,
+        0.22,
+        1.57
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          0.29,
+          0.32
+        ],
+        [
+          0.83,
+          0.86
+        ],
+        [
+          0.27,
+          0.28
+        ],
+        [
+          1.15,
+          1.18
+        ],
+        [
+          0.22,
+          0.24
+        ],
+        [
+          1.56,
+          1.57
+        ]
+      ]
+    },
+    {
+      "data": [
+        0.44,
+        1.98,
+        0.34,
+        1.17,
+        0.25,
+        1.74
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          0.44,
+          0.46
+        ],
+        null,
+        [
+          0.34,
+          0.35
+        ],
+        [
+          1.17,
+          1.2
+        ],
+        [
+          0.24,
+          0.26
+        ],
+        [
+          1.74,
+          1.75
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "CPUs used, Two nodes with Redis"
+  },
+  "xaxis": {
+    "categories": [
+      "1 ch × 1k, 200/s",
+      "1 ch × 1k, 2,500/s",
+      "1k ch × 10, 4,000/s",
+      "1k ch × 10, 20,000/s",
+      "100 ch pub, 4,000/s",
+      "100 ch pub, 60,000/s"
+    ],
+    "max": 3,
+    "title": {
+      "text": "CPU cores"
+    }
+  }
+}
+```
+
+| Metric | sous-realtime | Centrifugo | Ratio |
 | --- | --- | --- | --- |
 | **One channel with 1,000 subscribers, 200 messages per second** | | | |
 | Latency, median | 512 µs (487–523) | 660 µs (653–670) | 0.78 |
@@ -219,7 +1649,143 @@ Centrifugo is better in some points. Redis has less to do for it, because sous-r
 
 ### Reconnect storm with two nodes
 
-| | sous-realtime | Centrifugo | Ratio |
+```chart
+{
+  "chart": {
+    "height": 320,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of reconnect time (Two nodes with Redis) in milliseconds, lower is better. Lowest: Median: sous-realtime (151.81 ms), 99th percentile: sous-realtime (219.52 ms), Last client: sous-realtime (220.29 ms). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        151.81,
+        219.52,
+        220.29
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          144.9,
+          152.7
+        ],
+        [
+          216.7,
+          222.08
+        ],
+        [
+          217.34,
+          222.97
+        ]
+      ]
+    },
+    {
+      "data": [
+        234.37,
+        400.38,
+        401.15
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          220.54,
+          240.38
+        ],
+        [
+          386.81,
+          431.87
+        ],
+        [
+          387.84,
+          432.64
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "Reconnect time, Two nodes with Redis (ms)"
+  },
+  "xaxis": {
+    "categories": [
+      "Median",
+      "99th percentile",
+      "Last client"
+    ],
+    "max": 550,
+    "title": {
+      "text": "milliseconds"
+    }
+  }
+}
+```
+
+```chart
+{
+  "chart": {
+    "height": 210,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of peak process memory (Two nodes with Redis) in MiB, lower is better. Lowest: Reconnect storm: sous-realtime (49.9 MiB). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "65%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        49.9
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          48.9,
+          51.1
+        ]
+      ]
+    },
+    {
+      "data": [
+        430.2
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          420.2,
+          444.5
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "Peak process memory, Two nodes with Redis (MiB)"
+  },
+  "xaxis": {
+    "categories": [
+      "Reconnect storm"
+    ],
+    "max": 600,
+    "title": {
+      "text": "MiB"
+    }
+  }
+}
+```
+
+| Metric | sous-realtime | Centrifugo | Ratio |
 | --- | --- | --- | --- |
 | **1,000 channels with 10 subscribers each, 1,000 messages per second, and all clients come back after 5 seconds** | | | |
 | Time until a client is back, median | 151.81 ms (144.90–152.70) | 234.37 ms (220.54–240.38) | 0.65 |
@@ -231,7 +1797,119 @@ Centrifugo is better in some points. Redis has less to do for it, because sous-r
 
 ### Presence with two nodes
 
-| | sous-realtime | Centrifugo | Ratio |
+```chart
+{
+  "chart": {
+    "height": 504,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of presence latency (Two nodes with Redis) in microseconds, lower is better. Lowest: Change (median): sous-realtime (50 µs), Change (p99): sous-realtime (101 µs), presence (median): Centrifugo (66 µs), presence (p99): sous-realtime (137 µs), presence_stats (median): sous-realtime (67 µs), presence_stats (p99): sous-realtime (110 µs). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        50,
+        101,
+        79,
+        137,
+        67,
+        110
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          43,
+          52
+        ],
+        [
+          98,
+          141
+        ],
+        [
+          77,
+          81
+        ],
+        [
+          118,
+          202
+        ],
+        [
+          66,
+          68
+        ],
+        [
+          104,
+          163
+        ]
+      ]
+    },
+    {
+      "data": [
+        59,
+        320,
+        66,
+        319,
+        102,
+        346
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          58,
+          59
+        ],
+        [
+          319,
+          321
+        ],
+        [
+          65,
+          69
+        ],
+        [
+          318,
+          322
+        ],
+        [
+          99,
+          141
+        ],
+        [
+          343,
+          353
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "Presence latency, Two nodes with Redis (µs)"
+  },
+  "xaxis": {
+    "categories": [
+      "Change (median)",
+      "Change (p99)",
+      "presence (median)",
+      "presence (p99)",
+      "presence_stats (median)",
+      "presence_stats (p99)"
+    ],
+    "max": 450,
+    "title": {
+      "text": "microseconds"
+    }
+  }
+}
+```
+
+| Metric | sous-realtime | Centrifugo | Ratio |
 | --- | --- | --- | --- |
 | **200 channels with 20 subscribers each, 4,000 of them come or go per second, and the server API is asked 2,000 times** | | | |
 | Latency of a change, median | 50 µs (43–52) | 59 µs (58–59) | 0.85 |
@@ -245,7 +1923,120 @@ Centrifugo is better in some points. Redis has less to do for it, because sous-r
 
 ### Activity with two nodes
 
-| | sous-realtime | Centrifugo | Ratio |
+```chart
+{
+  "chart": {
+    "height": 210,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of messages to a client per second (Two nodes with Redis), lower is better. Lowest: 1k channels, 5 active: sous-realtime (0.55 messages/s). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "65%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        0.55
+      ],
+      "name": "sous-realtime"
+    },
+    {
+      "data": [
+        1.05
+      ],
+      "name": "Centrifugo"
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "Messages to a client per second, Two nodes with Redis"
+  },
+  "xaxis": {
+    "categories": [
+      "1k channels, 5 active"
+    ],
+    "max": 1.5,
+    "title": {
+      "text": "messages per client per second"
+    }
+  }
+}
+```
+
+```chart
+{
+  "chart": {
+    "height": 260,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of time until others know (Two nodes with Redis) in milliseconds, lower is better. Lowest: Median: Centrifugo (0.09 ms), 99th percentile: Centrifugo (0.185 ms). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        126.59,
+        151.42
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          125.89,
+          127.04
+        ],
+        [
+          150.91,
+          151.68
+        ]
+      ]
+    },
+    {
+      "data": [
+        0.09,
+        0.185
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          0.089,
+          0.092
+        ],
+        [
+          0.163,
+          0.215
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "Time until others know, Two nodes with Redis (ms)"
+  },
+  "xaxis": {
+    "categories": [
+      "Median",
+      "99th percentile"
+    ],
+    "max": 200,
+    "title": {
+      "text": "milliseconds"
+    }
+  }
+}
+```
+
+| Metric | sous-realtime | Centrifugo | Ratio |
 | --- | --- | --- | --- |
 | **1,000 channels with 20 subscribers each, 5 of them active, 1,000 steps per second** | | | |
 | Messages to a client per second | 0.55 | 1.05 | 0.52 |
@@ -261,7 +2052,156 @@ The tables above are about JSON. Clients can choose Protobuf instead, whose mess
 
 ### Highest rate with Protobuf
 
-| | sous-realtime | Centrifugo | Ratio |
+```chart
+{
+  "chart": {
+    "height": 320,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of messages per second (Protobuf), higher is better. Highest: One channel (1k subs): sous-realtime (57,327 messages/s), 1,000 channels (10 subs): sous-realtime (91,102 messages/s), 100 ch (publishers): sous-realtime (536,257 messages/s). * marks scenarios where the load generator was busy too. The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        57327,
+        91102,
+        536257
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          54660,
+          57327
+        ],
+        null,
+        [
+          536257,
+          562430
+        ]
+      ]
+    },
+    {
+      "data": [
+        2872,
+        40000,
+        255648
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        null,
+        null,
+        [
+          243752,
+          268128
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Higher is better. * Load generator was busy too."
+  },
+  "title": {
+    "text": "Messages per second, Protobuf"
+  },
+  "xaxis": {
+    "categories": [
+      "One channel (1k subs) *",
+      "1,000 channels (10 subs)",
+      "100 ch (publishers)"
+    ],
+    "max": 700000,
+    "title": {
+      "text": "messages per second"
+    }
+  }
+}
+```
+
+```chart
+{
+  "chart": {
+    "height": 320,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of deliveries per CPU second (Protobuf), higher is better. Highest: One channel (1k subs): sous-realtime (29,200,000 deliveries/CPU-s), 1,000 channels (10 subs): sous-realtime (458,719 deliveries/CPU-s), 100 ch (publishers): sous-realtime (2,890,000 deliveries/CPU-s). * marks scenarios where the load generator was busy too. The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        29200000,
+        458719,
+        2890000
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          27800000,
+          29500000
+        ],
+        [
+          456401,
+          461330
+        ],
+        [
+          2880000,
+          3030000
+        ]
+      ]
+    },
+    {
+      "data": [
+        1440000,
+        208916,
+        1290000
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          1430000,
+          1440000
+        ],
+        [
+          206939,
+          209774
+        ],
+        [
+          1240000,
+          1360000
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Higher is better. * Load generator was busy too."
+  },
+  "title": {
+    "text": "Deliveries per CPU second, Protobuf"
+  },
+  "xaxis": {
+    "categories": [
+      "One channel (1k subs) *",
+      "1,000 channels (10 subs)",
+      "100 ch (publishers)"
+    ],
+    "max": 40000000,
+    "title": {
+      "text": "deliveries per CPU second"
+    }
+  }
+}
+```
+
+| Metric | sous-realtime | Centrifugo | Ratio |
 | --- | --- | --- | --- |
 | **One channel with 1,000 subscribers, at the highest rate** | | | |
 | Messages per second | 57,327 (54,660–57,327) \* | 2,872 | 20.0 |
@@ -283,7 +2223,343 @@ The tables above are about JSON. Clients can choose Protobuf instead, whose mess
 
 ### Same load with Protobuf
 
-| | sous-realtime | Centrifugo | Ratio |
+```chart
+{
+  "chart": {
+    "height": 504,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of median latency (Protobuf) in milliseconds, lower is better. Lowest: 1 ch × 1k, 200/s: sous-realtime (0.461 ms), 1 ch × 1k, 1,500/s: sous-realtime (0.958 ms), 1k ch × 10, 4,000/s: sous-realtime (0.034 ms), 1k ch × 10, 20,000/s: sous-realtime (0.036 ms), 100 ch pub, 4,000/s: sous-realtime (0.031 ms), 100 ch pub, 140,000/s: sous-realtime (1.39 ms). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        0.461,
+        0.958,
+        0.034,
+        0.036,
+        0.031,
+        1.39
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          0.446,
+          0.504
+        ],
+        [
+          0.948,
+          0.988
+        ],
+        [
+          0.033,
+          0.035
+        ],
+        [
+          0.035,
+          0.036
+        ],
+        [
+          0.03,
+          0.032
+        ],
+        [
+          1.36,
+          1.44
+        ]
+      ]
+    },
+    {
+      "data": [
+        0.685,
+        3.64,
+        0.044,
+        0.043,
+        0.034,
+        9.34
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          0.677,
+          0.702
+        ],
+        [
+          3.59,
+          4.13
+        ],
+        [
+          0.043,
+          0.044
+        ],
+        [
+          0.042,
+          0.043
+        ],
+        [
+          0.034,
+          0.035
+        ],
+        [
+          9.1,
+          9.42
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "Median latency, Protobuf (ms)"
+  },
+  "xaxis": {
+    "categories": [
+      "1 ch × 1k, 200/s",
+      "1 ch × 1k, 1,500/s",
+      "1k ch × 10, 4,000/s",
+      "1k ch × 10, 20,000/s",
+      "100 ch pub, 4,000/s",
+      "100 ch pub, 140,000/s"
+    ],
+    "max": 15,
+    "title": {
+      "text": "milliseconds"
+    }
+  }
+}
+```
+
+```chart
+{
+  "chart": {
+    "height": 504,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of 99th percentile latency (Protobuf) in milliseconds, lower is better. Lowest: 1 ch × 1k, 200/s: sous-realtime (0.814 ms), 1 ch × 1k, 1,500/s: sous-realtime (2.4 ms), 1k ch × 10, 4,000/s: ranges overlap, 1k ch × 10, 20,000/s: sous-realtime (0.061 ms), 100 ch pub, 4,000/s: ranges overlap, 100 ch pub, 140,000/s: sous-realtime (3.35 ms). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        0.814,
+        2.4,
+        0.084,
+        0.061,
+        0.051,
+        3.35
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          0.798,
+          1.16
+        ],
+        [
+          2.3,
+          2.48
+        ],
+        [
+          0.05,
+          0.096
+        ],
+        [
+          0.055,
+          0.121
+        ],
+        [
+          0.047,
+          0.079
+        ],
+        [
+          3.33,
+          4.05
+        ]
+      ]
+    },
+    {
+      "data": [
+        1.64,
+        13.37,
+        0.075,
+        0.341,
+        0.052,
+        29.86
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          1.47,
+          2.21
+        ],
+        [
+          13,
+          61.7
+        ],
+        [
+          0.073,
+          0.077
+        ],
+        [
+          0.202,
+          34.879
+        ],
+        [
+          0.05,
+          0.084
+        ],
+        [
+          28.11,
+          31.3
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "99th percentile latency, Protobuf (ms)"
+  },
+  "xaxis": {
+    "categories": [
+      "1 ch × 1k, 200/s",
+      "1 ch × 1k, 1,500/s",
+      "1k ch × 10, 4,000/s",
+      "1k ch × 10, 20,000/s",
+      "100 ch pub, 4,000/s",
+      "100 ch pub, 140,000/s"
+    ],
+    "max": 40,
+    "title": {
+      "text": "milliseconds"
+    }
+  }
+}
+```
+
+```chart
+{
+  "chart": {
+    "height": 504,
+    "type": "bar"
+  },
+  "description": "Grouped bar chart of CPUs used (Protobuf), lower is better. Lowest: 1 ch × 1k, 200/s: sous-realtime (0.29 CPUs), 1 ch × 1k, 1,500/s: sous-realtime (0.75 CPUs), 1k ch × 10, 4,000/s: sous-realtime (0.18 CPUs), 1k ch × 10, 20,000/s: sous-realtime (0.79 CPUs), 100 ch pub, 4,000/s: sous-realtime (0.13 CPUs), 100 ch pub, 140,000/s: sous-realtime (1.5 CPUs). The table below lists every value.",
+  "plotOptions": {
+    "bar": {
+      "barHeight": "80%",
+      "horizontal": true
+    }
+  },
+  "series": [
+    {
+      "data": [
+        0.29,
+        0.75,
+        0.18,
+        0.79,
+        0.13,
+        1.5
+      ],
+      "name": "sous-realtime",
+      "ranges": [
+        [
+          0.29,
+          0.3
+        ],
+        [
+          0.74,
+          0.76
+        ],
+        [
+          0.17,
+          0.19
+        ],
+        [
+          0.78,
+          0.84
+        ],
+        [
+          0.12,
+          0.14
+        ],
+        [
+          1.5,
+          1.53
+        ]
+      ]
+    },
+    {
+      "data": [
+        0.47,
+        1.97,
+        0.3,
+        1.24,
+        0.19,
+        1.88
+      ],
+      "name": "Centrifugo",
+      "ranges": [
+        [
+          0.47,
+          0.5
+        ],
+        [
+          1.96,
+          1.98
+        ],
+        [
+          0.29,
+          0.3
+        ],
+        [
+          1.22,
+          1.25
+        ],
+        [
+          0.19,
+          0.21
+        ],
+        [
+          1.87,
+          1.89
+        ]
+      ]
+    }
+  ],
+  "subtitle": {
+    "text": "Lower is better."
+  },
+  "title": {
+    "text": "CPUs used, Protobuf"
+  },
+  "xaxis": {
+    "categories": [
+      "1 ch × 1k, 200/s",
+      "1 ch × 1k, 1,500/s",
+      "1k ch × 10, 4,000/s",
+      "1k ch × 10, 20,000/s",
+      "100 ch pub, 4,000/s",
+      "100 ch pub, 140,000/s"
+    ],
+    "max": 3,
+    "title": {
+      "text": "CPU cores"
+    }
+  }
+}
+```
+
+| Metric | sous-realtime | Centrifugo | Ratio |
 | --- | --- | --- | --- |
 | **One channel with 1,000 subscribers, 200 messages per second** | | | |
 | Latency, median | 461 µs (446–504) | 685 µs (677–702) | 0.67 |
@@ -326,7 +2602,7 @@ The [load generator and the comparison](https://github.com/cookieMonsterDev/kitc
 cargo bench -p sous-realtime --bench compare -- --complete
 ```
 
-This takes about two and a half hours. The directory that it prints gets the raw results of each run as JSON, and the tables of this page. If it was stopped, the same command with `--output <directory>` measures only what is missing. With `--quick` it only shows that everything works.
+This takes about two and a half hours. The directory that it prints gets the raw results of each run as JSON, and the charts and tables of this page. If it was stopped, the same command with `--output <directory>` measures only what is missing. With `--quick` it only shows that everything works.
 
 - **Machine:** an Apple M5 with 10 cores, of which four are fast, and 32 GB of memory. Docker Desktop runs Linux in a virtual machine with 6 CPUs.
 - **Centrifugo:** the free version, 6.10.6, the latest stable release in December 2026, with its default settings for messages. Centrifugo PRO was not measured, so nothing here is about it. For idle connections and a reconnect storm, it uses the write buffer pool and read buffers of 512 bytes, which save memory according to its documentation. Before the memory of idle connections is read, it collects its garbage. For presence with Redis, each entry expires on its own, which its documentation offers from Redis 7.4 on. Its license, Apache 2.0, allows publishing results.
@@ -342,7 +2618,7 @@ This takes about two and a half hours. The directory that it prints gets the raw
 
 With Centrifugo, clients publish small messages to a second channel. Each step of a client is one of these: it begins, renews or ends its activity. Both servers get the same steps with 43 bytes of data, but they do not do the same with them:
 
-| | sous-realtime | Centrifugo |
+| Aspect | sous-realtime | Centrifugo |
 | --- | --- | --- |
 | Subscribers get | Only who began and who ended | Every message, also each renewal |
 | When | Changes are combined for at least 100 ms, so they show later | At once |
