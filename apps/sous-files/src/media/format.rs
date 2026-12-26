@@ -205,10 +205,11 @@ impl InputFormat {
 }
 
 /// A format that a job can convert to. Configuration and stored jobs have one flat name.
+// Problems of the configuration show only what follows `, expected ` in `expecting`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     untagged,
-    expecting = "format must be jpeg, png, webp, avif, mp4, webm, mp3, aac, opus, flac or wav"
+    expecting = "invalid, expected jpeg, png, webp, avif, mp4, webm, mp3, aac, opus, flac or wav"
 )]
 pub enum OutputFormat {
     Image(ImageFormat),

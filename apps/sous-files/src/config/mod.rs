@@ -399,7 +399,11 @@ mod tests {
     fn explains_problems_in_toml_without_quoting_it() {
         for (original, replacement, expected) in [
             ("\"aws\"", "\"r2\"", "bucket photos: endpoint is required"),
-            ("region", "regoin", "line 4: unknown field `regoin`"),
+            (
+                "region",
+                "regoin",
+                "line 4: expected one of `provider`, `bucket`, `region`",
+            ),
             ("\"hunter2\"", "\"hunter2", "line 6"),
             ("\"AKIA\"", "7", "line 5"),
             (
@@ -417,12 +421,181 @@ mod tests {
             let message = problem(&[("BUCKETS", &buckets)]);
             assert!(message.contains(expected), "{message}");
         }
-        let keys = API_KEYS.replace("photos", "videos");
+        let keys = API_KEYS.replace("photos", "hunter2");
         let message = problem(&[("API_KEYS", &keys)]);
         assert!(
-            message.contains("bucket videos is not configured"),
+            message.contains("key web: buckets may only contain photos"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn explains_a_toml_error_without_the_value() {
+        for (name, toml, expected) in [
+            (
+                "API_KEYS",
+                "web = 'x, expected hunter2'",
+                "line 1: expected a table",
+            ),
+            (
+                "API_KEYS",
+                "[web]\n'x, expected hunter2' = 1",
+                "line 2: expected one of `secret_sha256`, `buckets`",
+            ),
+            (
+                "API_KEYS",
+                "[web]\nbuckets = 'hunter2'",
+                "line 2: expected a list",
+            ),
+            (
+                "API_KEYS",
+                "[web]\nbuckets = [\n'a',\n{ hunter2 = 1 }]",
+                "line 4: expected a string",
+            ),
+            (
+                "API_KEYS",
+                "[web]\nrequests_per_second = 'hunter2'",
+                "line 2: expected a whole number from 1 to 4294967295",
+            ),
+            (
+                "API_KEYS",
+                "[web]\nmax_waiting_uploads = 5000000000",
+                "line 2: expected a whole number from 0 to 4294967295",
+            ),
+            ("API_KEYS", "[web]", "line 1: missing field `secret_sha256`"),
+            ("API_KEYS", "[hunter2]\n[hunter2]", "line 2: duplicate key"),
+            (
+                "API_KEYS",
+                "[web]\nhunter2 = 1\nhunter2.a = 2",
+                "line 3: is not valid TOML for this setting",
+            ),
+            ("API_KEYS", "[web]\nhunter2", "line 2: expected `=`"),
+            (
+                "API_KEYS",
+                "web.secret_sha256 = hunter2",
+                "line 1: expected a valid value, with quotes if it is a string",
+            ),
+            (
+                "API_KEYS",
+                "[web]\nsecret_sha256 = 'hunter2",
+                "line 2: expected `'`",
+            ),
+            (
+                "BUCKETS",
+                "photos.provider = 'hunter2'",
+                "line 1: expected one of `aws`, `r2`",
+            ),
+            (
+                "BUCKETS",
+                "photos.provider = 7",
+                "line 1: expected a string",
+            ),
+            (
+                "BUCKETS",
+                "photos.provider = { hunter2 = 1 }",
+                "line 1: expected one of `aws`, `r2`",
+            ),
+            (
+                "BUCKETS",
+                "photos.endpoint = 'hunter2'",
+                "line 1: expected a URL such as https://host",
+            ),
+            (
+                "BUCKETS",
+                "photos.public_endpoint = 'x, expected hunter2'",
+                "line 1: expected a URL such as https://host",
+            ),
+            (
+                "BUCKETS",
+                "photos.secret_access_key = ['hunter2']",
+                "line 1: expected a non-empty string",
+            ),
+            (
+                "BUCKETS",
+                "photos.max_file_bytes = 'hunter2'",
+                "line 1: expected a whole number from 0 to 18446744073709551615",
+            ),
+            (
+                "BUCKETS",
+                "photos.max_file_bytes = 010",
+                "line 1: is not valid TOML for this setting",
+            ),
+            (
+                "BUCKETS",
+                "photos.max_file_bytes = 1__0",
+                "line 1: is not valid TOML for this setting",
+            ),
+            (
+                "BUCKETS",
+                "photos.max_file_bytes = 5GB",
+                "line 1: expected a valid value, with quotes if it is a string",
+            ),
+            (
+                "BUCKETS",
+                "photos.keep_rejected = yes",
+                "line 1: expected a valid value, with quotes if it is a string",
+            ),
+            (
+                "BUCKETS",
+                "photos.keep_rejected = 'hunter2'",
+                "line 1: expected a boolean",
+            ),
+            (
+                "BUCKETS",
+                "photos.content_types = ['x, expected hunter2']",
+                "line 1: expected a content type such as",
+            ),
+            ("RECIPES", "hunter2 = 1", "line 1: expected `recipe`"),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'a'\nhunter2 = 1",
+                "line 3: expected one of `name`, `match`, `job`",
+            ),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'x, expected hunter2'",
+                "line 2: expected a name of 1 to 32 characters from a-z, 0-9, - and _",
+            ),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'a'\nmatch = ['x, expected hunter2']",
+                "line 3: expected a content type such as",
+            ),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'x, expected hunter2'\nkind = 'hls'",
+                "line 4: expected a name of 1 to 32 characters from a-z, 0-9, - and _",
+            ),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'b'\nkind = 'hunter2'",
+                "line 3: expected one of `thumbnail`, `convert`, `hls`",
+            ),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'b'\nkind = 7",
+                "line 3: expected a string",
+            ),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'b'\nkind = 'hls'\nhunter2 = 1",
+                "line 3: expected `resolutions`",
+            ),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'b'\nkind = 'hls'\nresolutions = ['hunter2']",
+                "line 3: expected a whole number from 0 to 4294967295",
+            ),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'b'\nkind = 'thumbnail'\nsizes = [1]\nformat = 7",
+                "line 3: expected a string",
+            ),
+        ] {
+            let message = problem(&[(name, toml)]);
+            let expected = format!("SOUS_FILES_{name} {expected}");
+            assert!(message.contains(&expected), "{toml}: {message}");
+        }
     }
 
     /// The example in the processing guide of sous-docs.
@@ -468,32 +641,21 @@ mod tests {
                 "\"none\"",
                 "recipe none: this name means no processing",
             ),
-            ("\"photo\"", "\"Photo\"", "recipe Photo: a name must have"),
             ("\"photo\"", "\"avatar\"", "recipe avatar: another recipe"),
             (
                 "\"image/*\"",
-                "\"image\"",
-                "recipe photo: \"image\" is not a content type",
-            ),
-            (
-                "\"image/*\"",
-                "\"image/*\", \"text/*\"",
-                "recipe photo: match text/*: ",
+                "\"image/*\", \"hunter2/*\"",
+                "recipe photo: match at position 2: sous-files cannot process",
             ),
             (
                 "\"image/*\"",
                 "\"image/*\", \"audio/*\"",
-                "recipe photo: job thumbnail: does not support audio/mpeg",
+                "recipe photo: match at position 2: job thumbnail: does not support audio/mpeg",
             ),
             (
                 "\"image/*\"",
                 "\"image/svg+xml\"",
-                "recipe photo: match image/svg+xml: ",
-            ),
-            (
-                "\"web\"",
-                "\"a/b\"",
-                "recipe photo: job a/b: a name must have",
+                "recipe photo: match at position 1: sous-files cannot process",
             ),
             (
                 "\"web\"",
@@ -503,9 +665,9 @@ mod tests {
             (
                 "\"avif\"",
                 "\"mp4\"",
-                "recipe photo: job web: does not support image/jpeg",
+                "job web: does not support image/jpeg",
             ),
-            ("\"avif\"", "\"mpeg\"", "format must be jpeg, png"),
+            ("\"avif\"", "\"hunter2\"", "expected jpeg, png"),
             (
                 "[320, 1280]",
                 "[320, 320]",
@@ -527,11 +689,6 @@ mod tests {
                 "recipe photo: job web: resolutions must list",
             ),
             ("sizes = [320, 1280]", "", "missing field `sizes`"),
-            (
-                "kind = \"convert\"",
-                "kind = \"convert\"\nsizes = [320]",
-                "unknown field `sizes`",
-            ),
         ] {
             let recipes = documented_recipes().replacen(original, replacement, 1);
             let message = problem(&[("RECIPES", &recipes)]);

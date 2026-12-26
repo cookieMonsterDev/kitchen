@@ -1,10 +1,11 @@
 //! Reads `SOUS_FILES_*` variables and collects every problem, so one failed start
 //! reports all of them. Any value may be a misplaced secret, so problems name the
-//! variable and never quote what it holds.
+//! variable and quote nothing that it holds, except the names of buckets, keys, recipes and
+//! jobs.
 
 use std::{collections::BTreeMap, ffi::OsString, fmt::Display, fs, str::FromStr};
 
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Error};
 
 pub const PREFIX: &str = "SOUS_FILES_";
 const FILE_SUFFIX: &str = "_FILE";
@@ -103,10 +104,11 @@ impl EnvReader {
     fn parse_toml<T: DeserializeOwned>(&mut self, name: &str, text: &str) -> Option<T> {
         toml::from_str(text)
             .map_err(|error| {
-                // The error's own text quotes the line, which can hold a secret.
                 let start = error.span().map_or(0, |span| span.start);
                 let line = text[..start].matches('\n').count() + 1;
-                self.problem(name, format!("line {line}: {}", error.message()));
+                let hint = safe_hint(error.message())
+                    .unwrap_or_else(|| "is not valid TOML for this setting".to_owned());
+                self.problem(name, format!("line {line}: {hint}"));
             })
             .ok()
     }
@@ -131,6 +133,39 @@ impl EnvReader {
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
     }
+}
+
+/// An error of a deserializer, in the only form that [`safe_hint`] shows to the user.
+pub fn expected<E: Error>(what: &str) -> E {
+    E::custom(format_args!("invalid, expected {what}"))
+}
+
+/// Takes the part of an error of the TOML library that comes from the types of this app. The rest
+/// can quote the value or the name that it is about. The errors of this app's own deserializers must
+/// quote nothing, because a value can contain `, expected ` too. See [`expected`].
+fn safe_hint(message: &str) -> Option<String> {
+    if message == "duplicate key" || message.starts_with("missing field ") {
+        return Some(message.to_owned());
+    }
+    let expected = match message {
+        "wanted string or table" => "a string",
+        message => message.rsplit_once(", expected ")?.1,
+    };
+    // The names of types help nobody who does not know Rust.
+    let expected = match expected {
+        // The TOML library expects nothing when it refuses a number such as `010`.
+        "nothing" => return None,
+        // It says this about every value without quotes that is no number or boolean.
+        "literal string" => "a valid value, with quotes if it is a string",
+        "u32" => "a whole number from 0 to 4294967295",
+        "a nonzero u32" => "a whole number from 1 to 4294967295",
+        "u64" => "a whole number from 0 to 18446744073709551615",
+        "a sequence" => "a list",
+        "string or map" | "variant identifier" => "a string",
+        expected if expected.starts_with("struct ") => "a table",
+        expected => expected,
+    };
+    Some(format!("expected {expected}"))
 }
 
 #[cfg(test)]

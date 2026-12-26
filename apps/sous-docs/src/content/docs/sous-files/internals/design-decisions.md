@@ -235,3 +235,7 @@ Choices that are not obvious from the code, with the reason for each.
 **Spans use the OpenTelemetry API directly.** Spans of the `tracing` library would also appear in the JSON logs. Only log messages of sous-files itself are exported, because those of libraries may contain anything.
 
 **TLS uses aws-lc-rs.** rustls has deprecated its other provider, `ring`.
+
+## Configuration
+
+**Problems of the configuration never quote a value**, because it can be a misplaced secret. They name the setting, the line or the entry, and what was expected there. The only names from the setting that they contain are those of buckets, keys, recipes and jobs.
