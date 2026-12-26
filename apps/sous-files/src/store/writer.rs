@@ -4,10 +4,10 @@
 use std::{sync::Arc, time::Duration};
 
 use futures_util::future::BoxFuture;
-use sqlx::{AnyConnection, AnyPool, Connection};
+use sqlx::{Any, AnyConnection, AnyPool, Connection, pool::PoolConnection};
 use tokio::{
     sync::{mpsc, oneshot},
-    time::{Instant, sleep},
+    time::{Instant, sleep, timeout},
 };
 
 use super::{StoreError, engine::Engine, run_on};
@@ -21,13 +21,21 @@ const MAX_BATCH: usize = 256;
 const BATCH_TIME: Duration = Duration::from_millis(250);
 
 /// Pause between two transactions, and between two tries to start one while another node
-/// writes. Nodes that share the file cannot queue for their turn. With the same pause for all,
-/// each finds one soon.
+/// writes, where nodes cannot queue for their turn. With the same pause for all, each finds one
+/// soon.
 const TURN_GAP: Duration = Duration::from_millis(1);
 
 /// How long a write waits for those of other nodes, like `lock_timeout` in
-/// [`Engine::begin_write`].
+/// [`Engine::writer`].
 const TURN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the writer keeps its connection for the next transaction. The pool tests each one that
+/// comes back, and under load the next transaction would wait for that. It also has to get it back
+/// before it can close.
+const CONNECTION_KEPT: Duration = Duration::from_millis(100);
+
+/// The number of committed writes, or the position of the one that the database refused.
+type Outcome = Result<usize, (usize, sqlx::Error)>;
 
 #[derive(Clone)]
 pub struct Writer {
@@ -115,12 +123,20 @@ where
 
 async fn run_batches(engine: Engine, pool: AnyPool, mut queue: mpsc::Receiver<Box<dyn Write>>) {
     let mut batch = Vec::with_capacity(MAX_BATCH);
-    while queue.recv_many(&mut batch, MAX_BATCH).await > 0 {
+    let mut kept = None;
+    loop {
+        let writes = queue.recv_many(&mut batch, MAX_BATCH);
+        let received = match kept {
+            Some(_) => timeout(CONNECTION_KEPT, writes).await,
+            None => Ok(writes.await),
+        };
+        match received {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(_) => kept = None,
+        }
         while !batch.is_empty() {
-            let committed = run_on(&pool, async |connection| {
-                commit(engine, connection, &mut batch).await
-            });
-            match committed.await {
+            match run_batch(engine, &pool, &mut kept, &mut batch).await {
                 Ok(Ok(count)) => {
                     for write in batch.drain(..count) {
                         write.finish(Ok(()));
@@ -135,9 +151,32 @@ async fn run_batches(engine: Engine, pool: AnyPool, mut queue: mpsc::Receiver<Bo
                     }
                 }
             }
-            sleep(TURN_GAP).await;
+            if !engine.queues_writers() {
+                sleep(TURN_GAP).await;
+            }
         }
     }
+}
+
+/// Runs [`commit`] on the connection that was kept, if any, and keeps it if nothing went wrong.
+async fn run_batch(
+    engine: Engine,
+    pool: &AnyPool,
+    kept: &mut Option<PoolConnection<Any>>,
+    batch: &mut [Box<dyn Write>],
+) -> sqlx::Result<Outcome> {
+    let mut connection = match kept.take().filter(|_| !pool.is_closed()) {
+        Some(connection) => connection,
+        None => pool.acquire().await?,
+    };
+    let outcome = run_on(&mut connection, async |connection| {
+        commit(engine, connection, batch).await
+    });
+    let outcome = outcome.await?;
+    if outcome.is_ok() && !pool.is_closed() {
+        *kept = Some(connection);
+    }
+    Ok(outcome)
 }
 
 /// Commits the first writes together, once no other node writes, and returns their number. When the
@@ -146,10 +185,10 @@ async fn commit(
     engine: Engine,
     connection: &mut AnyConnection,
     batch: &mut [Box<dyn Write>],
-) -> sqlx::Result<Result<usize, (usize, sqlx::Error)>> {
+) -> sqlx::Result<Outcome> {
     let deadline = Instant::now() + TURN_TIMEOUT;
     let mut transaction = loop {
-        // PostgreSQL waits itself.
+        // PostgreSQL waits here.
         match connection.begin_with(engine.begin_write()).await {
             Err(error) if engine.is_locked(&error) && Instant::now() < deadline => {
                 sleep(TURN_GAP).await;

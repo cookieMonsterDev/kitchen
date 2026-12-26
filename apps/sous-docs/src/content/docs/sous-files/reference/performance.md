@@ -26,11 +26,12 @@ The results above are those of SQLite. [PostgreSQL](../../guides/hosting/#use-se
 
 | Round trip to PostgreSQL | Nodes | Requests per second | Read | Create | Report a file | From the report to `upload.completed` |
 | --- | --- | --- | --- | --- | --- | --- |
-| 0.03 ms, on the same machine | 1 | 1,000 | 2.5 / 4.1 | 27 / 37 | 6 / 15 | 59 / 74 |
-| 0.03 ms, on the same machine | 1 | 5,000 | 1.9 / 7.8 | 30 / 114 | 8 / 97 | 68 / 317 |
-| 0.5 ms, as in one data center | 3 | 1,000 | 4.2 / 7.4 | 61 / 113 | 37 / 83 | 155 / 274 |
+| 0.03 ms, on the same machine | 1 | 1,000 | 2.6 / 5.2 | 25 / 32 | 3 / 7 | 46 / 56 |
+| 0.03 ms, on the same machine | 1 | 10,000 | 1.7 / 3.9 | 28 / 44 | 6 / 22 | 72 / 115 |
+| 0.5 ms, as in one data center | 3 | 1,000 | 3.1 / 6.9 | 32 / 47 | 10 / 26 | 85 / 136 |
+| 0.5 ms, as in one data center | 3 | 2,000 | 3.0 / 7.2 | 73 / 141 | 51 / 119 | 270 / 383 |
 
-With 10% of the requests creating uploads, the last row is 100 uploads per second, or 8 million a day. At twice that rate the nodes fell behind, and on the same machine at 10,000 requests per second. More nodes answer more reads, but do not write more.
+With 10% of the requests creating uploads, the last row is 200 uploads per second, or 17 million a day. At 300 per second the nodes fell behind. More nodes answer more reads, but do not write more.
 
 ## Files that nobody reports
 
@@ -51,7 +52,7 @@ Conversions are not part of this. [Processing](../../guides/processing/#what-a-v
 ## How it was measured
 
 - **Machine:** MacBook Pro with an Apple M5 and 32 GB of memory. The nodes and the load generator ran together on Linux 7.0, in the virtual machine of Docker Desktop with 6 cores and 10 GB. The numbers for the slow disk are from macOS itself, with the pragmas `fullfsync` and `checkpoint_fullfsync` of SQLite, which make it wait for the disk.
-- **Load:** requests start at a fixed rate, also when earlier ones have no answer yet, for 20 seconds after a warm-up of 5, or for 8 to 10 seconds after 2 for 15,000 requests per second, PostgreSQL, and the numbers under *Limits*. The time counts from the moment when a request should have started. The database has 20,000 waiting uploads at the start, or 5,000 for the last row of [PostgreSQL](#postgresql), and the API keys have no limits. Scheduled checks are off, except for the files that nobody reports.
+- **Load:** requests start at a fixed rate, also when earlier ones have no answer yet, for 20 seconds after a warm-up of 5, or for 8 to 10 seconds after 2 for 15,000 requests per second, PostgreSQL, and the numbers under *Limits*. The time counts from the moment when a request should have started. The database has 20,000 waiting uploads at the start, or 5,000 for the last two rows of [PostgreSQL](#postgresql), and the API keys have no limits. Scheduled checks are off, except for the files that nobody reports.
 - **PostgreSQL:** version 18 with its default settings, in a container of the same virtual machine. The round trip of 0.5 ms was added with `tc netem`.
 - **Stand-ins:** the bucket and the webhook endpoint are part of the load generator. The network, a real provider and your backend add their own times.
 

@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+    collections::{BTreeSet, HashMap},
+    time::Duration,
+};
 
 use jiff::Timestamp;
 use serde_json::Value;
@@ -9,6 +12,7 @@ use super::{
     Lease, Leased, Queue, Store, StoreError,
     events::{events_of, insert_events},
     jobs::{insert_jobs, jobs_of},
+    placeholders,
     row::{decode, json, number, optional_json, optional_timestamp, timestamp, to_json},
 };
 use crate::model::{
@@ -27,11 +31,7 @@ pub(super) const REQUEST_CHECK: &str = "UPDATE uploads SET check_requested = 1, 
 
 /// `$2` is the bucket, and the keys follow.
 pub(super) fn of_keys(count: usize) -> String {
-    let keys: Vec<_> = (3..)
-        .take(count)
-        .map(|number| format!("${number}"))
-        .collect();
-    format!("AND bucket = $2 AND key IN ({})", keys.join(", "))
+    format!("AND bucket = $2 AND key IN ({})", placeholders(3, count))
 }
 
 /// Most uploads one API key and one of its owners may have waiting for a file.
@@ -136,23 +136,26 @@ impl Store {
         id: &str,
     ) -> Result<Option<UploadDetails>, StoreError> {
         self.read(async |connection| {
+            let Some(upload) = find_upload(connection, api_key_id, id).await? else {
+                return Ok(None);
+            };
+            // It has neither jobs nor events, and most reads are of waiting uploads.
+            if upload.status == UploadStatus::Pending {
+                return Ok(Some(UploadDetails {
+                    upload,
+                    jobs: Vec::new(),
+                    events: Vec::new(),
+                }));
+            }
             // All reads see the same moment, so a completed job comes with its media details.
             let mut snapshot = connection.begin_with(self.engine.begin_read()).await?;
             let Some(upload) = find_upload(&mut snapshot, api_key_id, id).await? else {
                 return Ok(None);
             };
-            // A waiting upload has neither, and most reads are of waiting uploads.
-            let (jobs, events) = match upload.status {
-                UploadStatus::Pending => (Vec::new(), Vec::new()),
-                _ => (
-                    jobs_of(&mut snapshot, id).await?,
-                    events_of(&mut snapshot, id).await?,
-                ),
-            };
             Ok(Some(UploadDetails {
                 upload,
-                jobs,
-                events,
+                jobs: jobs_of(&mut snapshot, id).await?,
+                events: events_of(&mut snapshot, id).await?,
             }))
         })
         .await
@@ -428,6 +431,11 @@ async fn create_upload(
     upload: &NewUpload,
     limits: WaitingLimits,
 ) -> sqlx::Result<CreateOutcome> {
+    let created = || CreateOutcome::Created(Box::new(upload.clone().into()));
+    // Nearly always this is all. Otherwise, the rest finds out why, and whether the key is free.
+    if insert_upload(connection, upload, limits).await? {
+        return Ok(created());
+    }
     // The caller looked this up before, but the same request may have come in since.
     let repeated = find_repeated_request(
         connection,
@@ -442,7 +450,7 @@ async fn create_upload(
     if !fits_limits(connection, upload, limits).await? {
         return Ok(CreateOutcome::TooManyWaiting);
     }
-    sqlx::query(
+    let released = sqlx::query(
         "UPDATE uploads SET holds_key = 0, due_at = NULL, lease_token = NULL \
          WHERE bucket = $1 AND key = $2 AND holds_key = 1 AND (status = 'expired' \
          OR (status = 'rejected' AND deletes_file = 0 AND lease_token IS NULL))",
@@ -451,10 +459,14 @@ async fn create_upload(
     .bind(&upload.key)
     .execute(&mut *connection)
     .await?;
-    let created = insert_upload(connection, upload).await?;
-    Ok(created.map_or(CreateOutcome::KeyTaken, |created| {
-        CreateOutcome::Created(Box::new(created))
-    }))
+    let is_free = released.rows_affected() > 0;
+    Ok(
+        if is_free && insert_upload(connection, upload, limits).await? {
+            created()
+        } else {
+            CreateOutcome::KeyTaken
+        },
+    )
 }
 
 async fn fits_limits(
@@ -476,20 +488,26 @@ async fn fits_limits(
     Ok(is_below("", limits.per_api_key) && is_below(&upload.owner, limits.per_owner))
 }
 
-/// Returns `None` when another upload holds the bucket key.
+/// Returns `false` when the request was made before, another upload holds the bucket key, or too many
+/// are waiting.
 async fn insert_upload(
     connection: &mut AnyConnection,
     upload: &NewUpload,
-) -> sqlx::Result<Option<Upload>> {
-    sqlx::query(AssertSqlSafe(format!(
+    limits: WaitingLimits,
+) -> sqlx::Result<bool> {
+    let inserted = sqlx::query(
         "INSERT INTO uploads (id, api_key_id, idempotency_key, request_hash, bucket, \
          key, content_type, size, checksum_sha256, owner, external_id, recipe, metadata, \
          multipart, traceparent, created_at, expires_at, checks_end_at, due_at, status, holds_key, \
          check_requested, deletes_file) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
-         $19, 'pending', 1, 0, 0) \
-         ON CONFLICT DO NOTHING RETURNING {COLUMNS}"
-    )))
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
+         $19, 'pending', 1, 0, 0 \
+         WHERE COALESCE((SELECT uploads FROM waiting_uploads \
+             WHERE api_key_id = $2 AND owner = ''), 0) < $20 \
+         AND COALESCE((SELECT uploads FROM waiting_uploads \
+             WHERE api_key_id = $2 AND owner = $10), 0) < $21 \
+         ON CONFLICT DO NOTHING",
+    )
     .bind(&upload.id)
     .bind(&upload.api_key_id)
     .bind(&upload.idempotency_key)
@@ -509,11 +527,11 @@ async fn insert_upload(
     .bind(upload.expires_at.as_millisecond())
     .bind(upload.checks_end_at.as_millisecond())
     .bind(upload.first_check_at.as_millisecond())
-    .fetch_optional(connection)
-    .await?
-    .as_ref()
-    .map(upload_from_row)
-    .transpose()
+    .bind(i64::from(limits.per_api_key))
+    .bind(i64::from(limits.per_owner))
+    .execute(connection)
+    .await?;
+    Ok(inserted.rows_affected() == 1)
 }
 
 async fn find_repeated_request(
@@ -564,6 +582,27 @@ pub async fn upload_of_job(
     let query = AssertSqlSafe(format!("SELECT {COLUMNS} FROM uploads WHERE id = $1"));
     let row = sqlx::query(query).bind(upload_id).fetch_one(connection);
     upload_from_row(&row.await?)
+}
+
+pub async fn uploads_of_jobs(
+    connection: &mut AnyConnection,
+    upload_ids: &BTreeSet<&str>,
+) -> sqlx::Result<HashMap<String, Upload>> {
+    if upload_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let query = format!(
+        "SELECT {COLUMNS} FROM uploads WHERE id IN ({})",
+        placeholders(1, upload_ids.len())
+    );
+    let mut query = sqlx::query(AssertSqlSafe(query));
+    for id in upload_ids {
+        query = query.bind(*id);
+    }
+    let rows = query.fetch_all(connection).await?;
+    rows.iter()
+        .map(|row| upload_from_row(row).map(|upload| (upload.id.clone(), upload)))
+        .collect()
 }
 
 /// Leaves alone what a newer version may have added to the file.

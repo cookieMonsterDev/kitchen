@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::{
     Lease, Leased, Queue, Store, StoreError,
     row::{decode, number, timestamp},
+    value_rows,
 };
 use crate::model::{Delivery, Event, EventStatus, NewEvent};
 
@@ -151,22 +152,27 @@ pub async fn insert_events(
     upload_id: &str,
     events: &[NewEvent],
 ) -> sqlx::Result<()> {
-    let now = Timestamp::now().as_millisecond();
-    for event in events {
-        sqlx::query(
-            "INSERT INTO events (id, upload_id, type, payload, traceparent, status, tries, \
-             due_at, created_at) \
-             SELECT $1, id, $2, $3, traceparent, 'pending', 0, $4, $4 \
-             FROM uploads WHERE id = $5",
-        )
-        .bind(&event.id)
-        .bind(event.kind.as_str())
-        .bind(&event.payload)
-        .bind(now)
-        .bind(upload_id)
-        .execute(&mut *connection)
-        .await?;
+    if events.is_empty() {
+        return Ok(());
     }
+    let query = format!(
+        "INSERT INTO events (id, upload_id, type, payload, traceparent, status, tries, \
+         due_at, created_at) \
+         SELECT event.column1, uploads.id, event.column2, event.column3, uploads.traceparent, \
+             'pending', 0, $1, $1 \
+         FROM uploads, (VALUES {}) AS event WHERE uploads.id = $2",
+        value_rows(3, events.len(), 3)
+    );
+    let mut query = sqlx::query(AssertSqlSafe(query))
+        .bind(Timestamp::now().as_millisecond())
+        .bind(upload_id);
+    for event in events {
+        query = query
+            .bind(&event.id)
+            .bind(event.kind.as_str())
+            .bind(&event.payload);
+    }
+    query.execute(connection).await?;
     Ok(())
 }
 

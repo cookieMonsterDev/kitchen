@@ -20,11 +20,15 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Every transaction of a running node has a time limit.** A server that fails, or a network that drops everything, sends no error, and the system would wait for many minutes. A node gives up after 10 seconds and closes the connection. When a node disappears during a write, PostgreSQL ends its transaction after 5 seconds, so that the others can write.
 
+**A connection to PostgreSQL is only tested after a second without use.** A test takes a round trip, as long as most queries themselves. When the server restarts under load, the queries that take a connection right after that fail, like those that are running, and clients repeat them. For the same reason the writer keeps its connection from one transaction to the next.
+
+**New uploads take one statement.** It checks the limits for waiting uploads and whether the key and the idempotency key are free, and creates the upload. Only if it creates nothing do further statements find out why, or take the key over from an upload that expired.
+
 **Work queues are time columns.** Uploads (for checks), jobs and events (for deliveries) each have `due_at`. A row may be taken once that time has passed. Taking a row sets a lease token and moves the time to the end of the lease; renewing moves it again. When a node crashes, the row becomes due by itself.
 
 **A node writes through one connection.** Only one can write at a time. Queueing in the process is fair and cheap, while competing connections would wait and fail with `SQLITE_BUSY`.
 
-**A node pauses for a millisecond between transactions, and with SQLite asks every millisecond for its turn.** Nodes that share the file cannot queue: they poll for the lock. Next to a busy node without this pause, another one waited up to 10 seconds. SQLite itself polls less and less often, up to every 100 ms. With three busy nodes on a disk that takes 4 ms to store something, one write in a hundred then waited 1.5 seconds; with equal chances for all, it is a tenth of that.
+**With SQLite, a node pauses for a millisecond between transactions, and asks every millisecond for its turn.** Nodes that share the file cannot queue: they poll for the lock. Next to a busy node without this pause, another one waited up to 10 seconds. SQLite itself polls less and less often, up to every 100 ms. With three busy nodes on a disk that takes 4 ms to store something, one write in a hundred then waited 1.5 seconds; with equal chances for all, it is a tenth of that.
 
 **Triggers count the waiting uploads.** Counting the rows for each new upload took a millisecond with 50,000 of them, during which nothing else could be written. A trigger cannot be forgotten by a query, and an older version of sous-files keeps the numbers right too.
 

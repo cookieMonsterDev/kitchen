@@ -127,6 +127,33 @@ pub struct Upload {
     pub finished_at: Option<Timestamp>,
 }
 
+impl From<NewUpload> for Upload {
+    fn from(new: NewUpload) -> Self {
+        Self {
+            id: new.id,
+            bucket: new.bucket,
+            key: new.key,
+            content_type: new.content_type,
+            size: new.size,
+            checksum_sha256: new.checksum_sha256,
+            owner: new.owner,
+            external_id: new.external_id,
+            recipe: new.recipe,
+            metadata: new.metadata,
+            multipart: new.multipart,
+            traceparent: new.traceparent,
+            status: UploadStatus::Pending,
+            created_at: new.created_at,
+            expires_at: new.expires_at,
+            checks_end_at: new.checks_end_at,
+            tries: 0,
+            file: None,
+            rejection: None,
+            finished_at: None,
+        }
+    }
+}
+
 /// How the file of an upload is sent in parts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Multipart {

@@ -15,7 +15,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 use crate::{
     config::{ApiKey, BucketConfig, Provider, Secret, UploadSettings},
     media::{ImageFormat, OutputFormat},
-    model::{File, FileVersion, Metadata, NewUpload, Upload, UploadStatus, new_id},
+    model::{File, FileVersion, Metadata, NewUpload, Upload, new_id},
     recipes::{JobSpec, Recipe, RecipeJob},
     store::{Store, WaitingLimits},
     worker::{LeaseKeeper, Shutdown},
@@ -51,9 +51,10 @@ pub const NO_LIMITS: WaitingLimits = WaitingLimits {
     per_owner: 1000,
 };
 
-/// An upload of the API key `web` whose first scheduled check is due.
+/// An upload of the API key `web` whose first scheduled check is due. Its times are in whole seconds,
+/// like those of the API.
 pub fn new_upload(key: &str) -> NewUpload {
-    let now = Timestamp::now();
+    let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
     NewUpload {
         id: new_id("upl"),
         api_key_id: "web".to_owned(),
@@ -79,28 +80,10 @@ pub fn new_upload(key: &str) -> NewUpload {
 
 /// Like [`new_upload`], when its first check is running.
 pub fn upload() -> Upload {
-    let new = new_upload("a.png");
     Upload {
-        id: new.id,
-        bucket: new.bucket,
-        key: new.key,
-        content_type: new.content_type,
-        size: new.size,
         checksum_sha256: Some("promised".to_owned()),
-        owner: new.owner,
-        external_id: new.external_id,
-        recipe: new.recipe,
-        metadata: new.metadata,
-        multipart: new.multipart,
-        traceparent: new.traceparent,
-        status: UploadStatus::Pending,
-        created_at: new.created_at,
-        expires_at: new.expires_at,
-        checks_end_at: new.checks_end_at,
         tries: 1,
-        file: None,
-        rejection: None,
-        finished_at: None,
+        ..new_upload("a.png").into()
     }
 }
 
