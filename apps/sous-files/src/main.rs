@@ -2,7 +2,6 @@ mod api;
 mod checks;
 mod config;
 mod content_type;
-mod healthcheck;
 mod http;
 mod http_client;
 mod jobs;
@@ -22,16 +21,17 @@ mod worker;
 
 use std::{ffi::OsStr, process::ExitCode};
 
+use kitchen_config::listen_addr_from_env;
 use tracing::{error, warn};
 
-use config::Config;
+use config::{Config, PREFIX};
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args_os().skip(1);
     let command = arguments.next();
     let result = match command.as_deref().map(OsStr::to_str) {
         None | Some(Some("serve")) => in_runtime(serve()),
-        Some(Some("healthcheck")) => in_runtime(healthcheck::run()),
+        Some(Some("healthcheck")) => in_runtime(healthcheck()),
         // Limits only its own thread, so it must run before a runtime starts others.
         Some(Some("sandbox")) => sandbox::run(arguments),
         // Not quoted: a misplaced container option can carry a secret.
@@ -53,6 +53,11 @@ fn in_runtime(command: impl Future<Output = anyhow::Result<()>>) -> anyhow::Resu
     #[cfg(target_os = "linux")]
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
     tokio::runtime::Runtime::new()?.block_on(command)
+}
+
+/// Asks the running node whether it is alive.
+async fn healthcheck() -> anyhow::Result<()> {
+    kitchen_http::healthcheck(listen_addr_from_env(PREFIX)?).await
 }
 
 async fn serve() -> anyhow::Result<()> {

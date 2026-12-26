@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use kitchen_http::Throttle;
 use redis::{
     AsyncConnectionConfig, Client, Cmd, ErrorKind, FromRedisValue, InfoDict, Pipeline, RedisError,
     ServerErrorKind, Value,
@@ -21,7 +22,6 @@ use super::{
     keys::{Keys, Topic, topic_key},
     scripts::{ALL, REGISTER, RELEASE},
 };
-use crate::outgoing::Throttle;
 
 /// Time for a connection, with everything that is needed before the first command.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);

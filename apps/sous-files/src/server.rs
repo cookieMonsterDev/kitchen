@@ -3,15 +3,12 @@
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
+use kitchen_http::termination_signal;
 use rustix::{
     fs::Mode,
     process::{Resource, Rlimit, getrlimit, setrlimit, umask},
 };
-use tokio::{
-    signal::unix::{SignalKind, signal},
-    task::JoinSet,
-    time::timeout,
-};
+use tokio::{task::JoinSet, time::timeout};
 use tracing::{info, warn};
 
 use crate::{
@@ -191,18 +188,6 @@ fn allow_open_files(needed: u64) {
 
 async fn finish(parts: &mut JoinSet<()>) {
     while parts.join_next().await.is_some() {}
-}
-
-/// Installs the signal handlers, and returns a future that waits for the first signal.
-fn termination_signal() -> anyhow::Result<impl Future<Output = ()>> {
-    let mut terminate = signal(SignalKind::terminate()).context("cannot handle SIGTERM")?;
-    let mut interrupt = signal(SignalKind::interrupt()).context("cannot handle SIGINT")?;
-    Ok(async move {
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = interrupt.recv() => {}
-        }
-    })
 }
 
 #[cfg(test)]

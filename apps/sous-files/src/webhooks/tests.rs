@@ -10,7 +10,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use jiff::{SignedDuration, Timestamp};
-use reqwest::redirect::Policy;
 use tokio::{
     net::TcpListener,
     sync::{mpsc, oneshot},
@@ -22,6 +21,7 @@ use url::Url;
 use super::{Endpoint, deliver, retry::MAX_TRIES, run, signature, transport_reason};
 use crate::{
     config::WebhookConfig,
+    http_client,
     model::{Delivery, Event, EventStatus, EventType, NewEvent, NewUpload, new_id},
     store::{
         Store,
@@ -146,7 +146,7 @@ async fn reports_a_result_only_when_it_is_recorded() {
     let mut taken = node.store.take_deliveries(1, LEASE).await.unwrap();
     let endpoint = Endpoint {
         config: config(&receiver.url),
-        http: http_client(),
+        http: http_client::new().unwrap(),
     };
     let keeper = lease_keeper(&node.store, &Shutdown::default());
     let delivery = tokio::spawn(deliver(keeper, Arc::new(endpoint), taken.remove(0)));
@@ -199,7 +199,8 @@ async fn names_transport_failures_without_the_url() {
     });
     assert_eq!(reason, "the connection failed");
 
-    let slow = http_client()
+    let slow = http_client::new()
+        .unwrap()
         .post(receiver.url.clone())
         .timeout(Duration::from_millis(50))
         .send();
@@ -209,7 +210,7 @@ async fn names_transport_failures_without_the_url() {
 async fn failure_reason(url: &Url) -> String {
     let endpoint = Endpoint {
         config: config(url),
-        http: http_client(),
+        http: http_client::new().unwrap(),
     };
     let delivery = Delivery {
         event_id: new_id("evt"),
@@ -226,13 +227,6 @@ fn config(url: &Url) -> WebhookConfig {
         keys: vec![vec![1; 32], vec![2; 32]],
         max_concurrent_deliveries: 2,
     }
-}
-
-fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(Policy::none())
-        .build()
-        .unwrap()
 }
 
 /// An endpoint that leaves every answer to the test.
@@ -321,7 +315,7 @@ impl Node {
         let task = tokio::spawn(run(
             lease_keeper(&self.store, &shutdown),
             config(url),
-            http_client(),
+            http_client::new().unwrap(),
             Telemetry::default(),
             shutdown.clone(),
         ));

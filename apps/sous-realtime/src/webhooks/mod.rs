@@ -9,6 +9,7 @@ use anyhow::Context;
 use aws_lc_rs::hmac;
 use axum::http::header::RETRY_AFTER;
 use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
+use kitchen_http::Throttle;
 use reqwest::{Client, Response, Url};
 use serde_json::{Value, json};
 use tracing::warn;
@@ -18,7 +19,7 @@ use crate::{
     access::unix_seconds,
     config::WebhookSettings,
     node::{Counter, Event, Subject},
-    outgoing::{self, RequestError, Throttle},
+    outgoing::{self, RequestError},
     telemetry::Telemetry,
 };
 

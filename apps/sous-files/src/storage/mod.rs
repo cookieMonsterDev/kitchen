@@ -33,7 +33,6 @@ use tokio_util::io::ReaderStream;
 
 use crate::{
     config::BucketConfig,
-    http_client,
     model::{File, FileVersion, Multipart},
 };
 use azure::Azure;
@@ -514,5 +513,5 @@ fn stalled() -> StorageError {
 }
 
 fn connection_error(error: reqwest::Error) -> StorageError {
-    StorageError::Unavailable(http_client::describe(error))
+    StorageError::Unavailable(kitchen_http::describe(error))
 }
