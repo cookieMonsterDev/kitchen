@@ -122,17 +122,20 @@ mod tests {
         let valid = secret_of(32);
         let without_prefix = valid.strip_prefix("whsec_").unwrap();
         let without_padding = valid.trim_end_matches('=');
-        for secret in [
-            &secret_of(23),
-            &secret_of(65),
-            without_prefix,
-            without_padding,
-            "whsec_",
-            "hunter2",
+        for (name, secret) in [
+            ("23 bytes", secret_of(23).as_str()),
+            ("65 bytes", &secret_of(65)),
+            ("without the prefix", without_prefix),
+            ("without the padding", without_padding),
+            ("only the prefix", "whsec_"),
+            ("not a secret", "hunter2"),
         ] {
-            assert!(SigningKeys::parse(secret).is_none(), "{secret}");
+            assert!(SigningKeys::parse(secret).is_none(), "{name}");
             let secrets = format!("{valid} {secret}");
-            assert!(SigningKeys::parse(&secrets).is_none(), "{secrets}");
+            assert!(
+                SigningKeys::parse(&secrets).is_none(),
+                "{name}, after a valid one"
+            );
         }
         assert!(SigningKeys::parse(" \n").is_none());
     }
