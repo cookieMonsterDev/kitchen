@@ -1,11 +1,20 @@
 #!/bin/sh
 # Starts the test services, runs every test including the ignored ones, and stops the
 # services. With --image, the server under test runs from the Docker image. With --postgres, it
-# uses PostgreSQL instead of SQLite.
+# uses PostgreSQL instead of SQLite. Only one run at a time is possible on a machine.
 set -eu
 
 cd "$(dirname "$0")/.." # Cargo finds the options for SQLite only from here
 compose="docker compose -f compose.test.yaml"
+
+# All worktrees use the same image, services and ports. The system releases this lock when the run
+# ends, however that happens. Linux has flock, and macOS lockf.
+exec 9>/tmp/sous-files-test-e2e.lock
+if command -v flock >/dev/null; then lock="flock -n 9"; else lock="lockf -s -t 0 9"; fi
+if ! $lock; then
+    echo "Another run of this script is active on this machine. Wait for its end." >&2
+    exit 1
+fi
 
 while [ $# -gt 0 ]; do
     case "$1" in
