@@ -2,16 +2,9 @@
 
 use std::{collections::BTreeSet, time::Duration};
 
-use axum::Router;
 use jiff::Timestamp;
 use kitchen_config::Secret;
 use sha2::{Digest, Sha256};
-use tokio::net::TcpListener;
-use tracing::{
-    Dispatch,
-    subscriber::{DefaultGuard, NoSubscriber},
-};
-use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::{
     config::{ApiKey, BucketConfig, Provider, UploadSettings},
@@ -22,30 +15,9 @@ use crate::{
     worker::{LeaseKeeper, Shutdown},
 };
 
+pub use kitchen_telemetry::testing::{serve, url_of};
+
 pub const LEASE: Duration = Duration::from_secs(30);
-
-/// Hands `subscriber` what this thread logs, until the result is dropped.
-///
-/// The second subscriber wants nothing, but must exist. If there is only one, `tracing` asks the
-/// first thread that reaches a log statement whether somebody wants the message. In another test
-/// nobody does, and `tracing` then skips the statement everywhere.
-pub fn collect_logs(subscriber: impl SubscriberInitExt) -> (DefaultGuard, Dispatch) {
-    let second = Dispatch::new(NoSubscriber::default());
-    (subscriber.set_default(), second)
-}
-
-/// The URL of a server on this machine.
-pub fn url_of(listener: &TcpListener) -> String {
-    format!("http://{}", listener.local_addr().unwrap())
-}
-
-/// Serves `router` on this machine, and returns its URL.
-pub async fn serve(router: Router) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = url_of(&listener);
-    tokio::spawn(async move { axum::serve(listener, router).await });
-    url
-}
 
 pub const NO_LIMITS: WaitingLimits = WaitingLimits {
     per_api_key: 1000,

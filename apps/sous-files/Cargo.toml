@@ -7,8 +7,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-async-trait.workspace = true
-axum = { workspace = true, features = ["json", "matched-path"] }
+axum = { workspace = true, features = ["json"] }
 base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
@@ -19,11 +18,8 @@ hyper-util = { workspace = true, features = ["server-graceful", "service", "toki
 jiff = { workspace = true, features = ["std", "serde"] }
 kitchen-config.workspace = true
 kitchen-http.workspace = true
+kitchen-telemetry.workspace = true
 opentelemetry = { workspace = true, features = ["trace", "metrics"] }
-opentelemetry-appender-tracing.workspace = true
-opentelemetry-http = { workspace = true, features = ["reqwest"] }
-opentelemetry-otlp = { workspace = true, features = ["http-proto", "logs"] }
-opentelemetry_sdk = { workspace = true, features = ["trace", "metrics", "logs"] }
 percent-encoding.workspace = true
 rand = "0.10.5"
 reqwest = { workspace = true, features = ["rustls", "stream"] }
@@ -38,15 +34,14 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "tim
 tokio-io-timeout = "1.2.1"
 tokio-util = { workspace = true, features = ["rt", "io"] }
 tracing.workspace = true
-tracing-subscriber = { workspace = true, features = ["fmt", "json", "env-filter", "smallvec", "tracing-log"] }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 url = { version = "2.5.9", features = ["serde"] }
 uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
-opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
-prost.workspace = true
+kitchen-telemetry = { workspace = true, features = ["testing"] }
 reqwest = { workspace = true, features = ["json"] }
 rustix = { workspace = true, features = ["net"] }
 tokio = { workspace = true, features = ["test-util"] }

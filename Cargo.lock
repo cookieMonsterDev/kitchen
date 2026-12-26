@@ -1146,6 +1146,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "kitchen-telemetry"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "kitchen-config",
+ "kitchen-http",
+ "opentelemetry",
+ "opentelemetry-appender-tracing",
+ "opentelemetry-http",
+ "opentelemetry-otlp",
+ "opentelemetry-proto",
+ "opentelemetry_sdk",
+ "percent-encoding",
+ "prost",
+ "reqwest",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "landlock"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2141,7 +2164,6 @@ name = "sous-files"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "axum",
  "base64 0.23.1",
  "bytes",
@@ -2154,16 +2176,11 @@ dependencies = [
  "jiff",
  "kitchen-config",
  "kitchen-http",
+ "kitchen-telemetry",
  "landlock",
  "libc",
  "opentelemetry",
- "opentelemetry-appender-tracing",
- "opentelemetry-http",
- "opentelemetry-otlp",
- "opentelemetry-proto",
- "opentelemetry_sdk",
  "percent-encoding",
- "prost",
  "rand 0.10.5",
  "reqwest",
  "rustix",
@@ -2189,7 +2206,6 @@ name = "sous-realtime"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "aws-lc-rs",
  "axum",
  "base64 0.23.1",
@@ -2204,14 +2220,10 @@ dependencies = [
  "jiff",
  "kitchen-config",
  "kitchen-http",
+ "kitchen-telemetry",
  "mio",
  "opentelemetry",
- "opentelemetry-appender-tracing",
- "opentelemetry-http",
- "opentelemetry-otlp",
  "opentelemetry-proto",
- "opentelemetry_sdk",
- "percent-encoding",
  "prost",
  "redis",
  "regex",

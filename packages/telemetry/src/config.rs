@@ -1,52 +1,60 @@
-use axum::http::{HeaderName, HeaderValue};
-use kitchen_config::EnvReader;
+use kitchen_config::{EnvReader, Secret};
 use percent_encoding::percent_decode_str;
+use reqwest::header::{HeaderName, HeaderValue};
 
 /// What the `OTEL_*` variables, which the SDK reads itself, do not cover.
-///
-/// It cannot be printed, because the headers can hold secrets.
 pub struct TelemetryConfig {
     /// Headers for the collector.
-    pub headers: Vec<(String, String)>,
+    pub(crate) headers: Vec<(String, Secret)>,
 }
 
-/// Returns `None` when telemetry is off.
-pub fn read(env: &mut EnvReader) -> Option<TelemetryConfig> {
-    let is_enabled = env.parsed("OTEL_ENABLED", false);
-    let list = env.optional("OTEL_HEADERS").unwrap_or_default();
-    let headers: Option<Vec<_>> = list
-        .split(',')
-        .map(str::trim)
-        .filter(|header| !header.is_empty())
-        .map(parse_header)
-        .collect();
-    if headers.is_none() {
-        env.problem(
-            "OTEL_HEADERS",
-            "must look like name=value,name=value, with special characters percent-encoded",
-        );
+impl TelemetryConfig {
+    /// Reads `OTEL_ENABLED` and `OTEL_HEADERS` of the app. Returns `None` when telemetry is off.
+    pub fn read(env: &mut EnvReader) -> Option<Self> {
+        let is_enabled = env.parsed("OTEL_ENABLED", false);
+        let list = env.optional("OTEL_HEADERS").unwrap_or_default();
+        let headers: Option<Vec<_>> = list
+            .split(',')
+            .map(str::trim)
+            .filter(|header| !header.is_empty())
+            .map(parse_header)
+            .collect();
+        if headers.is_none() {
+            env.problem(
+                "OTEL_HEADERS",
+                "must look like name=value,name=value, with special characters percent-encoded",
+            );
+        }
+        let headers = headers?;
+        is_enabled.then_some(Self { headers })
     }
-    let headers = headers?;
-    is_enabled.then_some(TelemetryConfig { headers })
 }
 
-fn parse_header(header: &str) -> Option<(String, String)> {
+fn parse_header(header: &str) -> Option<(String, Secret)> {
     let (name, value) = header.split_once('=')?;
     let name = HeaderName::from_bytes(name.trim().as_bytes()).ok()?;
     let value = percent_decode_str(value.trim()).decode_utf8().ok()?;
     let is_valid = !value.is_empty() && HeaderValue::from_str(&value).is_ok();
-    is_valid.then(|| (name.to_string(), value.into_owned()))
+    is_valid.then(|| (name.to_string(), Secret::new(value)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::env_of;
 
     /// Returns the headers when telemetry is on, and the problems.
     fn load(variables: &[(&str, &str)]) -> (Option<Vec<(String, String)>>, String) {
-        let mut env = env_of(variables);
-        let headers = read(&mut env).map(|config| config.headers);
+        let variables = variables.iter();
+        let mut env = EnvReader::new(
+            "APP_",
+            variables.map(|(name, value)| (format!("APP_{name}").into(), value.into())),
+        );
+        let headers = TelemetryConfig::read(&mut env).map(|config| {
+            let headers = config.headers.into_iter();
+            headers
+                .map(|(name, value)| (name, value.expose().to_owned()))
+                .collect()
+        });
         let (problems, unknown_variables) = env.finish();
         assert!(unknown_variables.is_empty(), "{unknown_variables:?}");
         (headers, problems.concat())
@@ -75,11 +83,11 @@ mod tests {
             "x-token=hunter2%FF",
         ] {
             let (_, problem) = load(&[("OTEL_ENABLED", "true"), ("OTEL_HEADERS", headers)]);
-            assert!(problem.contains("OTEL_HEADERS must"), "{problem}");
+            assert!(problem.contains("APP_OTEL_HEADERS must"), "{problem}");
             assert!(!problem.contains("hunter2"), "{problem}");
         }
         let (_, problem) = load(&[("OTEL_ENABLED", "hunter2")]);
-        assert!(problem.contains("OTEL_ENABLED is invalid"), "{problem}");
+        assert!(problem.contains("APP_OTEL_ENABLED is invalid"), "{problem}");
         assert!(!problem.contains("hunter2"), "{problem}");
     }
 }

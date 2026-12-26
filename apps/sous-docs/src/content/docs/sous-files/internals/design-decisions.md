@@ -248,7 +248,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 ## Telemetry
 
-**Spans use the OpenTelemetry API directly.** Spans of the `tracing` library would also appear in the JSON logs. Only log messages of sous-files itself are exported, because those of libraries may contain anything.
+**Spans use the OpenTelemetry API directly.** Spans of the `tracing` library would also appear in the JSON logs. Only log messages of sous-files itself are exported, because those of libraries may contain anything. The code that it shares with the other apps of the repository logs nothing, and hands what went wrong to sous-files.
 
 **TLS uses aws-lc-rs.** rustls has deprecated its other provider, `ring`.
 
