@@ -154,14 +154,14 @@ fn upload_settings(env: &mut EnvReader) -> UploadSettings {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::{
         media::{ImageFormat, OutputFormat},
         recipes::JobSpec,
     };
 
-    const BUCKETS: &str = r#"[photos]
+    pub const BUCKETS: &str = r#"[photos]
         provider = "aws"
         bucket = "example-photos"
         region = "eu-central-1"
@@ -180,7 +180,7 @@ mod tests {
     "#;
 
     /// Loads a valid configuration with `changes` applied. An empty value unsets.
-    fn load(changes: &[(&str, &str)]) -> Result<Config, ConfigError> {
+    pub fn load(changes: &[(&str, &str)]) -> Result<Config, ConfigError> {
         let mut variables = BTreeMap::from([
             ("DATABASE_PATH", "/data/sous-files.db"),
             ("BUCKETS", BUCKETS),

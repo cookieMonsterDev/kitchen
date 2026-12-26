@@ -98,6 +98,10 @@ _Avoid_: result, derivative, artifact
 A file ffmpeg made on the temporary disk. It becomes an output when it is stored.
 _Avoid_: output (which is in the bucket)
 
+**Stage**:
+A group of products of one job that can be stored in any order. The next stage follows when all of them are stored, so that a playlist never comes before the files it names.
+_Avoid_: batch, phase
+
 **Poster**:
 An image of one frame of a video.
 _Avoid_: preview, still

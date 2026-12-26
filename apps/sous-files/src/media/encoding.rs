@@ -97,6 +97,8 @@ fn filter_graph(picture: &Picture, sizes: &[(u32, u32)], last_filters: &str) -> 
     graph += ",format=yuv420p,sidedata=mode=delete,setsar=1\
         ,setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
     graph += last_filters;
+    // `scale` passes on a picture that has the size already, so leaving it out for the largest
+    // one, or `split` for the only one, saves no time.
     let copies: String = (0..sizes.len())
         .map(|index| format!("[copy{index}]"))
         .collect();

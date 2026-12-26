@@ -120,6 +120,8 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A job makes the outputs of one recipe entry.** One failed conversion then does not repeat or hide the others, and each can be retried alone. The price is that every job downloads and examines the file again. The sizes of a thumbnail belong together, so they are one job.
 
+**The jobs of an upload do not share its file.** Sharing would save little time: 3 GB take 24 seconds at 1 Gbit/s, and an hour of video [at least 9 minutes to convert](../../guides/processing/#what-a-video-needs). The file would stay on the disk for hours until the last job, or be needed on another node, and a hijacked ffmpeg could change it for the other jobs. A node would download it once instead of once per job, but an upload has few jobs, so that traffic is not worth the risk.
+
 **The recipe is chosen when the upload is created, its jobs when the upload completes.** A wrong name is refused while the caller can still correct it. A job keeps a copy of its recipe entry, so a changed configuration does not affect jobs that exist.
 
 **A pattern stands only for the supported types.** `image/*` includes SVG, which sous-files does not convert. Refusing the pattern for that reason would make everyone list the types, and accepting such files would create jobs that always fail.
@@ -134,6 +136,8 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Outputs have fixed names.** An attempt that was interrupted leaves files behind, and the next one replaces them. Nothing has to look for leftovers in the bucket.
 
+**A job stores up to eight files at the same time.** With a bucket that answers after 50 ms, six thumbnails of a photo were ready after 0.5 seconds instead of 0.8. Each file is read in small pieces, so eight need about 14 MiB more memory than one, whatever their size. A playlist waits for the files that it names, so a player never looks for one that is not there yet.
+
 **Dimensions are known only after a job.** Verification decodes nothing, which keeps it fast and safe. Without a recipe, `file.media` therefore stays `null`.
 
 ## Images
@@ -147,6 +151,8 @@ Choices that are not obvious from the code, with the reason for each.
 **A color profile is kept, other colors become sRGB.** Phones and cameras describe wide colors with an ICC profile, which every browser understands. Few programs understand the code points that some HEIC and AVIF files have instead. ffmpeg writes no profile into WebP and AVIF, so sous-files adds it itself. A profile of more than 2 MiB is dropped: compressed, it fits into a tiny file, and every thumbnail would carry it. Only a JPEG or PNG made from HEIC or AVIF keeps it, because ffprobe does not tell its size for those.
 
 **One ffmpeg process makes several sizes, up to the allowed number of pixels.** The file is then decoded once. More pixels at once would need more memory than the largest single image.
+
+**Every encoder of an image gets one thread.** The memory limit has no clear room for more: with two or four, the largest picture with transparency, converted at its own size, sometimes reserves 2488 of the 2560 MiB, instead of 2196. More threads would help while cores are idle. With the default of two jobs at once, on 6 cores, four threads made eight photos of 12 megapixels into AVIF in 2.2 seconds instead of 4.0. With a job for each core, they were not faster.
 
 **Quality is not configurable.** The defaults are those that look like the original at normal size. A setting can follow when somebody needs it.
 
