@@ -26,7 +26,7 @@ use writer::Writer;
 
 pub use jobs::{JobWork, RetryOutcome};
 pub use lease::{Lease, Leased, Queue};
-pub use uploads::{CreateOutcome, TakenChecks, UploadDetails, WaitingLimits};
+pub use uploads::{CreateOutcome, MAX_KEYS_OF_FILE, TakenChecks, UploadDetails, WaitingLimits};
 pub use wake::Worker;
 
 /// Time for a read, or for a transaction that writes, with the wait for its turn. When the network

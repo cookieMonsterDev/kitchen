@@ -16,7 +16,7 @@ use super::{
     jobs::TAKE_JOBS,
     run_on,
     testing::{CheckReason, TestDatabase, new_job},
-    uploads::{DUE_CHECKS, REQUEST_CHECK, of_keys},
+    uploads::{DUE_CHECKS, MAX_KEYS_OF_FILE, REQUEST_CHECK, of_keys},
 };
 use crate::{
     model::{
@@ -682,6 +682,32 @@ async fn requests_checks_of_all_uploads_that_need_a_file() {
     }
     store.request_checks("photos", keys()).await.unwrap();
     assert!(take(&store, CheckReason::Signal).await.is_empty());
+}
+
+/// SQLite does not say which statements a connection keeps.
+#[tokio::test]
+async fn keeps_the_prepared_statements_only_for_the_keys_of_one_file() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    if store.engine != Engine::Postgres {
+        return;
+    }
+    for count in [
+        1,
+        MAX_KEYS_OF_FILE,
+        MAX_KEYS_OF_FILE + 1,
+        MAX_KEYS_OF_FILE + 2,
+        1,
+    ] {
+        let keys = (0..count).map(|number| format!("{number}.png")).collect();
+        store.request_checks("photos", keys).await.unwrap();
+    }
+    let kept = store.writer.run((), |(), connection| {
+        let query = "SELECT COUNT(*) FROM pg_prepared_statements \
+            WHERE statement LIKE 'UPDATE uploads SET check_requested%'";
+        Box::pin(sqlx::query_scalar::<_, i64>(query).fetch_one(connection))
+    });
+    assert_eq!(kept.await.unwrap(), 2);
 }
 
 fn checks_of(bucket: &str) -> Worker {
