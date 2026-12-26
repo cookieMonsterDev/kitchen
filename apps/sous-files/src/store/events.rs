@@ -5,7 +5,7 @@ use sqlx::{AnyConnection, AssertSqlSafe, Row, any::AnyRow};
 use uuid::Uuid;
 
 use super::{
-    Lease, Leased, Queue, Store, StoreError,
+    Lease, Leased, Queue, Store, StoreError, Worker,
     row::{decode, number, timestamp},
     value_rows,
 };
@@ -87,16 +87,17 @@ impl Store {
             None => EventStatus::Failed,
         };
         let input = (lease.clone(), error);
-        self.writer
+        let tries: Option<i64> = self
+            .writer
             .run(input, move |(lease, error), connection| {
                 Box::pin(async move {
                     // `tries` is 0 when a redelivery was requested during this try. Its new
                     // series then starts at once.
-                    let updated = sqlx::query(
+                    sqlx::query_scalar(
                         "UPDATE events SET last_error = $1, lease_token = NULL, \
                          status = CASE WHEN tries = 0 THEN 'pending' ELSE $2 END, \
                          due_at = CASE WHEN tries = 0 THEN $3 ELSE $4 END \
-                         WHERE id = $5 AND lease_token = $6",
+                         WHERE id = $5 AND lease_token = $6 RETURNING tries",
                     )
                     .bind(error)
                     .bind(status.as_str())
@@ -104,12 +105,15 @@ impl Store {
                     .bind(next_try_at.map(Timestamp::as_millisecond))
                     .bind(&lease.id)
                     .bind(&lease.token)
-                    .execute(connection)
-                    .await?;
-                    Ok(updated.rows_affected() == 1)
+                    .fetch_optional(connection)
+                    .await
                 })
             })
-            .await
+            .await?;
+        if tries == Some(0) {
+            self.wake(&Worker::Deliveries);
+        }
+        Ok(tries.is_some())
     }
 
     /// Starts a new series of tries for an event of this API key.
@@ -141,7 +145,9 @@ impl Store {
                 })
             })
             .await?;
-        self.deliveries_wanted.notify_waiters();
+        if event.is_some() {
+            self.wake(&Worker::Deliveries);
+        }
         Ok(event)
     }
 }

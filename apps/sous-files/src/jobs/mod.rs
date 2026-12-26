@@ -22,7 +22,7 @@ use crate::{
     model::{JobClass, MAX_ATTEMPTS, Media, Output},
     recipes::JobSpec,
     storage::{Bucket, Buckets},
-    store::{JobWork, Lease, Leased, Store},
+    store::{JobWork, Lease, Leased, Store, Worker},
     telemetry::{Outcome, Telemetry, Work},
     webhooks::job_events,
     worker::{self, LeaseKeeper, Shutdown},
@@ -103,7 +103,10 @@ async fn run_with(
             loops.push(worker::run(
                 "jobs",
                 concurrency * PLACES_PER_SLOT,
-                Arc::clone(&keeper.store.jobs_wanted),
+                keeper.store.wanted(Worker::Jobs {
+                    bucket: alias.clone(),
+                    class,
+                }),
                 shutdown.clone(),
                 async move |limit| {
                     let store = &keeper.store;

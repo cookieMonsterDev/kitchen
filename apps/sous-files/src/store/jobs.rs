@@ -6,7 +6,7 @@ use sqlx::{AnyConnection, AssertSqlSafe, Row, any::AnyRow};
 use uuid::Uuid;
 
 use super::{
-    Lease, Leased, Queue, Store, StoreError,
+    Lease, Leased, Queue, Store, StoreError, Worker,
     events::insert_events,
     row::{decode, json, number, optional_json, optional_timestamp, to_json},
     uploads::{record_media, upload_of_job, uploads_of_jobs},
@@ -122,7 +122,9 @@ impl Store {
                 ))
             })
             .await?;
-        self.deliveries_wanted.notify_waiters();
+        if is_finished {
+            self.wake(&Worker::Deliveries);
+        }
         Ok(is_finished)
     }
 
@@ -163,13 +165,15 @@ impl Store {
         job_id: &str,
     ) -> Result<RetryOutcome, StoreError> {
         let ids = (api_key_id.to_owned(), job_id.to_owned());
-        let outcome = self
+        let (outcome, wanted) = self
             .writer
             .run(ids, |(api_key_id, job_id), connection| {
                 Box::pin(retry_job(connection, api_key_id, job_id))
             })
             .await?;
-        self.jobs_wanted.notify_waiters();
+        if let Some(worker) = wanted {
+            self.wake(&worker);
+        }
         Ok(outcome)
     }
 }
@@ -214,16 +218,17 @@ async fn finish_job(
     Ok(true)
 }
 
+/// Also returns the worker for the job, if it is due again.
 async fn retry_job(
     connection: &mut AnyConnection,
     api_key_id: &str,
     job_id: &str,
-) -> sqlx::Result<RetryOutcome> {
+) -> sqlx::Result<(RetryOutcome, Option<Worker>)> {
     let retried = sqlx::query(AssertSqlSafe(format!(
         "UPDATE jobs SET status = 'pending', attempts = 0, error = NULL, finished_at = NULL, \
          blocked_since = NULL, due_at = $1 \
          WHERE id = $2 AND status = 'failed' AND EXISTS (SELECT 1 FROM uploads \
-             WHERE id = jobs.upload_id AND api_key_id = $3) RETURNING {COLUMNS}"
+             WHERE id = jobs.upload_id AND api_key_id = $3) RETURNING {COLUMNS}, bucket, class"
     )))
     .bind(Timestamp::now().as_millisecond())
     .bind(job_id)
@@ -231,7 +236,12 @@ async fn retry_job(
     .fetch_optional(&mut *connection)
     .await?;
     if let Some(row) = retried {
-        return Ok(RetryOutcome::Retried(Box::new(job_from_row(&row)?)));
+        let worker = Worker::Jobs {
+            bucket: row.try_get("bucket")?,
+            class: decode(&row, "class")?,
+        };
+        let job = Box::new(job_from_row(&row)?);
+        return Ok((RetryOutcome::Retried(job), Some(worker)));
     }
     let found = sqlx::query(
         "SELECT jobs.id FROM jobs JOIN uploads ON uploads.id = jobs.upload_id \
@@ -241,11 +251,12 @@ async fn retry_job(
     .bind(api_key_id)
     .fetch_optional(connection)
     .await?;
-    Ok(if found.is_some() {
+    let outcome = if found.is_some() {
         RetryOutcome::NotFailed
     } else {
         RetryOutcome::NotFound
-    })
+    };
+    Ok((outcome, None))
 }
 
 pub async fn insert_jobs(

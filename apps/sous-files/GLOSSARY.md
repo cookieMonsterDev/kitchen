@@ -152,7 +152,11 @@ _Avoid_: replay
 
 **Node**:
 One running sous-files process. Nodes share the work through their database: a file on one machine, or PostgreSQL.
-_Avoid_: instance, worker, server
+_Avoid_: instance, server
+
+**Worker**:
+The part of a node that takes one kind of work: the checks of a bucket, its jobs of one class, or the deliveries.
+_Avoid_: consumer, loop
 
 **Role**:
 What a node does: answer the API, with checks and deliveries, run jobs, or both.

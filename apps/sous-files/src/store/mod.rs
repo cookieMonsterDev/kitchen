@@ -11,20 +11,23 @@ pub mod testing;
 #[cfg(test)]
 mod tests;
 mod uploads;
+mod wake;
 mod writer;
 
 use std::{sync::Arc, time::Duration};
 
 use sqlx::{Any, AnyConnection, AnyPool, migrate::MigrateError, pool::PoolConnection};
-use tokio::{sync::Notify, time::timeout};
+use tokio::time::timeout;
 
 use crate::config::DatabaseConfig;
 use engine::Engine;
+use wake::Wakers;
 use writer::Writer;
 
 pub use jobs::{JobWork, RetryOutcome};
 pub use lease::{Lease, Leased, Queue};
-pub use uploads::{CheckReason, CreateOutcome, UploadDetails, WaitingLimits};
+pub use uploads::{CreateOutcome, TakenChecks, UploadDetails, WaitingLimits};
+pub use wake::Worker;
 
 /// Time for a read, or for a transaction that writes, with the wait for its turn. When the network
 /// or the server of a database fails, no answer may ever come.
@@ -51,10 +54,7 @@ pub struct Store {
     engine: Engine,
     reader: AnyPool,
     writer: Writer,
-    /// Wakes this node's workers without waiting for their next poll.
-    pub checks_wanted: Arc<Notify>,
-    pub jobs_wanted: Arc<Notify>,
-    pub deliveries_wanted: Arc<Notify>,
+    wakers: Wakers,
 }
 
 impl Store {
@@ -67,9 +67,7 @@ impl Store {
             engine,
             writer: Writer::start(engine, engine.writer(options.clone()).await?),
             reader: engine.readers(options).await?,
-            checks_wanted: Arc::default(),
-            jobs_wanted: Arc::default(),
-            deliveries_wanted: Arc::default(),
+            wakers: Wakers::default(),
         })
     }
 

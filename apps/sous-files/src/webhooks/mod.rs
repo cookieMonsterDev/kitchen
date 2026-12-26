@@ -19,7 +19,7 @@ use tracing::{error, info, warn};
 use crate::{
     config::WebhookConfig,
     model::Delivery,
-    store::Leased,
+    store::{Leased, Worker},
     telemetry::{Outcome, Telemetry, Work, current_traceparent},
     worker::{self, LeaseKeeper, Shutdown},
 };
@@ -50,7 +50,7 @@ pub async fn run(
     worker::run(
         "webhooks",
         concurrency,
-        Arc::clone(&store.deliveries_wanted),
+        store.wanted(Worker::Deliveries),
         shutdown,
         // Borrowing here would make the future of this function not `Send`.
         async move |limit| store.take_deliveries(limit, lease_duration).await,

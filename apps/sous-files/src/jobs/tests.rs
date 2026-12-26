@@ -11,8 +11,8 @@ use crate::{
     model::{File, Job, JobStatus, NewUpload},
     storage::testing::MemoryBucket,
     store::{
-        CheckReason, UploadDetails,
-        testing::{TestDatabase, new_job},
+        UploadDetails,
+        testing::{CheckReason, TestDatabase, new_job},
     },
     testing::{LEASE, NO_LIMITS, bucket_config, file, lease_keeper, new_upload, url_of},
 };
@@ -134,7 +134,7 @@ impl Fixture {
         let id = upload.id.clone();
         let store = &self.store;
         store.create_upload(upload, NO_LIMITS).await.unwrap();
-        let checks = store.take_checks(bucket, CheckReason::Schedule, 1, LEASE);
+        let checks = store.take_checks_for(CheckReason::Schedule, bucket, 1, LEASE);
         let lease = &checks.await.unwrap()[0].lease;
         let file = File {
             size: instruction.len() as u64,
