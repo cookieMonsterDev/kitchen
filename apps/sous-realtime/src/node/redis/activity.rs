@@ -41,17 +41,19 @@ impl Redis {
 /// Reads what a node says that has changed in a channel: fields and entries in turn.
 pub fn change(view: &Activities, channel: &str, namespace: &Namespace, node: Uuid, changes: &[u8]) {
     let changes: Vec<String> = serde_json::from_slice(changes).unwrap_or_default();
-    for change in changes.chunks_exact(2) {
-        apply(view, channel, namespace, node, &change[0], &change[1]);
+    let (changes, _) = changes.as_chunks();
+    for [field, entry] in changes {
+        apply(view, channel, namespace, node, field, entry);
     }
 }
 
 /// Reads everything that goes on in a channel: nodes, fields and entries in turn.
 pub fn replace(view: &Activities, channel: &str, namespace: &Namespace, state: &[u8]) {
     let state: Vec<String> = serde_json::from_slice(state).unwrap_or_default();
+    let (state, _) = state.as_chunks();
     let current: HashSet<_> = state
-        .chunks_exact(3)
-        .map(|each| (&*each[0], &*each[1]))
+        .iter()
+        .map(|[node, field, _]| (&**node, &**field))
         .collect();
     for (doing, node) in view.all_in(channel) {
         let field = field(&doing.kind, &doing.actor);
@@ -59,9 +61,9 @@ pub fn replace(view: &Activities, channel: &str, namespace: &Namespace, state: &
             view.clear(channel, Some(&doing.kind), &doing.actor, node);
         }
     }
-    for each in state.chunks_exact(3) {
-        if let Ok(node) = each[0].parse() {
-            apply(view, channel, namespace, node, &each[1], &each[2]);
+    for [node, field, entry] in state {
+        if let Ok(node) = node.parse() {
+            apply(view, channel, namespace, node, field, entry);
         }
     }
 }
