@@ -166,7 +166,7 @@ fn read_progress(reports: &str, declared_seconds: Option<f64>) -> Option<Timing>
         None => last_reported(reports, "out_time_us")? / 1_000_000.0,
     };
     let frames = last_reported(reports, "frame").unwrap_or_default();
-    (seconds > 0.0).then(|| Timing {
+    (seconds > 0.0).then_some(Timing {
         seconds,
         frame_rate: frames / seconds,
     })
