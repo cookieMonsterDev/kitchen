@@ -224,6 +224,16 @@ Choices that are not obvious from the code, with the reason for each.
 
 **One limit for every `PUT` of a client to Azure.** Azure allows 5000 MiB for a whole file and 4000 MiB for a part. Clients get 4000 MiB for both, because one number is easier to explain. The outputs of jobs are always whole files and may have 5000 MiB.
 
+## Connections
+
+**All requests of a node use HTTP/1.1, also where HTTP/2 is offered.** With HTTP/2, all requests to a host share one connection, on which servers often allow only 100 at a time. Checks and webhooks need more, and large files delayed the small requests on it. [Both were measured](../../reference/performance/#http11-and-http2). The price is a connection for each request at the same time: more memory while buckets hang, and slower small requests when large files fill the network of the node. Telemetry has a client of its own, but uses HTTP/1.1 too.
+
+**Large files do not have a client of their own.** With HTTP/2, that would keep them away from the small requests, but not lift the limit for checks and webhooks.
+
+**At most 256 idle connections are kept for each host.** That is how many checks of a bucket run at the same time. Without a limit, a burst left up to 3.7 times as many connections as it had requests, each an open file.
+
+**A dead connection is noticed within a minute.** Joining the parts of a file can take minutes in which nothing is sent. The system probes a silent connection every 15 seconds, so a network on the way does not forget it. When no answer comes, the request ends after about 30 seconds on Linux and a minute elsewhere, instead of its limit of 10 minutes.
+
 ## Webhooks
 
 **The body is stored, not built when sending.** It is written in the transaction that changes the upload, so an event exists exactly when the change does, and every try sends the same bytes.
