@@ -318,15 +318,14 @@ mod live {
         query: &[(&str, &str)],
         body: &'static str,
     ) {
-        let url = s3(bucket).signer().presign(
+        let url = s3(bucket).signer(Timestamp::now()).presign(
             &signer::Request {
                 method: method.as_str(),
                 endpoint: &bucket.config.endpoint,
-                path: &format!("/{}", bucket.config.name),
+                encoded_path: &encode_path(&format!("/{}", bucket.config.name)),
                 query,
                 headers: &BTreeMap::new(),
             },
-            Timestamp::now(),
             HOUR,
         );
         let request = bucket.http.request(method, url).body(body);
@@ -437,11 +436,11 @@ mod live {
             let request = signer::Request {
                 method: "POST",
                 endpoint: &bucket.config.endpoint,
-                path: &s3(&bucket).path(&key),
+                encoded_path: &s3(&bucket).encoded_path(&key),
                 query: &[("uploads", "")],
                 headers: &BTreeMap::new(),
             };
-            let (url, headers) = s3(&bucket).signer().sign(&request, Timestamp::now());
+            let (url, headers) = s3(&bucket).signer(Timestamp::now()).sign(&request);
             let mut request = bucket.http.post(url).header(CONTENT_LENGTH, 0);
             for (name, value) in headers {
                 request = request.header(name, value);
