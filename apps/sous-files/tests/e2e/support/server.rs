@@ -34,6 +34,9 @@ const DATABASE_PASSWORD: &str = "test-database-password";
 /// The token of every bucket event in the tests.
 pub const EVENT_TOKEN: &str = "e2e-event-token";
 
+/// Time for Docker to start a container, which can take long while other tests use all CPUs.
+const CONTAINER_START_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Longer than the default shutdown timeout with the time to hand work back.
 const STOP_TIMEOUT: Duration = Duration::from_secs(50);
 
@@ -43,6 +46,15 @@ pub fn is_image_tested() -> bool {
 
 fn image() -> Option<String> {
     std::env::var("TEST_IMAGE").ok()
+}
+
+/// How long to wait for a server that has just been started.
+fn start_patience() -> Duration {
+    if is_image_tested() {
+        CONTAINER_START_TIMEOUT + PATIENCE
+    } else {
+        PATIENCE
+    }
 }
 
 /// A configuration in which everything but the changes of a test is usual.
@@ -116,7 +128,7 @@ impl ServerConfig {
 
     /// Runs the server until it exits, which it is expected to do soon.
     pub fn run_to_exit(self) -> Output {
-        self.spawn().expect_exit(PATIENCE)
+        self.spawn().expect_exit(start_patience())
     }
 
     fn spawn(self) -> Server {
@@ -267,7 +279,7 @@ impl Server {
     }
 
     async fn wait_until_ready(&mut self) {
-        let deadline = Instant::now() + PATIENCE;
+        let deadline = Instant::now() + start_patience();
         while self.status("/health/ready").await != Some(200) {
             if let Some(status) = self.process.try_wait().unwrap() {
                 self.is_stopped = true;
@@ -345,7 +357,7 @@ pub fn run_to_exit(variables: &[(&str, &str)]) -> Output {
         .iter()
         .map(|(name, value)| (format!("SOUS_FILES_{name}"), (*value).to_owned()))
         .collect();
-    Server::spawn(None, &variables).expect_exit(PATIENCE)
+    Server::spawn(None, &variables).expect_exit(start_patience())
 }
 
 fn server_command(
