@@ -4,6 +4,7 @@ use std::{collections::HashMap, env, ffi::OsStr, time::Duration};
 
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
+use kitchen_http::Throttle;
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 use opentelemetry_otlp::{
     ExporterBuildError, LogExporter, MetricExporter, SpanExporter, WithHttpConfig,
@@ -11,10 +12,7 @@ use opentelemetry_otlp::{
 use tokio::runtime::Handle;
 use tracing::warn;
 
-use crate::{
-    config::TelemetryConfig,
-    outgoing::{self, Throttle},
-};
+use crate::{config::TelemetryConfig, outgoing};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -152,7 +150,7 @@ impl HttpClient for ExportClient {
             }
             Err(error) => {
                 let reason = match error.downcast() {
-                    Ok(error) => outgoing::describe(*error),
+                    Ok(error) => kitchen_http::describe(*error),
                     Err(error) => error.to_string(),
                 };
                 self.warn(&reason);

@@ -19,6 +19,7 @@ hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
 jiff = { workspace = true, features = ["std", "serde"] }
 kitchen-config.workspace = true
+kitchen-http.workspace = true
 opentelemetry = { workspace = true, features = ["trace", "metrics"] }
 opentelemetry-appender-tracing.workspace = true
 opentelemetry-http = { workspace = true, features = ["reqwest"] }
@@ -38,7 +39,7 @@ sha2.workspace = true
 slab = "0.4.12"
 socket2 = { version = "0.6.7", features = ["all"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "signal", "net", "time", "sync", "io-util"] }
+tokio = { workspace = true, features = ["rt", "macros", "net", "time", "sync", "io-util"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "json", "env-filter", "smallvec", "tracing-log"] }
@@ -52,7 +53,7 @@ httparse = "1.10.1"
 mio = { version = "1.2.6", features = ["net", "os-poll"] }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "test-util"] }
 tokio-tungstenite = "0.30.0"
 toml.workspace = true
 

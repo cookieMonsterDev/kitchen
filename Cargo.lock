@@ -1136,6 +1136,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kitchen-http"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "reqwest",
+ "rustix",
+ "tokio",
+]
+
+[[package]]
 name = "landlock"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2143,6 +2153,7 @@ dependencies = [
  "image",
  "jiff",
  "kitchen-config",
+ "kitchen-http",
  "landlock",
  "libc",
  "opentelemetry",
@@ -2192,6 +2203,7 @@ dependencies = [
  "hyper-util",
  "jiff",
  "kitchen-config",
+ "kitchen-http",
  "mio",
  "opentelemetry",
  "opentelemetry-appender-tracing",

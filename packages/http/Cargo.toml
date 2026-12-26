@@ -1,0 +1,15 @@
+[package]
+name = "kitchen-http"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# An app chooses the other features of reqwest, such as TLS and the versions of HTTP.
+[dependencies]
+anyhow.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "signal", "time"] }
+
+[dev-dependencies]
+rustix = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["rt", "test-util"] }

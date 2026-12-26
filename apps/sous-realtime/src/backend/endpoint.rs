@@ -1,6 +1,7 @@
 use std::{cell::OnceCell, time::Duration};
 
 use anyhow::Context;
+use kitchen_http::Throttle;
 use reqwest::{Client, StatusCode};
 use serde::de::DeserializeOwned;
 use tokio::{
@@ -17,7 +18,7 @@ use super::{
 use crate::{
     codes::{ClientError, Refusal},
     config::EndpointSettings,
-    outgoing::{self, RequestError, Throttle},
+    outgoing::{self, RequestError},
     telemetry::Telemetry,
 };
 

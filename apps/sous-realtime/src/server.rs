@@ -3,12 +3,12 @@
 use std::{future::pending, io, net::SocketAddr, sync::Arc, thread};
 
 use anyhow::{Context, bail};
+use kitchen_http::termination_signal;
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
     net::TcpListener,
     runtime::{Builder, LocalOptions},
-    signal::unix::{SignalKind, signal},
     sync::oneshot,
     task::{JoinError, JoinSet},
     time::timeout,
@@ -178,18 +178,6 @@ fn allow_open_files() {
     if limit.current != limit.maximum && setrlimit(Resource::Nofile, raised).is_err() {
         warn!("cannot raise the limit of open files, which limits the number of clients");
     }
-}
-
-/// Installs the signal handlers, and returns a future that waits for the first signal.
-fn termination_signal() -> anyhow::Result<impl Future<Output = ()>> {
-    let mut terminate = signal(SignalKind::terminate()).context("cannot handle SIGTERM")?;
-    let mut interrupt = signal(SignalKind::interrupt()).context("cannot handle SIGINT")?;
-    Ok(async move {
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = interrupt.recv() => {}
-        }
-    })
 }
 
 #[cfg(test)]

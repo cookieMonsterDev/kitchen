@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use reqwest::redirect::Policy;
 
 use crate::checks;
 
@@ -12,13 +11,11 @@ use crate::checks;
 const KEEPALIVE: Duration = Duration::from_secs(15);
 
 /// Each sender limits the time of its requests itself: a `read_timeout` would also cover all
-/// the time it takes to send a large file. The client follows no redirects: a request is only
-/// meant for the configured or checked host.
+/// the time it takes to send a large file.
 ///
 /// With HTTP/2, all requests to a host would share one connection and its limit of requests.
 pub fn new() -> anyhow::Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .redirect(Policy::none())
+    kitchen_http::client()
         .connect_timeout(Duration::from_secs(5))
         .http1_only()
         // A burst can otherwise leave several times as many connections as it had requests.
@@ -28,9 +25,4 @@ pub fn new() -> anyhow::Result<reqwest::Client> {
         .tcp_keepalive_retries(3)
         .build()
         .context("cannot create the HTTP client")
-}
-
-/// Names all causes of an error, but not the URL, which can contain a secret.
-pub fn describe(error: reqwest::Error) -> String {
-    format!("{:#}", anyhow::Error::new(error.without_url()))
 }

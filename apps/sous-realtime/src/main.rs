@@ -5,7 +5,6 @@ mod backend;
 mod codes;
 mod config;
 mod frame;
-mod healthcheck;
 mod node;
 mod outgoing;
 mod protocol;
@@ -20,15 +19,16 @@ mod websocket;
 
 use std::{ffi::OsStr, process::ExitCode};
 
+use kitchen_config::listen_addr_from_env;
 use tracing::{error, warn};
 
-use config::Config;
+use config::{Config, PREFIX};
 
 fn main() -> ExitCode {
     let command = std::env::args_os().nth(1);
     let result = match command.as_deref().map(OsStr::to_str) {
         None | Some(Some("serve")) => in_runtime(serve()),
-        Some(Some("healthcheck")) => in_runtime(healthcheck::run()),
+        Some(Some("healthcheck")) => in_runtime(healthcheck()),
         // Not quoted: a misplaced container option can carry a secret.
         Some(_) => Err(anyhow::anyhow!(
             "unknown command, expected serve or healthcheck"
@@ -51,6 +51,11 @@ fn in_runtime(command: impl Future<Output = anyhow::Result<()>>) -> anyhow::Resu
         .enable_all()
         .build()?
         .block_on(command)
+}
+
+/// Asks the running node whether it is alive.
+async fn healthcheck() -> anyhow::Result<()> {
+    kitchen_http::healthcheck(listen_addr_from_env(PREFIX)?).await
 }
 
 async fn serve() -> anyhow::Result<()> {

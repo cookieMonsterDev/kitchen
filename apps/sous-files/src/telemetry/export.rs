@@ -1,22 +1,16 @@
 //! Sends telemetry to a collector with OTLP over HTTP.
 
-use std::{
-    collections::HashMap,
-    env,
-    ffi::OsStr,
-    sync::{Mutex, PoisonError},
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, env, ffi::OsStr, time::Duration};
 
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
+use kitchen_http::Throttle;
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
 use opentelemetry_otlp::{LogExporter, MetricExporter, SpanExporter, WithHttpConfig};
-use reqwest::redirect::Policy;
 use tokio::runtime::Handle;
 use tracing::warn;
 
-use crate::{config::TelemetryConfig, http_client};
+use crate::config::TelemetryConfig;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -94,9 +88,7 @@ pub struct Connection {
 
 impl Connection {
     pub fn new(config: &TelemetryConfig) -> anyhow::Result<Self> {
-        let http = reqwest::Client::builder()
-            // A redirect would take the configured headers to another host.
-            .redirect(Policy::none())
+        let http = kitchen_http::client()
             .timeout(REQUEST_TIMEOUT)
             .build()
             .context("cannot create the HTTP client for telemetry")?;
@@ -119,7 +111,7 @@ impl Connection {
             kind,
             http: self.http.clone(),
             runtime: Handle::current(),
-            warned_at: Mutex::default(),
+            warnings: Throttle::new(WARNING_INTERVAL),
         }
     }
 }
@@ -133,7 +125,7 @@ struct ExportClient {
     kind: &'static str,
     http: reqwest::Client,
     runtime: Handle,
-    warned_at: Mutex<Option<Instant>>,
+    warnings: Throttle,
 }
 
 #[async_trait]
@@ -152,7 +144,7 @@ impl HttpClient for ExportClient {
             }
             Err(error) => {
                 let reason = match error.downcast() {
-                    Ok(error) => http_client::describe(*error),
+                    Ok(error) => kitchen_http::describe(*error),
                     Err(error) => error.to_string(),
                 };
                 self.warn(&reason);
@@ -165,12 +157,7 @@ impl HttpClient for ExportClient {
 impl ExportClient {
     /// The SDK exports again every few seconds, so most failures repeat the last one.
     fn warn(&self, reason: &str) {
-        let mut warned_at = self
-            .warned_at
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if warned_at.is_none_or(|time| time.elapsed() >= WARNING_INTERVAL) {
-            *warned_at = Some(Instant::now());
+        if self.warnings.pass().is_some() {
             warn!(kind = self.kind, reason, "cannot export telemetry");
         }
     }
@@ -178,7 +165,7 @@ impl ExportClient {
 
 #[cfg(test)]
 mod tests {
-    use std::io;
+    use std::{io, sync::Mutex};
 
     use axum::{Router, http::StatusCode};
     use kitchen_config::Secret;

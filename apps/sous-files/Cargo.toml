@@ -18,6 +18,7 @@ hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["server-graceful", "service", "tokio"] }
 jiff = { workspace = true, features = ["std", "serde"] }
 kitchen-config.workspace = true
+kitchen-http.workspace = true
 opentelemetry = { workspace = true, features = ["trace", "metrics"] }
 opentelemetry-appender-tracing.workspace = true
 opentelemetry-http = { workspace = true, features = ["reqwest"] }
@@ -33,7 +34,7 @@ sha2.workspace = true
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "any", "sqlite-bundled", "postgres", "migrate", "macros"] }
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal", "net", "time", "sync", "io-util", "fs", "process"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util", "fs", "process"] }
 tokio-io-timeout = "1.2.1"
 tokio-util = { workspace = true, features = ["rt", "io"] }
 tracing.workspace = true

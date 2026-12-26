@@ -1,15 +1,10 @@
 //! What all requests share that the server itself sends: to the backend, to an identity provider and
 //! to a collector.
 
-use std::{
-    mem,
-    sync::{Mutex, PoisonError},
-    time::Duration,
-};
+use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderValue, header::CONTENT_TYPE};
-use reqwest::{Client, ClientBuilder, Response, StatusCode, Url, redirect::Policy};
-use tokio::time::Instant;
+use reqwest::{ClientBuilder, Response, StatusCode, Url};
 use uuid::Uuid;
 
 use crate::telemetry::current_traceparent;
@@ -33,16 +28,13 @@ pub enum RequestError {
 
 impl From<reqwest::Error> for RequestError {
     fn from(error: reqwest::Error) -> Self {
-        Self::Http(describe(error))
+        Self::Http(kitchen_http::describe(error))
     }
 }
 
-/// Starts to build a client that stays with the configured host, which the headers and the contents
-/// of the requests are for.
+/// Starts to build a client that says who sends its requests.
 pub fn client() -> ClientBuilder {
-    Client::builder()
-        .user_agent(SENDER)
-        .redirect(Policy::none())
+    kitchen_http::client().user_agent(SENDER)
 }
 
 /// Reads a URL to which the server can send requests.
@@ -72,49 +64,9 @@ pub async fn read_body(mut response: Response) -> Result<Vec<u8>, RequestError> 
     Ok(body)
 }
 
-/// Names all causes of an error, but not the URL, which can contain a secret.
-pub fn describe(error: reqwest::Error) -> String {
-    format!("{:#}", anyhow::Error::new(error.without_url()))
-}
-
 /// Returns half to one and a half times the duration, so that nodes that had to wait for the same do not
 /// all try again at the same moment.
 pub fn vary(duration: Duration) -> Duration {
     let part = f32::from(Uuid::new_v4().as_bytes()[0]) / f32::from(u8::MAX);
     duration.mul_f32(0.5 + part)
-}
-
-/// Lets something be logged only once in a while. A host that is down fails for every request.
-#[derive(Debug)]
-pub struct Throttle {
-    interval: Duration,
-    state: Mutex<ThrottleState>,
-}
-
-#[derive(Debug, Default)]
-struct ThrottleState {
-    passed_at: Option<Instant>,
-    held_back: u64,
-}
-
-impl Throttle {
-    pub fn new(interval: Duration) -> Self {
-        Self {
-            interval,
-            state: Mutex::default(),
-        }
-    }
-
-    /// Returns how many calls were held back since the last one that passed, or `None` when this
-    /// one is held back too.
-    pub fn pass(&self) -> Option<u64> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let is_recent = |time: Instant| time.elapsed() < self.interval;
-        if state.passed_at.is_some_and(is_recent) {
-            state.held_back += 1;
-            return None;
-        }
-        state.passed_at = Some(Instant::now());
-        Some(mem::take(&mut state.held_back))
-    }
 }
