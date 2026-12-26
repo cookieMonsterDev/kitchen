@@ -73,9 +73,14 @@ WORKDIR /src
 COPY . .
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+# Cargo goes by the times of files to find what has changed since its last build. That may have been
+# of another worktree with newer files, so each build first gives all files a new time. The cache is
+# locked, because another build could otherwise still write to it after that. All this can go once
+# Cargo can compare the contents of files instead, which is `-Z checksum-freshness` for now.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target,id=sous-files-target-${TARGETARCH} \
-    cargo build --release --locked -p sous-files --target "$(cat /rust-target)" \
+    --mount=type=cache,target=/src/target,id=sous-files-target-${TARGETARCH},sharing=locked \
+    find apps -type f -exec touch {} + \
+    && cargo build --release --locked -p sous-files --target "$(cat /rust-target)" \
     && cp "target/$(cat /rust-target)/release/sous-files" /sous-files
 
 FROM debian

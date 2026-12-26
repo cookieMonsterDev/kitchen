@@ -114,33 +114,19 @@ impl ServerConfig {
         self
     }
 
-    /// Runs the server until it exits, which it is expected to do at once.
+    /// Runs the server until it exits, which it is expected to do soon.
     pub fn run_to_exit(self) -> Output {
-        self.command(free_port()).output().unwrap()
+        self.spawn().expect_exit(PATIENCE)
     }
 
-    fn command(self, port: u16) -> Command {
+    fn spawn(self) -> Server {
         let (buckets, api_keys) = (toml(&self.buckets), toml(&self.api_keys));
         let config = self.set("BUCKETS", buckets).set("API_KEYS", api_keys);
-        server_command(port, config.volume.as_deref(), &config.variables)
+        Server::spawn(config.volume.as_deref(), &config.variables)
     }
 
     pub async fn start(self) -> Server {
-        let port = free_port();
-        let output = tempfile::tempdir().unwrap();
-        let process = self
-            .command(port)
-            .stdout(File::create(output.path().join("stdout")).unwrap())
-            .stderr(File::create(output.path().join("stderr")).unwrap())
-            .spawn()
-            .unwrap();
-        let mut server = Server {
-            process,
-            url: format!("http://127.0.0.1:{port}"),
-            container: container_name(port),
-            output,
-            is_stopped: false,
-        };
+        let mut server = self.spawn();
         server.wait_until_ready().await;
         server
     }
@@ -158,6 +144,23 @@ pub struct Server {
 impl Server {
     pub async fn start(database: &Database, receiver: &WebhookReceiver) -> Self {
         ServerConfig::new(database, receiver).start().await
+    }
+
+    fn spawn(volume: Option<&str>, variables: &BTreeMap<String, String>) -> Self {
+        let port = free_port();
+        let output = tempfile::tempdir().unwrap();
+        let process = server_command(port, volume, variables)
+            .stdout(File::create(output.path().join("stdout")).unwrap())
+            .stderr(File::create(output.path().join("stderr")).unwrap())
+            .spawn()
+            .unwrap();
+        Self {
+            process,
+            url: format!("http://127.0.0.1:{port}"),
+            container: container_name(port),
+            output,
+            is_stopped: false,
+        }
     }
 
     /// A client with the API key that may use every bucket.
@@ -231,20 +234,36 @@ impl Server {
         self.is_stopped = true;
         let started_at = Instant::now();
         send_sigterm(&self.process);
-        let status = loop {
-            if let Some(status) = self.process.try_wait().unwrap() {
-                break status;
-            }
-            if started_at.elapsed() > STOP_TIMEOUT {
-                self.end();
-                panic!("the server ignored SIGTERM:\n{}", self.output());
-            }
-            thread::sleep(Duration::from_millis(5));
-        };
+        let status = self.wait_for_exit(STOP_TIMEOUT, "the server ignored SIGTERM");
         let duration = started_at.elapsed();
         assert!(status.success(), "{status}:\n{}", self.output());
         self.check_output();
         duration
+    }
+
+    /// Expects the server to exit by itself.
+    fn expect_exit(mut self, patience: Duration) -> Output {
+        self.is_stopped = true;
+        let status = self.wait_for_exit(patience, "the server did not exit");
+        let read = |name| fs::read(self.output.path().join(name)).unwrap();
+        Output {
+            status,
+            stdout: read("stdout"),
+            stderr: read("stderr"),
+        }
+    }
+
+    /// Ends a server that still runs after this time, and panics with the problem and its output.
+    fn wait_for_exit(&mut self, patience: Duration, problem: &str) -> ExitStatus {
+        let deadline = Instant::now() + patience;
+        while Instant::now() < deadline {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                return status;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.end();
+        panic!("{problem}:\n{}", self.output());
     }
 
     async fn wait_until_ready(&mut self) {
@@ -319,15 +338,14 @@ impl Drop for Server {
     }
 }
 
-/// Runs the server with exactly these variables, named without `SOUS_FILES_`, until it exits.
+/// Runs the server with exactly these variables, named without `SOUS_FILES_`, until it exits,
+/// which it is expected to do soon.
 pub fn run_to_exit(variables: &[(&str, &str)]) -> Output {
     let variables = variables
         .iter()
         .map(|(name, value)| (format!("SOUS_FILES_{name}"), (*value).to_owned()))
         .collect();
-    server_command(free_port(), None, &variables)
-        .output()
-        .unwrap()
+    Server::spawn(None, &variables).expect_exit(PATIENCE)
 }
 
 fn server_command(
@@ -398,4 +416,21 @@ fn send_sigterm(process: &Child) {
         .status()
         .unwrap();
     assert!(sent.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ends_a_server_that_does_not_exit() {
+    let (database, receiver) = (Database::new(), WebhookReceiver::start().await);
+    let mut server = ServerConfig::new(&database, &receiver).spawn();
+    server.wait_until_ready().await;
+    let url = server.url.clone();
+
+    let waiting = thread::spawn(|| server.expect_exit(Duration::from_millis(100)));
+    let panic = waiting.join().unwrap_err();
+    let message = panic.downcast_ref::<String>().unwrap();
+    assert!(
+        message.starts_with("the server did not exit:\n{"),
+        "{message}"
+    );
+    assert!(reqwest::get(url).await.is_err());
 }

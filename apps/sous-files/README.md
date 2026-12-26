@@ -29,7 +29,7 @@ apps/sous-files/scripts/test-e2e.sh --image    # the same against the Docker ima
 apps/sous-files/scripts/test-e2e.sh --postgres # the same with PostgreSQL instead of SQLite
 ```
 
-Some tests need the image: those of jobs and of the sandbox around ffmpeg, and that of a full disk. Others need the plain program. Each does nothing and passes in the other case, so run both. The two options work together. The script needs Docker. It starts the pinned services of [`compose.test.yaml`](compose.test.yaml) and removes them afterwards.
+Some tests need the image: those of jobs and of the sandbox around ffmpeg, and that of a full disk. Others need the plain program. Each does nothing and passes in the other case, so run both. The two options work together. The script needs Docker. It starts the pinned services of [`compose.test.yaml`](compose.test.yaml) and removes them afterwards. Only one run at a time is possible on a machine, also with several worktrees: a second one stops with a message.
 
 ## Licenses
 
