@@ -47,7 +47,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      rust_apps: ${{ steps.plan.outputs.rust_apps }}
+      rust_crates: ${{ steps.plan.outputs.rust_crates }}
       has_rust_changes: ${{ steps.plan.outputs.has_rust_changes }}
       e2e_matrix: ${{ steps.plan.outputs.e2e_matrix }}
       has_e2e: ${{ steps.plan.outputs.has_e2e }}
@@ -59,7 +59,7 @@ jobs:
         with:
           fetch-depth: 0
       - id: manifest
-        name: Derive path filters from workspace apps
+        name: Derive path filters from workspace apps and packages
         run: node .github/scripts/discover-apps.mjs --ci-filters
       - uses: dorny/paths-filter@v4
         id: filter
@@ -67,7 +67,7 @@ jobs:
         with:
           filters: ${{ steps.manifest.outputs.filters }}
       - id: plan
-        name: Resolve CI jobs for changed apps
+        name: Resolve CI jobs for changed apps and packages
         env:
           FILTER_CHANGES: ${{ steps.filter.outputs.changes }}
         run: node .github/scripts/discover-apps.mjs --ci-plan
@@ -102,15 +102,15 @@ jobs:
       - run: rustup toolchain install
       - run: cargo fmt --check
       - uses: Swatinem/rust-cache@v2
-      - name: Lint and test changed apps
+      - name: Lint and test changed apps and packages
         env:
-          RUST_APPS: ${{ needs.changes.outputs.rust_apps }}
+          RUST_CRATES: ${{ needs.changes.outputs.rust_crates }}
         run: |
           set -euo pipefail
-          mapfile -t apps < <(jq -r '.[]' <<<"${RUST_APPS}")
+          mapfile -t crates < <(jq -r '.[]' <<<"${RUST_CRATES}")
           pkg_args=()
-          for app in "${apps[@]}"; do
-            pkg_args+=(-p "${app}")
+          for crate in "${crates[@]}"; do
+            pkg_args+=(-p "${crate}")
           done
           cargo clippy --locked "${pkg_args[@]}" --all-targets -- -D warnings
           cargo test --locked "${pkg_args[@]}"

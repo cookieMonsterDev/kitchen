@@ -5,6 +5,8 @@
 !apps/*/Cargo.toml
 !apps/*/src
 !apps/*/benches
+!packages/*/Cargo.toml
+!packages/*/src
 !apps/sous-files/migrations
 # Not a crate
 apps/sous-docs

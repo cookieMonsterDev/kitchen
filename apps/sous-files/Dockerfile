@@ -79,7 +79,7 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
 # Cargo can compare the contents of files instead, which is `-Z checksum-freshness` for now.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=sous-files-target-${TARGETARCH},sharing=locked \
-    find apps -type f -exec touch {} + \
+    find apps packages -type f -exec touch {} + \
     && cargo build --release --locked -p sous-files --target "$(cat /rust-target)" \
     && cp "target/$(cat /rust-target)/release/sous-files" /sous-files
 

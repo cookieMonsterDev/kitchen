@@ -1,14 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
+use kitchen_config::{Secret, SecretHash, expected, parse_hash};
 use serde::{Deserialize, Deserializer};
 use url::Url;
 
-use super::{
-    api_keys::{SecretHash, parse_hash},
-    env::expected,
-    secret::Secret,
-};
 use crate::content_type::ContentTypePattern;
 
 /// The largest file one `PUT` can store at S3 and most compatible providers, and also the

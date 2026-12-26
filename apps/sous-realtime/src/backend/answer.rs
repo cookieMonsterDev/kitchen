@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use base64::DecodeError;
 use bytes::Bytes;
+use kitchen_config::safe_hint;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
@@ -12,7 +13,6 @@ use super::PublishGrant;
 use crate::{
     access::{Admission, Credentials, Extension, Grant, chosen_channels, end, payload},
     codes::{ClientError, Disconnect, Refusal},
-    config::safe_hint,
     node::PublishOptions,
 };
 
@@ -51,7 +51,7 @@ fn read_object<'a, T: Deserialize<'a>>(json: &'a [u8]) -> Result<T, String> {
         let message = error.to_string();
         // The position does not count from the start of the answer.
         let message = message.rsplit_once(" at line ").map(|(message, _)| message);
-        let hint = message.and_then(safe_hint);
+        let hint = message.and_then(|message| safe_hint(message, "an object"));
         hint.unwrap_or_else(|| "not valid JSON for this answer".to_owned())
     })
 }

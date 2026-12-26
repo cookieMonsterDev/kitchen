@@ -2,7 +2,8 @@
 
 use std::time::Duration;
 
-use serde::{Deserialize, Deserializer, de::Error};
+use kitchen_config::expected;
+use serde::{Deserialize, Deserializer};
 
 pub fn parse(text: &str) -> Option<Duration> {
     let mut rest = text;
@@ -31,8 +32,7 @@ pub fn parse(text: &str) -> Option<Duration> {
 /// For a field that holds such a duration.
 pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
     let text = String::deserialize(deserializer)?;
-    // The part before the comma is not shown, because it could quote the value.
-    parse(&text).ok_or_else(|| D::Error::custom("invalid, expected a duration such as 30s or 1h"))
+    parse(&text).ok_or_else(|| expected("a duration such as 30s or 1h"))
 }
 
 #[cfg(test)]

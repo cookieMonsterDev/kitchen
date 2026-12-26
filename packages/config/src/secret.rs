@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer};
 
-use super::env::expected;
+use crate::expected;
 
 /// Text that must not reach logs or error messages.
 #[derive(Clone)]
@@ -30,6 +30,31 @@ impl<'de> Deserialize<'de> for Secret {
         match String::deserialize(deserializer) {
             Ok(text) if !text.is_empty() => Ok(Self(text)),
             _ => Err(expected("a non-empty string")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_not_printed() {
+        assert_eq!(format!("{:?}", Secret::new("hunter2")), "[secret]");
+    }
+
+    #[test]
+    fn is_text_that_is_not_empty() {
+        let secret: Secret = serde_json::from_str("\"hunter2\"").unwrap();
+        assert_eq!(secret.expose(), "hunter2");
+        for json in ["\"\"", "4711", "[\"hunter2\"]"] {
+            let problem = serde_json::from_str::<Secret>(json)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                problem.starts_with("invalid, expected a non-empty string"),
+                "{problem}"
+            );
         }
     }
 }

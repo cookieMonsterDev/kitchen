@@ -1,12 +1,10 @@
 use std::{collections::BTreeMap, str::FromStr, time::Duration};
 
+use kitchen_config::expected;
 use regex::Regex;
 use serde::{
     Deserialize, Deserializer,
-    de::{
-        Error,
-        value::{self, StrDeserializer},
-    },
+    de::value::{self, StrDeserializer},
 };
 
 use super::duration;
@@ -251,7 +249,7 @@ fn whole_regex<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Rege
     // Alone first, because the group would make something else of `a)|(b`, which is not valid.
     let regex = Regex::new(&text)
         .and_then(|_| Regex::new(&format!("^(?:{text})$")))
-        .map_err(|_| D::Error::custom("invalid, expected a regular expression"))?;
+        .map_err(|_| expected("a regular expression"))?;
     Ok(Some(regex))
 }
 

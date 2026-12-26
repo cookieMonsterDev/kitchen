@@ -3,17 +3,12 @@ use std::{
     sync::Arc,
 };
 
+use kitchen_config::{EnvReader, SecretHash, parse_hash};
 use serde::Deserialize;
 
-use super::{
-    env::EnvReader,
-    namespaces::{self, Namespaces},
-    resolved,
-};
+use super::namespaces::{self, Namespaces};
 
-/// The SHA-256 of the secret of a key of the server API.
-pub type SecretHash = [u8; 32];
-
+/// Keys of the server API by the hash of their secret.
 pub type ApiKeys = BTreeMap<SecretHash, Arc<ApiKey>>;
 
 /// What the backend may do with one key.
@@ -110,7 +105,7 @@ struct ApiKeyEntry {
 
 pub fn read(env: &mut EnvReader, namespaces: &Namespaces) -> ApiKeys {
     env.optional_toml("API_KEYS")
-        .and_then(|entries| resolved(env, "API_KEYS", resolve(entries, namespaces)))
+        .and_then(|entries| env.resolved("API_KEYS", resolve(entries, namespaces)))
         .unwrap_or_default()
 }
 
@@ -120,10 +115,8 @@ fn resolve(
 ) -> Result<ApiKeys, String> {
     let mut keys = ApiKeys::new();
     for (id, entry) in entries {
-        let mut hash = SecretHash::default();
-        hex::decode_to_slice(&entry.secret_sha256, &mut hash).map_err(|_| {
-            format!("key {id}: secret_sha256 must be the 64 hexadecimal digits of a SHA-256")
-        })?;
+        let hash = parse_hash("secret_sha256", &entry.secret_sha256)
+            .map_err(|problem| format!("key {id}: {problem}"))?;
         let methods = entry
             .methods
             .map(|names| names.iter().map(|name| method(name)).collect())

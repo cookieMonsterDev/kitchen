@@ -19,7 +19,7 @@
   color: 'fef2c0'
   description: Maintenance work with no user-facing behavior change
 
-# Scope — which app a PR or issue touches
+# Scope — which app a PR or issue touches, or the packages that apps share
 - name: 'app: sous-files'
   color: 'c4532b'
   description: The server for bucket uploads
@@ -29,6 +29,9 @@
 - name: 'app: sous-docs'
   color: '8a4b2d'
   description: The documentation site
+- name: packages
+  color: 'b08968'
+  description: Code that apps share
 
 # Status — where something stands in the review/triage flow
 - name: needs-triage

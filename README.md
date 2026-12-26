@@ -34,7 +34,7 @@ Modern apps end up depending on a dozen small cloud services and serverless glue
 
 - **Replace cloud glue, keep control** — Purpose-built services you deploy alongside your app instead of wiring together cloud functions and proprietary SaaS.
 - **One job, one binary** — Each service does one piece of backend plumbing cleanly, starts on a single machine, and scales out with PostgreSQL or Redis when needed.
-- **Independent apps, one workspace** — Every crate under [`apps/`](apps) stands alone with no cross-app dependencies, sharing one `Cargo.lock` and CI pipeline.
+- **Independent apps, one workspace** — Every crate under [`apps/`](apps) stands alone with no cross-app dependencies, sharing one `Cargo.lock`, one CI pipeline and small internal crates under [`packages/`](packages).
 - **Built for humans and agents** — Full docs with Markdown mirrors (`index.md`), [`llms.txt`](https://cookiemonsterdev.github.io/kitchen/llms.txt), and installable [agent skills](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/agent-skills/).
 
 ## Apps
@@ -100,6 +100,7 @@ kitchen/
 │   ├── sous-files/     # Rust crate: bucket upload verification & media processing
 │   ├── sous-realtime/  # Rust crate: real-time messages, activity & status
 │   └── sous-docs/      # Astro site: user documentation for every app
+├── packages/           # Internal Rust crates with code that apps share
 ├── Cargo.toml          # Cargo workspace (Edition 2024)
 ├── CONTRIBUTING.md     # Dev commands, branch/commit conventions, releasing
 ├── AGENTS.md           # Operating contract for AI coding agents

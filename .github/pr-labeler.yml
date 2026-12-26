@@ -13,6 +13,10 @@
   - changed-files:
       - any-glob-to-any-file: 'apps/sous-docs/**'
 
+packages:
+  - changed-files:
+      - any-glob-to-any-file: 'packages/**'
+
 documentation:
   - changed-files:
       - any-glob-to-any-file: '**/*.md'

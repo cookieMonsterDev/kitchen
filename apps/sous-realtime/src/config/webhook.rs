@@ -1,9 +1,10 @@
 use std::ops::RangeInclusive;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
+use kitchen_config::EnvReader;
 use reqwest::Url;
 
-use super::{Namespaces, StatusSettings, env::EnvReader};
+use super::{Namespaces, StatusSettings};
 use crate::outgoing;
 
 /// The lengths of a key in Standard Webhooks.
@@ -67,13 +68,13 @@ fn key(secret: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::namespaces;
+    use crate::config::{env_of, namespaces};
 
     const URL: (&str, &str) = ("WEBHOOK_URL", "https://app.example/events");
     const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
 
     fn load(variables: &[(&str, &str)], toml: &str) -> (Option<WebhookSettings>, String) {
-        let mut env = EnvReader::of(variables);
+        let mut env = env_of(variables);
         let statuses = StatusSettings::read(&mut env);
         let settings = read(&mut env, &namespaces(toml), &statuses);
         (settings, env.finish().0.concat())

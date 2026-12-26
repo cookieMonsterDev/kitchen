@@ -1,7 +1,6 @@
 use axum::http::{HeaderName, HeaderValue};
+use kitchen_config::EnvReader;
 use percent_encoding::percent_decode_str;
-
-use super::env::EnvReader;
 
 /// What the `OTEL_*` variables, which the SDK reads itself, do not cover.
 ///
@@ -42,10 +41,11 @@ fn parse_header(header: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::env_of;
 
     /// Returns the headers when telemetry is on, and the problems.
     fn load(variables: &[(&str, &str)]) -> (Option<Vec<(String, String)>>, String) {
-        let mut env = EnvReader::of(variables);
+        let mut env = env_of(variables);
         let headers = read(&mut env).map(|config| config.headers);
         let (problems, unknown_variables) = env.finish();
         assert!(unknown_variables.is_empty(), "{unknown_variables:?}");

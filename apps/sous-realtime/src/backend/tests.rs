@@ -950,6 +950,7 @@ async fn logs_the_cause_of_a_failure_without_secrets() {
     )
     .await;
     let (tricky, _) = answering(200, r#"{"result":{"expire_at":"a, expected hunter2"}}"#).await;
+    let (no_object, _) = answering(200, r#"{"error":"hunter2"}"#).await;
     let (no_json, _) = answering(200, "hunter2").await;
     let (cut, _) = answering(200, r#"{"result":{"user":"hunter2"#).await;
     let (bad_code, _) = answering(200, r#"{"disconnect":{"code":99,"reason":"hunter2"}}"#).await;
@@ -960,6 +961,7 @@ async fn logs_the_cause_of_a_failure_without_secrets() {
         (&down, "Connection refused"),
         (&wrong_type, "an invalid answer: expected a whole number"),
         (&tricky, "an invalid answer: expected a whole number"),
+        (&no_object, "an invalid answer: expected an object"),
         (&no_json, "an invalid answer: expected an object"),
         (&cut, "an invalid answer: not valid JSON for this answer"),
         (

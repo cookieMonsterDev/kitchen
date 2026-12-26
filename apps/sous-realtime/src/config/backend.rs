@@ -10,8 +10,9 @@ use axum::http::{
         ACCEPT_ENCODING, CONNECTION, CONTENT_LENGTH, HOST, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
     },
 };
+use kitchen_config::expected;
 use reqwest::Url;
-use serde::{Deserialize, Deserializer, de::Error};
+use serde::{Deserialize, Deserializer};
 
 use super::{Access, Namespaces, StatusSettings, duration};
 use crate::outgoing;
@@ -102,11 +103,9 @@ impl BackendSettings {
     }
 }
 
-// The part before the comma of these errors is not shown, because it could quote the value.
-
 fn url<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Url, D::Error> {
     outgoing::http_url(&String::deserialize(deserializer)?)
-        .ok_or_else(|| D::Error::custom("invalid, expected a URL with http or https"))
+        .ok_or_else(|| expected("a URL with http or https"))
 }
 
 fn default_timeout() -> Duration {
@@ -120,7 +119,7 @@ fn default_requests_in_progress() -> NonZeroU32 {
 fn timeout<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
     let timeout = duration::deserialize(deserializer)?;
     if timeout.is_zero() {
-        return Err(D::Error::custom("zero, expected a longer duration"));
+        return Err(expected("a longer duration"));
     }
     Ok(timeout)
 }
@@ -148,9 +147,7 @@ fn header_names<'de, D: Deserializer<'de>>(
 ) -> Result<HashSet<HeaderName>, D::Error> {
     let names = Vec::<String>::deserialize(deserializer)?;
     let names: Option<_> = names.iter().map(|name| header_name(name)).collect();
-    names.ok_or_else(|| {
-        D::Error::custom("invalid, expected headers that do not belong to the connection")
-    })
+    names.ok_or_else(|| expected("headers that do not belong to the connection"))
 }
 
 fn headers<'de, D: Deserializer<'de>>(deserializer: D) -> Result<HeaderMap, D::Error> {
@@ -159,20 +156,17 @@ fn headers<'de, D: Deserializer<'de>>(deserializer: D) -> Result<HeaderMap, D::E
         .into_iter()
         .map(|(name, value)| Some((header_name(&name)?, HeaderValue::from_str(&value).ok()?)))
         .collect();
-    headers.ok_or_else(|| {
-        D::Error::custom(
-            "invalid, expected headers that do not belong to the connection, with ASCII values",
-        )
-    })
+    headers
+        .ok_or_else(|| expected("headers that do not belong to the connection, with ASCII values"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{env::EnvReader, namespaces};
+    use crate::config::{env_of, namespaces};
 
     fn read(toml: &str) -> Result<BackendSettings, String> {
-        let mut env = EnvReader::of(&[("BACKEND", toml)]);
+        let mut env = env_of(&[("BACKEND", toml)]);
         let settings = env.optional_toml("BACKEND");
         settings.ok_or_else(|| env.finish().0.concat())
     }
@@ -233,7 +227,7 @@ mod tests {
             ),
             (
                 &format!("{endpoint}\nmax_requests_in_progress = 0"),
-                "line 3: expected a whole number above zero",
+                "line 3: expected a whole number from 1 to 4294967295",
             ),
             (
                 &format!("{endpoint}\ntimeout = \"hunter2\""),

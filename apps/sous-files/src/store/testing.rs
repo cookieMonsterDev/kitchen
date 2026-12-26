@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use kitchen_config::Secret;
 use sqlx::{AnyConnection, Connection, Postgres, migrate::MigrateDatabase};
 use tempfile::TempDir;
 use tokio::sync::OnceCell;
@@ -8,7 +9,7 @@ use uuid::Uuid;
 
 use super::{Engine, Leased, Store, StoreError};
 use crate::{
-    config::{DatabaseConfig, Secret},
+    config::DatabaseConfig,
     media::{ImageFormat, OutputFormat},
     model::{JobClass, NewJob, Upload, new_id},
     recipes::JobSpec,

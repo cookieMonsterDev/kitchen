@@ -1,8 +1,9 @@
+use kitchen_config::Secret;
 use reqwest::{StatusCode, header::HeaderMap};
 
 use super::*;
 use crate::{
-    config::{Provider, Secret},
+    config::Provider,
     model::Multipart,
     storage::{
         Adapter, Bucket, Parts,

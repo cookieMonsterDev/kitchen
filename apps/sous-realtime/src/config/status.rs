@@ -1,6 +1,8 @@
 use std::{num::NonZeroUsize, time::Duration};
 
-use super::{Access, env::EnvReader, limits::size};
+use kitchen_config::EnvReader;
+
+use super::{Access, PREFIX, limits::size};
 
 /// The statuses of users.
 #[derive(Clone, Debug)]
@@ -27,7 +29,7 @@ const MAX_NAMES: usize = 100;
 
 impl Default for StatusSettings {
     fn default() -> Self {
-        Self::read(&mut EnvReader::new([]))
+        Self::read(&mut EnvReader::new(PREFIX, []))
     }
 }
 
@@ -79,9 +81,10 @@ impl StatusSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::env_of;
 
     fn read(variables: &[(&str, &str)]) -> Result<StatusSettings, String> {
-        let mut env = EnvReader::of(variables);
+        let mut env = env_of(variables);
         let settings = StatusSettings::read(&mut env);
         let (problems, _) = env.finish();
         if problems.is_empty() {

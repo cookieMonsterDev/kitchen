@@ -6,18 +6,20 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
+use kitchen_config::listen_addr_from_env;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     time::timeout,
 };
 
-use crate::config::listen_addr_from_env;
+use crate::config::PREFIX;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub async fn run() -> anyhow::Result<()> {
-    timeout(PROBE_TIMEOUT, probe(reachable(listen_addr_from_env()?)))
+    let address = reachable(listen_addr_from_env(PREFIX)?);
+    timeout(PROBE_TIMEOUT, probe(address))
         .await
         .context("the node did not answer in time")?
 }

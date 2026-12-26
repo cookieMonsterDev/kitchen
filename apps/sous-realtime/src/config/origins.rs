@@ -1,7 +1,6 @@
 use axum::http::{HeaderMap, HeaderValue, header::ORIGIN};
+use kitchen_config::EnvReader;
 use regex::Regex;
-
-use super::env::EnvReader;
 
 const SITE: &str = "sec-fetch-site";
 
@@ -58,9 +57,10 @@ impl AllowedOrigins {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::env_of;
 
     fn load(text: &str) -> (AllowedOrigins, Vec<String>) {
-        let mut env = EnvReader::of(&[("ALLOWED_ORIGINS", text)]);
+        let mut env = env_of(&[("ALLOWED_ORIGINS", text)]);
         let origins = read(&mut env);
         (origins, env.finish().0)
     }

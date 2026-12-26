@@ -1,8 +1,8 @@
 use std::{collections::BTreeSet, ops::RangeInclusive};
 
+use kitchen_config::expected;
 use serde::{Deserialize, Deserializer};
 
-use super::env::expected;
 use crate::{
     content_type::ContentTypePattern,
     media::InputFormat,

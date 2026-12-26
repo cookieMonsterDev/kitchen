@@ -3,9 +3,8 @@ use std::{
     num::NonZeroU32,
 };
 
+use kitchen_config::{SecretHash, parse_hash};
 use serde::Deserialize;
-
-pub type SecretHash = [u8; 32];
 
 #[derive(Clone, Debug)]
 pub struct ApiKey {
@@ -45,13 +44,6 @@ fn default_max_waiting_uploads() -> u32 {
 
 fn default_max_waiting_uploads_per_owner() -> u32 {
     100
-}
-
-pub fn parse_hash(field: &str, text: &str) -> Result<SecretHash, String> {
-    let mut hash = SecretHash::default();
-    hex::decode_to_slice(text, &mut hash)
-        .map_err(|_| format!("{field} must be the 64 hexadecimal digits of a SHA-256"))?;
-    Ok(hash)
 }
 
 /// Checks the keys against the configured bucket aliases.

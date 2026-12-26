@@ -1,7 +1,6 @@
+use kitchen_config::{EnvReader, Secret};
 use percent_encoding::percent_decode_str;
 use reqwest::header::{HeaderName, HeaderValue};
-
-use super::{Secret, env::EnvReader};
 
 /// What the `OTEL_*` variables, which the SDK reads itself, do not cover.
 pub struct TelemetryConfig {

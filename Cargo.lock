@@ -1124,6 +1124,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kitchen-config"
+version = "0.0.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "landlock"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2130,6 +2142,7 @@ dependencies = [
  "hyper-util",
  "image",
  "jiff",
+ "kitchen-config",
  "landlock",
  "libc",
  "opentelemetry",
@@ -2153,7 +2166,6 @@ dependencies = [
  "tokio",
  "tokio-io-timeout",
  "tokio-util",
- "toml",
  "tower",
  "tracing",
  "tracing-subscriber",
@@ -2179,6 +2191,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff",
+ "kitchen-config",
  "mio",
  "opentelemetry",
  "opentelemetry-appender-tracing",
