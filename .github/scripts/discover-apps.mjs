@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 // Discovers every app under `apps/` from the workspace files on disk and derives path-filter rules
 // and job matrices for CI and Release. Adding a new Rust app under `apps/<name>` needs no edit to
-// ci.yml or release.yml.
+// ci.yml or release.yml, unless it has lock files of its own.
 import { appendFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+// The runner decides which glibc a Linux program needs at least. The documentation promises that of
+// Ubuntu 24.04, so these runners are no `ubuntu-latest`.
 export const DEFAULT_BINARY_TARGETS = [
-  { target: 'x86_64-unknown-linux-gnu', os: 'linux', arch: 'amd64', runner: 'ubuntu-latest', native: true },
+  { target: 'x86_64-unknown-linux-gnu', os: 'linux', arch: 'amd64', runner: 'ubuntu-24.04', native: true },
   { target: 'aarch64-unknown-linux-gnu', os: 'linux', arch: 'arm64', runner: 'ubuntu-24.04-arm', native: true },
   { target: 'aarch64-apple-darwin', os: 'darwin', arch: 'arm64', runner: 'macos-latest', native: true },
   { target: 'x86_64-apple-darwin', os: 'darwin', arch: 'amd64', runner: 'macos-latest', native: false },
@@ -140,6 +142,8 @@ export function buildCiFilters(apps) {
     "  - 'Cargo.lock'",
     "  - 'apps/sous-docs/pnpm-lock.yaml'",
     "  - '.github/release/pnpm-lock.yaml'",
+    "  - 'apps/sous-realtime/tests/sdk/pnpm-lock.yaml'",
+    "  - 'apps/sous-realtime/tests/sdk/python/requirements.txt'",
     "  - '.github/workflows/ci.yml'",
     'ci_scripts:',
     "  - '.github/scripts/**'",
@@ -170,6 +174,8 @@ export function resolveCiPlan(apps, { eventName, changedKeys }) {
         os: leg.os,
         script: `${app.dir}/scripts/test-e2e.sh`,
         arguments: leg.arguments ?? '',
+        // The folder of the pnpm project that the script needs, if any.
+        pnpm: leg.pnpm ? `${app.dir}/${leg.pnpm}` : '',
       })),
     );
 

@@ -15,8 +15,8 @@ Coding agents use [AGENTS.md](AGENTS.md) as their operating contract. That file 
 ## Prerequisites
 
 - [rustup](https://rustup.rs). [`rust-toolchain.toml`](rust-toolchain.toml) selects the toolchain and components.
-- Docker, for the end-to-end tests of `sous-files`.
-- Node.js 24 or later and pnpm 12, only for the [documentation site](apps/sous-docs/README.md).
+- Docker, for the end-to-end tests.
+- Node.js 24 or later and pnpm 12, only for the [documentation site](apps/sous-docs/README.md) and the [tests of `sous-realtime` with the official SDKs](apps/sous-realtime/tests/sdk/README.md). Those need Python 3.11 or later, too.
 
 ## Local development
 
@@ -68,7 +68,7 @@ The `apps/*` glob in the root `Cargo.toml` picks it up, and the new crate inheri
 - the documentation site, as in [Adding an app](apps/sous-docs/README.md#adding-an-app) there
 - [`labels.yml`](.github/labels.yml), [`pr-labeler.yml`](.github/pr-labeler.yml) and the [issue templates](.github/ISSUE_TEMPLATE)
 
-[CI](.github/workflows/ci.yml) and [Release](.github/workflows/release.yml) discover every crate under `apps/*/Cargo.toml` automatically, so adding a new app needs no edits to those workflows. If the app has end-to-end tests in `apps/<name>/scripts/test-e2e.sh`, CI runs them automatically (add `apps/<name>/scripts/e2e-matrix.json` for multiple matrix legs). If it has a `Dockerfile`, Release publishes a multi-arch image to GHCR (and attaches GPL sources if the Dockerfile defines a `gpl-sources` stage). Optional per-app release overrides live in `apps/<name>/release.json` (`binaries`, `docker`, `targets`), and an optional custom binary smoke check in `apps/<name>/scripts/smoke-binary.sh`.
+[CI](.github/workflows/ci.yml) and [Release](.github/workflows/release.yml) discover every crate under `apps/*/Cargo.toml` automatically, so a new app needs no edits there, unless it has lock files of its own. Two things are listed by hand: the folder of a `Dockerfile` in [`dependabot.yml`](.github/dependabot.yml), and lock files of the app's own, such as those of its tests, in `dependabot.yml`, in the dependency scan in `ci.yml` and in the `security` filter in [`discover-apps.mjs`](.github/scripts/discover-apps.mjs). If the app has end-to-end tests in `apps/<name>/scripts/test-e2e.sh`, CI runs them automatically (add `apps/<name>/scripts/e2e-matrix.json` for multiple matrix legs, and name the folder of a pnpm project there as `pnpm` when the script needs one). If it has a `Dockerfile`, Release publishes a multi-arch image to GHCR (and attaches GPL sources if the Dockerfile defines a `gpl-sources` stage). Optional per-app release overrides live in `apps/<name>/release.json` (`binaries`, `docker`, `targets`), and an optional custom binary smoke check in `apps/<name>/scripts/smoke-binary.sh`.
 
 When two apps need the same dependency, declare it once under `[workspace.dependencies]` in the root `Cargo.toml` and reference it from each app with `<crate>.workspace = true`.
 

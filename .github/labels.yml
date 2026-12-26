@@ -23,6 +23,9 @@
 - name: 'app: sous-files'
   color: 'c4532b'
   description: The server for bucket uploads
+- name: 'app: sous-realtime'
+  color: 'e0912f'
+  description: The server for real-time messages
 - name: 'app: sous-docs'
   color: '8a4b2d'
   description: The documentation site

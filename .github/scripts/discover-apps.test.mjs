@@ -48,13 +48,13 @@ describe('parseCargoPackage', () => {
 });
 
 describe('discoverApps', () => {
-  it('discovers sous-files and sous-docs in this repository', () => {
+  it('discovers every app in this repository', () => {
     const apps = discoverApps(REPO_ROOT);
     assert.deepEqual(
       apps.map((a) => a.name),
-      ['sous-files', 'sous-docs'],
+      ['sous-files', 'sous-realtime', 'sous-docs'],
     );
-    const files = apps[0];
+    const [files, realtime, docs] = apps;
     assert.equal(files.kind, 'rust');
     assert.equal(files.hasDockerfile, true);
     assert.equal(files.hasGplSources, true);
@@ -63,7 +63,13 @@ describe('discoverApps', () => {
     assert.equal(files.release.docker, true);
     assert.equal(files.release.targets.length, DEFAULT_BINARY_TARGETS.length);
 
-    const docs = apps[1];
+    assert.equal(realtime.kind, 'rust');
+    assert.equal(realtime.hasDockerfile, true);
+    assert.equal(realtime.hasGplSources, false);
+    assert.equal(realtime.e2e.length, 4);
+    assert.equal(realtime.release.binaries, true);
+    assert.equal(realtime.release.docker, true);
+
     assert.equal(docs.kind, 'docs');
     assert.equal(docs.release.binaries, false);
     assert.equal(docs.release.docker, false);
@@ -117,6 +123,16 @@ describe('discoverApps', () => {
   });
 });
 
+describe('DEFAULT_BINARY_TARGETS', () => {
+  it('builds Linux programs for the glibc of Ubuntu 24.04', () => {
+    const linux = DEFAULT_BINARY_TARGETS.filter((target) => target.os === 'linux');
+    assert.deepEqual(
+      linux.map((target) => target.runner),
+      ['ubuntu-24.04', 'ubuntu-24.04-arm'],
+    );
+  });
+});
+
 describe('resolveCiPlan', () => {
   const apps = [
     {
@@ -129,7 +145,7 @@ describe('resolveCiPlan', () => {
       name: 'sous-realtime',
       kind: 'rust',
       dir: 'apps/sous-realtime',
-      e2e: [{ label: 'default', os: 'ubuntu-latest', arguments: '' }],
+      e2e: [{ label: 'default', os: 'ubuntu-latest', arguments: '', pnpm: 'tests/sdk' }],
     },
     {
       name: 'sous-docs',
@@ -161,6 +177,7 @@ describe('resolveCiPlan', () => {
         os: 'ubuntu-latest',
         script: 'apps/sous-realtime/scripts/test-e2e.sh',
         arguments: '',
+        pnpm: 'apps/sous-realtime/tests/sdk',
       },
     ]);
     assert.equal(plan.docs, false);

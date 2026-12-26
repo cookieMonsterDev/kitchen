@@ -1,0 +1,73 @@
+[package]
+name = "sous-realtime"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+# The library that reqwest uses for TLS.
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
+axum = { workspace = true, features = ["json", "matched-path"] }
+base64.workspace = true
+bytes = { workspace = true, features = ["serde"] }
+form_urlencoded = "1.2.3"
+futures-util.workspace = true
+hex.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["service", "tokio"] }
+jiff = { workspace = true, features = ["std", "serde"] }
+opentelemetry = { workspace = true, features = ["trace", "metrics"] }
+opentelemetry-appender-tracing.workspace = true
+opentelemetry-http = { workspace = true, features = ["reqwest"] }
+opentelemetry-otlp = { workspace = true, features = ["http-proto", "logs"] }
+opentelemetry_sdk = { workspace = true, features = ["trace", "metrics", "logs"] }
+percent-encoding.workspace = true
+prost.workspace = true
+redis = { version = "1.8.5", default-features = false, features = ["aio", "tokio-rustls-comp", "script"] }
+regex = "1.13.2"
+reqwest = { workspace = true, features = ["json", "rustls"] }
+rustix = { workspace = true, features = ["process", "system", "thread"] }
+rustls-pki-types = "1.16.0"
+serde = { workspace = true, features = ["rc"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+sha1 = "0.11.0"
+sha2.workspace = true
+slab = "0.4.12"
+socket2 = { version = "0.6.7", features = ["all"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "signal", "net", "time", "sync", "io-util"] }
+tokio-util = { workspace = true, features = ["rt"] }
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "json", "env-filter", "smallvec", "tracing-log"] }
+uuid = { workspace = true, features = ["v4", "fast-rng", "serde"] }
+
+[dev-dependencies]
+axum = { workspace = true, features = ["http1", "tokio"] }
+hdrhistogram = { version = "7.6.0", default-features = false }
+httparse = "1.10.1"
+mio = { version = "1.2.6", features = ["net", "os-poll"] }
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+tokio-tungstenite = "0.30.0"
+
+[[bench]]
+name = "load"
+harness = false
+
+[[bench]]
+name = "compare"
+harness = false
+
+# Cargo does not run the unit tests of benchmarks without a harness.
+[[test]]
+name = "load-generator"
+path = "benches/load/unit_tests.rs"
+
+[[test]]
+name = "compare-servers"
+path = "benches/compare/unit_tests.rs"

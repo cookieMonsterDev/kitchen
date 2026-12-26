@@ -5,6 +5,10 @@
   - changed-files:
       - any-glob-to-any-file: 'apps/sous-files/**'
 
+'app: sous-realtime':
+  - changed-files:
+      - any-glob-to-any-file: 'apps/sous-realtime/**'
+
 'app: sous-docs':
   - changed-files:
       - any-glob-to-any-file: 'apps/sous-docs/**'
