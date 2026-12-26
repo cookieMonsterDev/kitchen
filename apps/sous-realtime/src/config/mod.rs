@@ -8,7 +8,6 @@ mod namespaces;
 mod origins;
 mod redis;
 mod status;
-mod telemetry;
 mod tokens;
 mod webhook;
 
@@ -20,6 +19,7 @@ use std::{
 };
 
 use kitchen_config::{ConfigError, EnvReader, listen_addr};
+use kitchen_telemetry::TelemetryConfig;
 use rustix::system::uname;
 use tracing_subscriber::EnvFilter;
 
@@ -35,7 +35,6 @@ pub use namespaces::{
 pub use origins::AllowedOrigins;
 pub use redis::RedisSettings;
 pub use status::{OFFLINE, StatusSettings};
-pub use telemetry::TelemetryConfig;
 pub use tokens::{KeySource, TokenRules, TokenSettings};
 pub use webhook::WebhookSettings;
 
@@ -140,7 +139,7 @@ impl Config {
         }
         let limits = Limits::read(&mut env);
         let log_filter = env.parsed("LOG", EnvFilter::new("info"));
-        let telemetry = telemetry::read(&mut env);
+        let telemetry = TelemetryConfig::read(&mut env);
         let timeouts = timeouts(&mut env);
 
         let (problems, unknown_variables) = env.finish();

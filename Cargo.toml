@@ -8,10 +8,10 @@ edition = "2024"
 license = "MIT"
 publish = false
 
-# Dependencies that apps and packages share. Each names the features that it needs.
+# Dependencies that apps and packages share, and all crates of OpenTelemetry, whose versions must
+# match. Each app and package names the features that it needs.
 [workspace.dependencies]
 anyhow = "1.0.105"
-async-trait = "0.1.92"
 axum = { version = "0.8.9", default-features = false }
 base64 = "0.23.1"
 bytes = "1.12.2"
@@ -22,6 +22,7 @@ hyper-util = "0.1.22"
 jiff = { version = "1.1.1", default-features = false }
 kitchen-config = { path = "packages/config" }
 kitchen-http = { path = "packages/http" }
+kitchen-telemetry = { path = "packages/telemetry" }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-appender-tracing = "0.33.1"
 opentelemetry-http = { version = "0.33.1", default-features = false }

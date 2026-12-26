@@ -25,7 +25,7 @@ use crate::{
     recipes::Recipes,
     storage::Buckets,
     store::Store,
-    telemetry::{Telemetry, record_request},
+    telemetry::Telemetry,
 };
 use admission::{Admission, admit, admit_sender};
 use error::ApiError;
@@ -73,9 +73,8 @@ pub fn router(store: Store, buckets: Arc<Buckets>, config: ApiConfig) -> Router 
         .route_layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Covers only the routes above: probes must work without a key and under load.
         .route_layer(from_fn_with_state(Arc::clone(&api), admit))
-        .merge(bucket_events)
-        .route_layer(from_fn_with_state(config.telemetry, record_request))
-        .with_state(api);
+        .merge(bucket_events);
+    let routes = config.telemetry.record_requests(routes).with_state(api);
     add_health(routes, store)
 }
 

@@ -1,5 +1,5 @@
-//! What all requests share that the server itself sends: to the backend, to an identity provider and
-//! to a collector.
+//! What all requests share that the server itself sends: to the backend and to an identity
+//! provider.
 
 use std::time::Duration;
 

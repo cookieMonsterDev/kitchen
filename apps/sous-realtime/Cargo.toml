@@ -7,10 +7,9 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-async-trait.workspace = true
 # The library that reqwest uses for TLS.
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
-axum = { workspace = true, features = ["json", "matched-path"] }
+axum = { workspace = true, features = ["json"] }
 base64.workspace = true
 bytes = { workspace = true, features = ["serde"] }
 form_urlencoded = "1.2.3"
@@ -20,12 +19,8 @@ hyper-util = { workspace = true, features = ["service", "tokio"] }
 jiff = { workspace = true, features = ["std", "serde"] }
 kitchen-config.workspace = true
 kitchen-http.workspace = true
+kitchen-telemetry.workspace = true
 opentelemetry = { workspace = true, features = ["trace", "metrics"] }
-opentelemetry-appender-tracing.workspace = true
-opentelemetry-http = { workspace = true, features = ["reqwest"] }
-opentelemetry-otlp = { workspace = true, features = ["http-proto", "logs"] }
-opentelemetry_sdk = { workspace = true, features = ["trace", "metrics", "logs"] }
-percent-encoding.workspace = true
 prost.workspace = true
 redis = { version = "1.8.5", default-features = false, features = ["aio", "tokio-rustls-comp", "script"] }
 regex = "1.13.2"
@@ -42,7 +37,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "net", "time", "sync", "io-util"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
-tracing-subscriber = { workspace = true, features = ["fmt", "json", "env-filter", "smallvec", "tracing-log"] }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid = { workspace = true, features = ["v4", "fast-rng", "serde"] }
 
 [dev-dependencies]
@@ -50,8 +45,9 @@ axum = { workspace = true, features = ["http1", "tokio"] }
 hdrhistogram = { version = "7.6.0", default-features = false }
 hex.workspace = true
 httparse = "1.10.1"
+kitchen-telemetry = { workspace = true, features = ["testing"] }
 mio = { version = "1.2.6", features = ["net", "os-poll"] }
-opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "trace"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "test-util"] }
 tokio-tungstenite = "0.30.0"

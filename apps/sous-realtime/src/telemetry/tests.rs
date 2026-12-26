@@ -1,46 +1,24 @@
 //! What reaches a local collector. These tests have a runtime with a single thread, as the server.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 use axum::{
-    Router,
-    body::{Body, Bytes},
-    extract::{Path, State},
-    http::{HeaderMap, Request, StatusCode},
-    routing::post,
+    body::Body,
+    http::{Request, StatusCode},
 };
 use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
 use jiff::Timestamp;
-use opentelemetry_otlp::{LogExporter, MetricExporter, SpanExporter, WithExportConfig};
-use opentelemetry_proto::tonic::{
-    collector::{
-        logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
-        trace::v1::ExportTraceServiceRequest,
-    },
-    common::v1::{KeyValue, any_value::Value},
-    metrics::v1::{NumberDataPoint, metric::Data, number_data_point},
-    trace::v1::{Span, span::SpanKind, status::StatusCode as SpanStatus},
-};
-use prost::Message;
+use kitchen_telemetry::testing::{Collector, export_logs, traceparent_of};
+use opentelemetry_proto::tonic::trace::v1::{span::SpanKind, status::StatusCode as SpanStatus};
 use sha2::{Digest, Sha256};
-use tokio::net::TcpListener;
 use tracing::info;
-use tracing_subscriber::layer::SubscriberExt;
 
-use super::{
-    Telemetry, current_traceparent,
-    export::{Connection, Exporters},
-    testing::{collect_logs, serve, url_of},
-};
+use super::{APP, Telemetry, current_traceparent};
 use crate::{
     api::Api,
     codes::{ClientError, Disconnect},
-    config::{self, RedisSettings, TelemetryConfig, WebhookSettings},
+    config::{self, RedisSettings, WebhookSettings},
     node::{Event, Inbox, Node, PublishOptions, Subject, testing},
     outgoing,
     webhooks::Webhooks,
@@ -54,8 +32,8 @@ const PUBLICATION: &str = r#"{"channel":"private-channel","data":"private-data"}
 #[tokio::test]
 async fn records_requests_and_backend_calls_as_spans() {
     let collector = Collector::start().await;
-    let telemetry = collector.telemetry();
-    let _logs = collect_logs(tracing_subscriber::registry().with(telemetry.log_layer()));
+    let telemetry = Telemetry::new(collector.telemetry(&APP));
+    let _logs = export_logs(&telemetry.shared);
     let server = Server::new(&telemetry);
     assert_eq!(server.call(publication()).await, StatusCode::OK);
     assert_eq!(server.call(probe("live")).await, StatusCode::OK);
@@ -74,19 +52,17 @@ async fn records_requests_and_backend_calls_as_spans() {
         names,
         ["POST /api/publish", "backend connect", "backend rpc"]
     );
-    let request = &spans["POST /api/publish"];
+    let request = &spans["POST /api/publish"][0];
     assert_eq!(request.kind(), SpanKind::Server);
     assert_eq!(hex::encode(&request.trace_id), TRACE_ID);
     assert_eq!(hex::encode(&request.parent_span_id), CALLER_SPAN_ID);
-    let call = &spans["backend connect"];
+    let call = &spans["backend connect"][0];
     assert_eq!(call.kind(), SpanKind::Client);
-    let (trace_id, span_id) = (hex::encode(&call.trace_id), hex::encode(&call.span_id));
-    let traceparent = format!("00-{trace_id}-{span_id}-01");
-    assert_eq!(sent_headers["traceparent"], traceparent);
-    assert_ne!(trace_id, TRACE_ID);
+    assert_eq!(sent_headers["traceparent"], traceparent_of(call));
+    assert_ne!(hex::encode(&call.trace_id), TRACE_ID);
 
     let has_failed = |name: &str| {
-        let status = spans[name].status.as_ref();
+        let status = spans[name][0].status.as_ref();
         status.is_some_and(|status| status.code() == SpanStatus::Error)
     };
     assert!(has_failed("backend rpc"));
@@ -99,7 +75,7 @@ async fn records_requests_and_backend_calls_as_spans() {
 #[tokio::test]
 async fn exports_the_numbers_of_all_shards_with_few_attributes() {
     let collector = Collector::start().await;
-    let telemetry = collector.telemetry();
+    let telemetry = Telemetry::new(collector.telemetry(&APP));
     let server = Server::new(&telemetry);
     let node = &server.node;
     telemetry.observe(node);
@@ -223,7 +199,7 @@ async fn exports_the_numbers_of_all_shards_with_few_attributes() {
 #[tokio::test]
 async fn measures_redis_and_the_backend() {
     let collector = Collector::start().await;
-    let telemetry = collector.telemetry();
+    let telemetry = Telemetry::new(collector.telemetry(&APP));
     let nobody = "127.0.0.1:1";
     let settings = WebhookSettings {
         url: format!("http://{nobody}/private").parse().unwrap(),
@@ -284,7 +260,7 @@ async fn measures_redis_and_the_backend() {
 #[tokio::test]
 async fn measures_requests_by_method_and_status() {
     let collector = Collector::start().await;
-    let telemetry = collector.telemetry();
+    let telemetry = Telemetry::new(collector.telemetry(&APP));
     let server = Server::new(&telemetry);
     let request = |method: &str, path: &str, body: &str| {
         let request = Request::builder().method(method).uri(path);
@@ -328,8 +304,8 @@ async fn measures_requests_by_method_and_status() {
 #[tokio::test]
 async fn exports_nothing_private() {
     let collector = Collector::start().await;
-    let telemetry = collector.telemetry();
-    let _logs = collect_logs(tracing_subscriber::registry().with(telemetry.log_layer()));
+    let telemetry = Telemetry::new(collector.telemetry(&APP));
+    let _logs = export_logs(&telemetry.shared);
     let server = Server::new(&telemetry);
     telemetry.observe(&server.node);
     server.node.join("private-channel", 0);
@@ -338,18 +314,7 @@ async fn exports_nothing_private() {
     info!(target: "library", "private message");
     telemetry.shutdown().await;
 
-    let requests = collector.requests.lock().unwrap();
-    let kinds: BTreeSet<_> = requests.iter().map(|(kind, ..)| kind.as_str()).collect();
-    assert_eq!(kinds, BTreeSet::from(["logs", "metrics", "traces"]));
-    for (kind, headers, body) in &*requests {
-        assert_eq!(headers["x-token"], "collector-token");
-        let body = String::from_utf8_lossy(body);
-        assert!(body.contains("service.name"), "{kind}");
-        assert!(body.contains("sous-realtime"), "{kind}");
-        for private in ["private", "collector-token"] {
-            assert!(!body.contains(private), "{kind} contains {private}");
-        }
-    }
+    collector.assert_nothing_private(&APP, &["private"]);
 }
 
 #[tokio::test]
@@ -362,30 +327,7 @@ async fn does_nothing_when_it_is_off() {
     let call = telemetry.record_backend_call("connect", async { Ok::<_, ()>(1) });
     assert_eq!(call.await, Ok(1));
     assert_eq!(current_traceparent(), None);
-    assert!(
-        telemetry
-            .log_layer::<tracing_subscriber::Registry>()
-            .is_none()
-    );
     telemetry.shutdown().await;
-}
-
-#[tokio::test]
-async fn stops_in_time_without_a_working_collector() {
-    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let silent_url = url_of(&silent);
-    let stop = async |url: &str| {
-        let telemetry = Telemetry::new(exporters_to(url));
-        let server = Server::new(&telemetry);
-        telemetry.observe(&server.node);
-        assert_eq!(server.call(publication()).await, StatusCode::OK);
-        let started_at = Instant::now();
-        telemetry.shutdown().await;
-        started_at.elapsed()
-    };
-    let (refused, unanswered) = tokio::join!(stop("http://127.0.0.1:1"), stop(&silent_url));
-    assert!(refused < Duration::from_secs(4), "{refused:?}");
-    assert!(unanswered < Duration::from_secs(7), "{unanswered:?}");
 }
 
 /// The server API of a node without clients.
@@ -431,157 +373,4 @@ fn publication() -> Request<Body> {
 fn probe(name: &str) -> Request<Body> {
     let request = Request::get(format!("/health/{name}"));
     request.body(Body::empty()).unwrap()
-}
-
-fn exporters_to(url: &str) -> Exporters {
-    let connection = Connection::new(&TelemetryConfig {
-        headers: vec![("x-token".to_owned(), "collector-token".to_owned())],
-    })
-    .unwrap();
-    Exporters {
-        traces: connection
-            .apply("traces", SpanExporter::builder().with_http())
-            .with_endpoint(format!("{url}/v1/traces"))
-            .build()
-            .ok(),
-        metrics: connection
-            .apply("metrics", MetricExporter::builder().with_http())
-            .with_endpoint(format!("{url}/v1/metrics"))
-            .build()
-            .ok(),
-        logs: connection
-            .apply("logs", LogExporter::builder().with_http())
-            .with_endpoint(format!("{url}/v1/logs"))
-            .build()
-            .ok(),
-    }
-}
-
-type Requests = Arc<Mutex<Vec<(String, HeaderMap, Bytes)>>>;
-
-struct Collector {
-    url: String,
-    requests: Requests,
-}
-
-struct Metric {
-    unit: String,
-    kind: &'static str,
-    /// The attributes and the value of each.
-    series: BTreeSet<String>,
-}
-
-impl Collector {
-    async fn start() -> Self {
-        let requests = Requests::default();
-        let router = Router::new()
-            .route(
-                "/v1/{kind}",
-                post(
-                    async |State(requests): State<Requests>,
-                           Path(kind): Path<String>,
-                           headers: HeaderMap,
-                           body: Bytes| {
-                        requests.lock().unwrap().push((kind, headers, body));
-                    },
-                ),
-            )
-            .with_state(Arc::clone(&requests));
-        Self {
-            url: serve(router).await,
-            requests,
-        }
-    }
-
-    fn telemetry(&self) -> Telemetry {
-        Telemetry::new(exporters_to(&self.url))
-    }
-
-    fn exported<T: Message + Default>(&self, kind: &str) -> Vec<T> {
-        let requests = self.requests.lock().unwrap();
-        requests
-            .iter()
-            .filter(|(path, ..)| path == kind)
-            .map(|(_, _, body)| T::decode(body.clone()).unwrap())
-            .collect()
-    }
-
-    /// By name.
-    fn spans(&self) -> BTreeMap<String, Span> {
-        self.exported::<ExportTraceServiceRequest>("traces")
-            .into_iter()
-            .flat_map(|request| request.resource_spans)
-            .flat_map(|resource| resource.scope_spans)
-            .flat_map(|scope| scope.spans)
-            .map(|span| (span.name.clone(), span))
-            .collect()
-    }
-
-    /// The IDs of the spans to which the messages belong.
-    fn logs(&self) -> BTreeMap<String, Vec<u8>> {
-        self.exported::<ExportLogsServiceRequest>("logs")
-            .into_iter()
-            .flat_map(|request| request.resource_logs)
-            .flat_map(|resource| resource.scope_logs)
-            .flat_map(|scope| scope.log_records)
-            .map(|record| (text(record.body.unwrap().value), record.span_id))
-            .collect()
-    }
-
-    /// The metrics of the last export, by name.
-    fn metrics(&self) -> BTreeMap<String, Metric> {
-        let exports = self.exported::<ExportMetricsServiceRequest>("metrics");
-        let last = exports.into_iter().next_back().unwrap();
-        last.resource_metrics
-            .into_iter()
-            .flat_map(|resource| resource.scope_metrics)
-            .flat_map(|scope| scope.metrics)
-            .map(|metric| {
-                let (kind, series) = match metric.data.unwrap() {
-                    Data::Gauge(gauge) => ("gauge", numbers(gauge.data_points)),
-                    Data::Sum(sum) if sum.is_monotonic => ("counter", numbers(sum.data_points)),
-                    Data::Sum(sum) => ("level", numbers(sum.data_points)),
-                    Data::Histogram(histogram) => {
-                        let points = histogram.data_points.into_iter();
-                        let series = points.map(|p| series(p.attributes, p.count));
-                        ("histogram", series.collect())
-                    }
-                    other => panic!("{} is {other:?}", metric.name),
-                };
-                let unit = metric.unit;
-                (metric.name, Metric { unit, kind, series })
-            })
-            .collect()
-    }
-}
-
-fn numbers(points: Vec<NumberDataPoint>) -> BTreeSet<String> {
-    let points = points.into_iter().map(|point| {
-        let Some(number_data_point::Value::AsInt(value)) = point.value else {
-            panic!("not a whole number: {point:?}");
-        };
-        series(point.attributes, value)
-    });
-    points.collect()
-}
-
-fn series(attributes: Vec<KeyValue>, value: impl ToString) -> String {
-    let mut parts: Vec<_> = attributes
-        .into_iter()
-        .map(|attribute| {
-            let value = text(attribute.value.unwrap().value);
-            format!("{}={value}", attribute.key)
-        })
-        .collect();
-    parts.sort();
-    parts.push(value.to_string());
-    parts.join(" ")
-}
-
-fn text(value: Option<Value>) -> String {
-    match value {
-        Some(Value::StringValue(text)) => text,
-        Some(Value::IntValue(number)) => number.to_string(),
-        other => panic!("unexpected value {other:?}"),
-    }
 }

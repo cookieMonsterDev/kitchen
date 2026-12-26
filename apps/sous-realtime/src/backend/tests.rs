@@ -15,6 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, post},
 };
+use kitchen_telemetry::testing::{Logs, serve};
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
@@ -25,10 +26,7 @@ use tokio::{
 use uuid::uuid;
 
 use super::*;
-use crate::{
-    access::{Credentials, Overrides},
-    telemetry::testing::{Logs, serve},
-};
+use crate::access::{Credentials, Overrides};
 
 const METHODS: [&str; 6] = [
     "connect",

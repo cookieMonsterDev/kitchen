@@ -5,7 +5,6 @@ mod buckets;
 mod database;
 mod processing;
 mod recipes;
-mod telemetry;
 mod webhook;
 
 use std::{
@@ -14,6 +13,7 @@ use std::{
 };
 
 use kitchen_config::{ConfigError, EnvReader, listen_addr};
+use kitchen_telemetry::TelemetryConfig;
 use tracing_subscriber::EnvFilter;
 
 use crate::recipes::Recipes;
@@ -24,7 +24,6 @@ pub use database::DatabaseConfig;
 #[cfg(test)]
 pub use processing::ClassSettings;
 pub use processing::{ProcessingSettings, Role};
-pub use telemetry::TelemetryConfig;
 pub use webhook::WebhookConfig;
 
 /// What the names of all variables start with.
@@ -98,7 +97,7 @@ impl Config {
         let temp_dir = processing::temp_dir(&mut env);
         let max_concurrent_requests = env.parsed("MAX_CONCURRENT_REQUESTS", non_zero(1024)).get();
         let lease_duration = seconds(env.parsed("LEASE_SECONDS", non_zero(30)));
-        let telemetry = telemetry::read(&mut env);
+        let telemetry = TelemetryConfig::read(&mut env);
         let log_filter = env.parsed("LOG", EnvFilter::new("info"));
         let shutdown_timeout =
             Duration::from_secs(env.parsed("SHUTDOWN_TIMEOUT_SECONDS", 30_u32).into());
@@ -210,6 +209,9 @@ mod tests {
         assert_eq!(config.shutdown_timeout, Duration::from_secs(30));
         assert_eq!(config.role, Role::All);
         assert!(config.recipes.0.is_empty());
+        assert!(config.telemetry.is_none());
+        let with_telemetry = load(&[("OTEL_ENABLED", "true")]).unwrap();
+        assert!(with_telemetry.telemetry.is_some());
     }
 
     #[test]
@@ -573,49 +575,6 @@ mod tests {
             message.contains("recipe photo: needs at least one"),
             "{message}"
         );
-    }
-
-    #[test]
-    fn reads_telemetry_headers_only_for_enabled_telemetry() {
-        let headers = "Authorization=Basic%20aHVudGVyMg==, x-team = a%2Cb ,";
-        assert!(load(&[]).unwrap().telemetry.is_none());
-        let is_ignored = load(&[("OTEL_HEADERS", headers)])
-            .unwrap()
-            .telemetry
-            .is_none();
-        assert!(is_ignored);
-
-        let config = load(&[("OTEL_ENABLED", "true"), ("OTEL_HEADERS", headers)]).unwrap();
-        let headers: Vec<_> = config
-            .telemetry
-            .as_ref()
-            .unwrap()
-            .headers
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.expose()))
-            .collect();
-        let expected = [("authorization", "Basic aHVudGVyMg=="), ("x-team", "a,b")];
-        assert_eq!(headers, expected);
-    }
-
-    #[test]
-    fn rejects_invalid_telemetry_settings_without_quoting_them() {
-        for headers in [
-            "hunter2",
-            "=hunter2",
-            "x-token=",
-            "x token=hunter2",
-            "x-token=hunter2%0A",
-            "x-token=hunter2%FF",
-        ] {
-            let message = problem(&[("OTEL_ENABLED", "true"), ("OTEL_HEADERS", headers)]);
-            assert!(
-                message.contains("SOUS_FILES_OTEL_HEADERS must"),
-                "{message}"
-            );
-        }
-        let message = problem(&[("OTEL_ENABLED", "yes")]);
-        assert!(message.contains("SOUS_FILES_OTEL_ENABLED is"), "{message}");
     }
 
     #[test]
