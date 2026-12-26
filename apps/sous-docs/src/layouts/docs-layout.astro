@@ -38,7 +38,10 @@ const hasCharts = hasChartContainers(content);
         <AppSwitcher app={app} />
       </div>
       {/* Without scroll anchoring, which moves the list by a pixel when the web font arrives. */}
-      <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-1 [overflow-anchor:none]" data-app={app.id}>
+      <div
+        class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-1 [overflow-anchor:none] [scrollbar-gutter:stable]"
+        data-app={app.id}
+      >
         <DocsSidebar app={app} />
       </div>
       {/* Runs before the first paint, so that the list stays where it was on the page before. */}
@@ -46,41 +49,54 @@ const hasCharts = hasChartContainers(content);
         (() => {
           const list = document.currentScript.previousElementSibling;
           const key = `sidebar-scroll:${list.dataset.app}`;
-          list.scrollTop = Number(sessionStorage.getItem(key));
-          const box = list.getBoundingClientRect();
-          const current = list.querySelector('[aria-current="page"]').getBoundingClientRect();
-          if (current.top < box.top || current.bottom > box.bottom) {
-            list.scrollTop += current.top - box.top - box.height / 2;
+          try {
+            list.scrollTop = Number(sessionStorage.getItem(key));
+          } catch {}
+          const currentEl = list.querySelector('[aria-current="page"]');
+          if (currentEl) {
+            const box = list.getBoundingClientRect();
+            const current = currentEl.getBoundingClientRect();
+            if (current.top < box.top || current.bottom > box.bottom) {
+              list.scrollTop += current.top - box.top - box.height / 2;
+            }
           }
-          addEventListener('pagehide', () => sessionStorage.setItem(key, list.scrollTop));
+          addEventListener('pagehide', () => {
+            try {
+              sessionStorage.setItem(key, list.scrollTop);
+            } catch {}
+          });
         })();
       </script>
     </div>
     <main
       id="main-content"
       tabindex="-1"
-      class="mx-auto w-full max-w-4xl min-w-0 px-4 pt-8 pb-16 sm:px-6 2xl:max-w-5xl"
+      class="mx-auto w-full max-w-4xl min-w-0 px-4 pt-8 pb-16 sm:px-6 2xl:max-w-5xl min-[120rem]:max-w-6xl"
     >
-      <details class="docs-disclosure border-border mb-8 rounded-lg border px-4 py-2 xl:hidden">
-        <summary class="cursor-pointer text-sm font-medium">
-          On this page
-          <ChevronDown className="chevron" aria-hidden="true" />
-        </summary>
-        <nav class="pt-3 pb-2" aria-label="On this page">
-          <TableOfContents headings={headings} />
-        </nav>
-      </details>
+      {headings.length > 0 && (
+        <details class="docs-disclosure border-border mb-8 rounded-lg border xl:hidden">
+          <summary class="min-h-11 cursor-pointer px-4 py-2.5 text-sm font-medium">
+            On this page
+            <ChevronDown className="chevron" aria-hidden="true" />
+          </summary>
+          <nav class="px-4 pt-1 pb-3" aria-label="On this page">
+            <TableOfContents headings={headings} />
+          </nav>
+        </details>
+      )}
       <Fragment set:html={content} />
       {hasCharts && <MarkdownCharts />}
       <PrevNext prev={prev} next={next} />
     </main>
     <div class="docs-column w-60 overflow-y-auto overscroll-contain px-3 max-xl:hidden">
-      <nav aria-labelledby="page-contents">
-        <h2 id="page-contents" class="text-muted-foreground mb-2 text-xs font-medium tracking-wide uppercase">
-          On this page
-        </h2>
-        <TableOfContents headings={headings} />
-      </nav>
+      {headings.length > 0 && (
+        <nav aria-labelledby="page-contents">
+          <h2 id="page-contents" class="text-muted-foreground mb-2 text-xs font-medium tracking-wide uppercase">
+            On this page
+          </h2>
+          <TableOfContents headings={headings} />
+        </nav>
+      )}
     </div>
   </div>
   <CopyCode client:load />
@@ -104,17 +120,48 @@ const hasCharts = hasChartContainers(content);
     const observer = new IntersectionObserver(markCurrentHeading, { rootMargin: `-${OFFSET}px 0px 0px` });
     headings.forEach((heading) => observer.observe(heading));
 
-    /** What scrolls sideways needs focus, so that the arrow keys can scroll it. */
+    /** What scrolls sideways needs focus and edge fades so clipped columns stay discoverable. */
     function makeOverflowScrollable(): void {
+      const syncFade = (wrap: HTMLElement, table: HTMLElement) => {
+        const left = table.scrollLeft > 1 ? 'true' : 'false';
+        const right = table.scrollLeft + table.clientWidth < table.scrollWidth - 1 ? 'true' : 'false';
+        if (wrap.dataset.scrollFadeLeft !== left) wrap.dataset.scrollFadeLeft = left;
+        if (wrap.dataset.scrollFadeRight !== right) wrap.dataset.scrollFadeRight = right;
+      };
+
+      const tables = [...document.querySelectorAll<HTMLElement>('.prose table')];
+      const tableWraps: Array<{ wrap: HTMLElement; table: HTMLElement }> = [];
+      tables.forEach((table) => {
+        if (table.parentElement?.classList.contains('table-scroll-wrap')) {
+          tableWraps.push({ wrap: table.parentElement, table });
+          return;
+        }
+        const wrap = document.createElement('div');
+        wrap.className = 'table-scroll-wrap';
+        table.replaceWith(wrap);
+        wrap.append(table);
+        table.addEventListener('scroll', () => syncFade(wrap, table), { passive: true });
+        tableWraps.push({ wrap, table });
+      });
+
       const elements = document.querySelectorAll<HTMLElement>('pre.astro-code, .prose table');
       const update = () => {
         elements.forEach((element) => {
-          if (element.scrollWidth > element.clientWidth + 1) element.tabIndex = 0;
-          else element.removeAttribute('tabindex');
+          if (element.scrollWidth > element.clientWidth + 1) {
+            element.tabIndex = 0;
+            if (element.tagName === 'PRE' && !element.hasAttribute('aria-label')) {
+              element.setAttribute('aria-label', 'Code sample');
+            }
+          } else {
+            element.removeAttribute('tabindex');
+          }
         });
+        tableWraps.forEach(({ wrap, table }) => syncFade(wrap, table));
       };
-      const observer = new ResizeObserver(update);
-      elements.forEach((element) => observer.observe(element));
+      const resizeObserver = new ResizeObserver(update);
+      elements.forEach((element) => resizeObserver.observe(element));
+      update();
+      document.fonts.ready.then(update).catch(() => {});
     }
     makeOverflowScrollable();
 

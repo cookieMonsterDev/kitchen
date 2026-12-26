@@ -16,6 +16,8 @@ export function CopyCode() {
 
   useEffect(() => {
     document.querySelectorAll<HTMLElement>('pre.astro-code').forEach((sample) => {
+      if (sample.closest('.copy-block') != null) return;
+      sample.setAttribute('translate', 'no');
       const block = document.createElement('div');
       block.className = 'copy-block';
       sample.replaceWith(block);

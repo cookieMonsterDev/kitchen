@@ -1,8 +1,25 @@
 @import 'tailwindcss';
 @import '@fontsource-variable/geist';
+@import '@fontsource-variable/geist-mono';
 
 /* `prose` styles the rendered Markdown. */
 @plugin "@tailwindcss/typography";
+
+@property --scrollbar-alpha {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 0.7;
+}
+
+/* `--ease-out` deliberately replaces Tailwind's default curve for things that appear or respond
+   to a press; `--ease-drawer` is for panels that slide in. */
+@theme {
+  --font-mono:
+    'Geist Mono Variable', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --shadow-header: 0 8px 16px -12px oklch(0 0 0 / 60%);
+}
 
 @theme inline {
   --font-sans: 'Geist Variable', sans-serif;
@@ -11,11 +28,14 @@
   --color-card: var(--card);
   --color-popover: var(--popover);
   --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
   --color-muted: var(--muted);
   --color-muted-foreground: var(--muted-foreground);
   --color-accent: var(--accent);
   --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
   --color-input: var(--input);
+  --color-scrim: var(--scrim);
   --color-ring: var(--ring);
   --color-sidebar: var(--sidebar);
   --color-sidebar-accent: var(--sidebar-accent);
@@ -35,7 +55,9 @@
   --muted-foreground: oklch(0.75 0.02 55);
   --accent: oklch(0.28 0.045 36);
   --border: oklch(0.9 0.06 45 / 14%);
+  --border-strong: oklch(0.9 0.06 45 / 36%);
   --input: oklch(0.9 0.06 45 / 38%);
+  --scrim: oklch(0 0 0 / 70%);
   --ring: oklch(0.71 0.22 38);
   --sidebar: oklch(0.17 0.014 32);
   --sidebar-accent: oklch(0.26 0.038 36);
@@ -48,10 +70,16 @@
 
 @layer base {
   html {
-    --header-height: 4rem;
+    --header-height: calc(4rem + 1px + env(safe-area-inset-top, 0px));
     color-scheme: dark;
     scroll-padding-top: calc(var(--header-height) + 1.5rem);
-    scrollbar-color: var(--input) transparent;
+  }
+  a,
+  button,
+  summary,
+  label,
+  [role='button'] {
+    touch-action: manipulation;
   }
   body {
     @apply bg-background text-foreground font-sans;
@@ -62,6 +90,40 @@
   }
   #main-content:focus {
     outline: none;
+  }
+
+  /* Thin scrollbar on a transparent track. The thumb stays visible at rest so overflow is
+     discoverable and draggable. */
+  :is(html, .overflow-auto, .overflow-x-auto, .overflow-y-auto, pre.astro-code, .prose table) {
+    --scrollbar-alpha: 0.7;
+    --scrollbar-thumb: color-mix(in oklch, var(--muted-foreground) calc(var(--scrollbar-alpha) * 100%), transparent);
+  }
+  :is(html, .overflow-auto, .overflow-x-auto, .overflow-y-auto, pre.astro-code, .prose table)::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  :is(html, .overflow-auto, .overflow-x-auto, .overflow-y-auto, pre.astro-code, .prose table)::-webkit-scrollbar-track,
+  :is(
+    html,
+    .overflow-auto,
+    .overflow-x-auto,
+    .overflow-y-auto,
+    pre.astro-code,
+    .prose table
+  )::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+  :is(html, .overflow-auto, .overflow-x-auto, .overflow-y-auto, pre.astro-code, .prose table)::-webkit-scrollbar-thumb {
+    background-color: var(--scrollbar-thumb);
+    border: 2px solid transparent;
+    border-radius: 9999px;
+    background-clip: padding-box;
+  }
+  @supports not selector(::-webkit-scrollbar) {
+    :is(html, .overflow-auto, .overflow-x-auto, .overflow-y-auto, pre.astro-code, .prose table) {
+      scrollbar-width: thin;
+      scrollbar-color: var(--scrollbar-thumb) transparent;
+    }
   }
 }
 
@@ -87,11 +149,20 @@ html:not(.js) [data-requires-js] {
   align-items: center;
   justify-content: center;
   border: 1px solid transparent;
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   padding-inline: 1.25rem;
   font-size: 0.875rem;
   font-weight: 500;
   white-space: nowrap;
+  user-select: none;
+  transition:
+    background-color 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    box-shadow 150ms var(--ease-out),
+    scale 150ms var(--ease-out);
+}
+.button:active {
+  scale: 0.97;
 }
 .button-group {
   display: inline-grid;
@@ -114,10 +185,11 @@ html:not(.js) [data-requires-js] {
   box-shadow: 0 0 30px color-mix(in oklch, var(--primary) 48%, transparent);
 }
 .button-outline {
-  border-color: var(--input);
+  border-color: var(--border-strong);
   background: var(--card);
 }
 .button-outline:hover {
+  border-color: var(--input);
   background: var(--accent);
 }
 
@@ -267,7 +339,8 @@ html:not(.js) [data-requires-js] {
 .chevron {
   width: 1rem;
   height: 1rem;
-  transition: rotate 200ms;
+  flex-shrink: 0;
+  transition: rotate 200ms var(--ease-out);
 }
 details[open] > summary .chevron {
   rotate: 180deg;
@@ -284,15 +357,18 @@ details[open] > summary .chevron {
   color: var(--foreground);
   /* Keeps the menu on the screen until its panel has left. */
   transition:
-    display 200ms allow-discrete,
-    overlay 200ms allow-discrete;
+    display 280ms allow-discrete,
+    overlay 280ms allow-discrete;
 }
 .docs-menu[open] {
   display: flex;
 }
+.docs-menu::backdrop {
+  background: var(--scrim);
+}
 .docs-menu-panel {
   translate: -100%;
-  transition: translate 200ms;
+  transition: translate 280ms var(--ease-drawer);
 }
 .docs-menu[open] .docs-menu-panel {
   translate: 0;
@@ -306,16 +382,19 @@ details[open] > summary .chevron {
   max-height: min(32rem, 100dvh - 2rem);
   margin: auto;
   border: 1px solid var(--border);
-  border-radius: 0.875rem;
+  border-radius: var(--radius-xl);
   background: var(--popover);
   color: var(--foreground);
+  box-shadow:
+    inset 0 1px 0 oklch(1 0 0 / 6%),
+    0 24px 64px oklch(0 0 0 / 60%);
 }
 .docs-search-dialog[open] {
   display: flex;
   flex-direction: column;
 }
 .docs-search-dialog::backdrop {
-  background: color-mix(in oklch, var(--background) 72%, transparent);
+  background: var(--scrim);
   backdrop-filter: blur(4px);
 }
 html:has(dialog[open]) {
@@ -353,14 +432,49 @@ html:has(dialog[open]) {
 }
 .prose table {
   display: block;
+  max-width: 100%;
   overflow-x: auto;
 }
 .prose :where(th, td) {
   min-width: 7rem;
+  font-variant-numeric: tabular-nums;
+}
+/* Subtle edge fades when a Markdown table overflows horizontally. */
+.prose .table-scroll-wrap {
+  position: relative;
+  margin-block: 2em;
+  max-width: 100%;
+}
+.prose .table-scroll-wrap > table {
+  margin-block: 0;
+}
+.prose .table-scroll-wrap::before,
+.prose .table-scroll-wrap::after {
+  content: '';
+  pointer-events: none;
+  position: absolute;
+  top: 0;
+  bottom: 0.5rem;
+  z-index: 10;
+  width: 2rem;
+  opacity: 0;
+  transition: opacity 150ms var(--ease-out);
+}
+.prose .table-scroll-wrap::before {
+  left: 0;
+  background: linear-gradient(to right, var(--background), transparent);
+}
+.prose .table-scroll-wrap::after {
+  right: 0;
+  background: linear-gradient(to left, var(--background), transparent);
+}
+.prose .table-scroll-wrap[data-scroll-fade-left='true']::before,
+.prose .table-scroll-wrap[data-scroll-fade-right='true']::after {
+  opacity: 1;
 }
 .prose :not(pre) > code {
   border: 1px solid var(--border);
-  border-radius: 0.375rem;
+  border-radius: var(--radius-md);
   background: var(--card);
   padding: 0.125rem 0.3125rem;
   font-weight: 500;
@@ -374,6 +488,7 @@ html:has(dialog[open]) {
   overflow-wrap: normal;
 }
 .prose pre {
+  max-width: 100%;
   border: 1px solid var(--border);
   background: var(--card) !important;
 }
@@ -404,24 +519,51 @@ html:has(dialog[open]) {
   width: 2rem;
   height: 2rem;
   place-items: center;
-  border-radius: 0.5rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-lg);
   background: var(--card);
   color: var(--muted-foreground);
   cursor: pointer;
+  transition:
+    color 150ms var(--ease-out),
+    background-color 150ms var(--ease-out),
+    border-color 150ms var(--ease-out),
+    scale 150ms var(--ease-out);
+}
+@media (pointer: coarse) {
+  .copy-button {
+    width: 2.5rem;
+    height: 2.5rem;
+  }
 }
 .copy-button:hover {
+  border-color: var(--border);
+  background: var(--muted);
   color: var(--foreground);
+}
+.copy-button:active {
+  scale: 0.97;
 }
 .copy-status {
   position: fixed;
   right: 1rem;
-  bottom: 1rem;
-  z-index: 40;
+  bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
+  z-index: 60;
   border: 1px solid var(--border);
-  border-radius: 0.5rem;
+  border-radius: var(--radius-lg);
   background: var(--popover);
-  padding: 0.75rem 1rem;
+  padding: 0.625rem 1rem;
   font-size: 0.875rem;
+  box-shadow:
+    inset 0 1px 0 oklch(1 0 0 / 6%),
+    0 16px 40px oklch(0 0 0 / 50%);
+  transition:
+    opacity 200ms var(--ease-out),
+    translate 200ms var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    translate: 0 0.5rem;
+  }
 }
 
 /* Between two pages only the article fades. */
@@ -441,13 +583,53 @@ html:not(:has(.docs-menu[open])) #site-header {
   view-transition-name: site-header;
 }
 
+/* Forced colors drop backgrounds and shadows, so anything drawn only with them needs a border or outline. */
+@media (forced-colors: active) {
+  :focus-visible {
+    outline: 2px solid CanvasText !important;
+  }
+  .button {
+    border-color: ButtonText;
+  }
+  :is(
+    [aria-current='page'],
+    [aria-current='location'],
+    [aria-current='true'],
+    [aria-selected='true'],
+    [aria-pressed='true']
+  ) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
-    transition-duration: 0s !important;
-    animation-duration: 0s !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+  .docs-search-dialog::backdrop {
+    backdrop-filter: none;
+  }
+}
+
+/* Inline SVG data-flow diagrams on each app's introduction page (zero JS, respects reduced motion). */
+.diagram-flow {
+  animation: diagram-dash 1.8s linear infinite;
+}
+.diagram-flow-slow {
+  animation-duration: 2.6s;
+}
+.diagram-pulse {
+  animation: notfound-blink 2.4s ease-in-out infinite;
+}
+@keyframes diagram-dash {
+  to {
+    stroke-dashoffset: -22;
   }
 }
 

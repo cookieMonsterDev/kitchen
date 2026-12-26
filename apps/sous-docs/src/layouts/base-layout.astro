@@ -1,6 +1,7 @@
 ---
 import '@/styles/global.css';
 import latinFont from '@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url';
+import latinMonoFont from '@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2?url';
 import { Beer, Hamburger } from 'lucide-react';
 import AppSwitcher from '@/components/app-switcher.astro';
 import { DocsSearch, SearchButton } from '@/components/docs-search';
@@ -46,6 +47,7 @@ const previewImage = absoluteUrl(withBase('/og-image.png'));
     <meta name="twitter:card" content="summary_large_image" />
     {/* Without it the text is first drawn in another font, and moves when this one arrives. */}
     <link rel="preload" href={latinFont} as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href={latinMonoFont} as="font" type="font/woff2" crossorigin />
     <link rel="icon" href={withBase('/logos/kitchen.svg')} type="image/svg+xml" />
     <link rel="apple-touch-icon" href={withBase('/apple-touch-icon.png')} />
     {/* Shows the controls that need JavaScript before the first paint, so that nothing moves. */}
@@ -53,20 +55,22 @@ const previewImage = absoluteUrl(withBase('/og-image.png'));
       document.documentElement.classList.add('js');
     </script>
   </head>
-  <body class="min-h-screen antialiased">
+  <body class="min-h-dvh antialiased">
     <a href="#main-content" class="skip-link">
       Skip to content
     </a>
     <header
       id="site-header"
-      class="border-border bg-background sticky top-0 z-30 flex h-(--header-height) items-center gap-2 border-b px-4 lg:px-6"
+      class="border-border bg-background/85 shadow-header sticky top-0 z-30 flex h-(--header-height) items-center gap-2 border-b px-4 backdrop-blur lg:px-6"
     >
       <button
         type="button"
         id="menu-open"
-        class="hover:bg-muted flex size-11 shrink-0 items-center justify-center rounded-lg lg:hidden"
+        class="hover:bg-muted flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-[background-color,scale] duration-150 ease-out active:scale-97 lg:hidden"
         aria-label="Open documentation menu"
         aria-haspopup="dialog"
+        aria-controls="menu"
+        aria-expanded="false"
         data-requires-js
       >
         <Hamburger className="size-6" aria-hidden="true" />
@@ -90,7 +94,7 @@ const previewImage = absoluteUrl(withBase('/og-image.png'));
         <button
           type="button"
           id="menu-close"
-          class="hover:bg-muted flex size-11 shrink-0 items-center justify-center rounded-lg"
+          class="hover:bg-muted flex size-11 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-[background-color,scale] duration-150 ease-out active:scale-97"
           aria-label="Close documentation menu"
         >
           <Beer className="size-6" aria-hidden="true" />
@@ -98,7 +102,7 @@ const previewImage = absoluteUrl(withBase('/og-image.png'));
         <SearchButton id="menu-search" />
         <GithubLink />
       </div>
-      <div class="docs-menu-panel bg-sidebar min-h-0 flex-1 overflow-y-auto px-4 py-6">
+      <div class="docs-menu-panel bg-sidebar min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-6">
         <AppSwitcher app={app} />
         <DocsSidebar app={app} />
       </div>
@@ -113,12 +117,20 @@ const previewImage = absoluteUrl(withBase('/og-image.png'));
     <slot />
     <script>
       const menu = document.querySelector<HTMLDialogElement>('#menu');
-      document.querySelector('#menu-open')?.addEventListener('click', () => menu?.showModal());
+      const menuOpen = document.querySelector<HTMLButtonElement>('#menu-open');
+      menuOpen?.addEventListener('click', () => {
+        menu?.showModal();
+        menuOpen.setAttribute('aria-expanded', 'true');
+      });
       document.querySelector('#menu-close')?.addEventListener('click', () => menu?.close());
+      menu?.addEventListener('close', () => menuOpen?.setAttribute('aria-expanded', 'false'));
       const search = document.querySelector<HTMLButtonElement>('#search button');
       document.querySelector('#menu-search')?.addEventListener('click', () => search?.click());
       // The sidebar replaces the menu on wide screens.
       matchMedia('(min-width: 64rem)').addEventListener('change', () => menu?.close());
+      window.addEventListener('pageshow', (event) => {
+        if (event.persisted && menu?.open) menu.close();
+      });
     </script>
   </body>
 </html>
