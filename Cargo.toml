@@ -12,6 +12,8 @@ publish = false
 # match. Each app and package names the features that it needs.
 [workspace.dependencies]
 anyhow = "1.0.105"
+# The library that reqwest uses for TLS.
+aws-lc-rs = { version = "1.20.0", default-features = false }
 axum = { version = "0.8.9", default-features = false }
 base64 = "0.23.1"
 bytes = "1.12.2"
@@ -23,6 +25,7 @@ jiff = { version = "1.1.1", default-features = false }
 kitchen-config = { path = "packages/config" }
 kitchen-http = { path = "packages/http" }
 kitchen-telemetry = { path = "packages/telemetry" }
+kitchen-webhooks = { path = "packages/webhooks" }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-appender-tracing = "0.33.1"
 opentelemetry-http = { version = "0.33.1", default-features = false }

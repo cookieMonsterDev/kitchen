@@ -1,18 +1,13 @@
-use base64::{Engine, prelude::BASE64_STANDARD};
 use kitchen_config::EnvReader;
+use kitchen_webhooks::SigningKeys;
 use url::Url;
 
 use super::non_zero;
 
-/// Standard Webhooks asks for keys of 24 to 64 bytes.
-const KEY_BYTES: std::ops::RangeInclusive<usize> = 24..=64;
-
 #[derive(Clone)]
 pub struct WebhookConfig {
     pub url: Url,
-    /// Signing keys. The first is current; the others are still accepted by receivers
-    /// that have not switched yet.
-    pub keys: Vec<Vec<u8>>,
+    pub keys: SigningKeys,
     pub max_concurrent_deliveries: u32,
 }
 
@@ -30,7 +25,7 @@ pub fn read(env: &mut EnvReader) -> Option<WebhookConfig> {
     if url.is_none() {
         env.problem("WEBHOOK_URL", "must be an http or https URL");
     }
-    let keys: Option<Vec<_>> = secrets.split_whitespace().map(decode_key).collect();
+    let keys = SigningKeys::parse(&secrets);
     if keys.is_none() {
         env.problem(
             "WEBHOOK_SECRETS",
@@ -42,11 +37,4 @@ pub fn read(env: &mut EnvReader) -> Option<WebhookConfig> {
         keys: keys?,
         max_concurrent_deliveries,
     })
-}
-
-fn decode_key(secret: &str) -> Option<Vec<u8>> {
-    let key = BASE64_STANDARD
-        .decode(secret.strip_prefix("whsec_")?)
-        .ok()?;
-    KEY_BYTES.contains(&key.len()).then_some(key)
 }
