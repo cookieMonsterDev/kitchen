@@ -130,26 +130,39 @@ pub async fn scripted_bucket(
     provider: Provider,
     script: impl Fn(&str) -> (u16, &'static str) + Clone + Send + Sync + 'static,
 ) -> (Bucket, Requests) {
+    let answer = move |request: &ReceivedRequest| {
+        let (status, body) = script(&request.operation);
+        let etag = crate::testing::file().version.etag;
+        let status = StatusCode::from_u16(status).unwrap();
+        (status, [("etag", etag)], body).into_response()
+    };
+    answering_bucket(provider, answer).await
+}
+
+/// A bucket whose provider answers each request with what `answer` makes of it.
+pub async fn answering_bucket(
+    provider: Provider,
+    answer: impl Fn(&ReceivedRequest) -> Response + Clone + Send + Sync + 'static,
+) -> (Bucket, Requests) {
     let requests = Requests::default();
     let received = requests.clone();
-    let answer = async move |method: Method, uri: Uri, headers: HeaderMap, body: String| {
+    let handle = async move |method: Method, uri: Uri, headers: HeaderMap, body: String| {
         let query = uri.query().unwrap_or_default().to_owned();
         let parameter = ["uploads", "uploadId", "comp"]
             .into_iter()
             .find(|name| query.contains(&format!("{name}=")));
         let words: Vec<_> = [method.as_str()].into_iter().chain(parameter).collect();
         let operation = words.join(" ");
-        let (status, answer) = script(&operation);
-        received.0.lock().unwrap().push(ReceivedRequest {
+        let request = ReceivedRequest {
             operation,
             query,
             headers,
             body,
-        });
-        let etag = crate::testing::file().version.etag;
-        let status = StatusCode::from_u16(status).unwrap();
-        (status, [("etag", etag)], answer)
+        };
+        let response = answer(&request);
+        received.0.lock().unwrap().push(request);
+        response
     };
-    let bucket = bucket_at(provider, Router::new().fallback(answer)).await;
+    let bucket = bucket_at(provider, Router::new().fallback(handle)).await;
     (bucket, requests)
 }

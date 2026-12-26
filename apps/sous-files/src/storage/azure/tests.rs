@@ -131,12 +131,15 @@ async fn reads_the_version_by_its_id_if_it_has_one() {
 }
 
 #[test]
-fn believes_no_file_that_will_change_by_itself() {
+fn believes_no_file_that_changes_by_itself_or_cannot_be_read() {
     for (name, value, is_readable) in [
         ("x-ms-copy-status", "pending", false),
         ("x-ms-copy-status", "success", true),
         ("x-ms-copy-status", "aborted", true),
         ("x-ms-expiry-time", "Thu, 01 Jan 2026 00:00:30 GMT", false),
+        ("x-ms-access-tier", "Archive", false),
+        ("x-ms-access-tier", "Cool", true),
+        ("x-ms-incremental-copy", "true", false),
     ] {
         let mut headers = HeaderMap::new();
         headers.insert("etag", "\"1\"".parse().unwrap());
