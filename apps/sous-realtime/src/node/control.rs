@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use tokio_util::task::TaskTracker;
 
 use super::{Node, ShardMessage};
 use crate::{
@@ -48,21 +49,27 @@ pub enum Order {
 }
 
 impl Node {
-    /// Does something to the connections of a user. They may still be on it when this returns.
+    /// Does something to the connections of a user. They may still be on it when this returns, but
+    /// all of them know of it, so it counts for whatever they do from then on. A connection about
+    /// which the backend is being asked can still end first, also if the order gives it more time.
     pub async fn control(&self, target: Target, order: Order) -> Result<(), ClientError> {
         let control = Control { target, order };
         match &self.redis {
             Some(redis) => redis.control(self.id, control).await?,
-            None => self.control_here(control),
+            None => self.control_here(control).await,
         }
         Ok(())
     }
 
-    pub(super) fn control_here(&self, control: Control) {
+    /// Gives the order to the shards at once. The result ends when their connections know of it.
+    pub(super) fn control_here(&self, control: Control) -> impl Future<Output = ()> + use<> {
         let control = Arc::new(control);
+        let taking = TaskTracker::new();
         for shard in &self.shards {
-            shard.send(ShardMessage::Control(Arc::clone(&control)));
+            shard.send(ShardMessage::Control(Arc::clone(&control), taking.token()));
         }
+        taking.close();
+        async move { taking.wait().await }
     }
 
     /// Lets all clients that are here now connect again, so that what they may do is checked again.
@@ -70,5 +77,29 @@ impl Node {
         for shard in &self.shards {
             shard.send(ShardMessage::SendClientsAway);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{pin::pin, task::Poll};
+
+    use futures_util::poll;
+
+    use super::{super::testing::node, *};
+
+    #[tokio::test]
+    async fn an_order_waits_until_every_shard_has_taken_it() {
+        let (node, mut inboxes) = node("", 2);
+        let channel = "news".to_owned();
+        let order = node.control(Target::default(), Order::Unsubscribe { channel });
+        let mut order = pin!(order);
+        for inbox in &mut inboxes {
+            assert!(poll!(&mut order).is_pending());
+            let mut messages = Vec::new();
+            inbox.try_receive(&mut messages, 1);
+            assert_eq!(messages.len(), 1);
+        }
+        assert_eq!(poll!(order), Poll::Ready(Ok(())));
     }
 }

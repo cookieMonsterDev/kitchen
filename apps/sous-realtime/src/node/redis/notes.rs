@@ -51,7 +51,7 @@ pub enum Note {
     Status { user: String },
     /// Whether others may not know the status of the user from now on. A script sends it.
     Hidden { user: String, is_hidden: bool },
-    /// Something for the connections of a user. The answer only says that the node has got it.
+    /// Something for the connections of a user. The answer says that those on the node know of it.
     Control {
         number: u64,
         asked_by: Uuid,
@@ -167,8 +167,8 @@ impl Note {
 }
 
 impl Redis {
-    /// Lets the connections of a user on every node do something, also on this one. Fails when a node
-    /// may not have got it.
+    /// Lets the connections of a user on every node do something, also on this one. Fails when the
+    /// connections of a node may not know of it.
     pub async fn control(&self, own_id: Uuid, control: Control) -> Result<(), Down> {
         let note = |number| Note::Control {
             number,
@@ -284,7 +284,7 @@ impl Redis {
                 control,
             } => {
                 // It keeps its place among the messages of channels.
-                node.control_here(control);
+                let taken = node.control_here(control);
                 // Clients can make the answers to inquiries slow, so this one does not wait for them.
                 let answer = Note::Answer {
                     number,
@@ -293,6 +293,7 @@ impl Redis {
                 };
                 let session = session.clone();
                 spawn(async move {
+                    taken.await;
                     let topic = Topic::Node(asked_by);
                     session.publish(topic, answer.start()).await
                 });

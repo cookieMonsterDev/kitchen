@@ -11,6 +11,7 @@ use tokio::{
     net::TcpStream,
     sync::{mpsc, oneshot},
 };
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use super::{Broadcast, ChannelPattern, Control, Stats};
 use crate::{backend::ClientHeaders, frame::Wire, shard::SessionId};
@@ -33,7 +34,8 @@ pub enum ShardMessage {
     /// A message of a client that sends with requests of their own. The answer is whether the
     /// client has a connection.
     Request(SessionId, Bytes, oneshot::Sender<bool>),
-    Control(Arc<Control>),
+    /// The shard drops the token once its connections know of the order.
+    Control(Arc<Control>, TaskTrackerToken),
     /// All clients have to connect again.
     SendClientsAway,
     /// Asks for the channels on the shard whose names fit, and the number of subscribers.

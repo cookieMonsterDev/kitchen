@@ -311,7 +311,7 @@ impl Shard {
                     ShardMessage::Request(session, message, answer) => {
                         let _ = answer.send(self.take_request(session, message));
                     }
-                    ShardMessage::Control(control) => self.control(&control),
+                    ShardMessage::Control(control, _taken) => self.control(&control),
                     ShardMessage::SendClientsAway => {
                         spawn_local(Rc::clone(&self).send_clients_away());
                     }

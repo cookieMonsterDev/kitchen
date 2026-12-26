@@ -88,7 +88,7 @@ Returns `nodes`, each with `uid`, [`name`](../configuration/#server), `version`,
 
 ## Control connections
 
-These methods do something to all connections of a `user`. `client`, the ID of a connection, limits them to one, and so does `session`, which clients without WebSocket get when they connect. Without a `user`, or with an empty one, they do it to **all** anonymous connections, so check the value before you send it. A user who is not connected is no error, and the methods do not wait until it is done. With several nodes, the error `100` means that [one of them may not have heard it](../../guides/hosting/#when-something-fails).
+These methods do something to all connections of a `user`. `client`, the ID of a connection, limits them to one, and so does `session`, which clients without WebSocket get when they connect. Without a `user`, or with an empty one, they do it to **all** anonymous connections, so check the value before you send it. A user who is not connected is no error. The answer comes when all these connections know of the order, so it counts for whatever they do from then on, but they may still be connected for a moment. With several nodes, the error `100` means that [one of them may not have heard it](../../guides/hosting/#when-something-fails), or was too busy to answer within 2 seconds. The order may have been carried out all the same, but repeat it to be sure.
 
 ### `subscribe`
 
@@ -175,13 +175,15 @@ The answer has `replies` in the same order:
 
 The calls run one after the other, or up to 8 at the same time with `"parallel": true`. When the replies together have reached [the size of a request](../configuration/#limits), the calls after that are not made and get the error `106`.
 
+A batch without an answer may be only partly done, so send it again. A long one takes less time with `parallel`.
+
 ## Errors
 
 Clients get the same codes as the backend. After a temporary error, the same command may work later, and SDKs repeat it.
 
 | Code | Meaning |
 | --- | --- |
-| `100` | Internal error, for example because your backend, your identity provider or [Redis](../../guides/hosting/#when-something-fails) did not answer. Temporary |
+| `100` | Internal error, for example because your backend, your identity provider or [Redis](../../guides/hosting/#when-something-fails) did not answer, or because a node was too busy to answer within 2 seconds. Temporary |
 | `102` | The namespace of the channel is not configured |
 | `103` | Not allowed, or the token with which a client subscribes is not valid. For the backend: the API key does not have this method or namespace. Temporary when a client follows the [activity](../../guides/activity/) of a channel before it is subscribed there |
 | `104` | A batch has a method that does not exist, or a client calls one that begins with `activity:` or `status:` and does not exist |
