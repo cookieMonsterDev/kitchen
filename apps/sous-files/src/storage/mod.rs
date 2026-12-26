@@ -47,7 +47,7 @@ const REQUEST_LIFETIME: Duration = Duration::from_mins(15);
 
 /// Covers the whole answer of every request but those that transfer a whole file. A new
 /// upload waits for such an answer.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Ends the transfer of a whole file when nothing moves for this long. A file that is being
 /// stored counts as moved once its last bytes are in the buffers of the connection. This
@@ -55,7 +55,9 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 /// to answer.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-const CHUNK_BYTES: usize = 64 * 1024;
+/// How much of a file that is being stored is read at once. Each read is a task on another
+/// thread, so with 64 KiB, storing took up to a third more processor time.
+const CHUNK_BYTES: usize = 256 * 1024;
 
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 

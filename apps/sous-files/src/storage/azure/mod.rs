@@ -157,14 +157,21 @@ impl SignedBlob {
 }
 
 /// A client can use a presigned URL for more than a plain `PUT`, and so make a file that would
-/// change after the check.
+/// change after the check, or that nobody can read. The check does not read every file, so this
+/// must find them all. A file encrypted with a key of the client needs nothing here: Azure
+/// refuses this request too.
 fn stored_blob(headers: &HeaderMap) -> Result<StoredFile, StorageError> {
     // Until the end of a copy the file is empty, or has nothing but zeros.
     let copy_status = headers.get("x-ms-copy-status");
     let is_being_copied = copy_status.is_some_and(|status| status == "pending");
     // Once it has expired, the same URL can store another file.
     let expires = headers.contains_key("x-ms-expiry-time");
-    if is_being_copied || expires {
+    // Also while it is moved to a tier that can be read, which takes hours.
+    let tier = headers.get("x-ms-access-tier");
+    let is_archived = tier.is_some_and(|tier| tier == "Archive");
+    // Only its snapshots can be read.
+    let is_incremental_copy = headers.contains_key("x-ms-incremental-copy");
+    if is_being_copied || expires || is_archived || is_incremental_copy {
         return Err(StorageError::Unreadable);
     }
     let mut stored = stored_file(headers, Some("x-ms-version-id"))?;

@@ -3,14 +3,14 @@
 
 use crate::content_type::essence;
 
-/// How much of a file [`conflicts`] needs. The formats themselves take 16 bytes, the rest
+/// How much of a file [`conflicts`] looks at. The formats themselves take 16 bytes, the rest
 /// leaves room for white space before markup.
-pub const HEAD_BYTES: u64 = 512;
+pub const HEAD_BYTES: usize = 512;
 
 enum Signature {
     /// All of these bytes at these offsets.
     Bytes(&'static [(usize, &'static [u8])]),
-    /// The lower-case start of a text, after a byte order mark and white space.
+    /// The start of a text in any case, after a byte order mark and white space.
     Text(&'static str),
 }
 
@@ -23,6 +23,16 @@ struct Format {
     fits: &'static [&'static str],
     /// The content types it never fits, even those that no format here lists.
     never_fits: &'static [&'static str],
+}
+
+impl Format {
+    /// Whether a file of this format is certainly not of the `promised` content type, which is
+    /// an [`essence`].
+    fn rules_out(&self, promised: &str) -> bool {
+        let is_in = |types: &[&str]| types.iter().any(|pattern| matches(pattern, promised));
+        let is_known = || FORMATS.iter().any(|format| is_in(format.fits));
+        !is_in(self.fits) && (is_in(self.never_fits) || is_known())
+    }
 }
 
 const MEDIA: &[&str] = &["image/*", "audio/*", "video/*"];
@@ -229,26 +239,32 @@ const FORMATS: &[Format] = &[
     },
 ];
 
-/// Whether a file that starts with `head` is certainly not of the `promised` content type.
+/// Whether a file that starts with `start` is certainly not of the `promised` content type.
 /// Unrecognized contents never conflict.
-pub fn conflicts(promised: &str, head: &[u8]) -> bool {
-    let (Some(promised), Some(format)) = (essence(promised), recognize(head)) else {
-        return false;
-    };
-    let is_in = |types: &[&str]| types.iter().any(|pattern| matches(pattern, &promised));
-    let is_known = || FORMATS.iter().any(|format| is_in(format.fits));
-    !is_in(format.fits) && (is_in(format.never_fits) || is_known())
+pub fn conflicts(promised: &str, start: &[u8]) -> bool {
+    let head = &start[..start.len().min(HEAD_BYTES)];
+    recognize(head)
+        .zip(essence(promised))
+        .is_some_and(|(format, promised)| format.rules_out(&promised))
+}
+
+/// Whether there are contents that [`conflicts`] finds for this content type.
+pub fn can_conflict(promised: &str) -> bool {
+    essence(promised)
+        .is_some_and(|promised| FORMATS.iter().any(|format| format.rules_out(&promised)))
 }
 
 fn recognize(head: &[u8]) -> Option<&'static Format> {
     let text = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
-    let text = text.trim_ascii_start().to_ascii_lowercase();
+    let text = text.trim_ascii_start();
     let is_present = |signature: &Signature| match signature {
         Bytes(parts) => parts.iter().all(|(offset, bytes)| {
             head.get(*offset..)
                 .is_some_and(|rest| rest.starts_with(bytes))
         }),
-        Text(start) => text.starts_with(start.as_bytes()),
+        Text(start) => text
+            .get(..start.len())
+            .is_some_and(|text| text.eq_ignore_ascii_case(start.as_bytes())),
     };
     FORMATS
         .iter()
@@ -394,6 +410,30 @@ mod tests {
             "RIFF and WAVE",
         ] {
             assert!(!conflicts("text/html", text.as_bytes()), "{text}");
+        }
+    }
+
+    #[test]
+    fn looks_only_at_the_head() {
+        let page = |spaces| [&b" ".repeat(spaces), SVG].concat();
+        assert!(conflicts("image/png", &page(400)));
+        assert!(!conflicts("image/png", &page(HEAD_BYTES)));
+    }
+
+    #[test]
+    fn tells_which_types_can_conflict() {
+        for promised in [
+            "image/png",
+            "Image/PNG; charset=binary",
+            "image/x-unknown",
+            "text/plain",
+            "application/pdf",
+            "application/epub+zip",
+        ] {
+            assert!(can_conflict(promised), "{promised}");
+        }
+        for promised in ["application/octet-stream", "application/json", "model/obj"] {
+            assert!(!can_conflict(promised), "{promised}");
         }
     }
 

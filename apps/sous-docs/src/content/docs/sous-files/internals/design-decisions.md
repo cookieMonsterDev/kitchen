@@ -66,6 +66,12 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Each bucket has its own places for checks.** A bucket that hangs would otherwise fill the places of all others. Of its 256 places, 32 may read files of more than 16 MiB to the end for a checksum. Further checks of such files are repeated after 5 seconds, so that large files do not stop the rest.
 
+**A check reads a file only when that can change the result.** The bucket reports the size and the type without a read, and at Azure also that nobody can read the file, so a file that fails there is rejected at once. The first bytes are read only if some contents would contradict the promised type, which is never so for `application/octet-stream` or `application/json`. When a checksum has to be computed for a file of up to 16 MiB, one request gets the whole file for both. For a larger one there are two requests, so that wrong contents are rejected even while all 32 places are taken.
+
+**A file read as a whole must have the reported size before its contents count.** Something between a node and the bucket, such as a proxy, can answer with a page of its own. Judging that would reject, and so delete, a good file, so the check is repeated instead.
+
+**A file with several problems is rejected for the first of them:** `unreadable`, then the size, the type, the contents and the checksum. Even a checksum that the bucket reports is compared only after the contents: when a web page was sent as a picture, that explains more than another checksum.
+
 **A new upload asks the bucket about its key first.** Not every provider refuses to replace a file, and a client should learn about a taken key before it sends gigabytes. The price is one request to the bucket for each new upload.
 
 **A rejected file is deleted twice.** Its presigned URL still works until it expires, so a client could store the file again. The second deletion runs a minute after that. A new upload can take the key in between, which cancels the second deletion.
