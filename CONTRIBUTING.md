@@ -96,6 +96,12 @@ If `master` has a ruleset that blocks direct pushes from `GITHUB_TOKEN`, configu
 
 Fix a bad release with a new version. Release tags cannot be moved or deleted.
 
+### First version
+
+The first release of every app is `1.0.0`. A new app needs no tag or other setup for that: when an app has no `<app>-v<version>` tag yet, semantic-release starts with `1.0.0`, even if the only commit to release is a `fix`.
+
+Until then, the version in `Cargo.toml` (`0.1.0` from `cargo new`) or `package.json` is only a placeholder. The app and the documentation site may show it, but the release ignores and replaces it, so do not change it by hand.
+
 ## Glossaries
 
 Each app defines its domain terms in its `GLOSSARY.md`. Leave out implementation details. Entry format:
