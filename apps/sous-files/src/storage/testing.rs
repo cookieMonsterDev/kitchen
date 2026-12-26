@@ -4,6 +4,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use axum::{
@@ -14,6 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
+use tokio::time::sleep;
 
 use super::Bucket;
 use crate::{
@@ -25,6 +27,10 @@ use crate::{
 #[derive(Clone, Default)]
 pub struct MemoryBucket {
     files: Arc<Mutex<BTreeMap<String, StoredBytes>>>,
+    /// The keys of stored files, in the order in which they were stored.
+    order: Arc<Mutex<Vec<String>>>,
+    /// Pairs of files by the ends of their keys. The first one is stored only after the second.
+    pub waits: Arc<Mutex<Vec<[&'static str; 2]>>>,
     /// Makes it refuse every request.
     pub fails: Arc<AtomicBool>,
 }
@@ -49,6 +55,21 @@ impl MemoryBucket {
             bytes: bytes.into(),
         };
         self.files.lock().unwrap().insert(key.to_owned(), file);
+        self.order.lock().unwrap().push(key.to_owned());
+    }
+
+    pub fn order(&self) -> Vec<String> {
+        self.order.lock().unwrap().clone()
+    }
+
+    /// Whether a file has to wait for one that is not stored yet.
+    fn must_wait(&self, key: &str) -> bool {
+        let order = self.order();
+        let is_stored = |end: &str| order.iter().any(|stored| stored.ends_with(end));
+        let waits = self.waits.lock().unwrap();
+        waits
+            .iter()
+            .any(|[first, second]| key.ends_with(first) && !is_stored(second))
     }
 
     pub fn files(&self) -> BTreeMap<String, StoredBytes> {
@@ -88,6 +109,9 @@ impl MemoryBucket {
     ) -> StatusCode {
         if bucket.fails.load(Ordering::Relaxed) {
             return StatusCode::SERVICE_UNAVAILABLE;
+        }
+        while bucket.must_wait(&key) {
+            sleep(Duration::from_millis(5)).await;
         }
         bucket.put(&key, headers["content-type"].to_str().unwrap(), bytes);
         StatusCode::OK

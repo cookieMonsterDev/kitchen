@@ -83,7 +83,11 @@ pub enum MediaError {
     Environment(#[from] io::Error),
 }
 
-/// A file that a job made, in the order in which to store it.
+/// Products that can be stored in any order. A playlist must not appear before the files it
+/// names, so they are in an earlier stage.
+pub type Stage = Vec<Product>;
+
+/// A file that a job made.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Product {
     /// Relative to [`OUTPUT`], and the end of the bucket key.
@@ -113,13 +117,14 @@ pub async fn examine(source: Source<'_>) -> Result<Contents, MediaError> {
     probe::examine(source).await
 }
 
-/// Runs a job on a file in which [`examine`] found `contents`.
+/// Runs a job on a file in which [`examine`] found `contents`. Returns the stages in the order
+/// in which to store them.
 pub async fn produce(
     spec: &JobSpec,
     source: Source<'_>,
     contents: &Contents,
-) -> Result<Vec<Product>, MediaError> {
-    match spec {
+) -> Result<Vec<Stage>, MediaError> {
+    let products = match spec {
         JobSpec::Thumbnail { format, sizes } => {
             image::thumbnails(source, contents, *format, sizes).await
         }
@@ -128,6 +133,7 @@ pub async fn produce(
             OutputFormat::Video(format) => video::convert(source, contents, format).await,
             OutputFormat::Audio(format) => audio::convert(source, contents, format).await,
         },
-        JobSpec::Hls { resolutions } => hls::convert(source, contents, resolutions).await,
-    }
+        JobSpec::Hls { resolutions } => return hls::convert(source, contents, resolutions).await,
+    };
+    Ok(vec![products?])
 }

@@ -5,11 +5,11 @@ mod decision;
 mod tests;
 mod workspace;
 
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use futures_util::{
     StreamExt, TryStreamExt,
-    future::{BoxFuture, join_all, ready},
+    future::{BoxFuture, join_all},
     stream,
 };
 use jiff::Timestamp;
@@ -18,7 +18,7 @@ use tracing::{field, info, warn};
 
 use crate::{
     config::ProcessingSettings,
-    media::{self, InputFormat, Limits, MediaError, Product, Source},
+    media::{self, InputFormat, Limits, MediaError, Product, Source, Stage},
     model::{JobClass, MAX_ATTEMPTS, Media, Output},
     recipes::JobSpec,
     storage::{Bucket, Buckets},
@@ -36,8 +36,19 @@ pub use workspace::Workspace;
 /// one that hangs does not delay the others.
 const PLACES_PER_SLOT: usize = 2;
 
-/// Segments that a job stores at the same time.
-const SEGMENTS_AT_ONCE: usize = 8;
+/// Products that a job stores at the same time.
+const PRODUCTS_AT_ONCE: usize = 8;
+
+/// Files that jobs may have open for transfers when all of them store products: each product
+/// needs its file and a connection.
+pub fn open_files(settings: &ProcessingSettings, buckets: usize) -> usize {
+    let classes = [settings.image, settings.video];
+    let slots: usize = classes
+        .map(|class| class.concurrency.get() as usize)
+        .iter()
+        .sum();
+    buckets * slots * PLACES_PER_SLOT * PRODUCTS_AT_ONCE * 2
+}
 
 /// Runs due jobs until the shutdown.
 pub async fn run(
@@ -63,9 +74,9 @@ struct Conversion<'a> {
 }
 
 /// Runs ffmpeg. The tests replace this step.
-type Process = fn(Conversion<'_>) -> BoxFuture<'_, Result<Vec<Product>, MediaError>>;
+type Process = fn(Conversion<'_>) -> BoxFuture<'_, Result<Vec<Stage>, MediaError>>;
 
-fn process(conversion: Conversion<'_>) -> BoxFuture<'_, Result<Vec<Product>, MediaError>> {
+fn process(conversion: Conversion<'_>) -> BoxFuture<'_, Result<Vec<Stage>, MediaError>> {
     Box::pin(async move {
         let contents = media::examine(conversion.source).await?;
         *conversion.media = Some(contents.media());
@@ -201,49 +212,59 @@ impl Runner {
             },
             media,
         };
-        let products = (self.process)(conversion).await;
+        let stages = (self.process)(conversion).await;
         drop(slot);
 
-        // A playlist must not appear before the segments it names.
-        let (segments, products): (Vec<_>, Vec<_>) = products?
-            .into_iter()
-            .partition(|product| product.media.is_none());
-        stream::iter(segments)
-            .map(|segment| self.store_product(job, segment, &output))
-            .buffer_unordered(SEGMENTS_AT_ONCE)
-            .try_for_each(|_| ready(Ok(())))
-            .await?;
         let mut outputs = Vec::new();
-        for product in products {
-            outputs.push(self.store_product(job, product, &output).await?);
+        for stage in stages? {
+            outputs.extend(self.store_stage(job, stage, &output).await?);
         }
         Ok(outputs)
     }
 
+    /// Returns the outputs in the order of their products.
+    async fn store_stage(
+        &self,
+        job: &JobWork,
+        stage: Stage,
+        directory: &Path,
+    ) -> Result<Vec<Output>, Failure> {
+        let stores = stage.into_iter().enumerate().map(async |(index, product)| {
+            let output = self.store_product(job, product, directory).await?;
+            Ok::<_, Failure>((index, output))
+        });
+        // One slow product must not keep the others waiting, as it would with `buffered`.
+        let stored: BTreeMap<_, _> = stream::iter(stores)
+            .buffer_unordered(PRODUCTS_AT_ONCE)
+            .try_collect()
+            .await?;
+        Ok(stored.into_values().flatten().collect())
+    }
+
+    /// Returns `None` for a product that is not listed.
     async fn store_product(
         &self,
         job: &JobWork,
         product: Product,
         directory: &Path,
-    ) -> Result<Output, Failure> {
+    ) -> Result<Option<Output>, Failure> {
         let Product {
             name,
             content_type,
             media,
         } = product;
-        let media = media.unwrap_or_default();
         let file = media::open_made_file(&directory.join(&name))?;
         let key = format!("{}.outputs/{}/{name}", job.upload.key, job.name);
         let file = fs::File::from_std(file);
         let size = self.bucket.store(&key, content_type, file).await?;
-        Ok(Output {
+        Ok(media.map(|media| Output {
             key,
             content_type: content_type.to_owned(),
             size,
             width: media.width,
             height: media.height,
             duration_seconds: media.duration_seconds,
-        })
+        }))
     }
 }
 

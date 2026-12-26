@@ -13,7 +13,7 @@ use rustix::fs::statvfs;
 use tokio::task::spawn_blocking;
 
 use super::{
-    Contents, MediaError, OUTPUT, Product, Source, encoding, open_made_file,
+    Contents, MediaError, OUTPUT, Product, Source, Stage, encoding, open_made_file,
     probe::{Picture, Sound},
     process::{last_reported, split},
 };
@@ -65,7 +65,7 @@ pub async fn convert(
     source: Source<'_>,
     contents: &Contents,
     resolutions: &[u32],
-) -> Result<Vec<Product>, MediaError> {
+) -> Result<Vec<Stage>, MediaError> {
     let picture = contents.picture()?;
     let duration = contents.duration.expect("only a still image has none");
     let variants = variants(picture, resolutions);
@@ -247,7 +247,7 @@ fn finish(
     duration: f64,
     max_frame_rate: u32,
     report: &str,
-) -> Result<Vec<Product>, MediaError> {
+) -> Result<Vec<Stage>, MediaError> {
     // Those of the first variant.
     let frames = last_reported(report, "frame")
         .ok_or_else(|| incomplete("the report", "it does not count the frames"))?;
@@ -293,13 +293,12 @@ fn finish(
         .iter()
         .filter_map(|playlist| playlist.media.clone())
         .max_by_key(|media| media.width);
-    files.append(&mut playlists);
-    files.push(Product {
+    let master = Product {
         name: MASTER_PLAYLIST.to_owned(),
         content_type: PLAYLIST_TYPE,
         media: largest,
-    });
-    Ok(files)
+    };
+    Ok(vec![files, playlists, vec![master]])
 }
 
 /// Replaces a file with this name, but does not follow a link that a hijacked ffmpeg may have
@@ -654,15 +653,20 @@ mod tests {
         let variants = [variant(360, 640, 360), variant(1080, 1280, 720)];
         let directory = made_files(&variants);
         let report = "frame=12\nprogress=continue\nframe= 270\nfps=0.0\nprogress=end\n";
-        let products = finish(directory.path(), &variants, true, 9.0, 60, report).unwrap();
+        let stages = finish(directory.path(), &variants, true, 9.0, 60, report).unwrap();
 
-        let names: Vec<_> = products
-            .iter()
-            .map(|product| (product.name.as_str(), product.content_type))
-            .collect();
+        fn names(stage: &[Product]) -> Vec<(&str, &str)> {
+            let products = stage.iter();
+            products
+                .map(|p| (p.name.as_str(), p.content_type))
+                .collect()
+        }
         let playlist = "application/vnd.apple.mpegurl";
+        let [files, playlists, master] = stages.as_slice() else {
+            panic!("{stages:?}");
+        };
         assert_eq!(
-            names,
+            names(files),
             [
                 ("360_init.mp4", "video/mp4"),
                 ("360_00000.m4s", "video/iso.segment"),
@@ -670,12 +674,14 @@ mod tests {
                 ("1080_init.mp4", "video/mp4"),
                 ("1080_00000.m4s", "video/iso.segment"),
                 ("1080_00001.m4s", "video/iso.segment"),
-                ("360.m3u8", playlist),
-                ("1080.m3u8", playlist),
-                ("master.m3u8", playlist),
             ]
         );
-        assert!(products[..6].iter().all(|product| product.media.is_none()));
+        assert_eq!(
+            names(playlists),
+            [("360.m3u8", playlist), ("1080.m3u8", playlist)]
+        );
+        assert_eq!(names(master), [("master.m3u8", playlist)]);
+        assert!(files.iter().all(|product| product.media.is_none()));
         let media = |width, height| {
             Some(Media {
                 width: Some(width),
@@ -684,9 +690,9 @@ mod tests {
                 ..Media::default()
             })
         };
-        assert_eq!(products[6].media, media(640, 360));
-        assert_eq!(products[7].media, media(1280, 720));
-        assert_eq!(products[8].media, media(1280, 720));
+        assert_eq!(playlists[0].media, media(640, 360));
+        assert_eq!(playlists[1].media, media(1280, 720));
+        assert_eq!(master[0].media, media(1280, 720));
 
         assert_eq!(
             fs::read_to_string(directory.path().join("master.m3u8")).unwrap(),

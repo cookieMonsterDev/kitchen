@@ -30,7 +30,7 @@ const LIMITS: Limits = Limits {
 /// Does what the contents of the file say instead of running ffmpeg.
 fn follow_instructions(
     conversion: Conversion<'_>,
-) -> BoxFuture<'_, Result<Vec<Product>, MediaError>> {
+) -> BoxFuture<'_, Result<Vec<Stage>, MediaError>> {
     Box::pin(async move {
         let instruction =
             std::fs::read_to_string(conversion.source.directory.join(media::INPUT)).unwrap();
@@ -67,13 +67,12 @@ fn follow_instructions(
                 media: Some(media.clone()),
             });
         }
-        Ok(products)
+        Ok(vec![products])
     })
 }
 
-/// A playlist after the segments it names.
-fn stream(output: &Path, is_complete: bool) -> Vec<Product> {
-    let names = ["1.m4s", "2.m4s", "playlist.m3u8"];
+/// Segments, their playlists, and the playlist that names those.
+fn stream(output: &Path, is_complete: bool) -> Vec<Stage> {
     let product = |name: &str| {
         if is_complete || name != "2.m4s" {
             std::fs::write(output.join(name), name).unwrap();
@@ -84,7 +83,12 @@ fn stream(output: &Path, is_complete: bool) -> Vec<Product> {
             media: name.ends_with("m3u8").then(|| media(4, 3)),
         }
     };
-    names.map(product).into()
+    let stage = |names: &[&str]| names.iter().map(|name| product(name)).collect();
+    vec![
+        stage(&["1.m4s", "2.m4s"]),
+        stage(&["360.m3u8", "720.m3u8"]),
+        stage(&["master.m3u8"]),
+    ]
 }
 
 /// Files in the output directory of a job that waits.
@@ -244,6 +248,9 @@ fn event_types(details: &UploadDetails) -> Vec<&str> {
 #[tokio::test]
 async fn stores_the_outputs_and_records_them() {
     let fixture = Fixture::new().await;
+    // Only possible when both are sent at the same time.
+    let wait = ["/small.webp", "/large.webp"];
+    fixture.files.waits.lock().unwrap().push(wait);
     let (outcome, details) = fixture.run_one("succeed").await;
     assert_eq!(outcome, Ok("completed"));
 
@@ -269,19 +276,36 @@ async fn stores_the_outputs_and_records_them() {
 }
 
 #[tokio::test]
-async fn stores_segments_before_their_playlist_and_does_not_list_them() {
+async fn stores_a_playlist_after_the_files_it_names_and_does_not_list_segments() {
+    let keys = |names: &[&str]| -> Vec<_> {
+        let keys = names.iter();
+        keys.map(|name| format!("cat.png.outputs/web/{name}"))
+            .collect()
+    };
     let fixture = Fixture::new().await;
+    // The first file of each stage becomes the last one.
+    let waits = [["/1.m4s", "/2.m4s"], ["/360.m3u8", "/720.m3u8"]];
+    fixture.files.waits.lock().unwrap().extend(waits);
     let (_, details) = fixture.run_one("stream").await;
-    let keys = |outputs: &[Output]| -> Vec<_> { outputs.iter().map(|o| o.key.clone()).collect() };
-    let playlist = "cat.png.outputs/web/playlist.m3u8";
-    assert_eq!(keys(&details.jobs[0].outputs), [playlist]);
-    // With the file of the upload.
-    assert_eq!(fixture.files.files().len(), 4);
+    let outputs = details.jobs[0].outputs.iter();
+    assert_eq!(
+        outputs.map(|output| output.key.clone()).collect::<Vec<_>>(),
+        keys(&["360.m3u8", "720.m3u8", "master.m3u8"])
+    );
+    assert_eq!(
+        // Without the file of the upload.
+        fixture.files.order()[1..],
+        keys(&["2.m4s", "1.m4s", "720.m3u8", "360.m3u8", "master.m3u8"])
+    );
 
     let fixture = Fixture::new().await;
     let (outcome, _) = fixture.run_one("stream without its end").await;
     assert_eq!(outcome, Err("retried"));
-    assert!(!fixture.files.files().contains_key(playlist));
+    let stored = fixture.files.order();
+    assert!(
+        !stored.iter().any(|key| key.ends_with("m3u8")),
+        "{stored:?}"
+    );
 }
 
 #[tokio::test]

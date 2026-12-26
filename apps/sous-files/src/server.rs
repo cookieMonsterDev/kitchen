@@ -28,8 +28,8 @@ use crate::{
 /// Time to return leases after the configured shutdown time has run out.
 const HAND_BACK_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Files a node may have open for the database, its jobs and everything else that is not a
-/// connection.
+/// Files a node may have open for the database, ffmpeg and everything else that is not a
+/// connection or a transfer of a job.
 const OTHER_FILES: usize = 1024;
 
 /// Runs a node until `SIGTERM` or `SIGINT`.
@@ -162,8 +162,9 @@ async fn report_missing_buckets(store: &Store, buckets: &Buckets) {
 fn open_files(config: &Config) -> u64 {
     let to_buckets =
         config.max_concurrent_requests as usize + config.buckets.len() * checks::CONCURRENCY;
+    let jobs = jobs::open_files(&config.processing, config.buckets.len());
     let deliveries = config.webhook.max_concurrent_deliveries as usize;
-    (http::MAX_CONNECTIONS + to_buckets + deliveries + OTHER_FILES) as u64
+    (http::MAX_CONNECTIONS + to_buckets + jobs + deliveries + OTHER_FILES) as u64
 }
 
 /// Raises the limit of the process, which on many systems is 1024. Clients could then take
@@ -193,6 +194,25 @@ async fn finish(parts: &mut JoinSet<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::tests::{BUCKETS, load};
+
+    #[test]
+    fn counts_the_files_of_jobs_that_store_products() {
+        let files = |changes: &[(&str, &str)]| open_files(&load(changes).unwrap());
+        let one_each = files(&[("IMAGE_JOBS", "1"), ("VIDEO_JOBS", "1")]);
+        // Two jobs for each that runs ffmpeg store 8 products, with a file and a connection.
+        let more = files(&[("IMAGE_JOBS", "3"), ("VIDEO_JOBS", "2")]);
+        assert_eq!(more - one_each, 3 * 2 * 8 * 2);
+
+        let buckets = BUCKETS.to_owned() + &BUCKETS.replace("photos", "videos");
+        let two_buckets = files(&[
+            ("BUCKETS", &buckets),
+            ("IMAGE_JOBS", "1"),
+            ("VIDEO_JOBS", "1"),
+        ]);
+        let checks = checks::CONCURRENCY as u64;
+        assert_eq!(two_buckets - one_each, checks + 2 * 2 * 8 * 2);
+    }
 
     #[test]
     fn raises_a_low_limit_of_open_files() {
