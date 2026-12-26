@@ -200,7 +200,7 @@ Also:
 
 While Redis is gone, `/health/ready` answers `503`, and `sous_realtime.redis.up` is `0`. The nodes connect again by themselves.
 
-Methods of the server API that need every node, such as `disconnect` and `channels`, fail with the error `100` when one of them may not have heard it. After the crash of a node that takes up to 20 seconds, and after a restart of Redis 10 seconds, until all nodes are back. Repeat them until they work, above all when you take away the access of a user. Only if Redis loses its data while a node is still away can such a call be lost after it has worked.
+Methods of the server API that need every node, such as `disconnect` and `channels`, fail with the error `100` when one of them may not have heard it, or was too busy to answer within 2 seconds. An order such as `disconnect` may have been carried out all the same. After the crash of a node, they fail for up to 20 seconds, and after a restart of Redis for 10 seconds, until all nodes are back. Repeat them until they work, above all when you take away the access of a user. Only if Redis loses its data while a node is still away can such a call be lost after it has worked.
 
 [What is guaranteed](../channels/#history-and-recovery) is the same with one node and with several.
 

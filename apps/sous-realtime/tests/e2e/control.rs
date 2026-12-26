@@ -376,7 +376,8 @@ async fn an_order_to_unsubscribe_counts_while_the_client_subscribes() {
     assert_eq!(client.publication().await.1, 3);
 }
 
-/// Clients would subscribe again after another reason.
+/// Clients would subscribe again after another reason, or connect again where the server has
+/// subscribed them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_order_to_unsubscribe_counts_while_the_subscription_ends() {
     let expired = json!({ "expired": true });
@@ -388,15 +389,25 @@ async fn an_order_to_unsubscribe_counts_while_the_subscription_ends() {
         format!("[sub_refresh]\nurl = \"{url}\"\ntimeout = \"30s\""),
     );
     let server = config.start().await;
-    let mut client = Client::connect_as(server.address(), "42").await;
-    let claims = json!({ "sub": "42", "channel": "news", "expire_at": seconds_from_now(1) });
-    let request = json!({ "channel": "news", "token": token(&claims) });
-    client.result("subscribe", request).await;
-    question.notified().await;
-    let request = json!({ "user": "42", "channel": "news" });
-    server.result("unsubscribe", request).await;
-    answer.notify_one();
-    assert_eq!(client.push().await["unsubscribe"]["code"], 2000);
+    for is_server_side in [false, true] {
+        let expire_at = seconds_from_now(1);
+        let mut claims = json!({ "sub": "42" });
+        if is_server_side {
+            claims["subs"] = json!({ "news": { "expire_at": expire_at } });
+        }
+        let connect = json!({ "token": token(&claims) });
+        let (mut client, _) = Client::connect_with(server.address(), connect).await;
+        if !is_server_side {
+            let claims = json!({ "sub": "42", "channel": "news", "expire_at": expire_at });
+            let request = json!({ "channel": "news", "token": token(&claims) });
+            client.result("subscribe", request).await;
+        }
+        question.notified().await;
+        let request = json!({ "user": "42", "channel": "news" });
+        server.result("unsubscribe", request).await;
+        answer.notify_one();
+        assert_eq!(client.push().await["unsubscribe"]["code"], 2000);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -82,6 +82,33 @@ impl Server {
         serde_json::from_str(&answer).unwrap()
     }
 
+    /// Calls a method while the shard takes what arrives, without which an order gets no answer. Also
+    /// returns for each of these messages the order, if it is one.
+    async fn call_on_shard(&mut self, method: &str, body: Value) -> (Value, Vec<Option<Control>>) {
+        let unused = node("", 1).1.remove(0);
+        let mut inbox = std::mem::replace(&mut self.inbox, unused);
+        let mut messages = Vec::new();
+        let mut taken = Vec::new();
+        let order = |message| match message {
+            ShardMessage::Control(control, _taken) => Some(Control::clone(&control)),
+            _ => None,
+        };
+        let take = async {
+            loop {
+                inbox.receive(&mut messages, 1).await;
+                taken.extend(messages.drain(..).map(order));
+            }
+        };
+        let answer = tokio::select! {
+            answer = self.call(method, body) => answer,
+            () = take => unreachable!("the shard goes on"),
+        };
+        inbox.try_receive(&mut messages, usize::MAX);
+        taken.extend(messages.drain(..).map(order));
+        self.inbox = inbox;
+        (answer, taken)
+    }
+
     /// Publishes so much that later publications wait.
     async fn congest(&self) {
         let namespace = self.node.namespace("a").unwrap();
@@ -116,7 +143,7 @@ impl Server {
 
     fn orders(&mut self) -> Vec<Control> {
         let order = |message| match message {
-            ShardMessage::Control(control) => Control::clone(&control),
+            ShardMessage::Control(control, _taken) => Control::clone(&control),
             _ => panic!("not an order"),
         };
         self.received().into_iter().map(order).collect()
@@ -642,13 +669,9 @@ async fn controls_the_connections_of_a_user() {
             forced(),
         ),
     ] {
-        let answer = server.call(method, body.clone()).await;
+        let (answer, taken) = server.call_on_shard(method, body.clone()).await;
         assert_eq!(answer, json!({"result": {}}), "{method} {body}");
-        assert_eq!(
-            server.orders(),
-            [Control { target, order }],
-            "{method} {body}"
-        );
+        assert_eq!(taken, [Some(Control { target, order })], "{method} {body}");
     }
 }
 
@@ -914,10 +937,11 @@ fn valid_requests() -> [(ApiMethod, Value); 13] {
 /// request that is not allowed does nothing.
 async fn is_allowed(server: &mut Server, method: ApiMethod, request: &Value) -> bool {
     let name = method.name();
-    let mut alone = server.call(name, request.clone()).await;
+    let (mut alone, effects) = server.call_on_shard(name, request.clone()).await;
     let mut command = json!({});
     command[name] = request.clone();
-    let mut in_batch = server.call("batch", json!({"commands": [command]})).await;
+    let batch = json!({"commands": [command]});
+    let (mut in_batch, effects_in_batch) = server.call_on_shard("batch", batch).await;
     let mut reply = in_batch["replies"][0].take();
     if method == ApiMethod::Broadcast && alone.get("error").is_none() {
         alone = alone["result"]["responses"][0].take();
@@ -925,8 +949,8 @@ async fn is_allowed(server: &mut Server, method: ApiMethod, request: &Value) -> 
     }
     let is_allowed = alone != denied();
     assert_eq!(reply != denied(), is_allowed, "{name}");
-    let effects = server.received().len();
-    assert!(is_allowed || effects == 0, "{name}");
+    let has_effects = !effects.is_empty() || !effects_in_batch.is_empty();
+    assert!(is_allowed || !has_effects, "{name}");
     is_allowed
 }
 

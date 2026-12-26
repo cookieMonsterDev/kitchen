@@ -9,8 +9,9 @@ use std::sync::{
 use bytes::Bytes;
 use tokio::{
     net::TcpStream,
-    sync::{mpsc, oneshot},
+    sync::{Barrier, mpsc, oneshot},
 };
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use super::{Broadcast, ChannelPattern, Control, Stats};
 use crate::{backend::ClientHeaders, frame::Wire, shard::SessionId};
@@ -33,9 +34,11 @@ pub enum ShardMessage {
     /// A message of a client that sends with requests of their own. The answer is whether the
     /// client has a connection.
     Request(SessionId, Bytes, oneshot::Sender<bool>),
-    Control(Arc<Control>),
-    /// All clients have to connect again.
-    SendClientsAway,
+    /// The shard drops the token once its connections know of the order.
+    Control(Arc<Control>, TaskTrackerToken),
+    /// All clients have to connect again. The shards wait for each other before they close the first
+    /// connection, because its client can come back to another shard at once, and may then stay.
+    SendClientsAway(Arc<Barrier>),
     /// Asks for the channels on the shard whose names fit, and the number of subscribers.
     ListChannels(Arc<ChannelPattern>, mpsc::UnboundedSender<(String, u32)>),
 }

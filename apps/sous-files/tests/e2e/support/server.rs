@@ -34,6 +34,9 @@ const DATABASE_PASSWORD: &str = "test-database-password";
 /// The token of every bucket event in the tests.
 pub const EVENT_TOKEN: &str = "e2e-event-token";
 
+/// Time for Docker to start a container, which can take long while other tests use all CPUs.
+const CONTAINER_START_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Longer than the default shutdown timeout with the time to hand work back.
 const STOP_TIMEOUT: Duration = Duration::from_secs(50);
 
@@ -43,6 +46,15 @@ pub fn is_image_tested() -> bool {
 
 fn image() -> Option<String> {
     std::env::var("TEST_IMAGE").ok()
+}
+
+/// How long to wait for a server that has just been started.
+fn start_patience() -> Duration {
+    if is_image_tested() {
+        CONTAINER_START_TIMEOUT + PATIENCE
+    } else {
+        PATIENCE
+    }
 }
 
 /// A configuration in which everything but the changes of a test is usual.
@@ -116,10 +128,11 @@ impl ServerConfig {
 
     /// Runs the server until it exits, which it is expected to do soon.
     pub fn run_to_exit(self) -> Output {
-        self.spawn().expect_exit(PATIENCE)
+        self.spawn().expect_exit(start_patience())
     }
 
-    fn spawn(self) -> Server {
+    /// Runs the server without waiting until it is ready.
+    pub fn spawn(self) -> Server {
         let (buckets, api_keys) = (toml(&self.buckets), toml(&self.api_keys));
         let config = self.set("BUCKETS", buckets).set("API_KEYS", api_keys);
         Server::spawn(config.volume.as_deref(), &config.variables)
@@ -266,8 +279,8 @@ impl Server {
         panic!("{problem}:\n{}", self.output());
     }
 
-    async fn wait_until_ready(&mut self) {
-        let deadline = Instant::now() + PATIENCE;
+    pub async fn wait_until_ready(&mut self) {
+        let deadline = Instant::now() + start_patience();
         while self.status("/health/ready").await != Some(200) {
             if let Some(status) = self.process.try_wait().unwrap() {
                 self.is_stopped = true;
@@ -278,7 +291,16 @@ impl Server {
         }
     }
 
-    fn output(&self) -> String {
+    /// Waits until a server that has just been started has written this to its log.
+    pub async fn wait_until_logged(&self, text: &str) {
+        let deadline = Instant::now() + start_patience();
+        while !self.output().contains(text) {
+            assert!(Instant::now() < deadline, "the server did not log: {text}");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub fn output(&self) -> String {
         ["stdout", "stderr"]
             .map(|name| fs::read_to_string(self.output.path().join(name)).unwrap())
             .concat()
@@ -345,7 +367,7 @@ pub fn run_to_exit(variables: &[(&str, &str)]) -> Output {
         .iter()
         .map(|(name, value)| (format!("SOUS_FILES_{name}"), (*value).to_owned()))
         .collect();
-    Server::spawn(None, &variables).expect_exit(PATIENCE)
+    Server::spawn(None, &variables).expect_exit(start_patience())
 }
 
 fn server_command(

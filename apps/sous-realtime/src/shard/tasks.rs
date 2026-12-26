@@ -321,7 +321,8 @@ impl Shard {
             if let Some(extension) = extension {
                 self.extend_subscription(connection, &channel, extension)
                     .await;
-            } else if connection.is_server_side(&channel) {
+            } else if connection.is_server_side(&channel) && !self.is_to_leave(connection, &channel)
+            {
                 // The client cannot subscribe to it again, so it has to connect again.
                 return Err(Disconnect::SUBSCRIPTION_EXPIRED);
             } else {

@@ -983,7 +983,7 @@ async fn a_client_connects_again_when_the_server_cannot_subscribe_it() {
 #[ignore = "needs TEST_REDIS_IMAGE"]
 async fn a_node_leaves_nothing_that_nobody_needs() {
     let redis = Redis::start().await;
-    let namespaces = NAMESPACES.replace("history_ttl = \"10m\"", "history_ttl = \"1s\"");
+    let namespaces = NAMESPACES.replace("history_ttl = \"10m\"", "history_ttl = \"5s\"");
     let config = config().on_one_node().with_redis(&redis.url());
     let server = config.set("NAMESPACES", namespaces).start().await;
     let topics = async || {
@@ -1001,15 +1001,16 @@ async fn a_node_leaves_nothing_that_nobody_needs() {
     server.result("publish", publication).await;
     let keys: Vec<String> = redis.command("KEYS *:news*").await;
     assert_eq!(keys.len(), 3, "position, messages and idempotency key");
+    assert!(keys.iter().any(|key| key.ends_with(":history:news")));
     for key in keys {
+        // It can be over already, which is another number.
         let time_left: i64 = redis.command(&format!("PTTL {key}")).await;
-        assert!(time_left > 0, "{key} stays for ever");
+        assert_ne!(time_left, -1, "{key} stays for ever");
     }
     let histories = async || {
         let histories: Vec<String> = redis.command("KEYS *:history:news").await;
         histories.len()
     };
-    assert_eq!(histories().await, 1);
     wait_until("the message is gone", async || histories().await == 0).await;
 }
 
@@ -1024,6 +1025,7 @@ async fn channels_that_are_empty_again_are_not_kept_for_the_backend() {
     let config = config().on_one_node().with_redis(&redis.url());
     let config = config
         .set("NAMESPACES", namespaces)
+        .set("REDIS_PREFIX", "test")
         .set("WEBHOOK_URL", "http://127.0.0.1:1/")
         .set("WEBHOOK_SECRETS", format!("whsec_{secret}"));
     let server = config.start().await;
@@ -1035,10 +1037,17 @@ async fn channels_that_are_empty_again_are_not_kept_for_the_backend() {
         let request = json!({ "channel": channel });
         client.result("unsubscribe", request).await;
     }
-    let due: Vec<String> = redis.command("KEYS *:events:due").await;
-    let due: usize = redis.command(&format!("ZCARD {}", due[0])).await;
+    // In one look, because the node takes what is due, and gives it back when it could not tell the
+    // backend.
+    let kept = async || -> Vec<String> {
+        let look = "ZUNION 2 test:events:due test:events:taken";
+        redis.command(look).await
+    };
+    let has_news = async || kept().await.iter().any(|thing| thing == "o:news");
+    wait_until("the channel with a client is kept", has_news).await;
     // Besides `news`, a few can have been looked at while the client was there.
-    assert!((1..COUNT / 4).contains(&due), "{due}");
+    let kept = kept().await;
+    assert!(kept.len() < COUNT / 4, "{kept:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
