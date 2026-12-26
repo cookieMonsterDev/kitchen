@@ -4,6 +4,7 @@ use std::{collections::BTreeSet, time::Duration};
 
 use axum::Router;
 use jiff::Timestamp;
+use kitchen_config::Secret;
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tracing::{
@@ -13,7 +14,7 @@ use tracing::{
 use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::{
-    config::{ApiKey, BucketConfig, Provider, Secret, UploadSettings},
+    config::{ApiKey, BucketConfig, Provider, UploadSettings},
     media::{ImageFormat, OutputFormat},
     model::{File, FileVersion, Metadata, NewUpload, Upload, new_id},
     recipes::{JobSpec, Recipe, RecipeJob},

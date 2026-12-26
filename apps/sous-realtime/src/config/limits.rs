@@ -1,6 +1,8 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 
-use super::env::EnvReader;
+use kitchen_config::EnvReader;
+
+use super::PREFIX;
 
 /// How much clients may use. Without a limit where there is an `Option`, `None` allows any number.
 #[derive(Clone, Debug)]
@@ -35,7 +37,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self::read(&mut EnvReader::new([]))
+        Self::read(&mut EnvReader::new(PREFIX, []))
     }
 }
 

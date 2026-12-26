@@ -10,12 +10,15 @@ import {
   buildCiFilters,
   buildReleaseFilters,
   discoverApps,
+  discoverPackages,
   parseCargoPackage,
+  parseWorkspaceDependencies,
   resolveCiPlan,
 } from './discover-apps.mjs';
 import { archiveFileName, packageBinary } from './package-binary.mjs';
 import { planReleaseArtifacts } from './plan-release-artifacts.mjs';
 import { runSmokeCheck } from './smoke-binary.mjs';
+import { writeWorkspace } from './write-workspace.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -47,14 +50,96 @@ describe('parseCargoPackage', () => {
   });
 });
 
+describe('parseWorkspaceDependencies', () => {
+  it('reads the dependencies of workspace crates only', () => {
+    const lock = [
+      'version = 4',
+      '',
+      '[[package]]',
+      'name = "kitchen-config"',
+      'version = "0.0.0"',
+      '',
+      '[[package]]',
+      'name = "sous-links"',
+      'version = "0.1.0"',
+      'dependencies = [',
+      ' "kitchen-config",',
+      ' "url 2.5.9",',
+      ']',
+      '',
+      '[[package]]',
+      'name = "url"',
+      'version = "2.5.9"',
+      'source = "registry+https://github.com/rust-lang/crates.io-index"',
+      'dependencies = [',
+      ' "idna",',
+      ']',
+      '',
+    ].join('\n');
+    assert.deepEqual(Object.fromEntries(parseWorkspaceDependencies(lock)), {
+      'kitchen-config': [],
+      'sous-links': ['kitchen-config', 'url'],
+    });
+  });
+});
+
+describe('discoverPackages', () => {
+  // A change to a crate does not run these tests, so they must not list all of them.
+  it('finds a package of this repository and the apps that use it', () => {
+    const names = discoverPackages(REPO_ROOT).map((pkg) => pkg.name);
+    assert.ok(names.includes('kitchen-config'));
+    const apps = discoverApps(REPO_ROOT).filter((app) => app.packageDirs.includes('packages/config'));
+    for (const name of ['sous-files', 'sous-realtime']) assert.ok(apps.some((app) => app.name === name));
+  });
+
+  it('finds the packages that apps and packages use, also through others', () => {
+    withTempDir((root) => {
+      writeWorkspace(root, {
+        'apps/sous-links': ['anyhow', 'kitchen-telemetry'],
+        'apps/sous-push': ['kitchen-config'],
+        'apps/sous-static': ['anyhow'],
+        'packages/config': ['toml'],
+        'packages/http': ['kitchen-config'],
+        'packages/telemetry': ['kitchen-http'],
+        'packages/unused': [],
+      });
+      // Such as a folder that another branch left behind.
+      mkdirSync(path.join(root, 'packages/empty'));
+
+      assert.deepEqual(
+        discoverApps(root).map((app) => [app.name, app.packageDirs]),
+        [
+          ['sous-links', ['packages/config', 'packages/http', 'packages/telemetry']],
+          ['sous-push', ['packages/config']],
+          ['sous-static', []],
+        ],
+      );
+      assert.deepEqual(discoverPackages(root), [
+        { name: 'kitchen-config', dir: 'packages/config', packageDirs: [] },
+        { name: 'kitchen-http', dir: 'packages/http', packageDirs: ['packages/config'] },
+        { name: 'kitchen-telemetry', dir: 'packages/telemetry', packageDirs: ['packages/config', 'packages/http'] },
+        { name: 'kitchen-unused', dir: 'packages/unused', packageDirs: [] },
+      ]);
+    });
+  });
+
+  it('refuses a package with another name, and a crate that Cargo.lock does not know', () => {
+    withTempDir((root) => {
+      writeWorkspace(root, { 'packages/config': [], 'apps/sous-links': [] });
+      writeFileSync(path.join(root, 'Cargo.lock'), '[[package]]\nname = "kitchen-config"\nversion = "0.0.0"\n');
+      assert.throws(() => discoverApps(root), /Cargo\.lock has no entry for sous-links/);
+      writeFileSync(path.join(root, 'packages/config/Cargo.toml'), '[package]\nname = "config"\n');
+      assert.throws(() => discoverPackages(root), /is not kitchen-config/);
+    });
+  });
+});
+
 describe('discoverApps', () => {
-  it('discovers every app in this repository', () => {
+  it('discovers the apps of this repository', () => {
     const apps = discoverApps(REPO_ROOT);
-    assert.deepEqual(
-      apps.map((a) => a.name),
-      ['sous-files', 'sous-realtime', 'sous-docs'],
+    const [files, realtime, docs] = ['sous-files', 'sous-realtime', 'sous-docs'].map((name) =>
+      apps.find((app) => app.name === name),
     );
-    const [files, realtime, docs] = apps;
     assert.equal(files.kind, 'rust');
     assert.equal(files.hasDockerfile, true);
     assert.equal(files.hasGplSources, true);
@@ -139,25 +224,43 @@ describe('resolveCiPlan', () => {
       name: 'sous-files',
       kind: 'rust',
       dir: 'apps/sous-files',
+      packageDirs: ['packages/config', 'packages/http'],
       e2e: [{ label: 'program, SQLite', os: 'ubuntu-latest', arguments: '' }],
     },
     {
       name: 'sous-realtime',
       kind: 'rust',
       dir: 'apps/sous-realtime',
+      packageDirs: ['packages/config'],
       e2e: [{ label: 'default', os: 'ubuntu-latest', arguments: '', pnpm: 'tests/sdk' }],
     },
     {
       name: 'sous-docs',
       kind: 'docs',
       dir: 'apps/sous-docs',
+      packageDirs: [],
       e2e: [],
     },
   ];
+  const packages = [
+    { name: 'kitchen-config', dir: 'packages/config', packageDirs: [] },
+    { name: 'kitchen-http', dir: 'packages/http', packageDirs: ['packages/config'] },
+  ];
+
+  /** The keys that dorny/paths-filter returns when only `file` changed. */
+  function changedKeys(file) {
+    let key;
+    const keys = new Set();
+    for (const line of buildCiFilters(apps, packages).split('\n')) {
+      if (line.endsWith(':')) key = line.slice(0, -1);
+      else if (path.matchesGlob(file, /'(.+)'/.exec(line)[1])) keys.add(key);
+    }
+    return [...keys];
+  }
 
   it('runs only docs when only docs changed in a PR', () => {
-    const plan = resolveCiPlan(apps, { eventName: 'pull_request', changedKeys: ['docs'] });
-    assert.deepEqual(plan.rustApps, []);
+    const plan = resolveCiPlan(apps, packages, { eventName: 'pull_request', changedKeys: ['docs'] });
+    assert.deepEqual(plan.rustCrates, []);
     assert.equal(plan.hasRustChanges, false);
     assert.deepEqual(plan.e2eMatrix, []);
     assert.equal(plan.hasE2e, false);
@@ -167,8 +270,8 @@ describe('resolveCiPlan', () => {
   });
 
   it('runs only sous-realtime when only sous-realtime changed in a PR', () => {
-    const plan = resolveCiPlan(apps, { eventName: 'pull_request', changedKeys: ['app_sous-realtime'] });
-    assert.deepEqual(plan.rustApps, ['sous-realtime']);
+    const plan = resolveCiPlan(apps, packages, { eventName: 'pull_request', changedKeys: ['crate_sous-realtime'] });
+    assert.deepEqual(plan.rustCrates, ['sous-realtime']);
     assert.equal(plan.hasRustChanges, true);
     assert.deepEqual(plan.e2eMatrix, [
       {
@@ -184,18 +287,40 @@ describe('resolveCiPlan', () => {
     assert.equal(plan.security, false);
   });
 
-  it('runs all Rust apps when shared workspace files change', () => {
-    const plan = resolveCiPlan(apps, { eventName: 'pull_request', changedKeys: ['workspace', 'security'] });
-    assert.deepEqual(plan.rustApps, ['sous-files', 'sous-realtime']);
+  it('runs all Rust apps and packages when shared workspace files change', () => {
+    const plan = resolveCiPlan(apps, packages, { eventName: 'pull_request', changedKeys: ['workspace', 'security'] });
+    assert.deepEqual(plan.rustCrates, ['sous-files', 'sous-realtime', 'kitchen-config', 'kitchen-http']);
     assert.equal(plan.e2eMatrix.length, 2);
     assert.equal(plan.security, true);
     assert.equal(plan.docs, false);
   });
 
+  it('runs a changed crate and all that use it', () => {
+    for (const [file, rustCrates, e2eApps] of [
+      [
+        'packages/config/src/lib.rs',
+        ['sous-files', 'sous-realtime', 'kitchen-config', 'kitchen-http'],
+        ['sous-files', 'sous-realtime'],
+      ],
+      ['packages/http/Cargo.toml', ['sous-files', 'kitchen-http'], ['sous-files']],
+      ['apps/sous-files/src/main.rs', ['sous-files'], ['sous-files']],
+      ['apps/sous-docs/src/pages/index.astro', [], []],
+    ]) {
+      const plan = resolveCiPlan(apps, packages, { eventName: 'pull_request', changedKeys: changedKeys(file) });
+      assert.deepEqual(plan.rustCrates, rustCrates, file);
+      assert.equal(plan.hasRustChanges, rustCrates.length > 0, file);
+      assert.deepEqual(
+        plan.e2eMatrix.map((leg) => leg.app),
+        e2eApps,
+        file,
+      );
+    }
+  });
+
   it('runs every check on schedule and workflow_dispatch', () => {
     for (const eventName of ['schedule', 'workflow_dispatch']) {
-      const plan = resolveCiPlan(apps, { eventName, changedKeys: [] });
-      assert.deepEqual(plan.rustApps, ['sous-files', 'sous-realtime']);
+      const plan = resolveCiPlan(apps, packages, { eventName, changedKeys: [] });
+      assert.deepEqual(plan.rustCrates, ['sous-files', 'sous-realtime', 'kitchen-config', 'kitchen-http']);
       assert.equal(plan.e2eMatrix.length, 2);
       assert.equal(plan.docs, true);
       assert.equal(plan.security, true);
@@ -204,13 +329,26 @@ describe('resolveCiPlan', () => {
   });
 
   it('generates valid CI and Release filter rules', () => {
-    const ciFilters = buildCiFilters(apps);
-    assert.match(ciFilters, /app_sous-files:\n {2}- 'apps\/sous-files\/\*\*'/);
-    assert.match(ciFilters, /app_sous-realtime:\n {2}- 'apps\/sous-realtime\/\*\*'/);
+    const ciFilters = buildCiFilters(apps, packages);
+    assert.match(ciFilters, /crate_sous-files:\n {2}- 'apps\/sous-files\/\*\*'\n {2}- 'packages\/config\/\*\*'/);
+    assert.match(ciFilters, /crate_sous-realtime:\n {2}- 'apps\/sous-realtime\/\*\*'/);
 
     const rel = buildReleaseFilters(apps);
-    assert.equal(rel.packages, 'sous-files sous-realtime sous-docs');
-    assert.match(rel.filters, /sous-realtime:\n {2}- 'apps\/sous-realtime\/\*\*'/);
+    assert.equal(rel.names, 'sous-files sous-realtime sous-docs');
+    assert.equal(
+      rel.filters,
+      [
+        'sous-files:',
+        "  - 'apps/sous-files/**'",
+        "  - 'packages/config/**'",
+        "  - 'packages/http/**'",
+        'sous-realtime:',
+        "  - 'apps/sous-realtime/**'",
+        "  - 'packages/config/**'",
+        'sous-docs:',
+        "  - 'apps/sous-docs/**'",
+      ].join('\n'),
+    );
   });
 });
 

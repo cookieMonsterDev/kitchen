@@ -181,12 +181,10 @@ mod tests {
     use std::io;
 
     use axum::{Router, http::StatusCode};
+    use kitchen_config::Secret;
 
     use super::*;
-    use crate::{
-        config::Secret,
-        testing::{collect_logs, serve},
-    };
+    use crate::testing::{collect_logs, serve};
 
     #[derive(Clone, Default)]
     struct Logs(std::sync::Arc<Mutex<Vec<u8>>>);

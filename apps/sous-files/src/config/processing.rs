@@ -1,6 +1,8 @@
 use std::{num::NonZeroU32, path::PathBuf, str::FromStr};
 
-use super::{env::EnvReader, non_zero, seconds};
+use kitchen_config::EnvReader;
+
+use super::{non_zero, seconds};
 use crate::media::{Limits, PlaybackLimits};
 
 /// Enough for an image with the default number of pixels.

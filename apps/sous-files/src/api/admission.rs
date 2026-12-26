@@ -18,6 +18,7 @@ use axum::{
 use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
 use hyper::body::{Frame, SizeHint};
+use kitchen_config::SecretHash;
 use sha2::{Digest, Sha256};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -27,10 +28,7 @@ use tracing::warn;
 use url::form_urlencoded;
 
 use super::{Api, error::ApiError, id::Id};
-use crate::{
-    config::{ApiKey, SecretHash},
-    rate::RateLimiter,
-};
+use crate::{config::ApiKey, rate::RateLimiter};
 
 /// Covers reading the body too, so slow clients cannot keep request slots.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);

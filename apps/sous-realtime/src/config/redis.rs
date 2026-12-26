@@ -1,6 +1,5 @@
+use kitchen_config::EnvReader;
 use redis::Client;
-
-use super::env::EnvReader;
 
 /// How a node reaches what it shares with others.
 #[derive(Clone, Debug)]
@@ -38,11 +37,12 @@ pub fn read(env: &mut EnvReader) -> Option<RedisSettings> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::env_of;
 
     #[test]
     fn reads_the_address_without_telling_it() {
         let read = |variables: &[(&str, &str)]| {
-            let mut env = EnvReader::of(variables);
+            let mut env = env_of(variables);
             let settings = read(&mut env);
             (settings, env.finish().0.concat())
         };

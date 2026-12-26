@@ -17,6 +17,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, post},
 };
+use kitchen_config::Secret;
 use opentelemetry_otlp::{LogExporter, MetricExporter, SpanExporter, WithExportConfig};
 use opentelemetry_proto::tonic::{
     collector::{
@@ -40,7 +41,7 @@ use super::{
 use crate::{
     api::{self, ApiConfig},
     checks,
-    config::{BucketConfig, Provider, Secret, TelemetryConfig, WebhookConfig},
+    config::{BucketConfig, Provider, TelemetryConfig, WebhookConfig},
     storage::{Bucket, Buckets},
     store::testing::TestDatabase,
     testing::{api_key, bucket_config, collect_logs, lease_keeper, serve, upload_settings, url_of},

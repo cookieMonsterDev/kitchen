@@ -1,7 +1,8 @@
 use base64::{Engine, prelude::BASE64_STANDARD};
+use kitchen_config::EnvReader;
 use url::Url;
 
-use super::{env::EnvReader, non_zero};
+use super::non_zero;
 
 /// Standard Webhooks asks for keys of 24 to 64 bytes.
 const KEY_BYTES: std::ops::RangeInclusive<usize> = 24..=64;

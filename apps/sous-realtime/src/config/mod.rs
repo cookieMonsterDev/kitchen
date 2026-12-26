@@ -3,7 +3,6 @@
 mod api_keys;
 mod backend;
 mod duration;
-mod env;
 mod limits;
 mod namespaces;
 mod origins;
@@ -14,22 +13,20 @@ mod tokens;
 mod webhook;
 
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
     thread::available_parallelism,
     time::Duration,
 };
 
+use kitchen_config::{ConfigError, EnvReader, listen_addr};
 use rustix::system::uname;
 use tracing_subscriber::EnvFilter;
 
-use env::EnvReader;
-
 #[cfg(test)]
 pub use api_keys::api_keys;
-pub use api_keys::{ApiKey, ApiKeys, ApiMethod, SecretHash};
+pub use api_keys::{ApiKey, ApiKeys, ApiMethod};
 pub use backend::{BackendSettings, EndpointSettings};
-pub use env::safe_hint;
 pub use limits::Limits;
 pub use namespaces::{
     ACTIVITY, Access, ActivityKind, JoinLeave, Namespace, Namespaces, is_for_user,
@@ -41,6 +38,9 @@ pub use status::{OFFLINE, StatusSettings};
 pub use telemetry::TelemetryConfig;
 pub use tokens::{KeySource, TokenRules, TokenSettings};
 pub use webhook::WebhookSettings;
+
+/// What the names of all variables start with.
+pub const PREFIX: &str = "SOUS_REALTIME_";
 
 /// More threads than a computer has cores bring nothing, and each takes memory.
 const MAX_WORKERS: usize = 1024;
@@ -90,30 +90,9 @@ pub struct Timeouts {
     pub shutdown: Duration,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("invalid configuration:\n  - {}", .0.join("\n  - "))]
-pub struct ConfigError(Vec<String>);
-
-/// Reads only the listen address, for the health probe of a running node.
-pub fn listen_addr_from_env() -> Result<SocketAddr, ConfigError> {
-    let mut env = EnvReader::new(std::env::vars_os());
-    let address = listen_addr(&mut env);
-    match env.finish() {
-        (problems, _) if problems.is_empty() => Ok(address),
-        (problems, _) => Err(ConfigError(problems)),
-    }
-}
-
-fn listen_addr(env: &mut EnvReader) -> SocketAddr {
-    env.parsed(
-        "LISTEN_ADDR",
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8080)),
-    )
-}
-
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::read(EnvReader::new(std::env::vars_os()))
+        Self::read(EnvReader::new(PREFIX, std::env::vars_os()))
     }
 
     fn read(mut env: EnvReader) -> Result<Self, ConfigError> {
@@ -130,7 +109,7 @@ impl Config {
         }
         let namespaces = env
             .optional_toml("NAMESPACES")
-            .and_then(|entries| resolved(&mut env, "NAMESPACES", namespaces::resolve(entries)))
+            .and_then(|entries| env.resolved("NAMESPACES", namespaces::resolve(entries)))
             .unwrap_or_default();
         let api_keys = api_keys::read(&mut env, &namespaces);
         let allow_anonymous = env.parsed("ALLOW_ANONYMOUS", false);
@@ -214,8 +193,14 @@ fn seconds(env: &mut EnvReader, name: &str, default: u32) -> Duration {
     Duration::from_secs(env.parsed(name, default).get().into())
 }
 
-fn resolved<T>(env: &mut EnvReader, name: &str, result: Result<T, String>) -> Option<T> {
-    result.map_err(|problem| env.problem(name, problem)).ok()
+/// Reads variables without the prefix.
+#[cfg(test)]
+fn env_of(variables: &[(&str, &str)]) -> EnvReader {
+    let variables = variables.iter();
+    EnvReader::new(
+        PREFIX,
+        variables.map(|(name, value)| (format!("{PREFIX}{name}").into(), value.into())),
+    )
 }
 
 /// Namespaces from TOML.
@@ -229,7 +214,7 @@ mod tests {
     use super::*;
 
     fn load(variables: &[(&str, &str)]) -> Result<Config, ConfigError> {
-        Config::read(EnvReader::of(variables))
+        Config::read(env_of(variables))
     }
 
     #[test]

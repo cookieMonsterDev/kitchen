@@ -215,11 +215,11 @@ mod tests {
         body::{Body, Bytes},
         response::Response,
     };
+    use kitchen_config::Secret;
     use tokio::{net::TcpListener, time::Instant};
 
     use super::*;
     use crate::{
-        config::Secret,
         storage::testing::{ReceivedRequest, Requests, answering_bucket, scripted_bucket},
         testing::{bucket_config, file, upload, url_of},
     };

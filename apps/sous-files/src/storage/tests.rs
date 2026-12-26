@@ -1,3 +1,4 @@
+use kitchen_config::Secret;
 use reqwest::header::CONTENT_LENGTH;
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -10,7 +11,7 @@ use tokio::{
 
 use super::*;
 use crate::{
-    config::{Provider, Secret},
+    config::Provider,
     testing::{self, bucket_config, url_of},
 };
 

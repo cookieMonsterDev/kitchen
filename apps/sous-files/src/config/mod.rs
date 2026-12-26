@@ -3,36 +3,32 @@
 mod api_keys;
 mod buckets;
 mod database;
-mod env;
 mod processing;
 mod recipes;
-mod secret;
 mod telemetry;
 mod webhook;
 
 use std::{
-    collections::BTreeMap,
-    ffi::OsString,
-    net::{Ipv4Addr, SocketAddr},
-    num::NonZeroU32,
-    path::PathBuf,
+    collections::BTreeMap, ffi::OsString, net::SocketAddr, num::NonZeroU32, path::PathBuf,
     time::Duration,
 };
 
+use kitchen_config::{ConfigError, EnvReader, listen_addr};
 use tracing_subscriber::EnvFilter;
 
 use crate::recipes::Recipes;
-use env::EnvReader;
 
-pub use api_keys::{ApiKey, SecretHash};
+pub use api_keys::ApiKey;
 pub use buckets::{BucketConfig, MAX_PARTS, Provider};
 pub use database::DatabaseConfig;
 #[cfg(test)]
 pub use processing::ClassSettings;
 pub use processing::{ProcessingSettings, Role};
-pub use secret::Secret;
 pub use telemetry::TelemetryConfig;
 pub use webhook::WebhookConfig;
+
+/// What the names of all variables start with.
+pub const PREFIX: &str = "SOUS_FILES_";
 
 /// The longest expiry S3 accepts for a presigned URL.
 const MAX_URL_LIFETIME_SECONDS: u32 = 7 * 24 * 60 * 60;
@@ -70,27 +66,6 @@ pub struct UploadSettings {
     pub scheduled_checks_per_second: NonZeroU32,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("invalid configuration:\n  - {}", .0.join("\n  - "))]
-pub struct ConfigError(Vec<String>);
-
-/// Reads only the listen address, for the health probe of a running node.
-pub fn listen_addr_from_env() -> Result<SocketAddr, ConfigError> {
-    let mut env = EnvReader::new(std::env::vars_os());
-    let address = listen_addr(&mut env);
-    match env.finish() {
-        (problems, _) if problems.is_empty() => Ok(address),
-        (problems, _) => Err(ConfigError(problems)),
-    }
-}
-
-fn listen_addr(env: &mut EnvReader) -> SocketAddr {
-    env.parsed(
-        "LISTEN_ADDR",
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8080)),
-    )
-}
-
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_variables(std::env::vars_os())
@@ -99,25 +74,25 @@ impl Config {
     fn from_variables(
         variables: impl IntoIterator<Item = (OsString, OsString)>,
     ) -> Result<Self, ConfigError> {
-        let mut env = EnvReader::new(variables);
+        let mut env = EnvReader::new(PREFIX, variables);
 
         let listen_addr = listen_addr(&mut env);
         let database = database::read(&mut env);
         let buckets = env
             .toml("BUCKETS")
-            .and_then(|entries| resolved(&mut env, "BUCKETS", buckets::resolve(entries)));
+            .and_then(|entries| env.resolved("BUCKETS", buckets::resolve(entries)));
         let api_keys = env.toml("API_KEYS").and_then(|entries| {
             let aliases = buckets.iter().flat_map(BTreeMap::keys);
             // Without valid buckets every reference to one would be reported too.
             buckets.as_ref()?;
-            resolved(&mut env, "API_KEYS", api_keys::resolve(entries, aliases))
+            env.resolved("API_KEYS", api_keys::resolve(entries, aliases))
         });
         let webhook = webhook::read(&mut env);
         let uploads = upload_settings(&mut env);
         let role = env.parsed("ROLE", Role::All);
         let recipes = env
             .optional_toml("RECIPES")
-            .and_then(|document| resolved(&mut env, "RECIPES", recipes::resolve(document)))
+            .and_then(|document| env.resolved("RECIPES", recipes::resolve(document)))
             .unwrap_or_default();
         let processing = processing::settings(&mut env);
         let temp_dir = processing::temp_dir(&mut env);
@@ -153,10 +128,6 @@ impl Config {
             unknown_variables,
         })
     }
-}
-
-fn resolved<T>(env: &mut EnvReader, name: &str, result: Result<T, String>) -> Option<T> {
-    result.map_err(|problem| env.problem(name, problem)).ok()
 }
 
 fn non_zero(value: u32) -> NonZeroU32 {
@@ -434,65 +405,13 @@ mod tests {
         for (name, toml, expected) in [
             (
                 "API_KEYS",
-                "web = 'x, expected hunter2'",
-                "line 1: expected a table",
-            ),
-            (
-                "API_KEYS",
                 "[web]\n'x, expected hunter2' = 1",
                 "line 2: expected one of `secret_sha256`, `buckets`",
             ),
-            (
-                "API_KEYS",
-                "[web]\nbuckets = 'hunter2'",
-                "line 2: expected a list",
-            ),
-            (
-                "API_KEYS",
-                "[web]\nbuckets = [\n'a',\n{ hunter2 = 1 }]",
-                "line 4: expected a string",
-            ),
-            (
-                "API_KEYS",
-                "[web]\nrequests_per_second = 'hunter2'",
-                "line 2: expected a whole number from 1 to 4294967295",
-            ),
-            (
-                "API_KEYS",
-                "[web]\nmax_waiting_uploads = 5000000000",
-                "line 2: expected a whole number from 0 to 4294967295",
-            ),
             ("API_KEYS", "[web]", "line 1: missing field `secret_sha256`"),
-            ("API_KEYS", "[hunter2]\n[hunter2]", "line 2: duplicate key"),
-            (
-                "API_KEYS",
-                "[web]\nhunter2 = 1\nhunter2.a = 2",
-                "line 3: is not valid TOML for this setting",
-            ),
-            ("API_KEYS", "[web]\nhunter2", "line 2: expected `=`"),
-            (
-                "API_KEYS",
-                "web.secret_sha256 = hunter2",
-                "line 1: expected a valid value, with quotes if it is a string",
-            ),
-            (
-                "API_KEYS",
-                "[web]\nsecret_sha256 = 'hunter2",
-                "line 2: expected `'`",
-            ),
             (
                 "BUCKETS",
                 "photos.provider = 'hunter2'",
-                "line 1: expected one of `aws`, `r2`",
-            ),
-            (
-                "BUCKETS",
-                "photos.provider = 7",
-                "line 1: expected a string",
-            ),
-            (
-                "BUCKETS",
-                "photos.provider = { hunter2 = 1 }",
                 "line 1: expected one of `aws`, `r2`",
             ),
             (
@@ -509,36 +428,6 @@ mod tests {
                 "BUCKETS",
                 "photos.secret_access_key = ['hunter2']",
                 "line 1: expected a non-empty string",
-            ),
-            (
-                "BUCKETS",
-                "photos.max_file_bytes = 'hunter2'",
-                "line 1: expected a whole number from 0 to 18446744073709551615",
-            ),
-            (
-                "BUCKETS",
-                "photos.max_file_bytes = 010",
-                "line 1: is not valid TOML for this setting",
-            ),
-            (
-                "BUCKETS",
-                "photos.max_file_bytes = 1__0",
-                "line 1: is not valid TOML for this setting",
-            ),
-            (
-                "BUCKETS",
-                "photos.max_file_bytes = 5GB",
-                "line 1: expected a valid value, with quotes if it is a string",
-            ),
-            (
-                "BUCKETS",
-                "photos.keep_rejected = yes",
-                "line 1: expected a valid value, with quotes if it is a string",
-            ),
-            (
-                "BUCKETS",
-                "photos.keep_rejected = 'hunter2'",
-                "line 1: expected a boolean",
             ),
             (
                 "BUCKETS",
@@ -573,23 +462,8 @@ mod tests {
             ),
             (
                 "RECIPES",
-                "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'b'\nkind = 7",
-                "line 3: expected a string",
-            ),
-            (
-                "RECIPES",
                 "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'b'\nkind = 'hls'\nhunter2 = 1",
                 "line 3: expected `resolutions`",
-            ),
-            (
-                "RECIPES",
-                "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'b'\nkind = 'hls'\nresolutions = ['hunter2']",
-                "line 3: expected a whole number from 0 to 4294967295",
-            ),
-            (
-                "RECIPES",
-                "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'b'\nkind = 'thumbnail'\nsizes = [1]\nformat = 7",
-                "line 3: expected a string",
             ),
         ] {
             let message = problem(&[(name, toml)]);

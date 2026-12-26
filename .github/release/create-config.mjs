@@ -39,12 +39,12 @@ export function createReleaseConfig(rootDir, app, { repoOwner = 'cookiemonsterde
 
   const scopedCommitsAndVersionPlugin = {
     async analyzeCommits(_pluginConfig, context) {
-      const commits = filterCommitsForApp(context.commits, app.dir, { cwd: rootDir, cache: commitFilesCache });
+      const commits = filterCommitsForApp(context.commits, app, { cwd: rootDir, cache: commitFilesCache });
       context.logger.log('Found %d commits for %s since last release', commits.length, app.name);
       return commitAnalyzer.analyzeCommits(analyzerConfig, { ...context, commits });
     },
     async generateNotes(_pluginConfig, context) {
-      const commits = filterCommitsForApp(context.commits, app.dir, { cwd: rootDir, cache: commitFilesCache });
+      const commits = filterCommitsForApp(context.commits, app, { cwd: rootDir, cache: commitFilesCache });
       const baseNotes = (await releaseNotesGenerator.generateNotes({}, { ...context, commits })) ?? '';
       const artifacts = formatArtifactsNotes(app, context.nextRelease.version, repoOwner);
       return `${baseNotes.trimEnd()}${artifacts}\n`;

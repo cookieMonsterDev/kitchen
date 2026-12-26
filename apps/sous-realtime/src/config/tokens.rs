@@ -1,6 +1,7 @@
+use kitchen_config::EnvReader;
 use reqwest::Url;
 
-use super::env::{EnvReader, PREFIX};
+use super::PREFIX;
 use crate::{auth::Key, outgoing};
 
 /// The shortest secret for HMAC. Everybody who has a token can try secrets on it as fast as their
@@ -119,9 +120,10 @@ fn rules(env: &mut EnvReader, prefix: &str) -> Option<TokenRules> {
 mod tests {
     use super::*;
     use crate::auth::testing::{FIXTURES, SECRET};
+    use crate::config::env_of;
 
     fn load(variables: &[(&str, &str)]) -> (TokenSettings, Vec<String>) {
-        let mut env = EnvReader::of(variables);
+        let mut env = env_of(variables);
         let settings = read(&mut env);
         let (problems, unknown) = env.finish();
         assert!(unknown.is_empty(), "{unknown:?}");

@@ -27,7 +27,7 @@ FROM toolchain AS server
 ARG TARGETARCH
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=sous-realtime-server-${TARGETARCH},sharing=locked \
-    find apps -type f -exec touch {} + \
+    find apps packages -type f -exec touch {} + \
     && cargo build --release --locked -p sous-realtime --target "$(cat /rust-target)" \
     && cp "target/$(cat /rust-target)/release/sous-realtime" /sous-realtime
 
@@ -36,7 +36,7 @@ ARG TARGETARCH
 # Cargo gives the file of a benchmark a new name for each version, and prints it on stderr.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=sous-realtime-load-${TARGETARCH},sharing=locked \
-    find apps -type f -exec touch {} + \
+    find apps packages -type f -exec touch {} + \
     && cargo bench --no-run --locked -p sous-realtime --bench load \
         --target "$(cat /rust-target)" 2> /build.log \
         || { cat /build.log >&2; exit 1; } \

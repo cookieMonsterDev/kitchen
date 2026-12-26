@@ -44,7 +44,7 @@ jobs:
       - uses: ./.github/actions/detect-release-apps
         id: detect
         with:
-          packages: ${{ steps.manifest.outputs.packages }}
+          apps: ${{ steps.manifest.outputs.apps }}
           filters: ${{ steps.manifest.outputs.filters }}
           dispatch_app: ${{ inputs.app || 'auto' }}
       - id: any

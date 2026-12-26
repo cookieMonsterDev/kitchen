@@ -19,13 +19,14 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::FuturesOrdered};
+use kitchen_config::SecretHash;
 use serde::Serialize;
 use serde_json::{error::Category, value::RawValue};
 use sha2::{Digest, Sha256};
 
 use crate::{
     codes::ClientError,
-    config::{ApiKey, ApiKeys, ApiMethod, SecretHash},
+    config::{ApiKey, ApiKeys, ApiMethod},
     node::Node,
     protocol::ErrorReply,
     telemetry::Telemetry,

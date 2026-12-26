@@ -5,5 +5,7 @@
 !apps/*/Cargo.toml
 !apps/*/src
 !apps/*/benches
+!packages/*/Cargo.toml
+!packages/*/src
 # Not a crate
 apps/sous-docs
