@@ -1,7 +1,7 @@
 //! Serves HTTP/1.1. Unlike `axum::serve`, it limits what clients can hold before they have
 //! sent a request.
 
-use std::{sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::Router;
 use hyper::server::conn::http1;
@@ -10,8 +10,11 @@ use hyper_util::{
     server::graceful::GracefulShutdown,
     service::TowerToHyperService,
 };
-use rustix::net::sockopt::set_socket_send_buffer_size;
-use tokio::{net::TcpListener, sync::Semaphore, time::sleep};
+use tokio::{
+    net::{TcpListener, TcpSocket},
+    sync::Semaphore,
+    time::sleep,
+};
 use tokio_io_timeout::TimeoutStream;
 use tracing::warn;
 
@@ -27,7 +30,10 @@ pub const MAX_CONNECTIONS: usize = 4096;
 const MAX_BUFFER_BYTES: usize = 32 * 1024;
 
 /// The operating system would otherwise take megabytes for a client that reads slowly.
-const SEND_BUFFER_BYTES: usize = 64 * 1024;
+const SEND_BUFFER_BYTES: u32 = 64 * 1024;
+
+/// Connections that wait until the node accepts them.
+const BACKLOG: u32 = 1024;
 
 /// Time for a client to read some more of its answer.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -35,13 +41,28 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time for others to free the resource, usually file descriptors, that accepting lacked.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
+/// Listens with options that connections inherit, also those that arrive before [`serve`] runs.
+pub fn listen(address: SocketAddr) -> io::Result<TcpListener> {
+    let socket = match address {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    // Otherwise a node that restarts could not use the address of connections that just ended.
+    socket.set_reuseaddr(true)?;
+    socket.set_send_buffer_size(SEND_BUFFER_BYTES)?;
+    // The system could otherwise hold the end of an answer back until the client has confirmed what
+    // came before, which many do only after 40 ms.
+    socket.set_nodelay(true)?;
+    socket.bind(address)?;
+    socket.listen(BACKLOG)
+}
+
 /// Serves until `shutdown.stop`, and then finishes open requests until `shutdown.abort`.
 pub async fn serve(listener: TcpListener, router: Router, shutdown: Shutdown) {
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT)
         .max_buf_size(MAX_BUFFER_BYTES);
-    limit_send_buffers(&listener);
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let connections = GracefulShutdown::new();
 
@@ -78,13 +99,6 @@ pub async fn serve(listener: TcpListener, router: Router, shutdown: Shutdown) {
     connections.shutdown().await;
 }
 
-/// Accepted connections inherit the size.
-fn limit_send_buffers(listener: &TcpListener) {
-    if let Err(error) = set_socket_send_buffer_size(listener, SEND_BUFFER_BYTES) {
-        warn!(%error, "cannot limit the send buffers of connections");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -106,7 +120,7 @@ mod tests {
     const LARGE: usize = 64 * 1024 * 1024;
 
     async fn start(shutdown: &Shutdown) -> (SocketAddr, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
         let address = listener.local_addr().unwrap();
         let slow = get(async || {
             sleep(Duration::from_millis(200)).await;
@@ -180,15 +194,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn limits_what_the_system_buffers_for_a_client() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        limit_send_buffers(&listener);
+    async fn connections_have_the_options_of_the_listener() {
+        let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
         let address = listener.local_addr().unwrap();
         let (_client, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
         let (stream, _) = accepted.unwrap();
         // Systems round it up, and Linux doubles it to make room for its own data.
         let size = socket_send_buffer_size(&stream).unwrap();
-        let expected = SEND_BUFFER_BYTES..=2 * SEND_BUFFER_BYTES;
+        let limit = SEND_BUFFER_BYTES as usize;
+        let expected = limit..=2 * limit;
         assert!(expected.contains(&size), "{size}");
+        assert!(stream.nodelay().unwrap());
     }
 }

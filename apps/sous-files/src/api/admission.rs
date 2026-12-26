@@ -1,6 +1,12 @@
 //! Decides which requests reach a handler.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use axum::{
     body::{Body, HttpBody},
@@ -11,7 +17,7 @@ use axum::{
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use bytes::Bytes;
-use futures_util::TryStreamExt;
+use hyper::body::{Frame, SizeHint};
 use sha2::{Digest, Sha256};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
@@ -108,7 +114,12 @@ pub async fn admit(
         .extensions_mut()
         .insert(Arc::clone(&credential.api_key));
     let response = run(request, next).await?;
-    Ok(hold_slots(response, [slot, key_slot]))
+    Ok(response.map(|body| {
+        Body::new(AnswerWithSlots {
+            body,
+            slots: Some([slot, key_slot]),
+        })
+    }))
 }
 
 /// Runs a request that finds a free slot and has the event token of its bucket. The answers to
@@ -155,36 +166,61 @@ async fn run(request: Request, next: Next) -> Result<Response, ApiError> {
         })
 }
 
-/// Part of an answer that waits to be sent.
-struct UnsentBytes {
-    bytes: Bytes,
-    _slots: Arc<[OwnedSemaphorePermit; 2]>,
+/// Keeps the slots of a request until its answer is sent or dropped. That with the parts of a
+/// large file has half a megabyte, and a client may read it slowly.
+///
+/// This needs a body that knows its last bytes, as JSON does. With a stream, the slots would
+/// be free once the last bytes are read, not when they are sent.
+struct AnswerWithSlots {
+    body: Body,
+    /// Go with the last bytes, which are sent after all others.
+    slots: Option<[OwnedSemaphorePermit; 2]>,
 }
 
-impl AsRef<[u8]> for UnsentBytes {
+impl HttpBody for AnswerWithSlots {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(context);
+        frame.map_ok(|frame| {
+            frame.map_data(|bytes| {
+                if self.body.is_end_stream()
+                    && let Some(slots) = self.slots.take()
+                {
+                    Bytes::from_owner(LastBytes {
+                        bytes,
+                        _slots: slots,
+                    })
+                } else {
+                    bytes
+                }
+            })
+        })
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// The end of an answer, which waits to be sent.
+struct LastBytes {
+    bytes: Bytes,
+    _slots: [OwnedSemaphorePermit; 2],
+}
+
+impl AsRef<[u8]> for LastBytes {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
     }
-}
-
-/// Keeps the slots of a request until its answer is sent or dropped. That with the parts of a
-/// large file has half a megabyte, and a client may read it slowly.
-fn hold_slots(mut response: Response, slots: [OwnedSemaphorePermit; 2]) -> Response {
-    // A stream has no size of its own.
-    if let Some(length) = response.body().size_hint().exact() {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_LENGTH, length.into());
-    }
-    let slots = Arc::new(slots);
-    response.map(|body| {
-        Body::from_stream(body.into_data_stream().map_ok(move |bytes| {
-            Bytes::from_owner(UnsentBytes {
-                bytes,
-                _slots: Arc::clone(&slots),
-            })
-        }))
-    })
 }
 
 /// Senders that cannot set headers have the token in the query or, as a password, in front of

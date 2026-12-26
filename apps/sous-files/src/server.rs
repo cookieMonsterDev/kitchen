@@ -8,7 +8,6 @@ use rustix::{
     process::{Resource, Rlimit, getrlimit, setrlimit, umask},
 };
 use tokio::{
-    net::TcpListener,
     signal::unix::{SignalKind, signal},
     task::JoinSet,
     time::timeout,
@@ -52,8 +51,7 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
             return Ok(());
         }
     };
-    let listener = TcpListener::bind(config.listen_addr)
-        .await
+    let listener = http::listen(config.listen_addr)
         .with_context(|| format!("cannot listen on {}", config.listen_addr))?;
     info!(address = %listener.local_addr()?, "listening");
 
