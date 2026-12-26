@@ -240,7 +240,7 @@ test('benchmark charts render SVG, stay accessible, and do not overflow at 320 p
     const url = request.url();
     if (url.includes('apexcharts') || url.includes('markdown-charts')) hasLoadedChartScript = true;
   });
-  for (const path of [PAGE, 'docs/sous-realtime/reference/performance/']) {
+  for (const path of [PAGE, 'docs/sous-realtime/reference/configuration/']) {
     await page.goto(path);
     await page.waitForLoadState('networkidle');
     await expect(page.locator('.chart-container')).toHaveCount(0);
@@ -252,6 +252,42 @@ test('benchmark charts render SVG, stay accessible, and do not overflow at 320 p
     expect(hasScriptTag).toBe(false);
   }
   expect(hasLoadedChartScript).toBe(false);
+});
+
+test('sous-realtime benchmark charts render with min-max tooltips, stay accessible, and fit 320 pixels', async ({
+  page,
+}) => {
+  const realtimePerf = 'docs/sous-realtime/reference/performance/';
+  await page.setViewportSize(DESKTOP);
+  await page.goto(realtimePerf);
+
+  const containers = page.locator('.chart-container[data-chart]');
+  const count = await containers.count();
+  expect(count).toBeGreaterThanOrEqual(20);
+
+  const first = containers.first();
+  await first.scrollIntoViewIfNeeded();
+  await expect(first.locator('svg.apexcharts-svg')).toBeVisible();
+  await expect(first).toHaveAttribute('aria-label', /messages per second/i);
+  await expect(first).toContainText('One channel (1k subs) *');
+
+  // Hovering a bar displays the median and min–max range in the tooltip.
+  const firstBar = first.locator('.apexcharts-bar-area').first();
+  await firstBar.hover();
+  await expect(first.locator('.apexcharts-tooltip')).toContainText('57.3k (54.7k–57.3k)');
+
+  await expectAccessible(page);
+
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto(realtimePerf);
+  await containers.first().scrollIntoViewIfNeeded();
+  await expect(containers.first().locator('svg.apexcharts-svg')).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+
+  const href = await page.getByRole('link', { name: 'View Markdown' }).getAttribute('href');
+  const markdown = await (await page.request.get(href ?? '')).text();
+  expect(markdown).toContain('[Chart: Grouped bar chart of messages per second');
+  expect(markdown).not.toContain('```chart');
 });
 
 test('the 404 page keeps the sidebar on desktop and goes back to the previous page', async ({ page }) => {

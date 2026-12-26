@@ -63,7 +63,7 @@ pub struct Column<'a> {
 pub fn table(servers: &[&str], groups: &[Group]) -> String {
     let has_ratio = servers.len() == 2;
     let columns = servers.len() + usize::from(has_ratio);
-    let mut table = String::from("| |");
+    let mut table = String::from("| Metric |");
     for server in servers {
         write!(table, " {server} |").unwrap();
     }
@@ -202,7 +202,7 @@ mod tests {
         };
         assert_eq!(
             table(&["a", "b"], &[group]),
-            "| | a | b | Ratio |\n\
+            "| Metric | a | b | Ratio |\n\
              | --- | --- | --- | --- |\n\
              | **One channel** | | | |\n\
              | Rate | 1.50 million (0.00–3.00) \\* | 500,250 | 3.00 |\n\
