@@ -10,6 +10,170 @@ One node answers 10,000 requests per second, the target of sous-files, on a mach
 
 Of all requests, 10% create an upload, 10% report a file for a [check](../api/#ask-for-a-check), and 80% read an upload. Each time is that of the median and of the 99th percentile, in milliseconds. No request was refused.
 
+```chart
+{
+  "description": "Grouped bar chart of SQLite median latency in milliseconds by node count and requests per second, lower is better. Across 1 to 3 nodes and 1,000 to 15,000 requests per second, reads take 1.6 to 2.7 ms, creates 27 to 30 ms, file reports 6 to 9 ms, and completion 60 to 72 ms. The table below lists every value.",
+  "chart": {
+    "type": "bar",
+    "height": 480
+  },
+  "plotOptions": {
+    "bar": {
+      "horizontal": true,
+      "barHeight": "85%"
+    }
+  },
+  "title": {
+    "text": "Median latency (ms)"
+  },
+  "subtitle": {
+    "text": "SQLite, lower is better."
+  },
+  "series": [
+    {
+      "name": "Read",
+      "data": [2.7, 1.6, 1.6, 2.5, 1.6]
+    },
+    {
+      "name": "Create",
+      "data": [28, 28, 30, 27, 30]
+    },
+    {
+      "name": "Report a file",
+      "data": [6, 6, 9, 6, 9]
+    },
+    {
+      "name": "To upload.completed",
+      "data": [60, 63, 72, 62, 68]
+    }
+  ],
+  "xaxis": {
+    "categories": ["1 node, 1k/s", "1 node, 10k/s", "1 node, 15k/s", "3 nodes, 1k/s", "3 nodes, 10k/s"],
+    "title": {
+      "text": "milliseconds"
+    },
+    "max": 80
+  }
+}
+```
+
+```chart
+{
+  "description": "Grouped bar chart of SQLite 99th percentile latency in milliseconds by node count and requests per second, lower is better. Reads take 3.3 to 4.6 ms, creates 33 to 47 ms, file reports 11 to 24 ms, and completion 70 to 99 ms. The table below lists every value.",
+  "chart": {
+    "type": "bar",
+    "height": 480
+  },
+  "plotOptions": {
+    "bar": {
+      "horizontal": true,
+      "barHeight": "85%"
+    }
+  },
+  "title": {
+    "text": "99th percentile latency (ms)"
+  },
+  "subtitle": {
+    "text": "SQLite, lower is better."
+  },
+  "series": [
+    {
+      "name": "Read",
+      "data": [4.6, 3.6, 3.6, 4.5, 3.3]
+    },
+    {
+      "name": "Create",
+      "data": [33, 33, 38, 38, 47]
+    },
+    {
+      "name": "Report a file",
+      "data": [11, 12, 16, 17, 24]
+    },
+    {
+      "name": "To upload.completed",
+      "data": [70, 74, 99, 79, 92]
+    }
+  ],
+  "xaxis": {
+    "categories": ["1 node, 1k/s", "1 node, 10k/s", "1 node, 15k/s", "3 nodes, 1k/s", "3 nodes, 10k/s"],
+    "title": {
+      "text": "milliseconds"
+    },
+    "max": 120
+  }
+}
+```
+
+```chart
+{
+  "description": "Bar chart of total CPU cores used across all nodes with SQLite, lower is better: 1 node uses 0.5 cores at 1,000 req/s, 1.1 at 10,000, and 1.4 at 15,000; 3 nodes use 0.6 at 1,000 and 1.3 at 10,000. The table below lists every value.",
+  "chart": {
+    "type": "bar",
+    "height": 290
+  },
+  "plotOptions": {
+    "bar": {
+      "horizontal": true,
+      "barHeight": "65%"
+    }
+  },
+  "title": {
+    "text": "CPU cores of all nodes"
+  },
+  "subtitle": {
+    "text": "SQLite, lower is better."
+  },
+  "series": [
+    {
+      "name": "CPU cores",
+      "data": [0.5, 1.1, 1.4, 0.6, 1.3]
+    }
+  ],
+  "xaxis": {
+    "categories": ["1 node, 1k/s", "1 node, 10k/s", "1 node, 15k/s", "3 nodes, 1k/s", "3 nodes, 10k/s"],
+    "title": {
+      "text": "CPU cores"
+    },
+    "max": 2
+  }
+}
+```
+
+```chart
+{
+  "description": "Bar chart of memory used by each node in MiB with SQLite, lower is better: 1 node uses 44 MiB at 1,000 req/s, 46 MiB at 10,000, and 48 MiB at 15,000; 3 nodes use 29 MiB each at 1,000 and 31 MiB each at 10,000. The table below lists every value.",
+  "chart": {
+    "type": "bar",
+    "height": 290
+  },
+  "plotOptions": {
+    "bar": {
+      "horizontal": true,
+      "barHeight": "65%"
+    }
+  },
+  "title": {
+    "text": "Memory of each node (MiB)"
+  },
+  "subtitle": {
+    "text": "SQLite, lower is better."
+  },
+  "series": [
+    {
+      "name": "Memory per node",
+      "data": [44, 46, 48, 29, 31]
+    }
+  ],
+  "xaxis": {
+    "categories": ["1 node, 1k/s", "1 node, 10k/s", "1 node, 15k/s", "3 nodes, 1k/s", "3 nodes, 10k/s"],
+    "title": {
+      "text": "MiB"
+    },
+    "max": 60
+  }
+}
+```
+
 | Nodes | Requests per second | Read | Create | Report a file | From the report to `upload.completed` | CPU cores of all nodes | Memory of each node |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | 1,000 | 2.7 / 4.6 | 28 / 33 | 6 / 11 | 60 / 70 | 0.5 | 44 MiB |
@@ -23,6 +187,110 @@ The bucket and the webhook endpoint answer after 20 ms here. sous-files asks the
 ## PostgreSQL
 
 The results above are those of SQLite. [PostgreSQL](../../guides/hosting/#use-several-machines) lets nodes run on several machines, but is slower: each statement is a round trip, and only one node writes at a time.
+
+```chart
+{
+  "description": "Grouped bar chart of PostgreSQL median latency in milliseconds by node count, requests per second, and database round trip, lower is better. At 0.03 ms round trip on 1 node, completion takes 46 ms at 1,000 req/s and 72 ms at 10,000 req/s. At 0.5 ms round trip on 3 nodes, completion takes 85 ms at 1,000 req/s and 270 ms at 2,000 req/s. The table below lists every value.",
+  "chart": {
+    "type": "bar",
+    "height": 440
+  },
+  "plotOptions": {
+    "bar": {
+      "horizontal": true,
+      "barHeight": "85%"
+    }
+  },
+  "title": {
+    "text": "Median latency, PostgreSQL (ms)"
+  },
+  "subtitle": {
+    "text": "Lower is better; RTT is to PostgreSQL."
+  },
+  "series": [
+    {
+      "name": "Read",
+      "data": [2.6, 1.7, 3.1, 3.0]
+    },
+    {
+      "name": "Create",
+      "data": [25, 28, 32, 73]
+    },
+    {
+      "name": "Report a file",
+      "data": [3, 6, 10, 51]
+    },
+    {
+      "name": "To upload.completed",
+      "data": [46, 72, 85, 270]
+    }
+  ],
+  "xaxis": {
+    "categories": [
+      ["1 node, 1k/s", "0.03 ms RTT"],
+      ["1 node, 10k/s", "0.03 ms RTT"],
+      ["3 nodes, 1k/s", "0.5 ms RTT"],
+      ["3 nodes, 2k/s", "0.5 ms RTT"]
+    ],
+    "title": {
+      "text": "milliseconds"
+    },
+    "max": 320
+  }
+}
+```
+
+```chart
+{
+  "description": "Grouped bar chart of PostgreSQL 99th percentile latency in milliseconds by node count, requests per second, and database round trip, lower is better. At 0.03 ms round trip on 1 node, completion takes 56 ms at 1,000 req/s and 115 ms at 10,000 req/s. At 0.5 ms round trip on 3 nodes, completion takes 136 ms at 1,000 req/s and 383 ms at 2,000 req/s. The table below lists every value.",
+  "chart": {
+    "type": "bar",
+    "height": 440
+  },
+  "plotOptions": {
+    "bar": {
+      "horizontal": true,
+      "barHeight": "85%"
+    }
+  },
+  "title": {
+    "text": "99th percentile, PostgreSQL (ms)"
+  },
+  "subtitle": {
+    "text": "Lower is better; RTT is to PostgreSQL."
+  },
+  "series": [
+    {
+      "name": "Read",
+      "data": [5.2, 3.9, 6.9, 7.2]
+    },
+    {
+      "name": "Create",
+      "data": [32, 44, 47, 141]
+    },
+    {
+      "name": "Report a file",
+      "data": [7, 22, 26, 119]
+    },
+    {
+      "name": "To upload.completed",
+      "data": [56, 115, 136, 383]
+    }
+  ],
+  "xaxis": {
+    "categories": [
+      ["1 node, 1k/s", "0.03 ms RTT"],
+      ["1 node, 10k/s", "0.03 ms RTT"],
+      ["3 nodes, 1k/s", "0.5 ms RTT"],
+      ["3 nodes, 2k/s", "0.5 ms RTT"]
+    ],
+    "title": {
+      "text": "milliseconds"
+    },
+    "max": 450
+  }
+}
+```
 
 | Round trip to PostgreSQL | Nodes | Requests per second | Read | Create | Report a file | From the report to `upload.completed` |
 | --- | --- | --- | --- | --- | --- | --- |
