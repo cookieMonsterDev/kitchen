@@ -124,8 +124,13 @@ impl Engine {
     /// The connection for writes. They run one at a time, so more would only wait.
     pub async fn writer(self, options: AnyConnectOptions) -> sqlx::Result<AnyPool> {
         let settings = match self {
-            // The writer waits for its turn itself.
-            Self::Sqlite => "PRAGMA busy_timeout = 0; PRAGMA synchronous = FULL",
+            // The writer waits for its turn itself. After this many pages, a commit also copies them
+            // from the WAL to the database, and the next writes of this node wait for that. The
+            // default is 1000.
+            Self::Sqlite => {
+                "PRAGMA busy_timeout = 0; PRAGMA synchronous = FULL; \
+                 PRAGMA wal_autocheckpoint = 250"
+            }
             Self::Postgres => POSTGRES_TIME_LIMITS,
         };
         let pool = self.pool(1).after_connect(move |connection, _| {

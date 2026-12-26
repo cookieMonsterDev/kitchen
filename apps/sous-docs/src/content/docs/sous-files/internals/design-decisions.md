@@ -34,6 +34,10 @@ Choices that are not obvious from the code, with the reason for each.
 
 **SQLite is built with two options of its own**, in [`.cargo/config.toml`](https://github.com/cookieMonsterDev/kitchen/blob/master/.cargo/config.toml). By default it counts its memory under a lock for the whole process, for which all connections wait, and it plans a statement again whenever a bound value may change the plan. `SQLITE_DEFAULT_MEMSTATUS=0` and `SQLITE_ENABLE_QPSG` turn both off. One node then answered 30,000 requests per second instead of refusing a third of them. The price is that a query must write out a value from the condition of a partial index, as in `holds_key = 1`, instead of binding it.
 
+**SQLite moves its WAL into the database in small steps.** After a certain number of pages, a commit also copies them, and the next writes of the same node wait for that. With 250 pages instead of the default of 1000, on a database with 500,000 uploads, the 95th percentile of writes was 3 ms faster, and the median almost half a millisecond slower. 100 pages were about the same on a fast disk, but much slower on a slow one, where 250 made no difference. Copying on a connection of its own was only faster while the WAL grew without limit.
+
+**SQLite keeps its small cache and does not map the file into memory.** The system already caches the file, so neither made requests faster, also with 500,000 uploads. A larger cache exists once for each of the 17 connections, and with a mapped file, a read error of the disk would end the process.
+
 **Older versions accept newer migrations.** During a rolling update an old node may restart after a new one has migrated. Startup therefore ignores migrations it does not know, and each migration must keep the previous version working.
 
 ## Docker image

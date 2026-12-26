@@ -6,6 +6,8 @@ use percent_encoding::percent_decode_str;
 use serde_json::Value;
 use url::Url;
 
+use crate::store::MAX_KEYS_OF_FILE;
+
 /// The answer repeats the code, so a long one would take memory for as long as its sender does
 /// not read. Azure sends a UUID.
 const MAX_CODE_BYTES: usize = 100;
@@ -146,16 +148,16 @@ pub fn possible_keys(key: &str) -> impl Iterator<Item = String> {
     };
     // SeaweedFS keeps the files of a bucket with versioning at `<key>.versions/v_<version>`.
     let versioned = key.rsplit_once(".versions/v_");
-    [
+    let keys: [_; MAX_KEYS_OF_FILE] = [
         Some(key.to_owned()),
         decode(key),
         decode(&key.replace('+', " ")),
         versioned.map(|(key, _)| key.to_owned()),
-    ]
-    .into_iter()
-    .flatten()
-    // No upload has such a key, and PostgreSQL refuses to look for it.
-    .filter(|key| !key.contains('\0'))
+    ];
+    keys.into_iter()
+        .flatten()
+        // No upload has such a key, and PostgreSQL refuses to look for it.
+        .filter(|key| !key.contains('\0'))
 }
 
 /// Only `sns.<region>.amazonaws.com`, or `.com.cn` in China. The event token does not make its

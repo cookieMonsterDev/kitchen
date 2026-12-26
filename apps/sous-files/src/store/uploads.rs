@@ -40,6 +40,9 @@ pub(super) const DUE_CHECKS: &str = "SELECT id FROM ( \
             ORDER BY due_at LIMIT $4) AS scheduled) AS due \
     ORDER BY check_requested DESC, due_at LIMIT $3";
 
+/// Most keys that one stored file can stand for, when its event does not say how it is encoded.
+pub const MAX_KEYS_OF_FILE: usize = 4;
+
 /// `$2` is the bucket, and the keys follow.
 pub(super) fn of_keys(count: usize) -> String {
     format!("AND bucket = $2 AND key IN ({})", placeholders(3, count))
@@ -215,7 +218,10 @@ impl Store {
             .run((bucket.to_owned(), keys), |(bucket, keys), connection| {
                 Box::pin(async move {
                     let query = format!("{REQUEST_CHECK} {}", of_keys(keys.len()));
+                    // Each number of keys is a statement of its own. The cache of the connection
+                    // keeps those for one file, the usual case, but has no room for all others.
                     let mut query = sqlx::query(AssertSqlSafe(query))
+                        .persistent(keys.len() <= MAX_KEYS_OF_FILE)
                         .bind(Timestamp::now().as_millisecond())
                         .bind(bucket);
                     for key in keys {
