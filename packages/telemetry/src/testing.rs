@@ -101,14 +101,17 @@ pub fn url_of(listener: &TcpListener) -> String {
 
 /// Exports everything to a collector at this URL, with the header `x-token: collector-token`.
 pub(crate) fn telemetry_to(app: &App, url: &str) -> Telemetry {
-    Telemetry::new(app, exporters_to(app, url))
+    Telemetry::new(app, exporters_to(app, url, &config_with_token()))
 }
 
-fn exporters_to(app: &App, url: &str) -> Exporters {
-    let config = TelemetryConfig {
+fn config_with_token() -> TelemetryConfig {
+    TelemetryConfig {
         headers: vec![("x-token".to_owned(), Secret::new("collector-token"))],
-    };
-    let connection = Connection::new(app, &config).unwrap();
+    }
+}
+
+pub(crate) fn exporters_to(app: &App, url: &str, config: &TelemetryConfig) -> Exporters {
+    let connection = Connection::new(app, config).unwrap();
     Exporters {
         traces: connection
             .apply("traces", SpanExporter::builder().with_http())
@@ -138,8 +141,8 @@ type Requests = Arc<Mutex<Vec<(String, HeaderMap, Bytes)>>>;
 
 /// Keeps what is exported to it.
 pub struct Collector {
-    url: String,
-    requests: Requests,
+    pub(crate) url: String,
+    pub(crate) requests: Requests,
 }
 
 pub struct Metric {
@@ -180,7 +183,7 @@ impl Collector {
     pub fn telemetry_without_traces(&self, app: &App) -> Telemetry {
         let exporters = Exporters {
             traces: None,
-            ..exporters_to(app, &self.url)
+            ..exporters_to(app, &self.url, &config_with_token())
         };
         Telemetry::new(app, exporters)
     }
