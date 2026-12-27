@@ -1,6 +1,6 @@
 //! The history of channels: what was published last, and what a client has missed.
 
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use tokio::time::sleep;
@@ -70,8 +70,8 @@ impl Node {
         &self,
         channel: &str,
         namespace: &Namespace,
-        publication: Publication,
-        options: PublishOptions,
+        publication: Cow<'_, Publication>,
+        options: &PublishOptions,
     ) -> Result<StreamPosition, ClientError> {
         if self.feed(channel).is_some() {
             return Err(ClientError::NOT_AVAILABLE);
@@ -79,21 +79,21 @@ impl Node {
         let has_history = namespace.has_history() && !options.skip_history;
         if let Some(redis) = &self.redis {
             let history = has_history.then_some(namespace);
-            let published = redis.publish(channel, history, &publication, &options);
+            let published = redis.publish(channel, history, &publication, options);
             return Ok(published.await?);
         }
         if !has_history && options.idempotency_key.is_none() {
-            self.broadcast(channel, publication.into(), StreamPosition::default());
+            self.broadcast(channel, publication, StreamPosition::default());
             return Ok(StreamPosition::default());
         }
         let history = has_history.then_some(namespace);
         let position = self.memory.publish(
             channel,
             history,
-            publication,
-            &options,
+            publication.into_owned(),
+            options,
             |stored, position| {
-                self.broadcast(channel, stored.into(), position);
+                self.broadcast(channel, stored, position);
             },
         );
         Ok(position)
@@ -198,7 +198,7 @@ mod tests {
         let mut options = PublishOptions::default();
         for skip_history in [false, true] {
             options.skip_history = skip_history;
-            let result = node.publish("news", namespace, message("1"), options.clone());
+            let result = node.publish("news", namespace, Cow::Owned(message("1")), &options);
             result.await.unwrap();
         }
         let mut messages = Vec::new();

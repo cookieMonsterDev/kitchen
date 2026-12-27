@@ -8,7 +8,7 @@
 mod json;
 mod protobuf;
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -252,6 +252,13 @@ impl From<Publication> for Push {
             publication: Some(publication),
             ..Self::default()
         }
+    }
+}
+
+/// Copies a publication that is only borrowed.
+impl From<Cow<'_, Publication>> for Push {
+    fn from(publication: Cow<'_, Publication>) -> Self {
+        publication.into_owned().into()
     }
 }
 

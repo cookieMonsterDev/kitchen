@@ -1,6 +1,6 @@
 //! Handles the commands of clients.
 
-use std::{pin::Pin, rc::Rc, sync::Arc};
+use std::{borrow::Cow, pin::Pin, rc::Rc, sync::Arc};
 
 use super::{
     Shard,
@@ -186,9 +186,10 @@ impl Shard {
             tags: grant.tags,
             ..Publication::default()
         };
+        let publication = Cow::Owned(publication);
         let published = self
             .node
-            .publish(&request.channel, namespace, publication, grant.options);
+            .publish(&request.channel, namespace, publication, &grant.options);
         published.await?;
         Ok(())
     }

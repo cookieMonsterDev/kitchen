@@ -1,7 +1,7 @@
 //! Sends requests to the router, as the front door does. The answers to those that Centrifugo takes
 //! too are those of Centrifugo 6.10.6, except where a comment says otherwise.
 
-use std::{cell::Cell, num::NonZeroUsize, pin::pin, time::Duration};
+use std::{borrow::Cow, cell::Cell, num::NonZeroUsize, pin::pin, time::Duration};
 
 use axum::body::{Body, to_bytes};
 use hyper::service::Service;
@@ -120,7 +120,8 @@ impl Server {
         while !self.node.is_congested() {
             let data = message(vec![b'1'; 1024 * 1024]);
             let options = PublishOptions::default();
-            let result = self.node.publish("a", namespace, data, options);
+            let data = Cow::Owned(data);
+            let result = self.node.publish("a", namespace, data, &options);
             result.await.unwrap();
         }
     }
@@ -422,6 +423,18 @@ async fn broadcasts_to_every_channel_that_takes_it() {
     let expected = json!({"result": {"responses": [bad_request(), {"result": {}}]}});
     assert_eq!(server.call("broadcast", body).await, expected);
     assert_eq!(server.received().len(), 1);
+
+    // A tag and a key that all of them get.
+    let names = Vec::from_iter((0..20).map(|number| format!("chat:{}", number % 10)));
+    for name in &names {
+        server.node.join(name, 0);
+    }
+    let body = json!({"channels": names, "data": 1, "tags": {"a": "b"}, "idempotency_key": "k"});
+    server.call("broadcast", body).await;
+    let publication = json!({"data": 1, "tags": {"a": "b"}});
+    let expected = names[..10].iter();
+    let expected = expected.map(|name| json!({"channel": name, "pub": publication}));
+    assert_eq!(server.publications(), Vec::from_iter(expected));
 
     for body in [
         json!({"data": {}}),

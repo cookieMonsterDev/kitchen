@@ -1,6 +1,6 @@
 //! Does what the backend asks for.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::value::{RawValue, to_raw_value};
@@ -13,10 +13,10 @@ use crate::{
     access::{self, Extension, Grant, Overrides, is_over},
     codes::{ClientError, Disconnect},
     config::{ApiKey, ApiMethod, Namespace},
-    node::{Feed, Node, Order, Status},
+    node::{Feed, Node, Order, PublishOptions, Status},
     protocol::{
         Empty, ErrorReply, HistoryRequest, HistoryResult, PresenceResult, PresenceStatsResult,
-        StreamPosition,
+        Publication, StreamPosition,
     },
 };
 
@@ -129,7 +129,13 @@ impl KeyedNode<'_> {
 
     async fn publish(&self, mut request: PublishRequest<'_>) -> Result<PublishResult, ClientError> {
         let channel = request.channel.take().unwrap_or_default();
-        self.send(&channel.0, request.try_into()?).await
+        let Outgoing {
+            publication,
+            options,
+            is_json,
+        } = request.try_into()?;
+        self.send(&channel.0, Cow::Owned(publication), &options, is_json)
+            .await
     }
 
     async fn broadcast(
@@ -140,29 +146,35 @@ impl KeyedNode<'_> {
         if channels.is_empty() {
             return Err(ClientError::BAD_REQUEST);
         }
-        let outgoing = Outgoing::try_from(request)?;
+        let Outgoing {
+            publication,
+            options,
+            is_json,
+        } = &request.try_into()?;
         let mut responses = Vec::with_capacity(channels.len());
         for channel in &channels {
-            let result = self.send(&channel.0, outgoing.clone()).await;
+            let publication = Cow::Borrowed(publication);
+            let result = self.send(&channel.0, publication, options, *is_json);
             responses.push(Answer {
                 name: "result",
-                result,
+                result: result.await,
             });
         }
         Ok(BroadcastResult { responses })
     }
 
-    async fn send(&self, channel: &str, outgoing: Outgoing) -> Result<PublishResult, ClientError> {
+    async fn send(
+        &self,
+        channel: &str,
+        publication: Cow<'_, Publication>,
+        options: &PublishOptions,
+        is_json: bool,
+    ) -> Result<PublishResult, ClientError> {
         let namespace = self.namespace(channel)?;
-        if !namespace.accepts(|| outgoing.is_json) {
+        if !namespace.accepts(|| is_json) {
             return Err(ClientError::BAD_REQUEST);
         }
         self.node.admit().await;
-        let Outgoing {
-            publication,
-            options,
-            ..
-        } = outgoing;
         let published = self.node.publish(channel, namespace, publication, options);
         let position = published.await?;
         Ok(PublishResult {
@@ -391,7 +403,7 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::protocol::{ClientInfo, Publication};
+    use crate::protocol::ClientInfo;
 
     #[test]
     fn writes_results_as_centrifugo_does() {
