@@ -34,6 +34,8 @@ pub struct MemoryBucket {
     pub waits: Arc<Mutex<Vec<[&'static str; 2]>>>,
     /// Makes it refuse every request.
     pub fails: Arc<AtomicBool>,
+    /// Makes it answer no request to read a file until this ends.
+    pub hangs: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +88,9 @@ impl MemoryBucket {
         Path(key): Path<String>,
         headers: HeaderMap,
     ) -> Response {
+        while bucket.hangs.load(Ordering::Relaxed) {
+            sleep(Duration::from_millis(5)).await;
+        }
         if bucket.fails.load(Ordering::Relaxed) {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }

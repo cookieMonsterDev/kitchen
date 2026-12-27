@@ -83,6 +83,10 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
     };
 
     let mut parts = JoinSet::new();
+    // Whatever the role. See "Telemetry" in the design decisions.
+    if let Some(metrics) = telemetry.queue_metrics(&store, buckets.keys()) {
+        parts.spawn(metrics.run(shutdown.stop.clone()));
+    }
     if config.role != Role::Api {
         let workspace = Workspace::create(&config.temp_dir).with_context(|| {
             let directory = config.temp_dir.display();

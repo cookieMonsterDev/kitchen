@@ -77,6 +77,7 @@ pub struct Pipeline {
     /// `None` when traces are not exported. The trace of the caller then passes through.
     tracer: Option<SdkTracer>,
     meter: Meter,
+    exports_metrics: bool,
     pub request_duration: Histogram<f64>,
     crate_name: &'static str,
 }
@@ -89,6 +90,7 @@ impl Telemetry {
         if let Some(exporter) = exporters.traces {
             traces = traces.with_batch_exporter(exporter);
         }
+        let exports_metrics = exporters.metrics.is_some();
         let mut metrics = SdkMeterProvider::builder().with_resource(resource.clone());
         if let Some(exporter) = exporters.metrics {
             metrics = metrics.with_periodic_exporter(exporter);
@@ -109,6 +111,7 @@ impl Telemetry {
                 &REQUEST_BUCKETS,
             ),
             meter,
+            exports_metrics,
             traces,
             metrics,
             logs,
@@ -119,6 +122,12 @@ impl Telemetry {
     /// For the metrics of the app. `None` when telemetry is off.
     pub fn meter(&self) -> Option<&Meter> {
         self.0.as_ref().map(|pipeline| &pipeline.meter)
+    }
+
+    /// Whether anything reads the metrics. Without that, an app can save the work of measuring.
+    pub fn exports_metrics(&self) -> bool {
+        let pipeline = self.0.as_ref();
+        pipeline.is_some_and(|pipeline| pipeline.exports_metrics)
     }
 
     /// Records a span and a metric for each request to one of the routes so far.

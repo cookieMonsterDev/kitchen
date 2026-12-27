@@ -18,7 +18,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **With PostgreSQL, too, only one transaction writes at a time.** Each one first takes an advisory lock, for which all nodes queue. Everything that a transaction reads then stays true until it ends: the limits for waiting uploads, who holds a key, and which job of a file was the last. Without the lock, each of these would need locks of its own, and transactions that hold several writes would block each other. The price is [throughput](../../reference/performance/#postgresql), because every statement of a write is a round trip. A transaction takes no more writes after a quarter of a second, so that the turn of the next node comes soon.
 
-**Every transaction of a running node has a time limit.** A server that fails, or a network that drops everything, sends no error, and the system would wait for many minutes. A node gives up after 10 seconds and closes the connection. When a node disappears during a write, PostgreSQL ends its transaction after 5 seconds, so that the others can write.
+**Every transaction of a running node has a time limit.** A server that fails, or a network that drops everything, sends no error, and the system would wait for many minutes. A node gives up after 10 seconds and closes the connection. PostgreSQL would go on with a query, so it ends each statement of a read after the same time. When a node disappears during a write, PostgreSQL ends its transaction after 5 seconds, so that the others can write.
 
 **A connection to PostgreSQL is only tested after a second without use.** A test takes a round trip, as long as most queries themselves. When the server restarts under load, the queries that take a connection right after that fail, like those that are running, and clients repeat them. For the same reason the writer keeps its connection from one transaction to the next.
 
@@ -309,6 +309,14 @@ Choices that are not obvious from the code, with the reason for each.
 ## Telemetry
 
 **Spans use the OpenTelemetry API directly.** Spans of the `tracing` library would also appear in the JSON logs. Only log messages of sous-files itself are exported, because those of libraries may contain anything. The code that it shares with the other apps of the repository logs nothing, and hands what went wrong to sous-files.
+
+**The waiting work is read every 30 seconds.** OpenTelemetry asks for the value of a gauge in a function that cannot wait for the database, so a node keeps the last numbers for it. Finished work costs nothing, because it is not in the indexes that are read: with a million finished uploads, jobs and events each, a reading for two buckets took 0.1 ms with SQLite and 2 ms with PostgreSQL. With another million of each waiting, it took 83 ms with SQLite, and 0.2 to 0.4 seconds with PostgreSQL. At every 30 seconds, that is little even then, and new enough for the default of one export a minute.
+
+**Work that failed is not in the queue.** Its `due_at` is the time of its next try, so it is not late. A queue then shows one thing, whether the nodes keep up, and its numbers come from the index in which workers look for work. The price is that a bucket that refuses everything leaves its queue empty. The outcomes of checks and jobs show that. Only events have a number for everything that is not done: their tries go on for three days, up to 6 hours apart.
+
+**Every node measures every queue, whatever its role.** If only the nodes that do the work reported it, the queue of jobs would disappear together with the last node that runs them. The metrics are gauges, although a size is mostly an up-down counter in OpenTelemetry, because the sum of nodes that share a database means nothing.
+
+**After a failed reading, a node exports no numbers instead of the last ones.** An old number looks like a queue that does not change, and a zero like an empty one. A gap is what monitoring services can alert on. A node that stops does the same at once, because it may work on its last jobs for minutes while others empty the queues.
 
 **TLS uses aws-lc-rs.** rustls has deprecated its other provider, `ring`.
 
