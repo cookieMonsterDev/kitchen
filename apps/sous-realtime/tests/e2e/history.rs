@@ -374,6 +374,41 @@ async fn a_history_keeps_no_old_publications() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_broadcast_answers_in_the_order_of_its_channels() {
+    let server = start().await;
+    let mut client = Client::connect(server.address()).await;
+    client.subscribe("long:same").await;
+    let channels: Vec<_> = (0..40)
+        .map(|number| match number % 4 {
+            0 | 1 => "long:same".to_owned(),
+            2 => format!("long:{number}"),
+            _ => format!("unknown:{number}"),
+        })
+        .collect();
+    let mut expected = 0;
+    for data in 1..=3 {
+        let broadcast = json!({ "channels": channels, "data": data });
+        let result = server.result("broadcast", broadcast).await;
+        let responses = result["responses"].as_array().unwrap();
+        assert_eq!(responses.len(), channels.len());
+        for (response, channel) in responses.iter().zip(&channels) {
+            if channel.starts_with("unknown") {
+                assert_eq!(response["error"]["code"], 102, "{channel}: {response}");
+            } else if channel == "long:same" {
+                expected += 1;
+                assert_eq!(response["result"]["offset"], expected, "{response}");
+            } else {
+                assert_eq!(response["result"]["offset"], data, "{channel}: {response}");
+            }
+        }
+    }
+    for number in 0..expected {
+        let (channel, data) = client.publication().await;
+        assert_eq!((&*channel, data), ("long:same", json!(number / 20 + 1)));
+    }
+}
+
 /// Publications come while a client catches up, and each must arrive once and in order.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catching_up_leaves_no_gap_while_others_publish() {

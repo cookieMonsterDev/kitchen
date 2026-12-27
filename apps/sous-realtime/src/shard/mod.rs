@@ -483,7 +483,7 @@ impl Shard {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
+    use std::{borrow::Cow, num::NonZeroU32};
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -574,7 +574,8 @@ mod tests {
             let message = testing::message(data);
             let node = &shard.node;
             let namespace = node.namespace("news").unwrap();
-            let result = node.publish("news", namespace, message, PublishOptions::default());
+            let options = PublishOptions::default();
+            let result = node.publish("news", namespace, Cow::Owned(message), &options);
             result.await.unwrap();
             assert!(shard.node.is_congested());
 

@@ -8,7 +8,10 @@ use std::{
 use base64::{Engine, prelude::BASE64_STANDARD};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
-use tokio::{join, select, time::sleep};
+use tokio::{
+    join, select,
+    time::{sleep, timeout},
+};
 
 use super::{
     GIVE_UP_TIME, NAMESPACES, Observer, Seen, Visitor, config, error, present, read_each, status,
@@ -370,6 +373,49 @@ async fn nodes_hear_everything_after_redis_has_refused_to_let_them_listen() {
             reader.read_until(last).await;
             reader.assert_has_everything(&published);
         }
+    }
+}
+
+/// Otherwise a single one could keep Redis busy for everybody else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
+async fn a_request_publishes_to_few_channels_at_once() {
+    let redis = Redis::start().await;
+    let (other, server, proxy) = one_behind_a_proxy(&redis).await;
+    let channels = |name: &str| Vec::from_iter((0..30).map(|n| format!("plain:{name}-{n}")));
+    let broadcast = |name| json!({ "channels": channels(name), "data": 1 });
+    let batch = |name, count, parallel| {
+        let mut commands = vec![json!({ "broadcast": broadcast(name) }); count];
+        // Other calls leave the broadcasts their share.
+        let publish = json!({ "publish": { "channel": "plain:1", "data": 1 } });
+        commands.extend(vec![publish; 7]);
+        json!({ "commands": commands, "parallel": parallel })
+    };
+    for (name, method, request, at_once) in [
+        ("alone", "broadcast", broadcast("alone"), 8),
+        ("in-turn", "batch", batch("in-turn", 3, false), 8),
+        ("one", "batch", batch("one", 1, true), 8),
+        ("few", "batch", batch("few", 3, true), 6),
+        ("many", "batch", batch("many", 20, true), 8),
+    ] {
+        let mut client = Client::connect(other.address()).await;
+        for channel in channels(name) {
+            client.subscribe(&channel).await;
+        }
+        proxy.hold_answers(true);
+        let hold = async {
+            client.publication().await;
+            let mut count = 1;
+            // Time for more than may be sent.
+            let short = Duration::from_millis(300);
+            while timeout(short, client.publication()).await.is_ok() {
+                count += 1;
+            }
+            assert_eq!(count, at_once, "{name}");
+            proxy.hold_answers(false);
+        };
+        let (answer, ()) = join!(server.call(method, request), hold);
+        assert!(!answer.to_string().contains("error"), "{answer}");
     }
 }
 

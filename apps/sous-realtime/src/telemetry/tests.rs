@@ -1,6 +1,6 @@
 //! What reaches a local collector. These tests have a runtime with a single thread, as the server.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
 use axum::{
     body::Body,
@@ -108,7 +108,8 @@ async fn exports_the_numbers_of_all_shards_with_few_attributes() {
     node.join("b", 1);
     let large = testing::message(vec![b'1'; 5 * 1024 * 1024]);
     let namespace = node.namespace("a").unwrap();
-    let result = node.publish("a", namespace, large, PublishOptions::default());
+    let options = PublishOptions::default();
+    let result = node.publish("a", namespace, Cow::Owned(large), &options);
     result.await.unwrap();
     assert!(node.is_congested());
     let waiting = node.waiting_bytes();

@@ -86,7 +86,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A busy client is written to every two milliseconds on average.** Up to four writes in a row go out at once, because a client often gets a few messages together, such as a reply and the publication that it caused. After that, messages wait and share a write. Without the four, every such pair waited for a timer, and new connections cost twice the CPU time. Messages that come at least two milliseconds apart are never delayed.
 
-**Whoever brings messages waits when a shard cannot keep up.** At most about 4 MiB wait for a shard. Above that, the node reads nothing further from its clients and answers no further publish requests until half of it is gone. Without this limit, clients that published 512,000 messages per second filled 4 GB of memory within seconds. With it, the node needed about 12 MB and delivered all of them. A request to the server API waits only once, so that clients who publish without a pause cannot keep the backend out.
+**Whoever brings messages waits when a shard cannot keep up.** At most about 4 MiB wait for a shard. Above that, the node reads nothing further from its clients and answers no further publish requests until half of it is gone. Without this limit, clients that published 512,000 messages per second filled 4 GB of memory within seconds. With it, the node needed about 12 MB and delivered all of them. A publish request to the server API waits only once, and a broadcast once for up to 8 channels, so that clients who publish without a pause cannot keep the backend out.
 
 **A subscriber knows after which offset it gets messages.** A client that catches up is added to the channel first, and then the history is read. The shard keeps what comes in between until the client knows that it is subscribed, up to 1 MiB for each channel. A message can then be in both, so the history says up to which offset the client is served, and the shard skips every message that is not newer. So the channel is not locked while a client recovers, and no message is missing or there twice. When more than 1 MiB comes in between, the client has to subscribe again.
 
@@ -145,6 +145,8 @@ Choices that are not obvious from the code, with the reason for each.
 **A message is stored and sent in one step.** A script gives it an offset, adds it to the history and sends it to the nodes. So all nodes get the messages of a channel in the same order. A node that finds a gap in the offsets, or was interrupted, reads the history and passes on what is missing before it goes on.
 
 **Each message goes to Redis on its own.** To collect those that come at the same time and send them together saved at most 4% of the CPU time of a node close to its limit, and nothing below that. The price is that [Redis has more to do](../../reference/performance/#two-nodes-with-redis).
+
+**A broadcast has up to 8 messages on the way to Redis.** Otherwise it would wait for Redis once for each of its channels, which can be thousands. The broadcasts of a parallel batch share this number, so that one request cannot keep Redis busy for everybody else. Of large messages, there are only as many as fit into 4 MiB together, but at least one for each broadcast. They have to arrive within 3 seconds, or the node gives up its connection to Redis.
 
 **A message goes only to nodes with subscribers.** A node listens in Redis to each channel that has some on this node, and to nothing else. When a client subscribes, the node first listens and then reads the history, so nothing is lost in between.
 

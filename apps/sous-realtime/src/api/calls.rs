@@ -1,30 +1,37 @@
 //! Does what the backend asks for.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
+use futures_util::future::join_all;
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::value::{RawValue, to_raw_value};
 
 use super::requests::{
     Call, ChannelRequest, ChannelsRequest, ControlRequest, Outgoing, PublishRequest, StatusRequest,
-    StatusUpdateRequest, payload,
+    StatusUpdateRequest, Text, payload,
 };
 use crate::{
     access::{self, Extension, Grant, Overrides, is_over},
     codes::{ClientError, Disconnect},
     config::{ApiKey, ApiMethod, Namespace},
-    node::{Feed, Node, Order, Status},
+    node::{Feed, Node, Order, PublishOptions, Status},
     protocol::{
         Empty, ErrorReply, HistoryRequest, HistoryResult, PresenceResult, PresenceStatsResult,
-        StreamPosition,
+        Publication, StreamPosition,
     },
 };
+
+/// Larger messages go to fewer channels at once. One that takes too long ends the connection to Redis
+/// that all of the node share.
+const LARGE_BYTES: usize = 512 * 1024;
 
 /// A node, and the key with which the backend may use it.
 #[derive(Clone, Copy)]
 pub struct KeyedNode<'a> {
     pub node: &'a Arc<Node>,
     pub key: &'a Arc<ApiKey>,
+    /// To how many channels a broadcast publishes at the same time, if the message is not large.
+    pub channels_at_once: usize,
 }
 
 /// An object with either what a call returned, under `name`, or an error.
@@ -91,30 +98,31 @@ struct NodeResult {
 }
 
 impl KeyedNode<'_> {
-    /// Returns the result as JSON.
+    /// Returns the whole answer as JSON, with the result under `name`.
     pub async fn call(
         self,
         method: ApiMethod,
+        name: &'static str,
         call: Call<'_>,
     ) -> Result<Box<RawValue>, ClientError> {
         if !self.key.allows_method(method) {
             return Err(ClientError::PERMISSION_DENIED);
         }
         match call {
-            Call::Publish(request) => json(&self.publish(request).await?),
-            Call::Broadcast(request) => json(&self.broadcast(request).await?),
-            Call::Subscribe(request) => json(&self.subscribe(request).await?),
-            Call::Unsubscribe(request) => json(&self.unsubscribe(request).await?),
-            Call::Disconnect(request) => json(&self.disconnect(request).await?),
-            Call::Refresh(request) => json(&self.refresh(request).await?),
-            Call::Presence(request) => json(&self.presence(request).await?),
-            Call::PresenceStats(request) => json(&self.presence_stats(request).await?),
-            Call::History(request) => json(&self.history(request).await?),
-            Call::HistoryRemove(request) => json(&self.remove_history(request).await?),
-            Call::Channels(request) => json(&self.channels(request).await?),
-            Call::Info => json(&self.info().await?),
-            Call::Status(request) => json(&self.status(request).await?),
-            Call::StatusUpdate(request) => json(&self.update_status(request).await?),
+            Call::Info => json(name, self.info().await?),
+            Call::Publish(request) => json(name, self.publish(request).await?),
+            Call::Broadcast(request) => json(name, self.broadcast(request).await?),
+            Call::Subscribe(request) => json(name, self.subscribe(request).await?),
+            Call::Unsubscribe(request) => json(name, self.unsubscribe(request).await?),
+            Call::Disconnect(request) => json(name, self.disconnect(request).await?),
+            Call::Refresh(request) => json(name, self.refresh(request).await?),
+            Call::Presence(request) => json(name, self.presence(request).await?),
+            Call::PresenceStats(request) => json(name, self.presence_stats(request).await?),
+            Call::History(request) => json(name, self.history(request).await?),
+            Call::HistoryRemove(request) => json(name, self.remove_history(request).await?),
+            Call::Channels(request) => json(name, self.channels(request).await?),
+            Call::Status(request) => json(name, self.status(request).await?),
+            Call::StatusUpdate(request) => json(name, self.update_status(request).await?),
         }
     }
 
@@ -128,7 +136,14 @@ impl KeyedNode<'_> {
 
     async fn publish(&self, mut request: PublishRequest<'_>) -> Result<PublishResult, ClientError> {
         let channel = request.channel.take().unwrap_or_default();
-        self.send(&channel.0, request.try_into()?).await
+        let Outgoing {
+            publication,
+            options,
+            is_json,
+        } = request.try_into()?;
+        self.node.admit().await;
+        self.send(&channel.0, Cow::Owned(publication), &options, is_json)
+            .await
     }
 
     async fn broadcast(
@@ -139,29 +154,37 @@ impl KeyedNode<'_> {
         if channels.is_empty() {
             return Err(ClientError::BAD_REQUEST);
         }
-        let outgoing = Outgoing::try_from(request)?;
+        let Outgoing {
+            publication,
+            options,
+            is_json,
+        } = &request.try_into()?;
+        let send = async |channel: &Text<'_>| Answer {
+            name: "result",
+            result: self
+                .send(&channel.0, Cow::Borrowed(publication), options, *is_json)
+                .await,
+        };
         let mut responses = Vec::with_capacity(channels.len());
-        for channel in &channels {
-            let result = self.send(&channel.0, outgoing.clone()).await;
-            responses.push(Answer {
-                name: "result",
-                result,
-            });
+        for channels in channels.chunks(at_once(publication, self.channels_at_once)) {
+            // Once for all of them, so that they begin in this order. A channel can be there twice.
+            self.node.admit().await;
+            responses.extend(join_all(channels.iter().map(&send)).await);
         }
         Ok(BroadcastResult { responses })
     }
 
-    async fn send(&self, channel: &str, outgoing: Outgoing) -> Result<PublishResult, ClientError> {
+    async fn send(
+        &self,
+        channel: &str,
+        publication: Cow<'_, Publication>,
+        options: &PublishOptions,
+        is_json: bool,
+    ) -> Result<PublishResult, ClientError> {
         let namespace = self.namespace(channel)?;
-        if !namespace.accepts(|| outgoing.is_json) {
+        if !namespace.accepts(|| is_json) {
             return Err(ClientError::BAD_REQUEST);
         }
-        self.node.admit().await;
-        let Outgoing {
-            publication,
-            options,
-            ..
-        } = outgoing;
         let published = self.node.publish(channel, namespace, publication, options);
         let position = published.await?;
         Ok(PublishResult {
@@ -374,9 +397,15 @@ fn allows_channel(node: &Node, key: &ApiKey, channel: &str) -> bool {
     }
 }
 
+/// To how many channels the message goes at the same time, which is at most `most`.
+fn at_once(message: &Publication, most: usize) -> usize {
+    (most * LARGE_BYTES / message.size()).clamp(1, most)
+}
+
 /// Fails when a payload from the history or the presence is not JSON.
-fn json<T: Serialize>(result: &T) -> Result<Box<RawValue>, ClientError> {
-    to_raw_value(result).map_err(|_| ClientError::NOT_AVAILABLE)
+fn json<T: Serialize>(name: &'static str, result: T) -> Result<Box<RawValue>, ClientError> {
+    let result = Ok(result);
+    to_raw_value(&Answer { name, result }).map_err(|_| ClientError::NOT_AVAILABLE)
 }
 
 /// The time at which something ends. Zero and less mean never.
@@ -389,11 +418,12 @@ mod tests {
     use bytes::Bytes;
 
     use super::*;
-    use crate::protocol::{ClientInfo, Publication};
+    use crate::protocol::ClientInfo;
 
-    fn history(data: &'static str) -> Result<Box<RawValue>, ClientError> {
+    #[test]
+    fn writes_results_as_centrifugo_does() {
         let publication = Publication {
-            data: Bytes::from(data),
+            data: Bytes::from(r#"{"text":"hello"}"#),
             info: Some(ClientInfo {
                 user: "42".to_owned(),
                 client: "c".to_owned(),
@@ -402,22 +432,13 @@ mod tests {
             offset: 2,
             tags: BTreeMap::new(),
         };
-        json(&HistoryResult {
+        let history = HistoryResult {
             publications: vec![publication],
             epoch: "qFhv".to_owned(),
             offset: 4,
-        })
-    }
-
-    #[test]
-    fn writes_results_as_centrifugo_does() {
-        let result = history(r#"{"text":"hello"}"#);
-        let answer = Answer {
-            name: "result",
-            result,
         };
         assert_eq!(
-            serde_json::to_string(&answer).unwrap(),
+            json("result", history).unwrap().get(),
             r#"{"result":{"publications":[{"data":{"text":"hello"},"info":{"user":"42","client":"c"},"offset":2}],"epoch":"qFhv","offset":4}}"#
         );
         let result = Ok(PublishResult {
@@ -443,9 +464,26 @@ mod tests {
         );
     }
 
-    /// Centrifugo answers the whole request with the status 500.
     #[test]
-    fn a_payload_that_is_not_json_fails_only_its_own_call() {
-        assert_eq!(history("x").err(), Some(ClientError::NOT_AVAILABLE));
+    fn a_large_message_goes_to_fewer_channels_at_once() {
+        const MIB: usize = 1024 * 1024;
+        for (data, tag, alone, beside_three) in [
+            (0, 0, 8, 2),
+            (MIB / 4, 0, 8, 2),
+            (MIB / 2, 0, 7, 1),
+            (MIB, 0, 3, 1),
+            (MIB / 2, MIB / 2, 3, 1),
+            (0, 3 * MIB, 1, 1),
+            (32 * MIB, 0, 1, 1),
+        ] {
+            let message = Publication {
+                data: Bytes::from(vec![b'1'; data]),
+                tags: BTreeMap::from([(String::new(), "a".repeat(tag))]),
+                ..Publication::default()
+            };
+            assert_eq!(at_once(&message, 8), alone, "{data} {tag}");
+            assert_eq!(at_once(&message, 2), beside_three, "{data} {tag}");
+            assert_eq!(at_once(&message, 1), 1, "{data} {tag}");
+        }
     }
 }

@@ -178,7 +178,7 @@ impl Redis {
         found: Recovery,
     ) {
         let send = |publication: Publication, position| {
-            node.broadcast(channel, publication.into(), position);
+            node.broadcast(channel, publication, position);
         };
         self.topics.repair(channel, since, found, send, || {
             node.lose(channel, Loss::Everything)

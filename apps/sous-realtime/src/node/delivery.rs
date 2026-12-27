@@ -10,9 +10,9 @@ pub const CONGESTION_BYTES: usize = 4 * 1024 * 1024;
 
 impl Node {
     /// Sends a push to every subscriber of the channel. `position` is zero without a history.
-    pub(super) fn broadcast(&self, channel: &str, push: Push, position: StreamPosition) {
+    pub(super) fn broadcast(&self, channel: &str, push: impl Into<Push>, position: StreamPosition) {
         self.channels.with(channel, |shards| {
-            self.send(shards, Broadcast::new(channel, push, position));
+            self.send(shards, Broadcast::new(channel, push.into(), position));
         });
     }
 
@@ -78,6 +78,7 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use std::{
+        borrow::Cow,
         pin::pin,
         task::{Context, Waker},
     };
@@ -100,7 +101,8 @@ mod tests {
         let publish = async || {
             let message = message(data.clone());
             let namespace = node.namespace("news").unwrap();
-            let result = node.publish("news", namespace, message, PublishOptions::default());
+            let options = PublishOptions::default();
+            let result = node.publish("news", namespace, Cow::Owned(message), &options);
             result.await.unwrap();
         };
         for _ in 0..7 {

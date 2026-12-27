@@ -54,7 +54,7 @@ impl Redis {
         let Some((kind, position, rest)) = read_message(payload) else {
             return Ok(());
         };
-        let send = |push| node.broadcast(channel, push, position.clone());
+        let send = |push: Push| node.broadcast(channel, push, position.clone());
         match kind {
             PUBLICATION => {
                 let Ok(publication) = Publication::decode(rest) else {
@@ -62,7 +62,7 @@ impl Redis {
                 };
                 // The node that has published it can have other settings.
                 if position.offset == 0 || node.history_of(channel).is_none() {
-                    node.broadcast(channel, publication.into(), StreamPosition::default());
+                    node.broadcast(channel, publication, StreamPosition::default());
                     return Ok(());
                 }
                 let publication = Publication {

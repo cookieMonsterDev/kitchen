@@ -55,6 +55,8 @@ The result has the `offset` and `epoch` of the message, if it is kept in a histo
 
 Publishes the same message to several `channels`, with the other fields of `publish`. The result has `responses`, one for each channel in the same order, each with a `result` or an `error`.
 
+With Redis, the message goes to several channels at the same time, so a client in two of them may get it in another order than that of the list. After a request without an answer, some channels may have got the message and others not.
+
 ### `history`
 
 | Field | Meaning |

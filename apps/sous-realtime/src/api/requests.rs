@@ -214,8 +214,7 @@ object! {
     }
 }
 
-/// A message that is ready for any channel. Copies of it share the data.
-#[derive(Clone)]
+/// A message that is ready for any channel.
 pub struct Outgoing {
     pub publication: Publication,
     pub options: PublishOptions,
@@ -388,7 +387,7 @@ object! {
 pub struct Command<'a>(pub Option<(ApiMethod, Call<'a>)>);
 
 impl Command<'_> {
-    /// The number of channels that it publishes to at once.
+    /// The number of channels to which it broadcasts.
     pub fn channels(&self) -> usize {
         match &self.0 {
             Some((_, Call::Broadcast(request))) => request
@@ -479,16 +478,6 @@ mod tests {
         for json in [r#"{"idempotency_key":""}"#, "{}"] {
             assert!(outgoing(json).options.idempotency_key.is_none(), "{json}");
         }
-    }
-
-    #[test]
-    fn copies_share_the_data() {
-        let first = outgoing(r#"{"data":"text"}"#);
-        let second = first.clone();
-        assert_eq!(
-            first.publication.data.as_ptr(),
-            second.publication.data.as_ptr()
-        );
     }
 
     #[test]

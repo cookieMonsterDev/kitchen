@@ -1,7 +1,7 @@
 //! Sends requests to the router, as the front door does. The answers to those that Centrifugo takes
 //! too are those of Centrifugo 6.10.6, except where a comment says otherwise.
 
-use std::{cell::Cell, num::NonZeroUsize, pin::pin, time::Duration};
+use std::{borrow::Cow, cell::Cell, num::NonZeroUsize, pin::pin, time::Duration};
 
 use axum::body::{Body, to_bytes};
 use hyper::service::Service;
@@ -33,6 +33,10 @@ const NAMESPACES: &str = "
     presence = true
     [binary]
     data_format = 'binary'
+    [binary_history]
+    data_format = 'binary'
+    history_size = 10
+    history_ttl = '1m'
 ";
 
 const MAX_BODY_BYTES: usize = 1_000_000;
@@ -116,7 +120,8 @@ impl Server {
         while !self.node.is_congested() {
             let data = message(vec![b'1'; 1024 * 1024]);
             let options = PublishOptions::default();
-            let result = self.node.publish("a", namespace, data, options);
+            let data = Cow::Owned(data);
+            let result = self.node.publish("a", namespace, data, &options);
             result.await.unwrap();
         }
     }
@@ -419,6 +424,18 @@ async fn broadcasts_to_every_channel_that_takes_it() {
     assert_eq!(server.call("broadcast", body).await, expected);
     assert_eq!(server.received().len(), 1);
 
+    // A tag and a key that all of them get.
+    let names = Vec::from_iter((0..20).map(|number| format!("chat:{}", number % 10)));
+    for name in &names {
+        server.node.join(name, 0);
+    }
+    let body = json!({"channels": names, "data": 1, "tags": {"a": "b"}, "idempotency_key": "k"});
+    server.call("broadcast", body).await;
+    let publication = json!({"data": 1, "tags": {"a": "b"}});
+    let expected = names[..10].iter();
+    let expected = expected.map(|name| json!({"channel": name, "pub": publication}));
+    assert_eq!(server.publications(), Vec::from_iter(expected));
+
     for body in [
         json!({"data": {}}),
         json!({"channels": [], "data": {}}),
@@ -489,24 +506,34 @@ async fn a_call_that_was_made_is_never_reported_as_failed() {
 #[tokio::test]
 async fn a_publication_waits_while_the_node_is_congested() {
     let mut server = Server::new("");
-    server.congest().await;
-    let waiting = server.received().len();
-    {
-        let body = json!({"commands": [{"publish": {"channel": "a", "data": 1}}]});
-        let mut call = pin!(server.call("batch", body));
-        let short = Duration::from_millis(20);
-        assert!(tokio::time::timeout(short, &mut call).await.is_err());
-        server.node.relieve();
-        assert_eq!(call.await, json!({"replies": [{"publish": {}}]}));
+    for (command, reply) in [
+        (
+            json!({"publish": {"channel": "a", "data": 1}}),
+            json!({"publish": {}}),
+        ),
+        (
+            json!({"broadcast": {"channels": ["a"], "data": 1}}),
+            json!({"broadcast": {"responses": [{"result": {}}]}}),
+        ),
+    ] {
+        server.congest().await;
+        let waiting = server.received().len();
+        {
+            let mut call = pin!(server.call("batch", json!({"commands": [command]})));
+            let short = Duration::from_millis(20);
+            assert!(tokio::time::timeout(short, &mut call).await.is_err());
+            server.node.relieve();
+            assert_eq!(call.await, json!({"replies": [reply]}));
+        }
+        assert!(waiting > 0);
+        assert_eq!(server.received().len(), 1);
     }
-    assert!(waiting > 0);
-    assert_eq!(server.received().len(), 1);
 }
 
 #[tokio::test]
 async fn few_calls_are_made_at_once_and_answered_in_order() {
     const COUNT: usize = 50;
-    for at_once in [1, MAX_CALLS_AT_ONCE] {
+    for at_once in [1, MAX_AT_ONCE] {
         let in_progress = Cell::new(0);
         let most = Cell::new(0);
         let calls = (0..COUNT).map(async |index| {
@@ -532,8 +559,8 @@ async fn a_call_of_a_batch_waits_for_those_before_it_unless_they_are_parallel_an
     server.received();
     for (parallel, waiting, is_made) in [
         (false, 1, false),
-        (true, MAX_CALLS_AT_ONCE - 1, true),
-        (true, MAX_CALLS_AT_ONCE, false),
+        (true, MAX_AT_ONCE - 1, true),
+        (true, MAX_AT_ONCE, false),
     ] {
         let mut commands = vec![json!({"publish": {"channel": "a", "data": 1}}); waiting];
         commands.push(json!({"disconnect": {"user": "42"}}));
@@ -778,6 +805,46 @@ async fn history_needs_a_namespace_that_has_one() {
     let body = json!({"channel": "with_history:1"});
     let answer = server.call("history_remove", body).await;
     assert_eq!(answer, json!({"result": {}}));
+}
+
+/// Centrifugo answers a whole batch with the status 500 then.
+#[tokio::test]
+async fn a_history_that_is_not_json_fails_only_its_own_call() {
+    let server = Server::new("");
+    for (channel, data) in [("binary_history:1", "eA=="), ("binary_history:2", "MQ==")] {
+        let body = json!({"channel": channel, "b64data": data});
+        assert!(server.call("publish", body).await["result"].is_object());
+    }
+    let history = |channel: &str| json!({"channel": channel, "limit": -1});
+    let unreadable = history("binary_history:1");
+    let answer = server.call("history", unreadable.clone()).await;
+    assert_eq!(answer, not_available());
+
+    let mut request = request("history", ("x-api-key", "secret"), unreadable.to_string());
+    let mode = "transport".parse().unwrap();
+    let headers = request.headers_mut();
+    headers.insert("x-centrifugo-error-mode", mode);
+    let expected = r#"{"code":108,"message":"not available"}"#;
+    assert_eq!(server.send(request).await, (400, expected.to_owned()));
+
+    let commands = [unreadable, history("binary_history:2")].map(|one| json!({"history": one}));
+    let answer = server.call("batch", json!({"commands": commands})).await;
+    assert_eq!(answer["replies"][0], not_available());
+    let publications = &answer["replies"][1]["history"]["publications"];
+    assert_eq!(*publications, json!([{"data": 1, "offset": 1}]));
+}
+
+#[tokio::test]
+async fn an_answer_says_that_it_is_json() {
+    let server = Server::new("");
+    for body in ["{}", r#"{"channel":"chat:1","data":1}"#] {
+        let mut request = request("publish", ("x-api-key", "secret"), body);
+        server.api.authorize(&mut request);
+        let router = TowerToHyperService::new(server.api.router.clone());
+        let response = router.call(request).await.unwrap();
+        let types = response.headers().get_all(CONTENT_TYPE);
+        assert!(types.iter().eq(["application/json"]), "{body}");
+    }
 }
 
 /// Answers the question of a node for its channels.
