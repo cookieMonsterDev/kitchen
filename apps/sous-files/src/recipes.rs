@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     content_type::ContentTypePattern,
-    media::{ImageFormat, InputFormat, OutputFormat},
+    media::{Fit, ImageFormat, InputFormat, OutputFormat, Quality},
     model::{JobClass, NewJob, new_id},
 };
 
@@ -17,18 +17,25 @@ pub const NO_RECIPE: &str = "none";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum JobSpec {
-    /// One image for each size, which limits its longer side.
+    /// One image for each size.
     Thumbnail {
         format: ImageFormat,
         sizes: Vec<u32>,
+        // `contain` and a quality that is not configured are left out, so that older versions can
+        // read the job.
+        #[serde(default, skip_serializing_if = "Fit::is_default")]
+        fit: Fit,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<Quality>,
     },
     Convert {
         format: OutputFormat,
+        /// Only for an image.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quality: Option<Quality>,
     },
     /// Playlists and segments. Each resolution limits the shorter side.
-    Hls {
-        resolutions: Vec<u32>,
-    },
+    Hls { resolutions: Vec<u32> },
     /// Makes nothing, and only finds out what the file holds. With braces, because Serde ignores
     /// unknown fields of a variant without them.
     Probe {},
@@ -42,10 +49,12 @@ impl JobSpec {
             Self::Thumbnail { .. }
             | Self::Convert {
                 format: OutputFormat::Image(_),
+                ..
             }
             | Self::Probe {} => JobClass::Image,
             Self::Convert {
                 format: OutputFormat::Video(_) | OutputFormat::Audio(_),
+                ..
             }
             | Self::Hls { .. } => JobClass::Video,
         }
@@ -123,18 +132,47 @@ mod tests {
                 JobSpec::Thumbnail {
                     format: ImageFormat::Webp,
                     sizes: vec![320, 1280],
+                    fit: Fit::Contain,
+                    quality: None,
+                },
+            ),
+            (
+                r#"{"kind":"thumbnail","format":"webp","sizes":[320],"fit":"cover"}"#,
+                JobSpec::Thumbnail {
+                    format: ImageFormat::Webp,
+                    sizes: vec![320],
+                    fit: Fit::Cover,
+                    quality: None,
                 },
             ),
             (
                 r#"{"kind":"convert","format":"jpeg"}"#,
                 JobSpec::Convert {
                     format: OutputFormat::Image(ImageFormat::Jpeg),
+                    quality: None,
+                },
+            ),
+            (
+                r#"{"kind":"thumbnail","format":"avif","sizes":[320],"quality":50}"#,
+                JobSpec::Thumbnail {
+                    format: ImageFormat::Avif,
+                    sizes: vec![320],
+                    fit: Fit::Contain,
+                    quality: Quality::new(50),
+                },
+            ),
+            (
+                r#"{"kind":"convert","format":"jpeg","quality":50}"#,
+                JobSpec::Convert {
+                    format: OutputFormat::Image(ImageFormat::Jpeg),
+                    quality: Quality::new(50),
                 },
             ),
             (
                 r#"{"kind":"convert","format":"mp4"}"#,
                 JobSpec::Convert {
                     format: OutputFormat::Video(VideoFormat::Mp4),
+                    quality: None,
                 },
             ),
             (
@@ -152,12 +190,17 @@ mod tests {
 
     #[test]
     fn only_jobs_that_make_video_or_sound_are_in_the_video_class() {
-        let convert = |format| JobSpec::Convert { format };
+        let convert = |format| JobSpec::Convert {
+            format,
+            quality: None,
+        };
         for (spec, class) in [
             (
                 JobSpec::Thumbnail {
                     format: ImageFormat::Webp,
                     sizes: vec![320],
+                    fit: Fit::Contain,
+                    quality: None,
                 },
                 JobClass::Image,
             ),
@@ -188,7 +231,10 @@ mod tests {
     #[test]
     fn does_not_ignore_the_options_of_a_newer_version() {
         for stored in [
-            r#"{"kind":"convert","format":"jpeg","quality":50}"#,
+            r#"{"kind":"thumbnail","format":"jpeg","sizes":[320],"position":"top"}"#,
+            r#"{"kind":"thumbnail","format":"jpeg","sizes":[320],"fit":"fill"}"#,
+            r#"{"kind":"convert","format":"jpeg","effort":5}"#,
+            r#"{"kind":"convert","format":"jpeg","quality":101}"#,
             r#"{"kind":"probe","quality":50}"#,
         ] {
             assert!(serde_json::from_str::<JobSpec>(stored).is_err(), "{stored}");

@@ -1,14 +1,17 @@
 //! Every supported conversion. They need the ffmpeg of the Docker image, so these tests do
 //! nothing when the built binary is tested.
 
-use std::time::Duration;
+use std::{io::Cursor, time::Duration};
 
 use futures_util::future::join_all;
-use image::{ImageFormat, RgbaImage};
+use image::{ImageFormat, Rgb, RgbImage, RgbaImage};
 use serde_json::{Value, json};
 
 use crate::{
-    fixtures::{ANIMATION, EARLY_END, FASTER, Fixture, IMAGES, PITCH, SOUNDS, UNEVEN, VIDEOS},
+    fixtures::{
+        ANIMATION, EARLY_END, FASTER, Fixture, IMAGES, PITCH, SOUNDS, TILED_HEIC, TRANSPARENT_PNG,
+        TURNED_JPEG, UNEVEN, VIDEO, VIDEOS,
+    },
     support::{Database, SEAWEEDFS, Server, ServerConfig, WebhookReceiver, is_image_tested, text},
 };
 
@@ -192,6 +195,11 @@ async fn download(
     file
 }
 
+/// Only files with several pictures have these parts, in WebP and in AVIF.
+fn is_animated(file: &[u8]) -> bool {
+    contains(file, b"ANMF") || contains(file, b"moov")
+}
+
 fn contains(file: &[u8], text: &[u8]) -> bool {
     file.windows(text.len()).any(|bytes| bytes == text)
 }
@@ -258,13 +266,148 @@ async fn check_images(kitchen: &Kitchen, fixture: &Fixture, data: &Value) {
                 fixture.check_pixels(&pixels, keeps_alpha, &format!("{}: {name}", fixture.name));
                 let has_profile = contains(&file, profile_marker);
                 assert_eq!(has_profile, fixture.has_profile, "{name}");
-                // Only files with several pictures have these parts, in WebP and in AVIF.
-                let is_animated = contains(&file, b"ANMF") || contains(&file, b"moov");
-                assert!(!is_animated, "{}: {name}", fixture.name);
+                assert!(!is_animated(&file), "{}: {name}", fixture.name);
             }
         }
     }
     assert_eq!(jobs.next(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn cuts_squares_from_the_center() {
+    if !is_image_tested() {
+        return;
+    }
+    let jobs = IMAGE_FORMATS.map(|(format, ..)| {
+        format!(
+            "[[recipe.job]]\nname = \"{format}\"\nkind = \"thumbnail\"\nformat = \"{format}\"\n\
+             sizes = [64, 2000]\nfit = \"cover\"\n"
+        )
+    });
+    let kitchen = Kitchen::open(&["image/*", "video/*"], &jobs.concat()).await;
+    let changing_size = IMAGES
+        .iter()
+        .find(|image| image.name == "changing-size.avif");
+    let fixtures = [TURNED_JPEG, TRANSPARENT_PNG, TILED_HEIC, VIDEO];
+    join_all(fixtures.iter().chain(changing_size).map(async |fixture| {
+        let data = kitchen.process(fixture).await;
+        check_squares(&kitchen, fixture, &data).await;
+    }))
+    .await;
+}
+
+async fn check_squares(kitchen: &Kitchen, fixture: &Fixture, data: &Value) {
+    let (width, height) = fixture.size.unwrap();
+    let jobs = data["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), IMAGE_FORMATS.len());
+    for (job, (format, extension, profile_marker)) in jobs.iter().zip(IMAGE_FORMATS) {
+        let made = outputs(job);
+        assert_eq!(made.len(), 2);
+        // A square is never enlarged.
+        for (made, (name, side)) in made.iter().zip([(64, 64), (2000, width.min(height))]) {
+            let name = format!("{format}/{name}.{extension}");
+            let content_type = format!("image/{format}");
+            let size = (side, side);
+            let file = download(data, made, &name, &content_type, Some(size)).await;
+            let keeps_alpha = format != "jpeg";
+            let pixels = decode(kitchen, format, &file, fixture.has_alpha && keeps_alpha);
+            let name = format!("{}: {name}", fixture.name);
+            assert_eq!(pixels.dimensions(), size, "{name}");
+            fixture.check_pixels(&pixels, keeps_alpha, &name);
+            check_center(&pixels, &name);
+            if fixture.has_alpha {
+                check_hole(&pixels, &name);
+            }
+            assert!(!is_animated(&file), "{name}");
+            assert_eq!(
+                contains(&file, profile_marker),
+                fixture.has_profile,
+                "{name}"
+            );
+        }
+    }
+}
+
+/// The four quarters of a picture meet in its center.
+fn check_center(pixels: &RgbaImage, name: &str) {
+    let side = pixels.width();
+    // From red to green, and from red to blue.
+    let column = (0..side).position(|x| {
+        let pixel = pixels.get_pixel(x, side / 5);
+        pixel[1] > pixel[0]
+    });
+    let row = (0..side).position(|y| {
+        let pixel = pixels.get_pixel(side / 5, y);
+        pixel[2] > pixel[0]
+    });
+    for found in [column, row] {
+        let distance = found.unwrap().abs_diff(side as usize / 2);
+        assert!(distance <= 2, "{name}: {column:?} {row:?} of {side}");
+    }
+}
+
+/// The hole is a quarter as wide as the landscape picture, and so a third as wide as its square. In
+/// a picture that was squeezed into a square, it would still be a quarter.
+fn check_hole(pixels: &RgbaImage, name: &str) {
+    let side = pixels.width();
+    let is_hole = |x: &u32| {
+        let [red, _, blue, alpha] = pixels.get_pixel(*x, side / 2).0;
+        // White where the format has no transparency.
+        alpha < 64 || (red > 200 && blue > 200)
+    };
+    let width = (0..side).filter(is_hole).count();
+    let distance = width.abs_diff(side as usize / 3);
+    assert!(distance <= 2, "{name}: {width} of {side}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn less_quality_makes_smaller_images() {
+    if !is_image_tested() {
+        return;
+    }
+    let formats = ["jpeg", "webp", "avif"];
+    let jobs = formats.map(|format| {
+        let job = |name: &str, options: &str| {
+            format!(
+                "[[recipe.job]]\nname = \"{format}-{name}\"\nformat = \"{format}\"\n{options}\n"
+            )
+        };
+        job("low", "kind = \"convert\"\nquality = 30")
+            + &job("usual", "kind = \"convert\"")
+            + &job("high", "kind = \"convert\"\nquality = 100")
+            // At this size it is the same image as that of the first job.
+            + &job("small", "kind = \"thumbnail\"\nquality = 30\nsizes = [320]")
+    });
+    let kitchen = Kitchen::open(&["image/png"], &jobs.concat()).await;
+
+    // Has details everywhere, of which an encoder can leave out some.
+    let picture = RgbImage::from_fn(320, 240, |x, y| {
+        let wave = |step: u32| (127.0 + 120.0 * f64::from(x * y / step).sin()) as u8;
+        Rgb([wave(40), wave(60), wave(90)])
+    });
+    let mut file = Cursor::new(Vec::new());
+    picture.write_to(&mut file, ImageFormat::Png).unwrap();
+    let fixture = Fixture {
+        name: "waves.png",
+        file: file.into_inner().leak(),
+        has_alpha: false,
+        ..TRANSPARENT_PNG
+    };
+    let data = kitchen.process(&fixture).await;
+    let jobs = data["jobs"].as_array().unwrap();
+    for (jobs, format) in jobs.chunks(4).zip(formats) {
+        let sizes: Vec<_> = jobs
+            .iter()
+            .map(|job| outputs(job)[0]["size"].as_u64().unwrap())
+            .collect();
+        let [low, usual, high, small] = sizes[..] else {
+            panic!("{data:#}");
+        };
+        assert!(low < usual && usual < high, "{format}: {sizes:?}");
+        assert_eq!(small, low, "{format}");
+    }
 }
 
 /// Decodes without ffmpeg where that is possible.

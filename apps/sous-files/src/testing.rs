@@ -67,6 +67,7 @@ pub fn recipe(name: &str, patterns: &[&str], jobs: &[&str]) -> Recipe {
         name: (*name).to_owned(),
         spec: JobSpec::Convert {
             format: OutputFormat::Image(ImageFormat::Webp),
+            quality: None,
         },
     };
     Recipe {

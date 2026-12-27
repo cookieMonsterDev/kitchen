@@ -198,13 +198,28 @@ Choices that are not obvious from the code, with the reason for each.
 
 **One ffmpeg process makes several sizes, up to half the allowed number of pixels.** The file is then decoded once. More pixels at once would need more memory than the largest single image, because the filters still make the last sizes while the first is encoded.
 
+**`cover` makes only squares.** Avatars and grids need them, and one number for each size is enough. Another shape would need a second setting, which can follow when somebody needs it. The square is cut from the upright picture, so a turned photo keeps its center.
+
 **The filters of an image end before its encoders.** With `-frames:v 1`, ffmpeg keeps the decoded picture and every step of the filters in memory until the encoders are done. The filter `trim` lets go of them, which saves almost 2 GiB for some of the largest pictures. It comes before all other filters, and ffmpeg does not start them again for another size. A file whose pictures change their size therefore still gives one picture. When a turned video does so before the time of its poster, and not at a key frame, the poster shows the first picture.
 
 **libaom looks for repeated parts only in small pictures.** It does so when a picture has few colors, like a screenshot. An AVIF of text without smooth edges is up to 3.6 times larger without it. But it needs up to 120 bytes for each pixel, and twice that with transparency, which is a picture of its own in the file. That is three times as much as everything else. It is therefore allowed up to two fifths of the allowed number of pixels, or one fifth with transparency. With the defaults, that is enough for a 5K screenshot or a scanned page. These take about 30 seconds instead of one. Smooth text and resized pictures came out the same with and without it.
 
 **Every encoder of an image gets one thread.** The largest pictures leave little room in the memory limit, although four threads needed no more of it in measurements. More would help only while cores are idle. With the default of two jobs at once, on 6 cores, four threads made eight photos of 12 megapixels into AVIF in 2.2 seconds instead of 4.0. With a job for each core, they were not faster.
 
-**Quality is not configurable.** The defaults are those that look like the original at normal size. A setting can follow when somebody needs it.
+**One scale of quality stands for the scales of all encoders.** A recipe can then change its format and keep its `quality`. The scale is that of WebP. The values for JPEG and AVIF were chosen by the similarity of three photos to their originals (SSIM), which is close to that of WebP in every row. Those between the rows are on straight lines:
+
+| `quality` | JPEG (`-q:v`) | WebP (`-quality`) | AVIF (`-crf`) |
+| --- | --- | --- | --- |
+| 1 | 31 | 1 | 58 |
+| 10 | 20 | 10 | 54 |
+| 30 | 11 | 30 | 46 |
+| 50 | 7 | 50 | 38 |
+| 80 | 3 | 80 | 26 |
+| 100 | 1 | 100 | 4 |
+
+80 is the default, because it looks like the original at normal size. 100 is not without loss: AVIF files nearly double between 4 and 1, and hardly look better. If you need every pixel, use PNG.
+
+**`quality` is refused where it changes nothing or is not supported.** PNG has no loss, and video and audio have a quality that fits every player and small servers. Whoever sets it there expects an effect, so the node does not start.
 
 ## Video and audio
 

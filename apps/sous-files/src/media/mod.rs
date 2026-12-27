@@ -9,6 +9,7 @@ mod hls;
 mod image;
 mod probe;
 mod process;
+mod quality;
 #[cfg(test)]
 mod testing;
 mod video;
@@ -17,8 +18,11 @@ use std::{fs::File, io, os::unix::fs::OpenOptionsExt, path::Path, time::Duration
 
 use rustix::fs::OFlags;
 
-pub use format::{AudioFormat, ImageFormat, InputFormat, InputKind, OutputFormat, VideoFormat};
+pub use format::{
+    AudioFormat, Fit, ImageFormat, InputFormat, InputKind, OutputFormat, VideoFormat,
+};
 pub use probe::Contents;
+pub use quality::Quality;
 
 use crate::{model::Media, recipes::JobSpec};
 
@@ -126,11 +130,20 @@ pub async fn produce(
     contents: &Contents,
 ) -> Result<Vec<Stage>, MediaError> {
     let products = match spec {
-        JobSpec::Thumbnail { format, sizes } => {
-            image::thumbnails(source, contents, *format, sizes).await
+        JobSpec::Thumbnail {
+            format,
+            sizes,
+            fit,
+            quality,
+        } => {
+            let quality = quality.unwrap_or_default();
+            image::thumbnails(source, contents, *format, quality, sizes, *fit).await
         }
-        JobSpec::Convert { format } => match *format {
-            OutputFormat::Image(format) => image::convert(source, contents, format).await,
+        JobSpec::Convert { format, quality } => match *format {
+            OutputFormat::Image(format) => {
+                let quality = quality.unwrap_or_default();
+                image::convert(source, contents, format, quality).await
+            }
             OutputFormat::Video(format) => video::convert(source, contents, format).await,
             OutputFormat::Audio(format) => audio::convert(source, contents, format).await,
         },

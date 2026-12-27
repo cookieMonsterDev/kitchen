@@ -50,6 +50,7 @@ name = "square"
 kind = "thumbnail"
 format = "jpeg"
 sizes = [128]
+fit = "cover"
 ```
 
 The Docker image contains ffmpeg. Outside of it, `ffmpeg` and `ffprobe` must be in the `PATH`. The image has version 9.1, and 7.1 is too old. A node that has recipes and runs jobs does not start without them. [Configuration](../../reference/configuration/) lists the variables for limits, and the bucket credentials need [write access](../storage/#permissions).
@@ -82,14 +83,22 @@ A node refuses to start when a recipe asks for something that cannot work, for e
 | `kind` | `thumbnail`, `convert`, `hls` or `probe` |
 | `format` | For `thumbnail` and `convert`: the [format](#conversions) to make |
 | `sizes` | For `thumbnail`: 1 to 10 different numbers from 16 to 8192 |
+| `fit` | For `thumbnail`, optional: `contain` (default) or `cover` |
+| `quality` | For `thumbnail` and `convert` to `jpeg`, `webp` or `avif`, optional: a [quality](#images) from 1 to 100, by default 80 |
 | `resolutions` | For `hls`: 1 to 6 different numbers from 144 to 2160 |
 
-All fields of a kind are required, and it accepts no others.
+A kind needs all of its fields that are not optional, and accepts no others.
 
-- **`thumbnail`** makes one image for each size. The size limits the longer side in pixels, and the shorter one follows. An image is never enlarged.
+- **`thumbnail`** makes one image for each size, in pixels. `fit` says what the size means:
+  - `contain` shows the whole picture. The size limits the longer side, and the shorter one follows.
+  - `cover` makes a square, for example for an avatar. It shows the center of the picture, and what is beyond the square on the longer side is cut off.
+
+  An image is never enlarged. With `cover`, a photo of 300x200 therefore gives a square of 128x128 for the size 128, and one of 200x200 for the size 640.
 - **`convert`** makes one file with the resolution of the original.
 - **`hls`** makes a [stream](#streaming) in several resolutions, between which a player changes with the speed of the connection.
 - **`probe`** makes no file, and only [examines](#only-examine-files) the original. It has no other fields.
+
+With several nodes, [upgrade all of them](../hosting/#upgrade) before you use `fit` or `quality` for the first time.
 
 ### Only examine files
 
@@ -170,7 +179,7 @@ A `thumbnail` has one of these formats, too.
 - **Colors** look as in the original, also for a photo in a wide color space. A photo in CMYK can come out too vivid. An HDR video gives images with normal colors (SDR).
 - **Transparency** of a video is kept only from ProRes, not from WebM.
 - **Pixels that are not square**, as on a DVD, become square by making one side longer: 720x576 in 16:9 gives 1024x576.
-- **Quality** is fixed: 80 of 100 for WebP and about the same for JPEG and AVIF. PNG has no loss, but 8 bits per color.
+- **Quality** is 80 of 100, unless the job has another `quality`. The same number looks about the same in JPEG, WebP and AVIF. 100 is the best that sous-files makes, but not without loss, and gives files 2 to 4 times as large as 80. An AVIF then also takes up to twice as long. JPEG has only about 30 steps, so neighboring numbers can give the same file. PNG has no loss, but 8 bits per color, and accepts no `quality`.
 
 ### Video
 

@@ -192,12 +192,15 @@ impl InputFormat {
             JobSpec::Thumbnail { .. }
             | JobSpec::Convert {
                 format: OutputFormat::Image(_),
+                ..
             } => matches!(self.kind(), Still | Animation | Video),
             JobSpec::Convert {
                 format: OutputFormat::Video(_),
+                ..
             } => matches!(self.kind(), Animation | Video),
             JobSpec::Convert {
                 format: OutputFormat::Audio(_),
+                ..
             } => matches!(self.kind(), Video | Audio),
             JobSpec::Hls { .. } => self.kind() == Video,
             JobSpec::Probe {} => true,
@@ -225,6 +228,17 @@ pub enum ImageFormat {
     Png,
     Webp,
     Avif,
+}
+
+/// What a thumbnail shows of the picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fit {
+    /// All of it. The size limits the longer side.
+    #[default]
+    Contain,
+    /// The largest square in its center. The size limits both sides.
+    Cover,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +277,11 @@ impl ImageFormat {
         }
     }
 
+    /// Whether its files can have more or less quality.
+    pub fn is_lossy(self) -> bool {
+        self != Self::Png
+    }
+
     /// The most pixels its files, or the encoder for them, can have on one side.
     pub fn max_side(self) -> u32 {
         match self {
@@ -271,6 +290,12 @@ impl ImageFormat {
             Self::Webp => 16_383,
             Self::Avif => 65_535,
         }
+    }
+}
+
+impl Fit {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -318,11 +343,16 @@ mod tests {
 
     #[test]
     fn supports_the_documented_conversions() {
-        let convert = |format| JobSpec::Convert { format };
+        let convert = |format| JobSpec::Convert {
+            format,
+            quality: None,
+        };
         let specs = [
             JobSpec::Thumbnail {
                 format: ImageFormat::Webp,
                 sizes: vec![320],
+                fit: Fit::Contain,
+                quality: None,
             },
             convert(OutputFormat::Image(ImageFormat::Png)),
             convert(OutputFormat::Video(VideoFormat::Mp4)),

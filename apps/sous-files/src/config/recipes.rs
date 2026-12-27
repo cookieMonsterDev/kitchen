@@ -5,7 +5,7 @@ use serde::{Deserialize, Deserializer};
 
 use crate::{
     content_type::ContentTypePattern,
-    media::InputFormat,
+    media::{InputFormat, OutputFormat, Quality},
     recipes::{JobSpec, NO_RECIPE, Recipe, RecipeJob, Recipes},
 };
 
@@ -84,16 +84,23 @@ fn resolve_job(entry: JobEntry, previous: &[RecipeJob]) -> Result<RecipeJob, Str
         return Err("another job of the recipe has the same name".to_owned());
     }
     match &entry.spec {
-        JobSpec::Thumbnail { sizes, .. } => {
+        JobSpec::Thumbnail {
+            format,
+            sizes,
+            quality,
+            ..
+        } => {
             check_numbers("sizes", sizes, MAX_SIZES, MIN_SIZE..=MAX_SIZE)?;
+            check_quality(*quality, OutputFormat::Image(*format))?;
         }
+        JobSpec::Convert { format, quality } => check_quality(*quality, *format)?,
         JobSpec::Hls { resolutions } => check_numbers(
             "resolutions",
             resolutions,
             MAX_RESOLUTIONS,
             MIN_RESOLUTION..=MAX_RESOLUTION,
         )?,
-        JobSpec::Convert { .. } | JobSpec::Probe {} => {}
+        JobSpec::Probe {} => {}
     }
     Ok(RecipeJob {
         name: entry.name,
@@ -119,6 +126,15 @@ fn check_numbers(
             allowed.start(),
             allowed.end()
         ))
+    }
+}
+
+fn check_quality(quality: Option<Quality>, target: OutputFormat) -> Result<(), String> {
+    let is_lossy_image = matches!(target, OutputFormat::Image(format) if format.is_lossy());
+    if quality.is_none() || is_lossy_image {
+        Ok(())
+    } else {
+        Err("quality works only with jpeg, webp and avif, so remove it".to_owned())
     }
 }
 

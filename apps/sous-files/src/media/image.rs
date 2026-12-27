@@ -1,9 +1,9 @@
 //! Still images, also from a video.
 
-use std::ffi::OsString;
+use std::{borrow::Cow, ffi::OsString};
 
 use super::{
-    Contents, ImageFormat, InputKind, MediaError, ON_WHITE, OUTPUT, Product, Source,
+    Contents, Fit, ImageFormat, InputKind, MediaError, ON_WHITE, OUTPUT, Product, Quality, Source,
     color_profile::{self, AddProfile},
     probe::{self, Colors, Picture},
     process::{self, Tool, split},
@@ -23,18 +23,27 @@ impl Image {
     }
 }
 
-/// Makes one image for each size, which limits its longer side.
+/// Cuts out the largest square in the center. Without `exact`, ffmpeg rounds an odd side down, and
+/// the image would then be stretched.
+const CENTER_SQUARE: &str = ",crop='min(iw,ih)':ow:exact=1";
+
+/// Makes one image for each size, which limits the longer side of what it shows.
 pub async fn thumbnails(
     source: Source<'_>,
     contents: &Contents,
     target: ImageFormat,
+    quality: Quality,
     sizes: &[u32],
+    fit: Fit,
 ) -> Result<Vec<Product>, MediaError> {
-    let picture = contents.picture()?;
+    let picture = match fit {
+        Fit::Contain => Cow::Borrowed(contents.picture()?),
+        Fit::Cover => Cow::Owned(center_square(contents.picture()?)),
+    };
     let images = sizes
         .iter()
         .map(|&size| {
-            let (width, height) = fit(picture.width, picture.height, size);
+            let (width, height) = shrink(picture.width, picture.height, size);
             Image {
                 name: format!("{size}.{}", target.extension()),
                 width,
@@ -42,13 +51,14 @@ pub async fn thumbnails(
             }
         })
         .collect();
-    make(source, contents, target, images).await
+    make(source, &picture, contents.duration, target, quality, images).await
 }
 
 pub async fn convert(
     source: Source<'_>,
     contents: &Contents,
     target: ImageFormat,
+    quality: Quality,
 ) -> Result<Vec<Product>, MediaError> {
     let picture = contents.picture()?;
     let image = Image {
@@ -56,30 +66,42 @@ pub async fn convert(
         width: picture.width,
         height: picture.height,
     };
-    make(source, contents, target, vec![image]).await
+    let images = vec![image];
+    make(source, picture, contents.duration, target, quality, images).await
+}
+
+fn center_square(picture: &Picture) -> Picture {
+    let side = picture.width.min(picture.height);
+    Picture {
+        filters: format!("{}{CENTER_SQUARE}", picture.filters),
+        width: side,
+        height: side,
+        ..picture.clone()
+    }
 }
 
 /// Shrinks a size until its longer side is at most `limit`.
-fn fit(width: u32, height: u32, limit: u32) -> (u32, u32) {
+fn shrink(width: u32, height: u32, limit: u32) -> (u32, u32) {
     let longer = width.max(height);
     if longer <= limit {
         return (width, height);
     }
-    let shrink = |side: u32| {
+    let scale = |side: u32| {
         let rounded =
             (u64::from(side) * u64::from(limit) + u64::from(longer) / 2) / u64::from(longer);
         u32::try_from(rounded).unwrap_or(limit).max(1)
     };
-    (shrink(width), shrink(height))
+    (scale(width), scale(height))
 }
 
 async fn make(
     source: Source<'_>,
-    contents: &Contents,
+    picture: &Picture,
+    duration: Option<f64>,
     target: ImageFormat,
+    quality: Quality,
     images: Vec<Image>,
 ) -> Result<Vec<Product>, MediaError> {
-    let picture = contents.picture()?;
     let max_side = target.max_side();
     if images
         .iter()
@@ -92,20 +114,20 @@ async fn make(
     }
 
     let is_video = source.format.kind() == InputKind::Video;
-    let mut start_seconds = match contents.duration {
+    let mut start_seconds = match duration {
         // Many videos begin with black.
         Some(duration) if is_video => duration / 10.0,
         _ => 0.0,
     };
     // While the first of several images is encoded, the filters still make the others.
     for batch in batches(&images, source.limits.max_pixels / 2) {
-        let mut result = encode(source, picture, target, batch, start_seconds).await;
+        let mut result = encode(source, picture, target, quality, batch, start_seconds).await;
         if start_seconds > 0.0
             && let Err(MediaError::Failed(_) | MediaError::Stopped(_)) = result
         {
             // The picture can end before the sound, be damaged there, or take too long to reach.
             start_seconds = 0.0;
-            result = encode(source, picture, target, batch, start_seconds).await;
+            result = encode(source, picture, target, quality, batch, start_seconds).await;
         }
         if (is_video || source.format.is_heif()) && matches!(result, Err(MediaError::Failed(_))) {
             probe::check_picture(source, picture).await?;
@@ -116,8 +138,9 @@ async fn make(
         let carrier = source.directory.join(CARRIER);
         let output = source.directory.join(OUTPUT);
         let files = images.iter().map(|image| output.join(&image.name));
-        // Compressed colors need less than a byte for each pixel, and transparency about one.
-        let max_bytes = 2 * source.limits.max_pixels + (1 << 20);
+        // Even noise in the best quality needs less than 1.5 bytes for the colors of each pixel, and
+        // about one for its transparency.
+        let max_bytes = 3 * source.limits.max_pixels + (1 << 20);
         color_profile::copy(carrier, files.collect(), add_profile, max_bytes).await?;
     }
 
@@ -140,6 +163,7 @@ async fn encode(
     source: Source<'_>,
     picture: &Picture,
     target: ImageFormat,
+    quality: Quality,
     images: &[Image],
     start_seconds: f64,
 ) -> Result<(), MediaError> {
@@ -150,7 +174,9 @@ async fn encode(
     }
     arguments.extend(probe::picture_arguments(source, picture));
     let max_pixels = source.limits.max_pixels;
-    arguments.extend(output_arguments(picture, target, images, max_pixels));
+    arguments.extend(output_arguments(
+        picture, target, quality, images, max_pixels,
+    ));
     process::run(Tool::Ffmpeg, &arguments, source).await?;
     Ok(())
 }
@@ -184,6 +210,7 @@ fn batches(images: &[Image], max_pixels: u64) -> Vec<&[Image]> {
 fn output_arguments(
     picture: &Picture,
     target: ImageFormat,
+    quality: Quality,
     images: &[Image],
     max_pixels: u64,
 ) -> Vec<OsString> {
@@ -193,14 +220,7 @@ fn output_arguments(
         "-filter_complex".into(),
         filter_graph(picture, target, images).into(),
     ];
-    let encoder = match target {
-        ImageFormat::Jpeg => "-c:v mjpeg -q:v 3 -update 1 -f image2",
-        ImageFormat::Png => "-c:v png -pred mixed -compression_level 4 -update 1 -f image2",
-        ImageFormat::Webp => "-c:v libwebp -quality 80 -f webp",
-        ImageFormat::Avif => {
-            "-c:v libaom-av1 -still-picture 1 -usage allintra -cpu-used 6 -crf 26 -f avif"
-        }
-    };
+    let encoder = quality.encoder(target);
     let can_copy_blocks = can_copy_blocks(picture.has_alpha, images, max_pixels);
     let no_block_copy = if target == ImageFormat::Avif && !can_copy_blocks {
         "-enable-intrabc 0"
@@ -347,7 +367,7 @@ mod tests {
             ((1, 5000), 320, (1, 320)),
             ((u32::MAX, u32::MAX), 16, (16, 16)),
         ] {
-            assert_eq!(fit(size.0, size.1, limit), expected, "{size:?} {limit}");
+            assert_eq!(shrink(size.0, size.1, limit), expected, "{size:?} {limit}");
         }
     }
 
@@ -393,7 +413,9 @@ mod tests {
                     sound: None,
                     duration: None,
                 };
-                let error = convert(source, &contents, target).await.unwrap_err();
+                let error = convert(source, &contents, target, Quality::default())
+                    .await
+                    .unwrap_err();
                 let is_limit = matches!(error, MediaError::LimitExceeded(_));
                 assert_eq!(is_limit, is_refused, "{target:?} {side}: {error}");
             }
@@ -415,6 +437,22 @@ mod tests {
             ;[copy1]scale=400:300:out_color_matrix=bt601:out_range=tv,format=yuv420p[image1]\
             ;[profile]scale=16:16,format=yuvj420p[carrier]"
         );
+    }
+
+    #[test]
+    fn a_square_is_cut_after_the_picture_is_upright() {
+        let turned = Picture {
+            filters: "[0:0]null,transpose=clock".to_owned(),
+            ..picture(true, Colors::Srgb)
+        };
+        let square = center_square(&turned);
+        assert_eq!((square.width, square.height), (300, 300));
+        let graph = |side| filter_graph(&square, ImageFormat::Png, &[image("a", side, side)]);
+        let small = graph(100);
+        let start = "[0:0]trim=end_frame=1,transpose=clock,crop='min(iw,ih)':ow:exact=1,sidedata";
+        assert!(small.contains(start), "{small}");
+        assert!(small.contains(",unpremultiply"), "{small}");
+        assert!(!graph(300).contains("premultiply"));
     }
 
     #[test]
@@ -461,6 +499,7 @@ mod tests {
         let arguments = output_arguments(
             &picture(true, Colors::Srgb),
             ImageFormat::Avif,
+            Quality::default(),
             &[image("40.avif", 40, 30), image("80.avif", 80, 60)],
             100_000,
         );
@@ -479,7 +518,7 @@ mod tests {
     fn libaom_looks_for_repeated_parts_only_in_small_pictures() {
         let is_allowed = |has_alpha, target, images: &[Image]| {
             let picture = picture(has_alpha, Colors::Srgb);
-            let arguments = output_arguments(&picture, target, images, 3000);
+            let arguments = output_arguments(&picture, target, Quality::default(), images, 3000);
             !text(&arguments).contains("-enable-intrabc 0")
         };
         let small = || image("a", 40, 30);

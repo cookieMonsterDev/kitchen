@@ -126,9 +126,17 @@ _Avoid_: batch, phase
 An image of one frame of a video.
 _Avoid_: preview, still
 
+**Fit**:
+What a thumbnail shows of the picture: all of it (`contain`), or a square from its center (`cover`).
+_Avoid_: crop mode, scaling
+
+**Quality**:
+How closely a JPEG, WebP or AVIF image resembles its original, from 1 to 100. The same number looks about the same in each format.
+_Avoid_: compression level
+
 **Resolution**:
-The number of pixels on the shorter side of a video, as in 720p. The size of a thumbnail is that of the longer side.
-_Avoid_: quality, rendition
+The number of pixels on the shorter side of a video, as in 720p. The size of a thumbnail is that of its longer side.
+_Avoid_: quality (which belongs to images), rendition
 
 **Track**:
 The picture or the sound in a file, which can have several of each.
