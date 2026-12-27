@@ -91,10 +91,12 @@ impl Connection {
             .timeout(REQUEST_TIMEOUT)
             .build()
             .context("cannot create the HTTP client for telemetry")?;
+        // The SDK percent-decodes these values, although they are decoded already. Encoding `%`
+        // undoes that, and can go once the SDK sends them as they are.
         let headers = config
             .headers
             .iter()
-            .map(|(name, value)| (name.clone(), value.expose().to_owned()))
+            .map(|(name, value)| (name.clone(), value.expose().replace('%', "%25")))
             .collect();
         Ok(Self {
             http,
@@ -196,11 +198,13 @@ impl ExportClient {
 #[cfg(test)]
 mod tests {
     use axum::{Router, http::StatusCode};
-    use kitchen_config::Secret;
+    use kitchen_config::{EnvReader, Secret};
+    use opentelemetry::trace::SpanBuilder;
 
     use super::*;
     use crate::{
-        testing::{Logs, serve},
+        Telemetry, context_of,
+        testing::{Collector, Logs, exporters_to, serve},
         tests::APP,
     };
 
@@ -212,6 +216,24 @@ mod tests {
         assert_eq!(parse("otlp"), Some(true));
         assert_eq!(parse("none"), Some(false));
         assert_eq!(parse("console"), None);
+    }
+
+    #[tokio::test]
+    async fn sends_header_values_decoded_once() {
+        let headers = "x-token=a%2541b, x-text=100%25+%20b";
+        let variables = [("APP_OTEL_ENABLED", "true"), ("APP_OTEL_HEADERS", headers)];
+        let variables = variables.map(|(name, value)| (name.into(), value.into()));
+        let config = TelemetryConfig::read(&mut EnvReader::new("APP_", variables)).unwrap();
+
+        let collector = Collector::start().await;
+        let telemetry = Telemetry::new(&APP, exporters_to(&APP, &collector.url, &config));
+        drop(telemetry.start_span(SpanBuilder::from_name("work"), &context_of(None)));
+        assert!(telemetry.shutdown().await);
+
+        let requests = collector.requests.lock().unwrap();
+        let (_, headers, _) = &requests[0];
+        assert_eq!(headers["x-token"], "a%41b");
+        assert_eq!(headers["x-text"], "100%+ b");
     }
 
     #[tokio::test]
