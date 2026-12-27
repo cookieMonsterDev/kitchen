@@ -6,7 +6,7 @@ use super::{non_zero, seconds};
 use crate::media::{Limits, PlaybackLimits};
 
 /// Enough for an image with the default number of pixels.
-const DEFAULT_IMAGE_MEMORY_BYTES: u64 = 2560 * 1024 * 1024;
+const DEFAULT_IMAGE_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Enough for a video with the default number of pixels.
 const DEFAULT_VIDEO_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;

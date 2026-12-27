@@ -156,9 +156,13 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A color profile is kept, other colors become sRGB.** Phones and cameras describe wide colors with an ICC profile, which every browser understands. Few programs understand the code points that some HEIC and AVIF files have instead. ffmpeg writes no profile into WebP and AVIF, so sous-files adds it itself. A profile of more than 2 MiB is dropped: compressed, it fits into a tiny file, and every thumbnail would carry it. Only a JPEG or PNG made from HEIC or AVIF keeps it, because ffprobe does not tell its size for those.
 
-**One ffmpeg process makes several sizes, up to the allowed number of pixels.** The file is then decoded once. More pixels at once would need more memory than the largest single image.
+**One ffmpeg process makes several sizes, up to half the allowed number of pixels.** The file is then decoded once. More pixels at once would need more memory than the largest single image, because the filters still make the last sizes while the first is encoded.
 
-**Every encoder of an image gets one thread.** The memory limit has no clear room for more: with two or four, the largest picture with transparency, converted at its own size, sometimes reserves 2488 of the 2560 MiB, instead of 2196. More threads would help while cores are idle. With the default of two jobs at once, on 6 cores, four threads made eight photos of 12 megapixels into AVIF in 2.2 seconds instead of 4.0. With a job for each core, they were not faster.
+**The filters of an image end before its encoders.** With `-frames:v 1`, ffmpeg keeps the decoded picture and every step of the filters in memory until the encoders are done. The filter `trim` lets go of them, which saves almost 2 GiB for some of the largest pictures.
+
+**libaom looks for repeated parts only in small pictures.** It does so when a picture has few colors, like a screenshot. An AVIF of text without smooth edges is up to 3.6 times larger without it, but it needs up to 240 bytes for each pixel, three times as much as everything else. It is therefore allowed up to a fifth of the allowed number of pixels, which is enough for a 4K screenshot or a scanned page. Smooth text and resized pictures came out the same with and without it.
+
+**Every encoder of an image gets one thread.** More would help only while cores are idle. With the default of two jobs at once, on 6 cores, four threads made eight photos of 12 megapixels into AVIF in 2.2 seconds instead of 4.0. With a job for each core, they were not faster.
 
 **Quality is not configurable.** The defaults are those that look like the original at normal size. A setting can follow when somebody needs it.
 

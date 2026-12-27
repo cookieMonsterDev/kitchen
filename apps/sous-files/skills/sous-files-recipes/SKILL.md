@@ -127,7 +127,7 @@ everything under `<key>.outputs/` too.
 | More conversions at the same time      | `SOUS_FILES_IMAGE_JOBS`, `SOUS_FILES_VIDEO_JOBS`                  |
 
 The machine needs memory for `IMAGE_JOBS × IMAGE_MEMORY_BYTES + VIDEO_JOBS × VIDEO_MEMORY_BYTES`,
-9 GiB with the defaults.
+12 GiB with the defaults.
 [Processing](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/processing/#what-a-video-needs) has measured times: an hour of 4K at 60
 frames per second takes 1.5 hours and more on 6 fast cores.
 
