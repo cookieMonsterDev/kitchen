@@ -528,7 +528,7 @@ mod tests {
         );
         assert_eq!(
             picture.filters,
-            "[0:0]crop=600:400:20:0:exact=1,scale=1200:400,setsar=1,transpose=cclock"
+            "[0:0]null,crop=600:400:20:0:exact=1,scale=1200:400,setsar=1,transpose=cclock"
         );
         assert_eq!((picture.width, picture.height), (400, 1200));
     }

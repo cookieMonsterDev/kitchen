@@ -89,7 +89,7 @@ pub const ANIMATION: Fixture = Fixture {
     ..IMAGE
 };
 
-pub const IMAGES: [Fixture; 7] = [
+pub const IMAGES: [Fixture; 8] = [
     TURNED_JPEG,
     Fixture {
         name: "display-p3.jpg",
@@ -104,6 +104,13 @@ pub const IMAGES: [Fixture; 7] = [
         name: "opaque.avif",
         file: include_bytes!("fixtures/opaque.avif"),
         content_type: "image/avif",
+        ..IMAGE
+    },
+    Fixture {
+        name: "changing-size.avif",
+        file: include_bytes!("fixtures/changing-size.avif"),
+        content_type: "image/avif",
+        size: Some((160, 120)),
         ..IMAGE
     },
     TILED_HEIC,

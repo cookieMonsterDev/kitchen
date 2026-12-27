@@ -13,7 +13,7 @@ const FILE: &[u8] = b"hello";
 const PART_BYTES: usize = 16 * 1024 * 1024;
 
 /// A request to upload a file of `size` bytes in parts.
-fn multipart_request(bucket: &Bucket, size: u64) -> Value {
+pub fn multipart_request(bucket: &Bucket, size: u64) -> Value {
     let mut upload = upload_request(FILE);
     upload["bucket"] = json!(bucket.alias);
     upload["size"] = json!(size);
@@ -21,13 +21,13 @@ fn multipart_request(bucket: &Bucket, size: u64) -> Value {
     upload
 }
 
-fn parts_of(created: &Value) -> &[Value] {
+pub fn parts_of(created: &Value) -> &[Value] {
     assert_eq!(created.get("request"), None);
     created["multipart"]["parts"].as_array().unwrap()
 }
 
 /// The provider's ID of the multipart upload, still encoded for a URL.
-fn multipart_id(created: &Value) -> &str {
+pub fn multipart_id(created: &Value) -> &str {
     let url = text(&parts_of(created)[0]["url"]);
     let (_, rest) = url.split_once("&uploadId=").unwrap();
     rest.split('&').next().unwrap()

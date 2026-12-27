@@ -28,7 +28,7 @@ An account key cannot be limited: whoever has it can read, change and delete eve
 - pass the key in a file, with `SOUS_FILES_BUCKETS_FILE`, and give it to nothing else,
 - replace it regularly. An account has two keys for this: configure the second one, restart all nodes, wait until the URLs signed with the first one have expired, and then regenerate the first one. That ends all URLs signed with it at once, so do it immediately when a key has leaked.
 
-The URLs that clients get cannot read, change or delete anything. They can create the one file they are for, and snapshots of it. The setting "Allow storage account key access" of the storage account must stay on, or Azure refuses every request.
+The URLs that clients get to send a file cannot read, change or delete anything. They can create the one file they are for, and snapshots of it. A [download URL](../../reference/api/#download-a-file) can only read its one file. The setting "Allow storage account key access" of the storage account must stay on, or Azure refuses every request.
 
 ## Browser uploads
 
@@ -77,5 +77,5 @@ sous-files must be running, because Event Grid asks it for permission first. Kee
 
 Its endpoint includes the account: `http://127.0.0.1:10000/devstoreaccount1`. Two things do not work there:
 
-- **Versioning.** Azurite refuses the signature for a single version, so leave versioning off, or no upload completes. Reading a file by its version ID is therefore untested.
+- **Versioning.** Azurite refuses the signature for a single version, so leave versioning off, or no upload completes. Reading a file by its version ID, also with a download URL, is therefore untested.
 - **Files in parts.** Azurite 3.38.0 refuses the URLs of parts with `AuthorizationPermissionMismatch`. According to Azure's documentation, the right to create a file has been enough for them since version 2026-04-06 of its API, but Azurite still wants the right to overwrite. The tests therefore send the parts with a signature of their own.

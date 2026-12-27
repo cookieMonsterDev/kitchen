@@ -456,6 +456,50 @@ pub mod live {
 
     #[tokio::test]
     #[ignore = "needs compose.test.yaml"]
+    async fn lists_the_files_under_a_prefix_page_by_page() {
+        for bucket in [seaweedfs(), garage(), azurite()] {
+            let key = new_key("é &<'\"+% cat.png");
+            let prefix = format!("{key}.outputs/");
+            let names = ["a b/1.m4s", "a b/2.m4s", "a+b/&amp;.webp", "z", "é/😀.png"];
+            let expected = names.map(|name| format!("{prefix}{name}"));
+            let others = [
+                key.clone(),
+                format!("{key}.outputs-1/a"),
+                format!("{key}.a"),
+            ];
+            for key in expected.iter().chain(&others) {
+                store(&bucket, key, b"hello").await;
+            }
+
+            let (mut listed, mut next, mut pages) = (Vec::new(), None, 0);
+            loop {
+                let page = bucket.list(&prefix, next.as_deref(), 2).await.unwrap();
+                assert!(page.keys.len() <= 2, "{page:?}");
+                // Deleting what was listed does not disturb the next page.
+                for key in &page.keys {
+                    bucket.delete(key).await.unwrap();
+                }
+                listed.extend(page.keys);
+                pages += 1;
+                next = page.next;
+                if next.is_none() {
+                    break;
+                }
+            }
+            listed.sort();
+            assert_eq!(listed, expected);
+            assert!(pages >= 3, "{pages}");
+            let page = bucket.list(&prefix, None, MAX_LISTED_KEYS).await.unwrap();
+            assert_eq!((page.keys.len(), page.next), (0, None));
+            for key in &others {
+                assert!(bucket.stat(key).await.unwrap().is_some());
+                bucket.delete(key).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs compose.test.yaml"]
     async fn never_calls_a_file_absent_because_of_a_wrong_configuration() {
         for provider in [seaweedfs, garage, azurite] {
             let mut wrong_name = provider();
@@ -464,9 +508,12 @@ pub mod live {
             // Azure's are in base64.
             wrong_secret.config.secret_access_key = Secret::new("d3Jvbmc=");
             for (bucket, reason) in [(wrong_name, "404"), (wrong_secret, "403")] {
-                let error = bucket.stat("a").await.unwrap_err();
-                assert!(matches!(error, StorageError::Unavailable(_)));
-                assert!(error.to_string().contains(reason), "{error}");
+                let stat = bucket.stat("a").await.unwrap_err();
+                let list = bucket.list("a", None, 1).await.unwrap_err();
+                for error in [stat, list] {
+                    assert!(matches!(error, StorageError::Unavailable(_)));
+                    assert!(error.to_string().contains(reason), "{error}");
+                }
             }
         }
     }

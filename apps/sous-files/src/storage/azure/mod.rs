@@ -1,6 +1,7 @@
 //! Azure Blob Storage.
 
 mod blocks;
+mod list;
 mod signer;
 #[cfg(test)]
 mod tests;
@@ -12,7 +13,8 @@ use reqwest::{Method, RequestBuilder, header::HeaderMap};
 use url::Url;
 
 use super::{
-    PresignedRequest, PutConditions, REQUEST_LIFETIME, Refusal, StorageError, StoredFile, send,
+    PresignedRequest, PutConditions, REQUEST_LIFETIME, Refusal, ResponseOverrides, StorageError,
+    StoredFile, send,
     signing::{encode, encode_path},
     stored_file,
 };
@@ -20,6 +22,7 @@ use crate::{config::BucketConfig, model::FileVersion};
 use signer::{Grant, Permission, Signer};
 
 pub use blocks::start_multipart;
+pub use list::listed_blobs;
 
 /// Every `PUT` of a whole file must name the kind of blob.
 const BLOB_TYPE: (&str, &str) = ("x-ms-blob-type", "BlockBlob");
@@ -49,6 +52,26 @@ impl Azure<'_> {
         }
     }
 
+    pub fn presign_get(
+        &self,
+        key: &str,
+        version: Option<&FileVersion>,
+        overrides: ResponseOverrides<'_>,
+        expires_at: Timestamp,
+    ) -> String {
+        let version_id = version.and_then(|version| version.version_id.as_deref());
+        let grant = Grant {
+            permission: Permission::Read,
+            blob: &self.blob(key),
+            version_id,
+            expires_at,
+            overrides,
+        };
+        let query = version_id.map(|id| ("versionid", id));
+        self.sign(&self.config.public_endpoint, &grant)
+            .url(query.as_slice())
+    }
+
     pub async fn stat(&self, key: &str) -> Result<Option<StoredFile>, StorageError> {
         let request = self.request(Method::HEAD, Permission::Read, key, &[]);
         let response = send(request).await?;
@@ -73,6 +96,7 @@ impl Azure<'_> {
             blob: &self.blob(key),
             version_id: Some(version_id),
             expires_at: Timestamp::now() + REQUEST_LIFETIME,
+            overrides: ResponseOverrides::default(),
         };
         let query = [("versionid", version_id.as_str())];
         self.http
@@ -104,6 +128,7 @@ impl Azure<'_> {
             blob: &self.blob(key),
             version_id: None,
             expires_at: Timestamp::now() + REQUEST_LIFETIME,
+            overrides: ResponseOverrides::default(),
         };
         let url = self.sign(&self.config.endpoint, &grant).url(query);
         self.http.request(method, url)
@@ -116,6 +141,7 @@ impl Azure<'_> {
             blob: &self.blob(key),
             version_id: None,
             expires_at,
+            overrides: ResponseOverrides::default(),
         };
         self.sign(&self.config.public_endpoint, &grant)
     }

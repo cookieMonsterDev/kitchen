@@ -17,7 +17,9 @@ use tower::ServiceExt;
 use super::*;
 use crate::{
     config::{BucketConfig, Provider},
-    model::{EventType, JobClass, JobError, Multipart, NewJob, NewUpload, Upload},
+    model::{
+        EventType, JobClass, JobError, Multipart, NewJob, NewUpload, Output, Rejection, Upload,
+    },
     storage::{Bucket, testing::scripted_bucket},
     store::{
         CreateOutcome,
@@ -93,6 +95,7 @@ impl Node {
             uploads: upload_settings(),
             recipes: Arc::default(),
             max_concurrent_requests,
+            lease_duration: LEASE,
             client: reqwest::Client::new(),
             telemetry: Telemetry::default(),
         };
@@ -127,6 +130,15 @@ impl Node {
             .uri(path)
             .header("authorization", format!("Bearer {api_key}-secret"));
         self.send(request.body(Body::empty()).unwrap()).await
+    }
+
+    /// Asks for a download URL of the upload of [`Self::record`].
+    async fn download(&self, body: &Value) -> Answer {
+        let request = Request::post("/v1/uploads/upl_1/download")
+            .header("authorization", "Bearer web-secret")
+            .header("content-type", "application/json")
+            .body(body.to_string().into());
+        self.send(request.unwrap()).await
     }
 
     async fn create(&self, body: &Value) -> Answer {
@@ -231,6 +243,7 @@ async fn requires_a_known_api_key() {
     for (method, path) in [
         ("POST", "/v1/uploads"),
         ("POST", "/v1/uploads/upl_1/check"),
+        ("POST", "/v1/uploads/upl_1/download"),
         ("POST", "/v1/jobs/job_1/retry"),
         ("POST", "/v1/events/evt_1/redeliver"),
     ] {
@@ -346,6 +359,9 @@ async fn answers_every_failure_as_json() {
             .await
             .assert_error(404, "not_found");
         node.call("POST", &format!("/v1/uploads/{id}/check"))
+            .await
+            .assert_error(404, "not_found");
+        node.call("POST", &format!("/v1/uploads/{id}/download"))
             .await
             .assert_error(404, "not_found");
         node.call("POST", &format!("/v1/jobs/{id}/retry"))
@@ -536,7 +552,9 @@ async fn shows_an_upload_only_to_its_api_key() {
     let event_id = node.record_completed(vec![]).await;
     for (method, path) in [
         ("GET", "/v1/uploads/upl_1".to_owned()),
+        ("DELETE", "/v1/uploads/upl_1".to_owned()),
         ("POST", "/v1/uploads/upl_1/check".to_owned()),
+        ("POST", "/v1/uploads/upl_1/download".to_owned()),
         ("POST", format!("/v1/events/{event_id}/redeliver")),
     ] {
         let answer = node.call_as("limited", method, &path).await;
@@ -572,6 +590,7 @@ async fn describes_a_completed_upload() {
             "created_at": null,
             "expires_at": null,
             "finished_at": null,
+            "deleted_at": null,
             "file": {
                 "size": 42,
                 "content_type": "image/png",
@@ -658,6 +677,261 @@ async fn retries_only_a_failed_job_of_the_api_key() {
     assert_eq!(answer.body["id"], "job_1");
     assert_eq!(answer.body["status"], "pending");
     assert_eq!(answer.body["attempts"], 0);
+}
+
+#[tokio::test]
+async fn cancels_a_waiting_upload() {
+    let node = Node::start().await;
+    node.record(Duration::ZERO).await;
+    let answer = node.call("DELETE", "/v1/uploads/upl_1").await;
+    assert_eq!(answer.status, 202);
+    assert_eq!(answer.body["status"], "rejected");
+    assert_eq!(answer.body["rejection"]["code"], "cancelled");
+    assert!(answer.body["deleted_at"].is_string());
+
+    let repeated = node.create(&upload_request()).await;
+    assert_eq!(repeated.status, 200);
+    assert_eq!(repeated.body["status"], "rejected");
+    assert_eq!(repeated.body.get("request"), None);
+}
+
+/// Only its parts are deleted: the file at the key can be that of somebody else.
+#[tokio::test]
+async fn aborts_the_multipart_upload_of_an_expired_one() {
+    let (bucket, requests) = scripted_bucket(Provider::Garage, |_| (503, "")).await;
+    let node = Node::with_bucket(bucket, vec![api_key("web")], 10).await;
+    let upload = NewUpload {
+        multipart: Some(Multipart {
+            id: "id".to_owned(),
+            part_size: 42,
+        }),
+        ..new_upload("a.png")
+    };
+    let path = format!("/v1/uploads/{}", upload.id);
+    node.store.create_upload(upload, NO_LIMITS).await.unwrap();
+    let checks = node
+        .store
+        .take_checks_for(CheckReason::Schedule, "photos", 1, LEASE);
+    let check = checks.await.unwrap().pop().unwrap();
+    let event = upload_event(EventType::UploadExpired, &check.item);
+    let expired = node.store.expire_upload(&check.lease, event);
+    assert!(expired.await.unwrap());
+
+    // The bucket fails each time, so it is worth repeating.
+    for _ in 0..2 {
+        let answer = node.call("DELETE", &path).await;
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body["rejection"]["code"], "cancelled");
+        assert_eq!(requests.take_operations(), ["DELETE uploadId"]);
+    }
+}
+
+#[tokio::test]
+async fn deletes_a_completed_upload() {
+    let node = Node::start().await;
+    let job = NewJob {
+        id: "job_1".to_owned(),
+        ..new_job("web")
+    };
+    node.record_completed(vec![job]).await;
+    let path = "/v1/uploads/upl_1";
+    let answer = node.call("DELETE", path).await;
+    assert_eq!(answer.status, 202);
+    assert_eq!(answer.body["status"], "completed");
+    let deleted_at = &answer.body["deleted_at"];
+    assert!(deleted_at.is_string());
+    let retried = node.call("POST", "/v1/jobs/job_1/retry").await;
+    retried.assert_error(409, "upload_deleted");
+    let checked = node.call("POST", &format!("{path}/check")).await;
+    assert_eq!(checked.status, 202);
+
+    let repeated = node.call("DELETE", path).await;
+    assert_eq!(repeated.status, 202);
+    assert_eq!(repeated.body["deleted_at"], *deleted_at);
+    let taken = node.store.take_deletions("photos", 1, LEASE).await;
+    let lease = &taken.unwrap()[0].lease;
+    let ended = node.store.end_deletion(lease, None, None, LEASE);
+    ended.await.unwrap();
+    let repeated = node.call("DELETE", path).await;
+    assert_eq!(repeated.status, 200);
+    assert_eq!(repeated.body["deleted_at"], *deleted_at);
+}
+
+/// The bucket of these tests cannot be reached, so an answer proves that signing needs no request.
+#[tokio::test]
+async fn presigns_a_download_of_a_completed_file() {
+    let node = Node::start().await;
+    node.record_completed(vec![]).await;
+    let before = Timestamp::now();
+    let answer = node.call("POST", "/v1/uploads/upl_1/download").await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let body = answer.body.as_object().unwrap();
+    assert_eq!(body.keys().collect::<Vec<_>>(), ["expires_at", "url"]);
+    let expires_at: Timestamp = body["expires_at"].as_str().unwrap().parse().unwrap();
+    let lifetime = expires_at.duration_since(before).as_secs();
+    assert!((298..=300).contains(&lifetime), "{lifetime}");
+    let url = body["url"].as_str().unwrap();
+    let start = "http://bucket.invalid/files/ann/cat.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&";
+    assert!(url.starts_with(start), "{url}");
+    assert!(url.contains("&X-Amz-Expires=300&"), "{url}");
+    assert!(!url.contains("response-"), "{url}");
+
+    let request = json!({
+        "lifetime_seconds": 600,
+        "filename": "Cat.png",
+        "content_type": "image/png",
+        "cache_control": "no-store",
+    });
+    let answer = node.download(&request).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let url = answer.body["url"].as_str().unwrap();
+    let query = "&X-Amz-Expires=600&X-Amz-SignedHeaders=host&response-cache-control=no-store\
+                 &response-content-disposition=attachment%3B%20filename%3D%22Cat.png%22\
+                 &response-content-type=image%2Fpng&X-Amz-Signature=";
+    assert!(url.contains(query), "{url}");
+}
+
+#[tokio::test]
+async fn names_the_problem_of_a_request_for_a_download() {
+    let node = Node::start().await;
+    node.record_completed(vec![]).await;
+    for (field, value) in [
+        ("colour", json!("red")),
+        ("key", json!("ann/cat.png")),
+        ("lifetime_seconds", json!(0)),
+        ("lifetime_seconds", json!(601)),
+        ("lifetime_seconds", json!(-1)),
+        ("lifetime_seconds", json!(u64::MAX)),
+        ("disposition", json!("attachment; filename=a")),
+        ("filename", json!("a\r\nb")),
+        ("content_type", json!("html")),
+        ("cache_control", json!("a\nb")),
+        ("output_key", json!(1)),
+    ] {
+        let answer = node.download(&json!({ field: value })).await;
+        answer.assert_error(422, "invalid_request");
+        let message = answer.body["error"]["message"].as_str().unwrap();
+        assert!(message.contains(field), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn refuses_a_download_of_an_upload_that_is_not_completed() {
+    let download = "/v1/uploads/upl_1/download";
+    for ending in [None, Some("cancelled"), Some("expired"), Some("rejected")] {
+        let node = Node::start().await;
+        let upload = node.record(Duration::ZERO).await;
+        if ending == Some("cancelled") {
+            node.call("DELETE", "/v1/uploads/upl_1").await;
+        } else if let Some(ending) = ending {
+            let checks = node
+                .store
+                .take_checks_for(CheckReason::Schedule, "photos", 1, LEASE);
+            let lease = &checks.await.unwrap()[0].lease;
+            let is_recorded = if ending == "expired" {
+                let event = upload_event(EventType::UploadExpired, &upload);
+                node.store.expire_upload(lease, event).await
+            } else {
+                let event = upload_event(EventType::UploadRejected, &upload);
+                let rejection = Rejection {
+                    code: "size_mismatch".to_owned(),
+                    message: "too large".to_owned(),
+                };
+                node.store
+                    .reject_upload(lease, &rejection, false, event)
+                    .await
+            };
+            assert!(is_recorded.unwrap());
+        }
+        let answer = node.call("POST", download).await;
+        answer.assert_error(409, "upload_not_completed");
+        let answer = node.download(&json!({ "output_key": "x" })).await;
+        answer.assert_error(409, "upload_not_completed");
+    }
+}
+
+#[tokio::test]
+async fn refuses_a_download_of_a_deleted_upload() {
+    let node = Node::start().await;
+    node.record_completed(vec![]).await;
+    node.call("DELETE", "/v1/uploads/upl_1").await;
+    let answer = node.call("POST", "/v1/uploads/upl_1/download").await;
+    answer.assert_error(409, "upload_deleted");
+}
+
+#[tokio::test]
+async fn presigns_only_the_recorded_outputs_of_completed_jobs() {
+    let node = Node::start().await;
+    node.record_completed(vec![new_job("web"), new_job("stream"), new_job("large")])
+        .await;
+    let output = |name: &str| Output {
+        key: format!("ann/cat.png.outputs/{name}"),
+        content_type: "image/webp".to_owned(),
+        size: 7,
+        width: None,
+        height: None,
+        duration_seconds: None,
+    };
+    let jobs = node.store.take_jobs("photos", JobClass::Image, 3, LEASE);
+    for job in jobs.await.unwrap() {
+        let result = match &*job.item.name {
+            "web" => Ok(vec![output("web/file.webp")]),
+            "stream" => Ok(vec![output("stream/720.m3u8")]),
+            _ => Err(JobError {
+                code: "conversion_failed".to_owned(),
+                message: "too slow".to_owned(),
+            }),
+        };
+        let finished = node.store.finish_job(&job.lease, result, None, job_events);
+        assert!(finished.await.unwrap());
+    }
+
+    for name in ["web/file.webp", "stream/720.m3u8"] {
+        let key = format!("ann/cat.png.outputs/{name}");
+        let answer = node.download(&json!({ "output_key": key })).await;
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        let url = answer.body["url"].as_str().unwrap();
+        let start = format!("http://bucket.invalid/files/{key}?");
+        assert!(url.starts_with(&start), "{url}");
+    }
+    for key in [
+        "ann/cat.png",
+        "ann/cat.png.outputs/",
+        // Of a job that failed, and a file that the database does not know.
+        "ann/cat.png.outputs/large/file.webp",
+        "ann/cat.png.outputs/stream/720_00000.m4s",
+        "ann/cat.png.outputs/../dog.png",
+        "ann/cat.png.outputs/web%2Ffile.webp",
+    ] {
+        let answer = node.download(&json!({ "output_key": key })).await;
+        answer.assert_error(422, "unknown_output");
+    }
+}
+
+#[tokio::test]
+async fn limits_downloads_to_what_the_api_key_may_use_now() {
+    let other_bucket = ApiKey {
+        buckets: ["videos".to_owned()].into(),
+        ..api_key("web")
+    };
+    let other_prefix = ApiKey {
+        key_prefixes: vec!["bob/".to_owned()],
+        ..api_key("web")
+    };
+    for (api_key, is_allowed) in [
+        (other_bucket, false),
+        (other_prefix, false),
+        (api_key("web"), true),
+    ] {
+        let node = Node::with(vec![api_key], 10).await;
+        node.record_completed(vec![]).await;
+        let answer = node.call("POST", "/v1/uploads/upl_1/download").await;
+        if is_allowed {
+            assert_eq!(answer.status, 200);
+        } else {
+            answer.assert_error(403, "forbidden");
+        }
+    }
 }
 
 /// Has the event token `event-token` for `photos`, and none for `videos`.
