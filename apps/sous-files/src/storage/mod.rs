@@ -40,6 +40,8 @@ use azure::Azure;
 use listing::{Listing, has_dot_segment};
 use s3::S3;
 
+pub use s3::JOIN_TIMEOUT;
+
 const SHA256_HEADER: &str = "x-amz-checksum-sha256";
 
 /// How long the node's own signed requests are valid: as much clock difference as S3
@@ -67,7 +69,6 @@ const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
 const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
 
 /// Most keys that every provider lists at once.
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing lists files yet"))]
 pub const MAX_LISTED_KEYS: usize = 1000;
 
 /// The configured buckets by alias.
@@ -310,7 +311,6 @@ impl Bucket {
     /// [`MAX_LISTED_KEYS`]. `page` is [`KeyPage::next`] of the page before.
     ///
     /// Any doubt about the answer is an error, so an empty last page means that there are none.
-    #[cfg_attr(not(test), expect(dead_code, reason = "nothing lists files yet"))]
     pub async fn list(
         &self,
         prefix: &str,

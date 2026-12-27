@@ -15,7 +15,7 @@ use crate::{
     api::{self, ApiConfig},
     checks,
     config::{Config, Role},
-    http, http_client,
+    deletions, http, http_client,
     jobs::{self, Workspace},
     media,
     storage::{Bucket, Buckets},
@@ -75,6 +75,7 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
         api_keys: config.api_keys,
         uploads: config.uploads,
         max_concurrent_requests: config.max_concurrent_requests,
+        lease_duration: config.lease_duration,
         client: client.clone(),
         telemetry: telemetry.clone(),
         recipes: Arc::clone(&recipes),
@@ -103,6 +104,12 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
             Arc::clone(&buckets),
             recipes,
             config.uploads,
+            telemetry.clone(),
+            shutdown.clone(),
+        ));
+        parts.spawn(deletions::run(
+            keeper.clone(),
+            Arc::clone(&buckets),
             telemetry.clone(),
             shutdown.clone(),
         ));
@@ -163,8 +170,9 @@ fn open_files(config: &Config) -> u64 {
     let to_buckets =
         config.max_concurrent_requests as usize + config.buckets.len() * checks::CONCURRENCY;
     let jobs = jobs::open_files(&config.processing, config.buckets.len());
+    let deletions = deletions::open_files(config.buckets.len());
     let deliveries = config.webhook.max_concurrent_deliveries as usize;
-    (http::MAX_CONNECTIONS + to_buckets + jobs + deliveries + OTHER_FILES) as u64
+    (http::MAX_CONNECTIONS + to_buckets + jobs + deletions + deliveries + OTHER_FILES) as u64
 }
 
 /// Raises the limit of the process, which on many systems is 1024. Clients could then take
@@ -211,7 +219,8 @@ mod tests {
             ("VIDEO_JOBS", "1"),
         ]);
         let checks = checks::CONCURRENCY as u64;
-        assert_eq!(two_buckets - one_each, checks + 2 * 2 * 8 * 2);
+        let deletions = 16 * 8;
+        assert_eq!(two_buckets - one_each, checks + deletions + 2 * 2 * 8 * 2);
     }
 
     #[test]

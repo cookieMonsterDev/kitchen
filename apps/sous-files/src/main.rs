@@ -2,6 +2,7 @@ mod api;
 mod checks;
 mod config;
 mod content_type;
+mod deletions;
 mod http;
 mod http_client;
 mod jobs;

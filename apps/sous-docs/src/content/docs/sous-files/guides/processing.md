@@ -214,7 +214,7 @@ Outputs are stored next to the original, under names that never change:
 Only the playlists of a stream are in `outputs`, because an hour in three resolutions has 1800 other files. Those are stored before the playlists, and `master.m3u8` comes last, so a stream that has it is complete. The playlists name their files without a folder, so you can serve them from anywhere.
 
 - A repeated attempt or a [retry](../../reference/api/#retry-a-job) replaces the outputs of the job.
-- sous-files never deletes outputs. When you delete the original, delete everything under `<key>.outputs/` as well.
+- [Deleting the upload](../../reference/api/#delete-an-upload) deletes the original and everything under `<key>.outputs/`. If you delete files in the bucket yourself, delete both.
 - After a failed job, some of its files may be in the bucket. Use only those listed in `outputs`.
 
 ## Failures
@@ -230,6 +230,7 @@ A failed attempt is repeated after 10 seconds and then after a minute. After the
 | `conversion_failed` | ffmpeg failed, took too long or ran out of memory, three times | Retry. If it fails again, look at the [limits](#limits) |
 | `interrupted` | The node stopped during the last of the three attempts, for example because it ran out of memory | Look at the logs of the nodes before you retry |
 | `unavailable` | The bucket, the temporary disk or ffmpeg did not work for 24 hours | Solve the cause, then retry |
+| `upload_deleted` | The [upload was deleted](../../reference/api/#delete-an-upload) before the job ended | Nothing. The job cannot be retried |
 
 While the bucket or the disk does not work, the job stays `pending` and is tried again, at least every 15 minutes. This does not count as an attempt.
 

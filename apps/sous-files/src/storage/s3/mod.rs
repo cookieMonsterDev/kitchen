@@ -26,6 +26,7 @@ use crate::{
 use signer::{Credentials, Signer};
 
 pub use list::listed_keys;
+pub use multipart::JOIN_TIMEOUT;
 pub use protocol::Protocol;
 
 pub struct S3<'a> {

@@ -21,7 +21,7 @@ use crate::model::Multipart;
 
 /// Joining a very large file can take minutes, in which AWS only keeps the connection open.
 /// When the provider ends its work after this time, the next check finds the file.
-const JOIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub const JOIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 impl S3<'_> {
     pub async fn start_multipart(

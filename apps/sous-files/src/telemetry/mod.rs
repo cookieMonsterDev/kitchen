@@ -37,6 +37,7 @@ pub enum Work {
     Check,
     Job { kind: String },
     Delivery,
+    Deletion,
 }
 
 /// How work ended, as one of the words in the telemetry guide. `Err` marks the span as failed.
@@ -54,6 +55,7 @@ struct WorkDurations {
     check: Histogram<f64>,
     job: Histogram<f64>,
     delivery: Histogram<f64>,
+    deletion: Histogram<f64>,
 }
 
 impl WorkDurations {
@@ -69,6 +71,10 @@ impl WorkDurations {
             delivery: duration(
                 "sous_files.delivery.try.duration",
                 "Duration of single tries to deliver an event",
+            ),
+            deletion: duration(
+                "sous_files.deletion.duration",
+                "Duration of deletions of the files of an upload",
             ),
         }
     }
@@ -107,6 +113,7 @@ impl Telemetry {
                 attributes.push(KeyValue::new("kind", kind));
                 ("job", SpanKind::Internal, &durations.job)
             }
+            Work::Deletion => ("deletion", SpanKind::Internal, &durations.deletion),
             Work::Delivery => ("delivery", SpanKind::Client, &durations.delivery),
         };
         let span = SpanBuilder::from_name(name).with_kind(span_kind);

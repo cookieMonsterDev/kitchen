@@ -58,15 +58,16 @@ To send to several services, or to one that accepts another format, put an [Open
 
 ## What is exported
 
-**Traces.** One span for each API request, each check, each attempt to run a job and each try to deliver an event. Health probes and unknown paths have none.
+**Traces.** One span for each API request, each check, each attempt to run a job, each try to delete the files of a completed upload and each try to deliver an event. Health probes and unknown paths have none.
 
-**Metrics.** Four histograms, in seconds:
+**Metrics.** Five histograms, in seconds:
 
 | Name | Attributes |
 | --- | --- |
 | `http.server.request.duration` | `http.request.method`, `http.route`, `http.response.status_code`, `url.scheme` |
 | `sous_files.check.duration` | `outcome` |
 | `sous_files.job.duration` | `outcome`, `kind` |
+| `sous_files.deletion.duration` | `outcome` |
 | `sous_files.delivery.try.duration` | `outcome` |
 
 | Outcome of a check | Meaning |
@@ -75,7 +76,7 @@ To send to several services, or to one that accepts another format, put an [Open
 | `rejected` | The file differs from what the upload promised |
 | `absent` | The bucket has no file yet |
 | `expired` | The bucket still had no file at the end of the grace period |
-| `deleted` | A file rejected earlier was deleted |
+| `deleted` | The file of a rejected or cancelled upload was deleted |
 | `postponed` | Too many large files of the bucket are being read. The check is repeated after 5 seconds |
 | `failed` | The bucket did not answer as expected, or the recipe is no longer configured. The check is repeated |
 | `unrecorded` | The result could not be stored. The check is repeated |
@@ -92,6 +93,14 @@ To send to several services, or to one that accepts another format, put an [Open
 
 The duration of a job includes the time to transfer files and to wait for other jobs.
 
+| Outcome of a deletion | Meaning |
+| --- | --- |
+| `deleted` | The file and its outputs are gone |
+| `postponed` | They are gone, but a node with an older version had started a job again, which may store more. The deletion is repeated when it can no longer do that |
+| `failed` | The bucket did not answer as expected. The deletion is repeated |
+| `unrecorded` | The result could not be stored. The deletion is repeated |
+| `interrupted` | A shutdown or a lost lease ended the deletion. It is repeated |
+
 | Outcome of a delivery | Meaning |
 | --- | --- |
 | `delivered` | The endpoint accepted the event |
@@ -106,7 +115,7 @@ Secrets, presigned URLs, bucket keys, owners, metadata, webhook bodies and the m
 
 ## Traces across services
 
-Send a [`traceparent`](https://www.w3.org/TR/trace-context/) header when you create an upload. The checks, jobs and webhooks of that upload then belong to your trace, even hours later:
+Send a [`traceparent`](https://www.w3.org/TR/trace-context/) header when you create an upload. The checks, jobs, deletions and webhooks of that upload then belong to your trace, even hours later:
 
 ```
 your request
@@ -121,6 +130,6 @@ Each webhook request carries a `traceparent` that your handler can continue. Wit
 
 ## When the collector fails
 
-Requests, checks, jobs and deliveries do not wait for the collector. What cannot be exported is dropped, and `cannot export telemetry` is logged with the reason, at most every 5 minutes for each kind of telemetry.
+Requests, checks, jobs, deletions and deliveries do not wait for the collector. What cannot be exported is dropped, and `cannot export telemetry` is logged with the reason, at most every 5 minutes for each kind of telemetry.
 
 A node exports what is left when it [stops](../../reference/configuration/#stopping-a-node).

@@ -9,7 +9,7 @@ use super::{
     Lease, Leased, Queue, Store, StoreError, Worker,
     events::insert_events,
     row::{decode, json, number, optional_json, optional_timestamp, to_json},
-    uploads::{record_media, upload_of_job, uploads_of_jobs},
+    uploads::{record_media, upload_of_job, uploads_by_id},
     value_rows,
 };
 use crate::{
@@ -48,6 +48,7 @@ pub enum RetryOutcome {
     Retried(Box<Job>),
     /// Only failed jobs can be retried.
     NotFailed,
+    UploadDeleted,
     NotFound,
 }
 
@@ -81,7 +82,7 @@ impl Store {
                         .iter()
                         .map(|row| row.try_get("upload_id"))
                         .collect::<sqlx::Result<_>>()?;
-                    let uploads = uploads_of_jobs(connection, &upload_ids).await?;
+                    let uploads = uploads_by_id(connection, &upload_ids).await?;
                     rows.iter()
                         .map(|row| {
                             let upload = uploads.get(row.try_get::<&str, _>("upload_id")?);
@@ -228,7 +229,8 @@ async fn retry_job(
         "UPDATE jobs SET status = 'pending', attempts = 0, error = NULL, finished_at = NULL, \
          blocked_since = NULL, due_at = $1 \
          WHERE id = $2 AND status = 'failed' AND EXISTS (SELECT 1 FROM uploads \
-             WHERE id = jobs.upload_id AND api_key_id = $3) RETURNING {COLUMNS}, bucket, class"
+             WHERE id = jobs.upload_id AND api_key_id = $3 AND deleted_at IS NULL) \
+         RETURNING {COLUMNS}, bucket, class"
     )))
     .bind(Timestamp::now().as_millisecond())
     .bind(job_id)
@@ -243,18 +245,18 @@ async fn retry_job(
         let job = Box::new(job_from_row(&row)?);
         return Ok((RetryOutcome::Retried(job), Some(worker)));
     }
-    let found = sqlx::query(
-        "SELECT jobs.id FROM jobs JOIN uploads ON uploads.id = jobs.upload_id \
+    let deleted_at: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT uploads.deleted_at FROM jobs JOIN uploads ON uploads.id = jobs.upload_id \
          WHERE jobs.id = $1 AND uploads.api_key_id = $2",
     )
     .bind(job_id)
     .bind(api_key_id)
     .fetch_optional(connection)
     .await?;
-    let outcome = if found.is_some() {
-        RetryOutcome::NotFailed
-    } else {
-        RetryOutcome::NotFound
+    let outcome = match deleted_at {
+        Some(None) => RetryOutcome::NotFailed,
+        Some(Some(_)) => RetryOutcome::UploadDeleted,
+        None => RetryOutcome::NotFound,
     };
     Ok((outcome, None))
 }

@@ -115,8 +115,8 @@ a presigned URL for the playlist alone is not enough. Open only the folder of th
 through your backend or a CDN with signed cookies, and keep the bucket private. Many players start
 with the first resolution of the recipe, so begin with the one that most viewers can load at once.
 
-sous-files does not serve files and never deletes outputs. When you delete the original, delete
-everything under `<key>.outputs/` too.
+sous-files does not serve files. To delete the original with all its outputs, delete the upload with
+`DELETE /v1/uploads/{id}`.
 
 ### Set the limits
 
@@ -144,6 +144,7 @@ frames per second takes 1.5 hours and more on 6 fast cores.
 | `conversion_failed` | Too slow, out of memory, or ffmpeg gave up, three times. Look at the limits       |
 | `interrupted`       | The node died during the last attempt. Look at its memory                        |
 | `unavailable`       | The bucket, disk or ffmpeg failed for 24 hours. Fix it, then retry               |
+| `upload_deleted`    | The upload was deleted before the job ended. It cannot be retried                |
 
 Retry with `POST /v1/jobs/{id}/retry`. The upload stays `completed` when a job fails.
 
