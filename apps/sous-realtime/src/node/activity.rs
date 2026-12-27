@@ -234,7 +234,7 @@ impl Activities {
         if let Some(channel) = &mut channel {
             channel.kinds.retain(|_, kind| !kind.actors.is_empty());
             if channel.kinds.is_empty() {
-                stripe.channels.remove(&doing.channel);
+                remove(&mut stripe.channels, &doing.channel);
             }
         }
         nodes.add(doing, latest);
@@ -308,13 +308,13 @@ impl Activities {
             tell(name, self.number.fetch_add(1, SeqCst) + 1, &changes);
         }
         if channel.kinds.is_empty() {
-            channels.remove(name);
+            remove(channels, name);
         }
     }
 
     /// Forgets a channel that has no followers.
     pub fn forget(&self, channel: &str) {
-        self.stripes.of(channel).channels.remove(channel);
+        remove(&mut self.stripes.of(channel).channels, channel);
     }
 
     /// Ends what a connection does in a channel: one kind, or everything.
@@ -384,16 +384,12 @@ impl Activities {
         tell: impl Fn(&str, u64, &Changes),
         admit: impl Fn() -> A,
     ) {
+        let next_in = |index| self.stripes.at(index).agenda.next();
         let visit = |index, now| self.visit(index, now, &tell);
-        self.clock.run(visit, admit).await;
+        self.clock.run(next_in, visit, admit).await;
     }
 
-    fn visit(
-        &self,
-        index: usize,
-        now: Instant,
-        tell: impl Fn(&str, u64, &Changes),
-    ) -> Option<Instant> {
+    fn visit(&self, index: usize, now: Instant, tell: impl Fn(&str, u64, &Changes)) {
         let mut stripe = self.stripes.at(index);
         while let Some(chore) = stripe.agenda.take_due(now) {
             let Stripe { channels, agenda } = &mut *stripe;
@@ -414,11 +410,14 @@ impl Activities {
                 }
             }
         }
-        let Stripe { channels, agenda } = &mut *stripe;
-        if channels.len() < channels.capacity() / 4 {
-            channels.shrink_to(channels.len() * 2);
-        }
-        agenda.next()
+    }
+}
+
+/// Removes a channel, and gives memory back when many have gone.
+fn remove(channels: &mut HashMap<Arc<str>, Channel>, name: &str) {
+    channels.remove(name);
+    if channels.len() < channels.capacity() / 4 {
+        channels.shrink_to(channels.len() * 2);
     }
 }
 
@@ -575,7 +574,7 @@ mod tests {
     use std::{future::ready, time::Duration};
 
     use serde_json::{Value, json};
-    use tokio::{task::AbortHandle, time::sleep};
+    use tokio::{select, task::AbortHandle, time::sleep};
 
     use super::{
         super::testing::{self, PATIENCE, id},
@@ -679,6 +678,28 @@ mod tests {
         let expected = json!({ "scan": { "count": 0, "active": [], "ended": ["robot-1"] } });
         assert_eq!(told(&messages).await, [expected]);
         assert!(activities.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn channels_that_are_gone_need_little_memory() {
+        const CHANNELS: u32 = 10_000;
+        let activities = Activities::default();
+        let capacity = || activities.stripes.sum(|stripe| stripe.channels.capacity());
+        let work = async {
+            let kind = kind(2, 10);
+            for number in 0..CHANNELS {
+                let entry = entry(&user("robot"), "");
+                activities.set(&number.to_string(), ("scan", &kind), id(1), entry);
+            }
+            assert!(capacity() >= CHANNELS);
+            sleep(Duration::from_secs(3)).await;
+            assert!(activities.is_empty());
+            assert!(capacity() < CHANNELS / 10);
+        };
+        select! {
+            () = activities.run(|_, _, _| {}, || ready(())) => {}
+            () = work => {}
+        }
     }
 
     #[tokio::test(start_paused = true)]

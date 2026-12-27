@@ -310,8 +310,9 @@ impl Statuses {
         come_or_go: impl Fn(&Arc<str>, bool),
         admit: impl Fn() -> A,
     ) {
+        let next_in = |index| self.stripes.at(index).agenda.next();
         let visit = |index, now| self.visit(index, now, &tell, &come_or_go);
-        self.clock.run(visit, admit).await;
+        self.clock.run(next_in, visit, admit).await;
     }
 
     fn visit(
@@ -320,7 +321,7 @@ impl Statuses {
         now: Instant,
         tell: impl Fn(&Arc<str>, u64, Status),
         come_or_go: impl Fn(&Arc<str>, bool),
-    ) -> Option<Instant> {
+    ) {
         let mut stripe = self.stripes.at(index);
         while let Some((chore, user)) = stripe.agenda.take_due(now) {
             let Stripe {
@@ -354,7 +355,6 @@ impl Statuses {
             }
         }
         stripe.forget_some(self.max_remembered);
-        stripe.agenda.next()
     }
 }
 
