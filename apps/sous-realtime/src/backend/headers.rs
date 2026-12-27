@@ -1,10 +1,14 @@
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 
 use crate::config::EndpointSettings;
 
-type Headers = Box<[(HeaderName, HeaderValue)]>;
+/// Shared, because every question gets a clone.
+type Headers = Arc<[(HeaderName, HeaderValue)]>;
 
 /// The most that the headers of a client may take together. Some HTTP servers refuse a request with
 /// 8 KB of headers or 100 of them, and this server needs some for its own. The backend could then
@@ -32,7 +36,7 @@ impl ClientHeaders {
             values.filter_map(move |value| Some((name.clone(), copy(value.as_bytes())?)))
         });
         Self {
-            of_request: headers.collect(),
+            of_request: share(headers),
             claimed: Headers::default(),
         }
     }
@@ -54,13 +58,14 @@ impl ClientHeaders {
             let (_, value) = headers.find(|(key, _)| key.eq_ignore_ascii_case(name.as_str()))?;
             Some((name.clone(), copy(value.as_bytes())?))
         });
-        self.claimed = headers.collect();
+        self.claimed = share(headers);
     }
 
     /// Drops the headers of the request without one of the names.
     pub fn retain_of_request(&mut self, names: &HashSet<HeaderName>) {
-        let headers = std::mem::take(&mut self.of_request).into_iter();
-        self.of_request = headers.filter(|(name, _)| names.contains(name)).collect();
+        let headers = self.of_request.iter();
+        let headers = headers.filter(|(name, _)| names.contains(name));
+        self.of_request = share(headers.cloned());
     }
 
     /// Adds what the endpoint may see to the headers of a request to it. A claimed header
@@ -71,9 +76,23 @@ impl ClientHeaders {
             (&self.of_request, &settings.forward_headers),
         ] {
             let allowed = source.iter().filter(|(name, _)| names.contains(name));
-            headers.extend(allowed.cloned().collect::<HeaderMap>());
+            for (name, _) in allowed.clone() {
+                headers.remove(name);
+            }
+            // Keeps all values of a name.
+            headers.extend(allowed.cloned());
         }
     }
+}
+
+/// Allocates nothing without headers, as most clients have none that the backend needs. Collecting
+/// into an `Arc` always does.
+fn share(headers: impl Iterator<Item = (HeaderName, HeaderValue)>) -> Headers {
+    let headers: Vec<_> = headers.collect();
+    if headers.is_empty() {
+        return Headers::default();
+    }
+    headers.into()
 }
 
 /// A value of a request shares its memory with the whole head of the request, which would then
