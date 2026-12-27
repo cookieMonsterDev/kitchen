@@ -109,6 +109,15 @@ pub struct PutConditions<'a> {
     pub checksum_sha256: Option<&'a str>,
 }
 
+/// What the provider answers instead of the headers that are stored with a file. `None` keeps
+/// them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResponseOverrides<'a> {
+    pub cache_control: Option<&'a str>,
+    pub content_disposition: Option<&'a str>,
+    pub content_type: Option<&'a str>,
+}
+
 /// What the provider reports about a stored file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StoredFile {
@@ -180,6 +189,24 @@ impl Bucket {
         match self.adapter() {
             Adapter::S3(s3) => s3.presign_put(key, conditions, signed_at, lifetime),
             Adapter::Azure(azure) => azure.presign_put(key, conditions, signed_at, lifetime),
+        }
+    }
+
+    /// A URL to download the file at the key with a `GET`. With the ID of a version, it never
+    /// gives other bytes.
+    pub fn presign_get(
+        &self,
+        key: &str,
+        version: Option<&FileVersion>,
+        overrides: ResponseOverrides<'_>,
+        signed_at: Timestamp,
+        lifetime: Duration,
+    ) -> String {
+        match self.adapter() {
+            Adapter::S3(s3) => s3.presign_get(key, version, overrides, signed_at, lifetime),
+            Adapter::Azure(azure) => {
+                azure.presign_get(key, version, overrides, signed_at + lifetime)
+            }
         }
     }
 

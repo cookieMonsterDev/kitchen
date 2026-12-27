@@ -3,14 +3,15 @@ name: sous-files-uploads
 description: >
   Use when an app's backend requests uploads from sous-files or receives its webhooks: POST
   /v1/uploads, Idempotency-Key, external_id, presigned PUT from a browser or app, large files in
-  parts, asking for a check, cancelling an upload or deleting its files, verifying Standard Webhooks
-  signatures, handling upload.completed, upload.rejected, upload.expired, upload.deleted,
-  job.completed, job.failed and file.ready, or debugging an upload that stays pending or was
-  rejected.
+  parts, asking for a check, presigned download URLs with a file name for files and outputs,
+  cancelling an upload or deleting its files, verifying Standard Webhooks signatures, handling
+  upload.completed, upload.rejected, upload.expired, upload.deleted, job.completed, job.failed and
+  file.ready, or debugging an upload that stays pending or was rejected.
 metadata:
   purpose: >-
-    Writes the backend endpoint that creates uploads, the client code that sends the file, and the
-    webhook handler that updates the app's own record exactly once.
+    Writes the backend endpoint that creates uploads, the client code that sends the file, the
+    webhook handler that updates the app's own record exactly once, and the endpoint that lets a
+    user download the file.
   type: sub-skill
   library: 'sous-files'
   library_version: '0.1.0'
@@ -159,6 +160,40 @@ Answer `2xx` within 15 seconds, also to types you do not know, and do slow work 
 Create a new upload with a new `Idempotency-Key`, such as `<record id>-2`. A key of the bucket is
 free again when its upload has expired, or was rejected and its file is deleted.
 
+### Let a user download a file
+
+Ask for a presigned URL each time a user wants the file, after you checked that they may see it:
+
+```ts
+export async function downloadUrl(record: FileRecord, outputKey?: string): Promise<string> {
+  const path = `/v1/uploads/${record.uploadId}/download`;
+  const response = await fetch(process.env.SOUS_FILES_URL + path, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${process.env.SOUS_FILES_API_KEY}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      output_key: outputKey, // from jobs[].outputs; without it, the file of the upload
+      filename: record.name, // the browser saves the file under this name
+    }),
+  });
+  if (!response.ok) throw new Error(`sous-files: ${response.status}`);
+  return (await response.json()).url; // redirect to it, or use it in an <img>
+}
+```
+
+- The URL works for 5 minutes. `lifetime_seconds` changes that, up to the maximum of the node. Do
+  not store or log it: ask again.
+- `filename` may have 1 to 255 bytes, and no `/`, `\` or control characters. Clean a name that a
+  user chose, or the answer is `422`.
+- With a `filename`, the browser saves the file. With `"disposition": "inline"`, or with neither
+  `disposition` nor `filename`, it may show it instead. Use that only for types you know, never for
+  HTML or SVG of users: their scripts would run on the domain of the bucket.
+- Not every provider documents that a URL can replace these headers. See
+  [Storage](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/#download-urls).
+- A URL works for one file, so not for an HLS stream. See `sous-files-recipes`.
+
 ### Cancel an upload or delete its files
 
 `DELETE /v1/uploads/{id}` from the backend, for example when a user removes a picture or closes an
@@ -184,7 +219,9 @@ again with `POST /v1/events/{id}/redeliver`.
 | ------------------------------ | ------------------------------------------------------ | ----------------------------- |
 | `409 idempotency_conflict`     | The key belongs to a request with another body         | With a new `Idempotency-Key`  |
 | `409 key_taken`                | The bucket key has a file or belongs to another upload | With another `key`            |
-| `409 upload_deleted`           | The upload of the job to retry was deleted             | No                            |
+| `409 upload_not_completed`     | Only files of a completed upload can be downloaded     | After `upload.completed`      |
+| `409 upload_deleted`           | The upload, or that of the job to retry, was deleted   | No                            |
+| `422 unknown_output`           | No completed job of the upload has this `output_key`   | No                            |
 | `422 multipart_required`       | The file is too large for a single `PUT`               | With `"multipart": true`      |
 | Another `422`                  | A field is wrong or over a limit; `message` names it   | No                            |
 | `429`                          | A limit of this API key or owner                       | After `Retry-After`           |
@@ -215,6 +252,7 @@ again with `POST /v1/events/{id}/redeliver`.
   can try again. Most providers refuse a file of another size themselves, so that leads to no event
   before `upload.expired`.
 - A request with a wrong signature gets `400` and changes nothing.
+- A download saves the file under the name you asked for, and a deleted upload gives no URL.
 - No API key and no presigned URL appears in the client bundle or in logs.
 
 ## References

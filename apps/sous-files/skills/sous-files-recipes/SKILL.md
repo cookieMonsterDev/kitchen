@@ -131,8 +131,9 @@ a presigned URL for the playlist alone is not enough. Open only the folder of th
 through your backend or a CDN with signed cookies, and keep the bucket private. Many players start
 with the first resolution of the recipe, so begin with the one that most viewers can load at once.
 
-sous-files does not serve files. To delete the original with all its outputs, delete the upload with
-`DELETE /v1/uploads/{id}`.
+Every other output can have a presigned download URL: send its key as `output_key` to
+`POST /v1/uploads/{id}/download` (see `sous-files-uploads`). To delete the original with all its
+outputs, delete the upload with `DELETE /v1/uploads/{id}`.
 
 ### Set the limits
 

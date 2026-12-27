@@ -64,6 +64,91 @@ fn presigns_what_each_provider_enforces() {
     }
 }
 
+/// The signatures were computed with another program. The published examples have no such
+/// parameters.
+#[test]
+fn presigns_a_download_with_the_headers_of_its_answer() {
+    let version = |id: &str| FileVersion {
+        etag: "\"1\"".to_owned(),
+        version_id: Some(id.to_owned()),
+    };
+    let disposition = "attachment; filename=\"_ 1.txt\"; filename*=UTF-8''%C3%A9%201.txt";
+    let overrides = ResponseOverrides {
+        cache_control: Some("private, max-age=60"),
+        content_disposition: Some(disposition),
+        content_type: Some("text/plain; charset=utf-8"),
+    };
+    let without_cache_control = ResponseOverrides {
+        cache_control: None,
+        ..overrides
+    };
+    for (provider, version, overrides, expected_query) in [
+        (
+            Provider::Aws,
+            version("v/1+="),
+            overrides,
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256\
+             &X-Amz-Credential=test-access%2F20260102%2Fus-east-1%2Fs3%2Faws4_request\
+             &X-Amz-Date=20260102T030405Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host\
+             &response-cache-control=private%2C%20max-age%3D60\
+             &response-content-disposition=attachment%3B%20filename%3D%22_%201.txt%22%3B%20\
+             filename%2A%3DUTF-8%27%27%25C3%25A9%25201.txt\
+             &response-content-type=text%2Fplain%3B%20charset%3Dutf-8\
+             &versionId=v%2F1%2B%3D\
+             &X-Amz-Signature=\
+             fef9cf954021439720c7e4682365bb83d822dc6d5a1832c7d482ad790f8f5a96",
+        ),
+        (
+            Provider::Gcs,
+            version("17"),
+            without_cache_control,
+            "X-Goog-Algorithm=GOOG4-HMAC-SHA256\
+             &X-Goog-Credential=test-access%2F20260102%2Fus-east-1%2Fstorage%2Fgoog4_request\
+             &X-Goog-Date=20260102T030405Z&X-Goog-Expires=300&X-Goog-SignedHeaders=host\
+             &generation=17\
+             &response-content-disposition=attachment%3B%20filename%3D%22_%201.txt%22%3B%20\
+             filename%2A%3DUTF-8%27%27%25C3%25A9%25201.txt\
+             &response-content-type=text%2Fplain%3B%20charset%3Dutf-8\
+             &X-Goog-Signature=\
+             a2fd2adc165c5001d1b9ea7f8ee78115ec2b478109f4029d4877c1962d43838b",
+        ),
+    ] {
+        let mut bucket = bucket(provider, "https://internal.example");
+        bucket.config.public_endpoint = "https://public.example".parse().unwrap();
+        let url = bucket.presign_get(
+            "a b/é+%/?#'.txt",
+            Some(&version),
+            overrides,
+            "2026-01-02T03:04:05Z".parse().unwrap(),
+            Duration::from_secs(300),
+        );
+        let path = "/files/a%20b/%C3%A9%2B%25/%3F%23%27.txt";
+        let expected = format!("https://public.example{path}?{expected_query}");
+        assert_eq!(url, expected, "{provider:?}");
+    }
+}
+
+#[test]
+fn names_a_version_in_a_download_only_by_its_id() {
+    let signed_at = "2026-01-02T03:04:05Z".parse().unwrap();
+    let presign = |provider, id: Option<&str>| {
+        let version = FileVersion {
+            etag: "\"1\"".to_owned(),
+            version_id: id.map(str::to_owned),
+        };
+        let bucket = bucket(provider, "https://public.example");
+        let overrides = ResponseOverrides::default();
+        bucket.presign_get("a", Some(&version), overrides, signed_at, HOUR)
+    };
+    // The browser of a user cannot send the condition for an ETag.
+    for url in [
+        presign(Provider::Aws, None),
+        presign(Provider::Garage, Some("7")),
+    ] {
+        assert!(url.contains("X-Amz-SignedHeaders=host&X-Amz-Signature="));
+    }
+}
+
 #[test]
 fn presigns_each_part_with_its_size() {
     const PART: u64 = 16 * 1024 * 1024;

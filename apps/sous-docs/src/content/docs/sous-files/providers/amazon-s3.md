@@ -50,6 +50,7 @@ Give the user or role of the access key this policy:
 - `s3:PutObject` is for the presigned uploads and for the [outputs](../../guides/processing/#outputs) of jobs, which are under `<key>.outputs/`. If you limit it to some keys, include these.
 - `s3:ListMultipartUploadParts` and `s3:AbortMultipartUpload` are needed only for [multipart uploads](../../guides/storage/#multipart-uploads).
 - A bucket policy that demands `if-none-match` for every `PUT` refuses outputs, because a repeated job replaces them. It also refuses parts, unless it [exempts them](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes-enforce.html).
+- `s3:GetObject` is also for [download URLs](../../guides/storage/#download-urls), which have the rights of the access key.
 - `s3:GetObjectVersion` is needed only for buckets with versioning.
 - A bucket encrypted with your own KMS key also needs `kms:Decrypt` and `kms:GenerateDataKey` on that key.
 

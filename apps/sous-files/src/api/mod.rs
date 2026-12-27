@@ -75,6 +75,7 @@ pub fn router(store: Store, buckets: Arc<Buckets>, config: ApiConfig) -> Router 
             get(uploads::read).delete(uploads::delete),
         )
         .route("/v1/uploads/{id}/check", post(uploads::check))
+        .route("/v1/uploads/{id}/download", post(uploads::download))
         .route("/v1/jobs/{id}/retry", post(jobs::retry))
         .route("/v1/events/{id}/redeliver", post(events::redeliver))
         .route_layer(DefaultBodyLimit::max(MAX_BODY_BYTES))

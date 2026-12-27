@@ -82,6 +82,12 @@ impl Client {
         Answer::to(self.request(Method::POST, &path)).await
     }
 
+    /// Asks for a URL to download the file or an output.
+    pub async fn download(&self, upload_id: &str, body: &Value) -> Answer {
+        let path = format!("/v1/uploads/{upload_id}/download");
+        Answer::to(self.request(Method::POST, &path).json(body)).await
+    }
+
     pub async fn delete(&self, upload_id: &str) -> Answer {
         let path = format!("/v1/uploads/{upload_id}");
         Answer::to(self.request(Method::DELETE, &path)).await

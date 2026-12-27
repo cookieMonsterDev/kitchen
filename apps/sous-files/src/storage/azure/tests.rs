@@ -44,6 +44,7 @@ fn matches_signatures_computed_with_another_program() {
         blob: "files/a b/é.txt",
         version_id: None,
         expires_at: "2026-01-02T04:04:05.9Z".parse().unwrap(),
+        overrides: ResponseOverrides::default(),
     };
     assert_eq!(
         signer.sign(&grant),
@@ -87,6 +88,50 @@ fn presigns_a_put_that_cannot_replace_a_file() {
     let start = "https://public.example/files/a/b%20c\
                  ?sv=2026-04-06&se=2026-01-02T04%3A04%3A05Z&sr=b&sp=c&sig=";
     assert!(request.url.starts_with(start), "{}", request.url);
+}
+
+/// The signatures were computed with another program from the documented layout.
+#[test]
+fn presigns_a_download_with_the_headers_of_its_answer() {
+    let mut bucket = azurite();
+    bucket.config.public_endpoint = "https://public.example".parse().unwrap();
+    let lifetime = Duration::from_secs(300);
+    let signed_at = "2026-01-02T03:04:05Z".parse().unwrap();
+    let overrides = ResponseOverrides {
+        cache_control: Some("private, max-age=60"),
+        content_disposition: Some(
+            "attachment; filename=\"_ 1.txt\"; filename*=UTF-8''%C3%A9%201.txt",
+        ),
+        content_type: Some("text/plain; charset=utf-8"),
+    };
+    let url = bucket.presign_get("a b/é.txt", None, overrides, signed_at, lifetime);
+    assert_eq!(
+        url,
+        "https://public.example/files/a%20b/%C3%A9.txt\
+         ?sv=2026-04-06&se=2026-01-02T03%3A09%3A05Z&sr=b&sp=r\
+         &rscc=private%2C%20max-age%3D60\
+         &rscd=attachment%3B%20filename%3D%22_%201.txt%22%3B%20\
+         filename%2A%3DUTF-8%27%27%25C3%25A9%25201.txt\
+         &rsct=text%2Fplain%3B%20charset%3Dutf-8\
+         &sig=0LZ7tiDQubTA89V%2BUwFvQSMkwtvfOuYQX1J4Nxwf4HI%3D"
+    );
+
+    let version = FileVersion {
+        etag: "\"1\"".to_owned(),
+        version_id: Some("2026-01-01T00:00:00.1234567Z".to_owned()),
+    };
+    let overrides = ResponseOverrides {
+        content_disposition: Some("attachment"),
+        ..ResponseOverrides::default()
+    };
+    let url = bucket.presign_get("a b/é.txt", Some(&version), overrides, signed_at, lifetime);
+    assert_eq!(
+        url,
+        "https://public.example/files/a%20b/%C3%A9.txt\
+         ?versionid=2026-01-01T00%3A00%3A00.1234567Z\
+         &sv=2026-04-06&se=2026-01-02T03%3A09%3A05Z&sr=bv&sp=r&rscd=attachment\
+         &sig=39bPurY2I3xnEnTUbowz%2FN4fu9fXkS91BK7sjP3FzK0%3D"
+    );
 }
 
 #[test]

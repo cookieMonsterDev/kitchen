@@ -16,8 +16,8 @@ use reqwest::{
 };
 
 use super::{
-    PresignedRequest, PutConditions, REQUEST_LIFETIME, Refusal, SHA256_HEADER, StorageError,
-    StoredFile, send, signing::encode_path, stored_file,
+    PresignedRequest, PutConditions, REQUEST_LIFETIME, Refusal, ResponseOverrides, SHA256_HEADER,
+    StorageError, StoredFile, send, signing::encode_path, stored_file,
 };
 use crate::{
     config::{BucketConfig, Provider},
@@ -102,6 +102,39 @@ impl S3<'_> {
         }
     }
 
+    pub fn presign_get(
+        &self,
+        key: &str,
+        version: Option<&FileVersion>,
+        overrides: ResponseOverrides<'_>,
+        signed_at: Timestamp,
+        lifetime: Duration,
+    ) -> String {
+        let parameters = [
+            ("response-cache-control", overrides.cache_control),
+            (
+                "response-content-disposition",
+                overrides.content_disposition,
+            ),
+            ("response-content-type", overrides.content_type),
+        ];
+        let query: Vec<_> = parameters
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .chain(version.and_then(|version| self.version_parameter(version)))
+            .collect();
+        self.signer(signed_at).presign(
+            &signer::Request {
+                method: "GET",
+                endpoint: &self.config.public_endpoint,
+                encoded_path: &self.encoded_path(key),
+                query: &query,
+                headers: &BTreeMap::new(),
+            },
+            lifetime,
+        )
+    }
+
     pub async fn is_taken(&self, key: &str) -> Result<bool, StorageError> {
         let response = send(self.request(Method::HEAD, key, &[])).await?;
         match response.status() {
@@ -144,14 +177,20 @@ impl S3<'_> {
     }
 
     pub fn read_request(&self, key: &str, version: &FileVersion) -> RequestBuilder {
-        let request = match (&self.protocol.version_id, &version.version_id) {
-            (Some(names), Some(id)) => self.request(Method::GET, key, &[(names.parameter, id)]),
-            _ => {
+        let request = match self.version_parameter(version) {
+            Some(parameter) => self.request(Method::GET, key, &[parameter]),
+            None => {
                 let request = self.request(Method::GET, key, &[]);
                 request.header(IF_MATCH, &version.etag)
             }
         };
         self.for_stored_bytes(request)
+    }
+
+    /// The query parameter that selects the version. `None` when only its ETag identifies it.
+    fn version_parameter<'a>(&self, version: &'a FileVersion) -> Option<(&'static str, &'a str)> {
+        let names = self.protocol.version_id.as_ref()?;
+        Some((names.parameter, version.version_id.as_deref()?))
     }
 
     /// Further headers need no signature, unless they are the provider's own. A proxy, such as
