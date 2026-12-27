@@ -21,9 +21,9 @@ use crate::{
     },
 };
 
-/// Bytes of a broadcast that are on the way to Redis at the same time, unless a single message has
-/// more. One that takes too long ends the connection to Redis that all of the node share.
-const BYTES_AT_ONCE: usize = 4 * 1024 * 1024;
+/// Larger messages go to fewer channels at once. One that takes too long ends the connection to Redis
+/// that all of the node share.
+const LARGE_BYTES: usize = 512 * 1024;
 
 /// A node, and the key with which the backend may use it.
 #[derive(Clone, Copy)]
@@ -399,9 +399,7 @@ fn allows_channel(node: &Node, key: &ApiKey, channel: &str) -> bool {
 
 /// To how many channels the message goes at the same time, which is at most `most`.
 fn at_once(message: &Publication, most: usize) -> usize {
-    let tags = message.tags.iter();
-    let tag_bytes: usize = tags.map(|(name, value)| name.len() + value.len()).sum();
-    (BYTES_AT_ONCE / (message.data.len() + tag_bytes).max(1)).clamp(1, most)
+    (most * LARGE_BYTES / message.size()).clamp(1, most)
 }
 
 /// Fails when a payload from the history or the presence is not JSON.
@@ -469,20 +467,22 @@ mod tests {
     #[test]
     fn a_large_message_goes_to_fewer_channels_at_once() {
         const MIB: usize = 1024 * 1024;
-        for (data, tag, expected) in [
-            (0, 0, 8),
-            (MIB / 2, 0, 8),
-            (MIB, 0, 4),
-            (MIB, MIB, 2),
-            (0, 3 * MIB, 1),
-            (32 * MIB, 0, 1),
+        for (data, tag, alone, beside_three) in [
+            (0, 0, 8, 2),
+            (MIB / 4, 0, 8, 2),
+            (MIB / 2, 0, 7, 1),
+            (MIB, 0, 3, 1),
+            (MIB / 2, MIB / 2, 3, 1),
+            (0, 3 * MIB, 1, 1),
+            (32 * MIB, 0, 1, 1),
         ] {
             let message = Publication {
                 data: Bytes::from(vec![b'1'; data]),
                 tags: BTreeMap::from([(String::new(), "a".repeat(tag))]),
                 ..Publication::default()
             };
-            assert_eq!(at_once(&message, 8), expected, "{data} {tag}");
+            assert_eq!(at_once(&message, 8), alone, "{data} {tag}");
+            assert_eq!(at_once(&message, 2), beside_three, "{data} {tag}");
             assert_eq!(at_once(&message, 1), 1, "{data} {tag}");
         }
     }

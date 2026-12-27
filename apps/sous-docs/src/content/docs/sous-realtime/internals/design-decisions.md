@@ -146,7 +146,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Each message goes to Redis on its own.** To collect those that come at the same time and send them together saved at most 4% of the CPU time of a node close to its limit, and nothing below that. The price is that [Redis has more to do](../../reference/performance/#two-nodes-with-redis).
 
-**A broadcast has up to 8 messages on the way to Redis.** Otherwise it would wait for Redis once for each of its channels, which can be thousands. The broadcasts of a parallel batch share this number, so that one request cannot keep Redis busy for everybody else. Of large messages, there are only as many as fit into 4 MiB, but at least one. They have to arrive within 3 seconds, or the node gives up its connection to Redis.
+**A broadcast has up to 8 messages on the way to Redis.** Otherwise it would wait for Redis once for each of its channels, which can be thousands. The broadcasts of a parallel batch share this number, so that one request cannot keep Redis busy for everybody else. Of large messages, there are only as many as fit into 4 MiB together, but at least one for each broadcast. They have to arrive within 3 seconds, or the node gives up its connection to Redis.
 
 **A message goes only to nodes with subscribers.** A node listens in Redis to each channel that has some on this node, and to nothing else. When a client subscribes, the node first listens and then reads the history, so nothing is lost in between.
 
