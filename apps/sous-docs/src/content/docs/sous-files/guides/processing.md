@@ -143,7 +143,7 @@ A `thumbnail` has one of these formats, too.
 | `avif` | `.avif` | `image/avif` | Kept | 65,535 pixels |
 
 - **Animated GIFs** become a still image of their first frame, or a video. An animated WebP is refused as `invalid_file`.
-- **An image of a video** shows the frame at one tenth of the duration, because many videos begin with black. If that frame cannot be read, or takes too long to reach, it is the first one.
+- **An image of a video** shows the frame at one tenth of the duration, because many videos begin with black. If that frame cannot be read, it is the next one that can. If there is none, or the frame takes too long to reach, it is the first readable one of the video.
 - **Orientation** is applied, so an output needs no EXIF data to be shown upright.
 - **Metadata** such as EXIF, GPS position and camera is removed. The original keeps it.
 - **Colors** look as in the original, also for a photo in a wide color space. A photo in CMYK can come out too vivid. An HDR video gives images with normal colors (SDR).

@@ -156,13 +156,18 @@ async fn ask(
         .map_err(|_| MediaError::Failed("ffprobe gave an unknown answer".to_owned()))
 }
 
+/// Lets ffmpeg skip what it cannot decode at the start of a recording, such as pictures before the
+/// first key frame, and fail only when it can decode nothing.
+const SKIP_DAMAGED_START: &str = "-abort_on empty_output -max_error_rate 1";
+
 /// Tells whether the file is the reason why a job failed, by decoding only one picture.
 /// Of HEIF files and videos, ffprobe has read little more than the headers, and it does not say
 /// when it could not decode a frame.
 pub async fn check_picture(source: Source<'_>, picture: &Picture) -> Result<(), MediaError> {
     let mut arguments = picture_arguments(source, picture);
     arguments.extend(["-filter_complex", &picture.filters].map(OsString::from));
-    arguments.extend(split("-frames:v 1 -f null -"));
+    // Without `-an`, ffmpeg would also decode the default sound, and fail when it may not.
+    arguments.extend(split("-an -frames:v 1 -f null -"));
     process::run(Tool::Ffmpeg, &arguments, source)
         .await
         .map(|_| ())
@@ -173,7 +178,7 @@ pub async fn check_picture(source: Source<'_>, picture: &Picture) -> Result<(), 
 pub fn picture_arguments(source: Source<'_>, picture: &Picture) -> Vec<OsString> {
     let mut arguments: Vec<OsString> = vec!["-nostdin".into()];
     if source.format.kind() == InputKind::Video {
-        arguments.extend(split("-abort_on empty_output"));
+        arguments.extend(split(SKIP_DAMAGED_START));
     } else {
         // One wrong frame does not spoil a video, but a photo.
         arguments.push("-xerror".into());
@@ -490,15 +495,17 @@ mod tests {
 
     #[test]
     fn only_a_photo_is_spoiled_by_one_error() {
-        let is_strict = |format| {
+        let has = |format, option: &str| {
             let source = Source {
                 format,
                 ..source(LIMITS)
             };
             let arguments = picture_arguments(source, &video(1, 1, 30.0));
-            arguments.contains(&"-xerror".into())
+            arguments.contains(&option.into())
         };
-        assert!(is_strict(InputFormat::Heic));
-        assert!(!is_strict(InputFormat::Mp4));
+        for (option, of_photo) in [("-xerror", true), ("-max_error_rate", false)] {
+            assert_eq!(has(InputFormat::Heic, option), of_photo, "{option}");
+            assert_eq!(has(InputFormat::Mp4, option), !of_photo, "{option}");
+        }
     }
 }

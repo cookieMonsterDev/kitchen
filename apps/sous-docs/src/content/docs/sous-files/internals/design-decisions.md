@@ -172,7 +172,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A header is believed only as far as it is safe.** Reading it takes milliseconds in a file of any size. The whole file is read when the header has no duration or frame rate, always for MP3, whose duration ffprobe guesses from the first frames, and before a file is refused for its frame rate: for recordings of a browser, ffprobe can guess 1000 frames per second. Nothing is decoded for it.
 
-**An image of a video falls back to the first frame.** The picture can end before the sound does, or be damaged at that place. In a long video with a single key frame, reaching the frame can take longer than the time limit, because all frames before it must be decoded.
+**An image of a video falls back to the start of the video.** ffmpeg skips damage at the chosen place and takes the next readable frame, but there may be none: the picture can end before the sound does, or be damaged from there on. In a long video with a single key frame, reaching the frame can take longer than the time limit, because all frames before it must be decoded.
 
 **Pixels become square by growing.** The HTML standard asks the same of browsers, and no detail is lost.
 
