@@ -27,7 +27,7 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | `SOUS_FILES_MAX_CONCURRENT_DELIVERIES` | `128` | Open requests per node to the [webhook endpoint](../../guides/webhooks/#answer) |
 | `SOUS_FILES_IMAGE_JOBS` | `2` | [Jobs](../../guides/processing/#limits) that make images, or only examine a file, for which a node runs ffmpeg at the same time |
 | `SOUS_FILES_IMAGE_TIMEOUT_SECONDS` | `120` | Time for each of these runs of ffmpeg |
-| `SOUS_FILES_IMAGE_MEMORY_BYTES` | `2684354560` | Memory for each of them, at least 256 MiB |
+| `SOUS_FILES_IMAGE_MEMORY_BYTES` | `4294967296` | Memory for each of them, at least 256 MiB |
 | `SOUS_FILES_MAX_IMAGE_PIXELS` | `50000000` | The largest picture they accept, as width times height. For a video or audio file, a [`probe`](../../guides/processing/#only-examine-files) has the three `MAX_VIDEO` limits below instead |
 | `SOUS_FILES_VIDEO_JOBS` | `1` | [Jobs](../../guides/processing/#limits) that make video or audio for which a node runs ffmpeg at the same time |
 | `SOUS_FILES_VIDEO_TIMEOUT_SECONDS` | `7200` | Time for each of these runs of ffmpeg |

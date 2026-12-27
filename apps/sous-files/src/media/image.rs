@@ -97,7 +97,8 @@ async fn make(
         Some(duration) if is_video => duration / 10.0,
         _ => 0.0,
     };
-    for batch in batches(&images, source.limits.max_pixels) {
+    // While the first of several images is encoded, the filters still make the others.
+    for batch in batches(&images, source.limits.max_pixels / 2) {
         let mut result = encode(source, picture, target, batch, start_seconds).await;
         if start_seconds > 0.0
             && let Err(MediaError::Failed(_) | MediaError::Stopped(_)) = result
@@ -148,7 +149,8 @@ async fn encode(
         arguments.extend(["-ss".into(), format!("{start_seconds:.3}").into()]);
     }
     arguments.extend(probe::picture_arguments(source, picture));
-    arguments.extend(output_arguments(picture, target, images));
+    let max_pixels = source.limits.max_pixels;
+    arguments.extend(output_arguments(picture, target, images, max_pixels));
     process::run(Tool::Ffmpeg, &arguments, source).await?;
     Ok(())
 }
@@ -161,8 +163,8 @@ fn profile_adder(picture: &Picture, target: ImageFormat) -> Option<AddProfile> {
     color_profile::adder(target).filter(|_| picture.colors == Colors::Profile)
 }
 
-/// Splits images so that one start of ffmpeg encodes at most `max_pixels`, because all its
-/// encoders keep their image in memory at the same time.
+/// Splits images so that one start of ffmpeg encodes at most `max_pixels`, or a single image,
+/// because all its encoders keep their image in memory at the same time.
 fn batches(images: &[Image], max_pixels: u64) -> Vec<&[Image]> {
     let mut batches = Vec::new();
     let mut start = 0;
@@ -179,7 +181,12 @@ fn batches(images: &[Image], max_pixels: u64) -> Vec<&[Image]> {
     batches
 }
 
-fn output_arguments(picture: &Picture, target: ImageFormat, images: &[Image]) -> Vec<OsString> {
+fn output_arguments(
+    picture: &Picture,
+    target: ImageFormat,
+    images: &[Image],
+    max_pixels: u64,
+) -> Vec<OsString> {
     let mut arguments: Vec<OsString> = vec![
         "-filter_complex_threads".into(),
         "1".into(),
@@ -194,23 +201,40 @@ fn output_arguments(picture: &Picture, target: ImageFormat, images: &[Image]) ->
             "-c:v libaom-av1 -still-picture 1 -usage allintra -cpu-used 6 -crf 26 -f avif"
         }
     };
+    let can_copy_blocks = can_copy_blocks(picture.has_alpha, images, max_pixels);
+    let no_block_copy = if target == ImageFormat::Avif && !can_copy_blocks {
+        "-enable-intrabc 0"
+    } else {
+        ""
+    };
+    // Otherwise ffmpeg repeats the picture for as long as a GIF file shows it.
+    let timing = "-fps_mode passthrough";
     for (index, image) in images.iter().enumerate() {
         arguments.extend(["-map".into(), format!("[image{index}]").into()]);
         if picture.has_alpha && target == ImageFormat::Avif {
             arguments.extend(["-map".into(), format!("[alpha{index}]").into()]);
         }
         arguments.extend(split(&format!(
-            "-map_metadata -1 -frames:v 1 -threads 1 {encoder}"
+            "-map_metadata -1 {timing} -threads 1 {no_block_copy} {encoder}"
         )));
         arguments.push(format!("{OUTPUT}/{}", image.name).into());
     }
     if profile_adder(picture, target).is_some() {
-        arguments.extend(split(
-            "-map [carrier] -frames:v 1 -c:v mjpeg -update 1 -f image2",
-        ));
+        arguments.extend(split(&format!(
+            "-map [carrier] {timing} -c:v mjpeg -update 1 -f image2"
+        )));
         arguments.push(CARRIER.into());
     }
     arguments
+}
+
+/// Whether libaom may look for parts that repeat in an image with few colors, such as a screenshot.
+/// That makes the file much smaller, but needs more memory for each pixel than everything else.
+fn can_copy_blocks(has_alpha: bool, images: &[Image], max_pixels: u64) -> bool {
+    let pixels: u64 = images.iter().map(Image::pixels).sum();
+    // The transparency is a second picture.
+    let encoded_pixels = if has_alpha { 2 * pixels } else { pixels };
+    encoded_pixels <= max_pixels / 5 * 2
 }
 
 /// Describes how the picture becomes the streams `image0`, `image1` and so on, and for AVIF
@@ -222,7 +246,7 @@ fn filter_graph(picture: &Picture, target: ImageFormat, images: &[Image]) -> Str
     // The picture is upright already. 31 is EXIF, which has no name here.
     let mut shared = format!(
         "{},sidedata=mode=delete:type=31,sidedata=mode=delete:type=DISPLAYMATRIX",
-        picture.filters
+        picture.first_picture_filters()
     );
     shared += match picture.colors {
         Colors::Profile => "",
@@ -273,8 +297,9 @@ fn filter_graph(picture: &Picture, target: ImageFormat, images: &[Image]) -> Str
             graph += &format!("{scale},format=gbrap,unpremultiply=inplace=1,");
         }
         if keeps_alpha && target == ImageFormat::Avif {
+            // `unpremultiply` leaves the planes of `gbrap`, and to pack them would need another copy.
             graph += &format!(
-                "format=rgba,split[color{index}][both{index}];\
+                "format=rgba|gbrap,split[color{index}][both{index}];\
                 [both{index}]alphaextract,format=gray[alpha{index}];[color{index}]"
             );
         }
@@ -384,7 +409,7 @@ mod tests {
                 &[image("a", 40, 30), image("b", 400, 300)],
             ),
             "sws_flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp;\
-            [0:0]null,sidedata=mode=delete:type=31,sidedata=mode=delete:type=DISPLAYMATRIX\
+            [0:0]trim=end_frame=1,sidedata=mode=delete:type=31,sidedata=mode=delete:type=DISPLAYMATRIX\
             ,split=3[copy0][copy1][profile]\
             ;[copy0]scale=40:30:out_color_matrix=bt601:out_range=tv,format=yuv420p[image0]\
             ;[copy1]scale=400:300:out_color_matrix=bt601:out_range=tv,format=yuv420p[image1]\
@@ -437,8 +462,9 @@ mod tests {
             &picture(true, Colors::Srgb),
             ImageFormat::Avif,
             &[image("40.avif", 40, 30), image("80.avif", 80, 60)],
+            100_000,
         );
-        let options = "-map_metadata -1 -frames:v 1 -threads 1 -c:v libaom-av1 -still-picture 1 \
+        let options = "-map_metadata -1 -fps_mode passthrough -threads 1 -c:v libaom-av1 -still-picture 1 \
             -usage allintra -cpu-used 6 -crf 26 -f avif";
         assert_eq!(
             text(&arguments[4..]),
@@ -447,5 +473,26 @@ mod tests {
                 -map [image1] -map [alpha1] {options} output/80.avif"
             )
         );
+    }
+
+    #[test]
+    fn libaom_looks_for_repeated_parts_only_in_small_pictures() {
+        let is_allowed = |has_alpha, target, images: &[Image]| {
+            let picture = picture(has_alpha, Colors::Srgb);
+            let arguments = output_arguments(&picture, target, images, 3000);
+            !text(&arguments).contains("-enable-intrabc 0")
+        };
+        let small = || image("a", 40, 30);
+        assert!(is_allowed(false, ImageFormat::Avif, &[small()]));
+        assert!(!is_allowed(false, ImageFormat::Avif, &[image("a", 40, 31)]));
+        // The transparency has an encoder of its own, and so has each image of a run.
+        assert!(!is_allowed(true, ImageFormat::Avif, &[small()]));
+        assert!(!is_allowed(false, ImageFormat::Avif, &[small(), small()]));
+        // Others do not know the option.
+        assert!(is_allowed(
+            false,
+            ImageFormat::Webp,
+            &[image("a", 400, 300)]
+        ));
     }
 }

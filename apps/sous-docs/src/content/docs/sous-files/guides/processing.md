@@ -261,14 +261,14 @@ A failed job does not affect the others or the upload, which stays `completed`. 
 
 [Configuration](../../reference/configuration/) has the variables and their defaults.
 
-- **Pixels** are checked before the image is converted, because a small file can hold a huge image. Conversions need memory for every pixel, about 50 bytes in the worst case. Change `SOUS_FILES_IMAGE_MEMORY_BYTES` together with `SOUS_FILES_MAX_IMAGE_PIXELS`.
+- **Pixels** are checked before the image is converted, because a small file can hold a huge image. Conversions need memory for every pixel, about 80 bytes in the worst case, and 100 MiB more. Change `SOUS_FILES_IMAGE_MEMORY_BYTES` together with `SOUS_FILES_MAX_IMAGE_PIXELS`.
 - **Duration and frame rate** are checked before a video or its sound is converted. An image of a video has no such limit. The frame rate is the average, and half a frame per second more is accepted.
 - **Memory and time** are limited for each run of ffmpeg. The [table below](#what-a-video-needs) says what a video needs.
 - **Threads** are not. A large HEIC image needs about 200, so do not limit the container to fewer than 256 for each image job, for example with `--pids-limit`.
 - **Jobs at the same time** are limited for each node, separately for those that make images and those that make video or audio. A poster therefore never waits for an hour of encoding.
 - **A `probe`** runs next to the jobs that make images, with their memory and time. For a video or audio file it has the limits of a conversion for pixels, duration and frame rate, such as `SOUS_FILES_MAX_VIDEO_PIXELS`.
 - **Jobs of one owner** are not limited. Those of a bucket run in the order in which their files completed, and the [limits for waiting uploads](../../reference/configuration/#api-keys) do not count them. One owner with many long videos therefore delays the videos of all others. If you do not know your users, limit in your backend how much each of them may send.
-- **Memory of the machine:** ffmpeg can use up to `SOUS_FILES_IMAGE_JOBS` times `SOUS_FILES_IMAGE_MEMORY_BYTES` plus `SOUS_FILES_VIDEO_JOBS` times `SOUS_FILES_VIDEO_MEMORY_BYTES`, in addition to the memory of the node itself. With the defaults that is 9 GiB, but only while it converts two images of 50 megapixels and a 4K video at once. If your machine has less, lower one of the limits: a node that runs out of memory is stopped by the system.
+- **Memory of the machine:** ffmpeg can use up to `SOUS_FILES_IMAGE_JOBS` times `SOUS_FILES_IMAGE_MEMORY_BYTES` plus `SOUS_FILES_VIDEO_JOBS` times `SOUS_FILES_VIDEO_MEMORY_BYTES`, in addition to the memory of the node itself. With the defaults that is 12 GiB, but only while it converts two images of 50 megapixels and a 4K video at once. If your machine has less, lower one of the limits: a node that runs out of memory is stopped by the system.
 
 ### What a video needs
 
