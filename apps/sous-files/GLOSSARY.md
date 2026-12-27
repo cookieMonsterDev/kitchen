@@ -36,6 +36,10 @@ _Avoid_: chunk, segment, block (except for Azure's own API)
 The bytes a client stored for an upload, together with what verification learned about them.
 _Avoid_: object, blob (except for the provider's own API)
 
+**Download URL**:
+A presigned URL with which anyone can read one file until it expires: that of a completed upload, or one output of a completed job.
+_Avoid_: link, signed URL, share
+
 **Bucket**:
 A storage container at a provider, known to clients only by its configured alias.
 _Avoid_: container (except for Azure's own API), store

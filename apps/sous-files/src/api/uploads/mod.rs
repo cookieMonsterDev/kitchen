@@ -1,3 +1,4 @@
+mod download;
 mod request;
 
 use std::{sync::Arc, time::Duration};
@@ -22,6 +23,7 @@ use crate::{
 };
 use request::{idempotency_key, traceparent};
 
+pub use download::download;
 pub use request::CreateRequest;
 
 /// Waiting uploads end when their files arrive or the grace period ends, which takes a while.
@@ -100,10 +102,7 @@ pub async fn create(
     let idempotency_key = idempotency_key(&headers)?;
     let Json(request) = body?;
     request.validate()?;
-    let bucket = match api.buckets.get(&request.bucket) {
-        Some(bucket) if is_allowed(&api_key, &request) => bucket,
-        _ => return Err(ApiError::forbidden()),
-    };
+    let bucket = permitted_bucket(&api, &api_key, &request.bucket, &request.key)?;
 
     let request_hash = request.hash();
     let repeated = api
@@ -255,13 +254,20 @@ pub async fn delete(
     Ok((status, Json(upload.into())))
 }
 
-fn is_allowed(api_key: &ApiKey, request: &CreateRequest) -> bool {
+/// The bucket with this alias, if the API key may use it and this key in it.
+fn permitted_bucket<'a>(
+    api: &'a Api,
+    api_key: &ApiKey,
+    alias: &str,
+    key: &str,
+) -> Result<&'a Bucket, ApiError> {
     let prefixes = &api_key.key_prefixes;
-    api_key.buckets.contains(&request.bucket)
-        && (prefixes.is_empty()
-            || prefixes
-                .iter()
-                .any(|prefix| request.key.starts_with(prefix)))
+    let is_permitted = api_key.buckets.contains(alias)
+        && (prefixes.is_empty() || prefixes.iter().any(|prefix| key.starts_with(prefix)));
+    match api.buckets.get(alias) {
+        Some(bucket) if is_permitted => Ok(bucket),
+        _ => Err(ApiError::forbidden()),
+    }
 }
 
 fn check_bucket_limits(bucket: &BucketConfig, request: &CreateRequest) -> Result<(), ApiError> {

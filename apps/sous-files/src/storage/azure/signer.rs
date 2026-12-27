@@ -6,7 +6,10 @@
 use base64::{Engine, prelude::BASE64_STANDARD};
 use jiff::Timestamp;
 
-use crate::storage::signing::{encode, hmac_sha256};
+use crate::storage::{
+    ResponseOverrides,
+    signing::{encode, hmac_sha256},
+};
 
 /// The first version in which [`Permission::Create`] is enough to send a block. It also decides
 /// how Azure answers, because the requests do not name a version of their own.
@@ -39,6 +42,8 @@ pub struct Grant<'a> {
     /// Selects one version of the blob instead of the current one.
     pub version_id: Option<&'a str>,
     pub expires_at: Timestamp,
+    /// Only [`Permission::Read`] has a use for them.
+    pub overrides: ResponseOverrides<'a>,
 }
 
 impl Signer<'_> {
@@ -49,8 +54,21 @@ impl Signer<'_> {
         let key = BASE64_STANDARD.decode(self.account_key);
         let key = key.expect("the configuration accepts only base64");
         let signature = hmac_sha256(&key, &self.string_to_sign(grant, &expiry));
+        let ResponseOverrides {
+            cache_control,
+            content_disposition,
+            content_type,
+        } = grant.overrides;
+        let overrides: String = [
+            ("rscc", cache_control),
+            ("rscd", content_disposition),
+            ("rsct", content_type),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some(format!("&{name}={}", encode(value?))))
+        .collect();
         format!(
-            "sv={VERSION}&se={}&sr={}&sp={}&sig={}",
+            "sv={VERSION}&se={}&sr={}&sp={}{overrides}&sig={}",
             encode(&expiry),
             grant.resource(),
             grant.permission.code(),
@@ -71,11 +89,11 @@ impl Signer<'_> {
             grant.resource(),
             grant.version_id.unwrap_or_default(),
             "", // Encryption scope.
-            "", // The rest are response headers to override.
-            "",
-            "",
-            "",
-            "",
+            grant.overrides.cache_control.unwrap_or_default(),
+            grant.overrides.content_disposition.unwrap_or_default(),
+            "", // Content encoding.
+            "", // Content language.
+            grant.overrides.content_type.unwrap_or_default(),
         ];
         fields.join("\n")
     }

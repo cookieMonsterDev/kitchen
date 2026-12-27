@@ -106,6 +106,24 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Keys with `.` or `..` between slashes are skipped, not deleted.** In a URL, `cat.png.outputs/../dog.png` means `dog.png`, a file of somebody else. sous-files never stores such keys, so these are not outputs, and an error would repeat forever. The log only counts them.
 
+### Downloads
+
+**sous-files signs downloads only for its own uploads.** An endpoint for any bucket and key would also sign files that were never verified, that were rejected but kept, or that belong to another API key. Files that were stored without sous-files need a signer of their own.
+
+**An output must be recorded.** Its key is compared with those in the database, and nothing is derived from its beginning. Under `<key>.outputs/` there can also be files of a failed attempt, and in a URL `cat.png.outputs/../dog.png` means `dog.png`. The segments of a stream are not recorded, so they get no URLs. A URL for each would be no help either, because a player finds them through the playlist.
+
+**The API key must still have the bucket and the prefix.** Everything else about an old upload stays possible without them. But a download hands out the bytes, and whoever takes a bucket away from an API key expects that to end.
+
+**Only a completed upload has downloads.** The answer for every other status is one code, `upload_not_completed`, because the caller can do nothing else about it. A deleted upload is refused from the moment of the request, although its files may exist for a little longer.
+
+**The URL names the verified version if the provider has one.** Some providers let a client [replace a file](../../guides/storage/#without-create-only-uploads) after the check. An ETag could protect the others only as a signed header, which a link in a browser cannot send.
+
+**Headers that a provider does not document are signed anyway.** Several lists of parameters lack [some of them](../../guides/storage/#download-urls), but that does not prove that the provider ignores them: the one of Ceph has none of the three, but its source code supports them all. A refusal would take away what may work. The price is that a header can have no effect, or that the provider refuses the URL, so the caller has to try it.
+
+**A name is written twice if it has to be.** The simple form of `Content-Disposition` can carry only ASCII, and browsers disagree about quotes, backslashes and `%` in it. These characters become `_` there, and the exact name follows in the form of RFC 8187, which every current browser prefers. Line breaks and other control characters are refused, and so are slashes.
+
+**Nothing about a download is recorded.** Signing needs no request to the bucket and no write to the database, so it is as fast as reading an upload. The URL appears only in the answer, never in a log or in telemetry. sous-files does not pass on the bytes itself: that would make a node the bottleneck of all downloads.
+
 ### Files in parts
 
 **sous-files completes a multipart upload, not the client.** The check joins the parts when all are there. Clients never handle ETags, which a browser can read only with an extra CORS rule, and a client that stops after the last part loses nothing. The price is one more request to the bucket for each check.

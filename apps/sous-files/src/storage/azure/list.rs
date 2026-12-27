@@ -6,7 +6,7 @@ use reqwest::RequestBuilder;
 
 use super::{
     super::{
-        REQUEST_LIFETIME, element,
+        REQUEST_LIFETIME, ResponseOverrides, element,
         listing::{Listing, unescape},
     },
     Azure, Grant, Permission,
@@ -19,6 +19,7 @@ impl Azure<'_> {
             blob: &self.config.name,
             version_id: None,
             expires_at: Timestamp::now() + REQUEST_LIFETIME,
+            overrides: ResponseOverrides::default(),
         };
         let limit = limit.to_string();
         let mut query = vec![

@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// Makes a small WebP image of every picture.
-const THUMBNAIL: &str = r#"
+pub const THUMBNAIL: &str = r#"
     [[recipe]]
     name = "photo"
     match = ["image/*"]

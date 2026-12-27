@@ -215,7 +215,7 @@ A resolution limits the shorter side of the picture, so `720` stands for 1280x72
 
 Picture and sound both last as long as the file says. If the picture ends first, its last frame stays, and silence is added where sound is missing. A stream has at least 10 frames per second, for the same reason: every segment needs both. Otherwise its [frame rate](#video) is that of a converted video.
 
-The player needs read access to all files of the job, and on another domain than that of your app also a CORS rule that allows `GET`.
+The player needs read access to all files of the job, and on another domain than that of your app also a CORS rule that allows `GET`. A [download URL](../../reference/api/#download-a-file) is not enough: it works for one file, and the playlists name the others without a signature. For a private stream, use a CDN with signed cookies, or a proxy in your backend that checks the user and passes on only the folder of the job.
 
 ## Outputs
 

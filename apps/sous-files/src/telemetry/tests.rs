@@ -65,6 +65,7 @@ async fn continues_the_trace_of_the_caller() {
     let expected = [
         "POST /v1/uploads",
         "POST /v1/uploads/{id}/check",
+        "POST /v1/uploads/{id}/download",
         "check",
         "delivery",
     ];
@@ -110,6 +111,8 @@ async fn exports_few_metrics_with_few_attributes() {
         (
             "http.server.request.duration",
             vec![
+                "http.request.method=POST http.response.status_code=200 \
+                 http.route=/v1/uploads/{id}/download url.scheme=http 1",
                 "http.request.method=POST http.response.status_code=201 http.route=/v1/uploads \
                  url.scheme=http 1",
                 "http.request.method=POST http.response.status_code=202 \
@@ -158,6 +161,7 @@ async fn exports_nothing_private() {
         "private-key",
         "private-owner",
         "private-metadata",
+        "private-filename",
         "whsec",
         "v1,",
         "/hooks",
@@ -207,7 +211,8 @@ struct Journey {
 }
 
 impl Journey {
-    /// Creates an upload, stores its file, and waits until both events are delivered.
+    /// Creates an upload, stores its file, waits until both events are delivered, and asks for a
+    /// download URL.
     async fn of_one_upload(telemetry: Telemetry) -> Self {
         let outside = Outside::default();
         let outside_url = outside.start().await;
@@ -269,6 +274,14 @@ impl Journey {
         };
         let work = async { tokio::join!(checks, deliveries, stop) };
         timeout(PATIENCE, work).await.expect("both events arrive");
+
+        let download = Request::post(format!("/v1/uploads/{id}/download"))
+            .header("authorization", "Bearer web-secret")
+            .header("content-type", "application/json")
+            .body(r#"{"filename":"private-filename"}"#.into())
+            .unwrap();
+        let (status, download) = call(&router, download).await;
+        assert_eq!(status, StatusCode::OK, "{download}");
 
         let upload = store.upload("web", id).await.unwrap().unwrap().upload;
         let webhooks = outside.webhooks.lock().unwrap();

@@ -4,8 +4,8 @@ description: >
   Use when an app sends files to a bucket through sous-files, a self-hosted server that issues
   presigned URLs, verifies uploaded files, processes them with ffmpeg and reports through
   webhooks: requesting uploads, handling its webhooks, writing recipes for thumbnails, conversion,
-  HLS or file dimensions, hosting it, or choosing between the task skills listed in this file. Read
-  first, before any other sous-files skill.
+  HLS or file dimensions, letting users download files, hosting it, or choosing between the task
+  skills listed in this file. Read first, before any other sous-files skill.
 metadata:
   purpose: >-
     Entry point for sous-files. States the rules every task shares (who talks to whom, what is
@@ -39,6 +39,7 @@ It has no client library: every call is plain HTTP with JSON.
 | Need to…                                                                  | Read                 |
 | ------------------------------------------------------------------------- | -------------------- |
 | Request an upload, send the file, receive and verify webhooks             | `sous-files-uploads` |
+| Let a user download or open a file or an output                           | `sous-files-uploads` |
 | Make thumbnails, convert images, video or audio, stream video with HLS    | `sous-files-recipes` |
 | Find out the dimensions, duration and codecs of files                     | `sous-files-recipes` |
 | Run the Docker image, set up buckets, events, CORS, several nodes         | `sous-files-hosting` |
@@ -46,9 +47,9 @@ It has no client library: every call is plain HTTP with JSON.
 ## Rules for every task
 
 - **Only the backend talks to sous-files.** An API key never goes into a browser or an app. Those
-  get only the presigned request of one upload.
-- **A presigned URL is a secret until it expires.** Whoever has it can store the file. Keep it out
-  of logs, analytics and error reports.
+  get only the presigned request of one upload, or a download URL of one file.
+- **A presigned URL is a secret until it expires.** Whoever has it can store the file, or read
+  it with a download URL. Keep it out of logs, analytics and error reports.
 - **Create your own record first** and send its ID as `external_id`. Every answer and webhook
   returns it.
 - **Every create needs an `Idempotency-Key`.** Repeat a request that timed out with the same key

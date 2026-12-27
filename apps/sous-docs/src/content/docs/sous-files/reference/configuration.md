@@ -19,7 +19,8 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | `SOUS_FILES_RECIPES` | none | [Recipes](../../guides/processing/#recipes), in TOML. Without them nothing is processed |
 | `SOUS_FILES_ROLE` | `all` | What the node does: `all`, `api` or `processing`. See [Roles](#roles) |
 | `SOUS_FILES_LISTEN_ADDR` | `0.0.0.0:8080` | Address of the HTTP server |
-| `SOUS_FILES_UPLOAD_URL_LIFETIME_SECONDS` | `3600` | How long presigned URLs work, at most 7 days. All [parts](../api/#send-a-large-file-in-parts) of a large file must be sent in this time |
+| `SOUS_FILES_UPLOAD_URL_LIFETIME_SECONDS` | `3600` | How long the presigned URLs of an upload work, at most 7 days. All [parts](../api/#send-a-large-file-in-parts) of a large file must be sent in this time |
+| `SOUS_FILES_MAX_DOWNLOAD_URL_LIFETIME_SECONDS` | `3600` | The longest lifetime that a request for a [download URL](../api/#download-a-file) may ask for, at most 7 days |
 | `SOUS_FILES_UPLOAD_GRACE_SECONDS` | `3600` | How long to look for a file after its URL has expired. The file of a rejected or deleted upload is deleted once more after that |
 | `SOUS_FILES_FIRST_CHECK_SECONDS` | `30` | Delay of the first scheduled check. Later delays double, up to 15 minutes |
 | `SOUS_FILES_SCHEDULED_CHECKS_PER_SECOND` | `50` | Scheduled checks a node starts per second for each bucket. Requested checks, and the first deletion of a rejected or cancelled file, are not limited |
@@ -141,7 +142,7 @@ key_prefixes = ["users/"]
 
 Only the hash is configured, so a leaked configuration does not reveal the secret. The hash is fast to compute, so the secret must be random rather than chosen. The hosting guide has the [commands](../../guides/hosting/#create-the-secrets) for both.
 
-To replace a secret without an interruption, add a second API key, with its secret in another file, and move your backend to it. Uploads belong to the API key that created them, so keep the old one until its uploads have ended. If the secret leaked, replace the hash of the same API key instead, and restart all nodes. An API key that loses a bucket or a prefix can create no more uploads there, but can still read, check, retry and redeliver its old ones.
+To replace a secret without an interruption, add a second API key, with its secret in another file, and move your backend to it. Uploads belong to the API key that created them, so keep the old one until its uploads have ended. If the secret leaked, replace the hash of the same API key instead, and restart all nodes. An API key that loses a bucket or a prefix can create no more uploads there, but can still read, check, retry, redeliver and delete its old ones. It gets no more [download URLs](../api/#download-a-file) for them.
 
 ## Stopping a node
 
