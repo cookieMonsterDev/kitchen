@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, fmt::Write, time::Duration};
 
 use jiff::Timestamp;
 use reqwest::{
-    Method, Response,
+    Method,
     header::{CONTENT_LENGTH, CONTENT_TYPE, IF_NONE_MATCH},
 };
 
@@ -13,7 +13,7 @@ use super::{
     super::{
         Parts, PresignedRequest, Refusal, StorageError, connection_error, element, error_code,
         parts::{part_count, part_size},
-        send, send_deletion,
+        read_answer, send, send_deletion,
     },
     S3,
 };
@@ -22,9 +22,6 @@ use crate::model::Multipart;
 /// Joining a very large file can take minutes, in which AWS only keeps the connection open.
 /// When the provider ends its work after this time, the next check finds the file.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-
-/// Several times the list of [`crate::config::MAX_PARTS`] parts, which needs about 300 KB.
-const MAX_ANSWER_BYTES: usize = 2 * 1024 * 1024;
 
 impl S3<'_> {
     pub async fn start_multipart(
@@ -163,19 +160,6 @@ fn join_request(parts: &BTreeMap<u64, &str>) -> String {
         write!(xml, "<Part>{part}</Part>").expect("a string can always grow");
     }
     xml + "</CompleteMultipartUpload>"
-}
-
-/// Reads the whole answer to a request about parts.
-async fn read_answer(mut response: Response) -> Result<String, StorageError> {
-    let mut answer = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(connection_error)? {
-        answer.extend_from_slice(&chunk);
-        if answer.len() > MAX_ANSWER_BYTES {
-            let problem = "its answer is too long".to_owned();
-            return Err(StorageError::Unavailable(problem));
-        }
-    }
-    Ok(String::from_utf8_lossy(&answer).into_owned())
 }
 
 /// `operation` completes "to … a multipart upload".

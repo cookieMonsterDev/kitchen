@@ -1,4 +1,5 @@
-//! The signature of Azure Blob Storage: a service SAS, which allows operations on one blob.
+//! The signature of Azure Blob Storage: a service SAS, which allows operations on one blob,
+//! or the list of a container.
 //!
 //! https://learn.microsoft.com/en-us/rest/api/storageservices/create-service-sas
 
@@ -19,6 +20,8 @@ pub enum Permission {
     Create,
     Write,
     Delete,
+    /// The only one for a container instead of a blob.
+    List,
 }
 
 pub struct Signer<'a> {
@@ -31,6 +34,7 @@ pub struct Signer<'a> {
 pub struct Grant<'a> {
     pub permission: Permission,
     /// The container and the name of the blob, with a `/` between them. Not encoded.
+    /// Only the container for [`Permission::List`].
     pub blob: &'a str,
     /// Selects one version of the blob instead of the current one.
     pub version_id: Option<&'a str>,
@@ -79,7 +83,11 @@ impl Signer<'_> {
 
 impl Grant<'_> {
     fn resource(&self) -> &'static str {
-        if self.version_id.is_some() { "bv" } else { "b" }
+        match self.permission {
+            Permission::List => "c",
+            _ if self.version_id.is_some() => "bv",
+            _ => "b",
+        }
     }
 }
 
@@ -90,6 +98,7 @@ impl Permission {
             Self::Create => "c",
             Self::Write => "w",
             Self::Delete => "d",
+            Self::List => "l",
         }
     }
 }

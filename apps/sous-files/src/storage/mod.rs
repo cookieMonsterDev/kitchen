@@ -1,6 +1,7 @@
 //! Access to the buckets clients upload to.
 
 mod azure;
+mod listing;
 mod parts;
 mod s3;
 mod signing;
@@ -36,6 +37,7 @@ use crate::{
     model::{File, FileVersion, Multipart},
 };
 use azure::Azure;
+use listing::{Listing, has_dot_segment};
 use s3::S3;
 
 const SHA256_HEADER: &str = "x-amz-checksum-sha256";
@@ -59,6 +61,14 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const CHUNK_BYTES: usize = 256 * 1024;
 
 const MAX_ERROR_BODY_BYTES: usize = 16 * 1024;
+
+/// Enough for [`MAX_LISTED_KEYS`] of 1024 bytes when all their characters are escaped, and for
+/// the list of [`crate::config::MAX_PARTS`] parts, which needs about 300 KB.
+const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
+
+/// Most keys that every provider lists at once.
+#[cfg_attr(not(test), expect(dead_code, reason = "nothing lists files yet"))]
+pub const MAX_LISTED_KEYS: usize = 1000;
 
 /// The configured buckets by alias.
 pub type Buckets = BTreeMap<String, Arc<Bucket>>;
@@ -116,6 +126,17 @@ pub enum Parts {
     Kept,
     /// They were joined or deleted.
     Gone,
+}
+
+/// Some of the keys that [`Bucket::list`] found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeyPage {
+    /// Can be empty although more follow.
+    pub keys: Vec<String>,
+    /// The number of files that were left out, because no request can name their keys.
+    pub unusable: usize,
+    /// Where the next page starts. `None` after the last one.
+    pub next: Option<String>,
 }
 
 pub struct Bucket {
@@ -283,6 +304,50 @@ impl Bucket {
             Adapter::Azure(azure) => azure.delete_request(key),
         })
         .await
+    }
+
+    /// Lists files whose keys start with `prefix`, up to `limit` of them, which is at most
+    /// [`MAX_LISTED_KEYS`]. `page` is [`KeyPage::next`] of the page before.
+    ///
+    /// Any doubt about the answer is an error, so an empty last page means that there are none.
+    #[cfg_attr(not(test), expect(dead_code, reason = "nothing lists files yet"))]
+    pub async fn list(
+        &self,
+        prefix: &str,
+        page: Option<&str>,
+        limit: usize,
+    ) -> Result<KeyPage, StorageError> {
+        let (request, parse): (_, fn(&str) -> Option<Listing>) = match self.adapter() {
+            Adapter::S3(s3) => (s3.list_request(prefix, page, limit), s3::listed_keys),
+            Adapter::Azure(azure) => (azure.list_request(prefix, page, limit), azure::listed_blobs),
+        };
+        let response = send(request).await?;
+        if !response.status().is_success() {
+            return Err(Refusal::read(response).await.into());
+        }
+        let unexpected = || {
+            let problem = "it gave an unexpected answer to the listing of files";
+            StorageError::Unavailable(problem.to_owned())
+        };
+        let answer = read_answer(response).await?;
+        let Listing { mut keys, next } = parse(&answer).ok_or_else(unexpected)?;
+        // The caller may delete all of them, and goes on until the last page. So a provider that
+        // ignored the prefix or the page must not pass.
+        let has_others = keys.iter().any(|key| !key.starts_with(prefix));
+        let is_repeated = page.is_some() && next.as_deref() == page;
+        if has_others || is_repeated {
+            return Err(unexpected());
+        }
+        // Neither clients nor jobs can store files with these keys, only somebody else who has
+        // credentials for the bucket. An error would stop the caller forever because of them.
+        let count = keys.len();
+        keys.retain(|key| !has_dot_segment(key));
+        let unusable = count - keys.len();
+        Ok(KeyPage {
+            keys,
+            unusable,
+            next,
+        })
     }
 
     pub async fn start_multipart(
@@ -475,6 +540,19 @@ fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let (_, rest) = xml.split_once(&format!("<{name}>"))?;
     let (text, _) = rest.split_once(&format!("</{name}>"))?;
     Some(text)
+}
+
+/// Reads a whole answer in XML.
+async fn read_answer(mut response: Response) -> Result<String, StorageError> {
+    let mut answer = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(connection_error)? {
+        answer.extend_from_slice(&chunk);
+        if answer.len() > MAX_ANSWER_BYTES {
+            let problem = "its answer is too long".to_owned();
+            return Err(StorageError::Unavailable(problem));
+        }
+    }
+    Ok(String::from_utf8_lossy(&answer).into_owned())
 }
 
 async fn send(request: RequestBuilder) -> Result<Response, StorageError> {

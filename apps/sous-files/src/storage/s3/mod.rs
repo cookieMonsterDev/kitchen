@@ -1,5 +1,6 @@
 //! S3 and the providers that speak its protocol, including Google Cloud Storage.
 
+mod list;
 mod multipart;
 mod protocol;
 mod signer;
@@ -24,6 +25,7 @@ use crate::{
 };
 use signer::{Credentials, Signer};
 
+pub use list::listed_keys;
 pub use protocol::Protocol;
 
 pub struct S3<'a> {
@@ -113,7 +115,7 @@ impl S3<'_> {
         if self.protocol.has_sha256 {
             headers.insert("x-amz-checksum-mode", "ENABLED".to_owned());
         }
-        let request = self.signed_request(Method::HEAD, key, &[], &headers);
+        let request = self.signed_request(Method::HEAD, &self.encoded_path(key), &[], &headers);
         let response = send(self.for_stored_bytes(request)).await?;
         let status = response.status();
         if status.is_success() {
@@ -154,20 +156,20 @@ impl S3<'_> {
     /// Further headers need no signature, unless they are the provider's own. A proxy, such as
     /// Google's, may change them on the way.
     pub fn request(&self, method: Method, key: &str, query: &[(&str, &str)]) -> RequestBuilder {
-        self.signed_request(method, key, query, &BTreeMap::new())
+        self.signed_request(method, &self.encoded_path(key), query, &BTreeMap::new())
     }
 
     fn signed_request(
         &self,
         method: Method,
-        key: &str,
+        encoded_path: &str,
         query: &[(&str, &str)],
         headers: &BTreeMap<&'static str, String>,
     ) -> RequestBuilder {
         let signed = signer::Request {
             method: method.as_str(),
             endpoint: &self.config.endpoint,
-            encoded_path: &self.encoded_path(key),
+            encoded_path,
             query,
             headers,
         };
