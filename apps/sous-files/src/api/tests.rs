@@ -93,6 +93,7 @@ impl Node {
             uploads: upload_settings(),
             recipes: Arc::default(),
             max_concurrent_requests,
+            lease_duration: LEASE,
             client: reqwest::Client::new(),
             telemetry: Telemetry::default(),
         };
@@ -536,6 +537,7 @@ async fn shows_an_upload_only_to_its_api_key() {
     let event_id = node.record_completed(vec![]).await;
     for (method, path) in [
         ("GET", "/v1/uploads/upl_1".to_owned()),
+        ("DELETE", "/v1/uploads/upl_1".to_owned()),
         ("POST", "/v1/uploads/upl_1/check".to_owned()),
         ("POST", format!("/v1/events/{event_id}/redeliver")),
     ] {
@@ -572,6 +574,7 @@ async fn describes_a_completed_upload() {
             "created_at": null,
             "expires_at": null,
             "finished_at": null,
+            "deleted_at": null,
             "file": {
                 "size": 42,
                 "content_type": "image/png",
@@ -658,6 +661,84 @@ async fn retries_only_a_failed_job_of_the_api_key() {
     assert_eq!(answer.body["id"], "job_1");
     assert_eq!(answer.body["status"], "pending");
     assert_eq!(answer.body["attempts"], 0);
+}
+
+#[tokio::test]
+async fn cancels_a_waiting_upload() {
+    let node = Node::start().await;
+    node.record(Duration::ZERO).await;
+    let answer = node.call("DELETE", "/v1/uploads/upl_1").await;
+    assert_eq!(answer.status, 202);
+    assert_eq!(answer.body["status"], "rejected");
+    assert_eq!(answer.body["rejection"]["code"], "cancelled");
+    assert!(answer.body["deleted_at"].is_string());
+
+    let repeated = node.create(&upload_request()).await;
+    assert_eq!(repeated.status, 200);
+    assert_eq!(repeated.body["status"], "rejected");
+    assert_eq!(repeated.body.get("request"), None);
+}
+
+/// Only its parts are deleted: the file at the key can be that of somebody else.
+#[tokio::test]
+async fn aborts_the_multipart_upload_of_an_expired_one() {
+    let (bucket, requests) = scripted_bucket(Provider::Garage, |_| (503, "")).await;
+    let node = Node::with_bucket(bucket, vec![api_key("web")], 10).await;
+    let upload = NewUpload {
+        multipart: Some(Multipart {
+            id: "id".to_owned(),
+            part_size: 42,
+        }),
+        ..new_upload("a.png")
+    };
+    let path = format!("/v1/uploads/{}", upload.id);
+    node.store.create_upload(upload, NO_LIMITS).await.unwrap();
+    let checks = node
+        .store
+        .take_checks_for(CheckReason::Schedule, "photos", 1, LEASE);
+    let check = checks.await.unwrap().pop().unwrap();
+    let event = upload_event(EventType::UploadExpired, &check.item);
+    let expired = node.store.expire_upload(&check.lease, event);
+    assert!(expired.await.unwrap());
+
+    // The bucket fails each time, so it is worth repeating.
+    for _ in 0..2 {
+        let answer = node.call("DELETE", &path).await;
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body["rejection"]["code"], "cancelled");
+        assert_eq!(requests.take_operations(), ["DELETE uploadId"]);
+    }
+}
+
+#[tokio::test]
+async fn deletes_a_completed_upload() {
+    let node = Node::start().await;
+    let job = NewJob {
+        id: "job_1".to_owned(),
+        ..new_job("web")
+    };
+    node.record_completed(vec![job]).await;
+    let path = "/v1/uploads/upl_1";
+    let answer = node.call("DELETE", path).await;
+    assert_eq!(answer.status, 202);
+    assert_eq!(answer.body["status"], "completed");
+    let deleted_at = &answer.body["deleted_at"];
+    assert!(deleted_at.is_string());
+    let retried = node.call("POST", "/v1/jobs/job_1/retry").await;
+    retried.assert_error(409, "upload_deleted");
+    let checked = node.call("POST", &format!("{path}/check")).await;
+    assert_eq!(checked.status, 202);
+
+    let repeated = node.call("DELETE", path).await;
+    assert_eq!(repeated.status, 202);
+    assert_eq!(repeated.body["deleted_at"], *deleted_at);
+    let taken = node.store.take_deletions("photos", 1, LEASE).await;
+    let lease = &taken.unwrap()[0].lease;
+    let ended = node.store.end_deletion(lease, None, None, LEASE);
+    ended.await.unwrap();
+    let repeated = node.call("DELETE", path).await;
+    assert_eq!(repeated.status, 200);
+    assert_eq!(repeated.body["deleted_at"], *deleted_at);
 }
 
 /// Has the event token `event-token` for `photos`, and none for `videos`.

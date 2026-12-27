@@ -16,6 +16,10 @@ pub async fn retry(
             "job_not_failed",
             "only a failed job can be retried",
         )),
+        RetryOutcome::UploadDeleted => Err(ApiError::conflict(
+            "upload_deleted",
+            "the files of this upload were deleted",
+        )),
         RetryOutcome::NotFound => Err(ApiError::not_found("no such job")),
     }
 }
