@@ -215,15 +215,24 @@ impl Node {
     pub async fn run_webhooks(&self) {
         if let Some(webhooks) = &self.webhooks {
             let quiet_until = watch::Sender::new(Instant::now());
-            let sending = (0..MAX_REQUESTS).map(|_| self.send_events(webhooks, &quiet_until));
+            let looking = tokio::sync::Mutex::default();
+            let sending =
+                (0..MAX_REQUESTS).map(|_| self.send_events(webhooks, &looking, &quiet_until));
             join_all(sending).await;
         }
     }
 
-    /// `quiet_until` is how long the backend has asked not to get anything.
-    async fn send_events(&self, webhooks: &Webhooks, quiet_until: &watch::Sender<Instant>) {
+    /// Whoever has `looking` looks for events, so that a node without any asks Redis only once in each
+    /// interval. `quiet_until` is how long the backend has asked not to get anything.
+    async fn send_events(
+        &self,
+        webhooks: &Webhooks,
+        looking: &tokio::sync::Mutex<()>,
+        quiet_until: &watch::Sender<Instant>,
+    ) {
         let mut delay = MIN_RETRY_DELAY;
         loop {
+            let guard = looking.lock().await;
             let until = *quiet_until.borrow();
             if until > Instant::now() {
                 // The answer to another request can ask for more time meanwhile.
@@ -236,6 +245,8 @@ impl Node {
                 sleep(INTERVAL).await;
                 continue;
             }
+            // The next one looks at once, because there can be more.
+            drop(guard);
             let result = webhooks.send(&events).await;
             let are_told = result.is_ok();
             let asked = result.err().and_then(|failure| failure.retry_after);

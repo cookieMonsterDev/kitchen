@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use serde_json::json;
 use tokio::{sync::Notify, time::sleep};
 
-use crate::support::{Client, WebhookBackend, failure, seconds_from_now, token};
+use crate::support::{Client, WebhookBackend, failure, seconds_from_now, token, wait_at_most};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_backend_learns_which_channels_and_users_are_there() {
@@ -108,7 +108,7 @@ async fn the_backend_can_ask_for_more_time() {
     backend.failures.lock().unwrap().push(quick);
     client.subscribe("other").await;
     backend.has_failed().await;
-    // All others begin to wait for the two seconds.
+    // The one that looks for events begins to wait for the two seconds.
     sleep(Duration::from_secs(1)).await;
     signal.notify_one();
     // What happens now has to wait too.
@@ -120,6 +120,36 @@ async fn the_backend_can_ask_for_more_time() {
     backend
         .learns(&[("room", occupied), ("other", occupied), ("new", occupied)])
         .await;
+}
+
+/// Only one of the four looks for events at a time, but not for as long as it sends some.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn events_do_not_wait_for_three_earlier_requests() {
+    const REQUESTS: usize = 4;
+    let backend = WebhookBackend::default();
+    let signal = Arc::new(Notify::new());
+    let failures = (0..REQUESTS).map(|_| {
+        let mut slow = failure(StatusCode::SERVICE_UNAVAILABLE, 0);
+        slow.signal = Some(Arc::clone(&signal));
+        slow
+    });
+    backend.failures.lock().unwrap().extend(failures);
+    let server = backend.start().await.on_one_node().start().await;
+    let mut client = Client::connect(server.address()).await;
+    let rooms: Vec<_> = (0..REQUESTS)
+        .map(|number| format!("room{number}"))
+        .collect();
+    for (number, room) in rooms.iter().enumerate() {
+        client.subscribe(room).await;
+        let is_sent = async || backend.failures.lock().unwrap().len() == REQUESTS - number - 1;
+        // After 15 seconds the server gives up a request, and could then send the next one.
+        wait_at_most(Duration::from_secs(10), "sent", is_sent).await;
+    }
+    assert!(backend.types().is_empty());
+    signal.notify_waiters();
+    let occupied = &["channel.occupied"][..];
+    let expected: Vec<_> = rooms.iter().map(|room| (&**room, occupied)).collect();
+    backend.learns(&expected).await;
 }
 
 /// Nobody else knows later that they are gone.
