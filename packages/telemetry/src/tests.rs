@@ -153,10 +153,20 @@ async fn hands_on_the_trace_of_the_caller_when_traces_are_not_exported() {
 }
 
 #[tokio::test]
+async fn knows_whether_metrics_are_exported() {
+    let collector = Collector::start().await;
+    assert!(collector.telemetry(&APP).exports_metrics());
+    let without_metrics = collector.telemetry_without_metrics(&APP);
+    assert!(without_metrics.meter().is_some());
+    assert!(!without_metrics.exports_metrics());
+}
+
+#[tokio::test]
 async fn does_nothing_when_it_is_off() {
     let telemetry = Telemetry::default();
     call(&telemetry).await;
     assert!(telemetry.meter().is_none());
+    assert!(!telemetry.exports_metrics());
     let layer = telemetry.log_layer::<tracing_subscriber::Registry>();
     assert!(layer.is_none());
     assert!(telemetry.shutdown().await);

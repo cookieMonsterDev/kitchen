@@ -44,6 +44,7 @@ fn matches_signatures_computed_with_another_program() {
         blob: "files/a b/é.txt",
         version_id: None,
         expires_at: "2026-01-02T04:04:05.9Z".parse().unwrap(),
+        overrides: ResponseOverrides::default(),
     };
     assert_eq!(
         signer.sign(&grant),
@@ -87,6 +88,50 @@ fn presigns_a_put_that_cannot_replace_a_file() {
     let start = "https://public.example/files/a/b%20c\
                  ?sv=2026-04-06&se=2026-01-02T04%3A04%3A05Z&sr=b&sp=c&sig=";
     assert!(request.url.starts_with(start), "{}", request.url);
+}
+
+/// The signatures were computed with another program from the documented layout.
+#[test]
+fn presigns_a_download_with_the_headers_of_its_answer() {
+    let mut bucket = azurite();
+    bucket.config.public_endpoint = "https://public.example".parse().unwrap();
+    let lifetime = Duration::from_secs(300);
+    let signed_at = "2026-01-02T03:04:05Z".parse().unwrap();
+    let overrides = ResponseOverrides {
+        cache_control: Some("private, max-age=60"),
+        content_disposition: Some(
+            "attachment; filename=\"_ 1.txt\"; filename*=UTF-8''%C3%A9%201.txt",
+        ),
+        content_type: Some("text/plain; charset=utf-8"),
+    };
+    let url = bucket.presign_get("a b/é.txt", None, overrides, signed_at, lifetime);
+    assert_eq!(
+        url,
+        "https://public.example/files/a%20b/%C3%A9.txt\
+         ?sv=2026-04-06&se=2026-01-02T03%3A09%3A05Z&sr=b&sp=r\
+         &rscc=private%2C%20max-age%3D60\
+         &rscd=attachment%3B%20filename%3D%22_%201.txt%22%3B%20\
+         filename%2A%3DUTF-8%27%27%25C3%25A9%25201.txt\
+         &rsct=text%2Fplain%3B%20charset%3Dutf-8\
+         &sig=0LZ7tiDQubTA89V%2BUwFvQSMkwtvfOuYQX1J4Nxwf4HI%3D"
+    );
+
+    let version = FileVersion {
+        etag: "\"1\"".to_owned(),
+        version_id: Some("2026-01-01T00:00:00.1234567Z".to_owned()),
+    };
+    let overrides = ResponseOverrides {
+        content_disposition: Some("attachment"),
+        ..ResponseOverrides::default()
+    };
+    let url = bucket.presign_get("a b/é.txt", Some(&version), overrides, signed_at, lifetime);
+    assert_eq!(
+        url,
+        "https://public.example/files/a%20b/%C3%A9.txt\
+         ?versionid=2026-01-01T00%3A00%3A00.1234567Z\
+         &sv=2026-04-06&se=2026-01-02T03%3A09%3A05Z&sr=bv&sp=r&rscd=attachment\
+         &sig=39bPurY2I3xnEnTUbowz%2FN4fu9fXkS91BK7sjP3FzK0%3D"
+    );
 }
 
 #[test]
@@ -197,6 +242,56 @@ async fn understands_why_blocks_were_not_joined() {
         let (bucket, _) = scripted_azure(status, answer).await;
         let result = bucket.join_parts("a", &multipart(), 10).await;
         assert_eq!(result.ok(), expected, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn lists_blobs_page_by_page() {
+    const PAGE: &str = "<?xml version=\"1.0\"?><EnumerationResults><Prefix>a/</Prefix><Blobs>\
+        <Blob><Name>a/&lt;1&gt;</Name><Properties><Etag>1</Etag></Properties></Blob>\
+        <Blob><Name Encoded=\"true\">a/%EF%BF%BE%20b</Name></Blob></Blobs>\
+        <NextMarker>2!92&amp;</NextMarker></EnumerationResults>";
+    let (bucket, requests) = scripted_azure(200, PAGE).await;
+    let page = bucket.list("a/", None, 2).await.unwrap();
+    assert_eq!(page.keys, ["a/<1>", "a/\u{FFFE} b"]);
+    assert_eq!(page.next.as_deref(), Some("2!92&"));
+    bucket.list("a/", Some("1"), 2).await.unwrap();
+    let [first, second] = requests.take().try_into().ok().unwrap();
+    let start = "restype=container&comp=list&prefix=a%2F&maxresults=2&";
+    assert!(first.query.starts_with(&format!("{start}sv=")));
+    assert!(first.query.contains("&sr=c&sp=l&sig="), "{}", first.query);
+    assert!(second.query.starts_with(&format!("{start}marker=1&sv=")));
+}
+
+#[tokio::test]
+async fn never_takes_an_unclear_answer_for_an_empty_list() {
+    for (status, answer, is_clear) in [
+        (
+            200,
+            "<EnumerationResults><Blobs /><NextMarker /></EnumerationResults>",
+            true,
+        ),
+        (
+            200,
+            "<EnumerationResults><NextMarker></NextMarker></EnumerationResults>",
+            true,
+        ),
+        (
+            200,
+            "<EnumerationResults><Blobs /></EnumerationResults>",
+            false,
+        ),
+        (200, "<EnumerationResults><NextMarker/>", false),
+        (200, "", false),
+        (404, "<Error><Code>ContainerNotFound</Code></Error>", false),
+    ] {
+        let (bucket, _) = scripted_azure(status, answer).await;
+        let listed = bucket.list("a/", None, 1000).await;
+        assert_eq!(
+            listed.is_ok_and(|page| page.next.is_none()),
+            is_clear,
+            "{answer}"
+        );
     }
 }
 

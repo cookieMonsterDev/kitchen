@@ -17,6 +17,8 @@ secret_access_key = "..."
 
 The endpoint is in the settings of the bucket.
 
+[Storage](../../guides/storage/#download-urls) says which headers a download URL can replace at each provider.
+
 ## Permissions
 
 Use a key with read, write, list and delete access to this bucket only. The commands below [need more rights](../../guides/storage/#permissions).

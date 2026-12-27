@@ -188,6 +188,14 @@ impl Collector {
         Telemetry::new(app, exporters)
     }
 
+    pub fn telemetry_without_metrics(&self, app: &App) -> Telemetry {
+        let exporters = Exporters {
+            metrics: None,
+            ..exporters_to(app, &self.url, &config_with_token())
+        };
+        Telemetry::new(app, exporters)
+    }
+
     /// Checks that traces, metrics and logs arrived in the name of `app`, with the token only in
     /// the headers and with none of the words in `private`.
     #[track_caller]

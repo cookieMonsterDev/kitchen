@@ -56,9 +56,7 @@ impl CreateRequest {
                  no segment that is empty, . or .., or ends in .outputs",
             )));
         }
-        // HTTP clients trim header values, and the presigned URL would then not match.
-        let is_trimmed = self.content_type.trim() == self.content_type;
-        if !is_trimmed || content_type::essence(&self.content_type).is_none() {
+        if !is_content_type(&self.content_type) {
             return Err(ApiError::invalid_request(
                 "content_type must look like image/png",
             ));
@@ -155,6 +153,11 @@ fn is_valid_key(key: &str) -> bool {
         && key.split('/').all(|segment| {
             !matches!(segment, "" | "." | "..") && !segment.ends_with(RESERVED_SUFFIX)
         })
+}
+
+/// HTTP clients trim header values, and a signature of more than that would not match.
+pub fn is_content_type(text: &str) -> bool {
+    text.trim() == text && content_type::essence(text).is_some()
 }
 
 fn is_name(text: &str) -> bool {

@@ -18,6 +18,8 @@ secret_access_key = "..."
 
 Google Cloud Storage has no SHA-256. To verify a [promised checksum](../../reference/api/#create-an-upload), sous-files downloads the file once.
 
+[Storage](../../guides/storage/#download-urls) says which headers a download URL can replace at each provider.
+
 ## Permissions
 
 Give the service account the role `roles/storage.objectUser` on the bucket.

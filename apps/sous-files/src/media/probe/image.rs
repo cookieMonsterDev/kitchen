@@ -245,7 +245,7 @@ mod tests {
         let picture = heif(json).unwrap();
         assert_eq!(
             picture.filters,
-            "[0:g:0]crop=1300:900:0:0:exact=1,transpose=clock"
+            "[0:g:0]null,crop=1300:900:0:0:exact=1,transpose=clock"
         );
         assert_eq!(
             picture.options[3..],
@@ -275,7 +275,7 @@ mod tests {
         let picture = heif(&json).unwrap();
         assert_eq!(
             picture.filters,
-            "[0:0]crop=17:33:0:0:exact=1[color];[0:1]crop=17:33:0:0:exact=1[alpha];\
+            "[0:0]null,crop=17:33:0:0:exact=1[color];[0:1]null,crop=17:33:0:0:exact=1[alpha];\
             [color][alpha]alphamerge"
         );
         assert_eq!((picture.width, picture.height), (17, 33));

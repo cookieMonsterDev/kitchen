@@ -1,4 +1,4 @@
-use bytes::Bytes;
+use std::sync::Arc;
 
 use crate::{
     codes::Disconnect,
@@ -46,7 +46,8 @@ impl Wire {
 /// Bytes that are ready to be sent: a message with what its transport puts around it.
 #[derive(Clone, Debug)]
 pub struct Frame {
-    bytes: Bytes,
+    /// One block of memory, also when several shards share it.
+    bytes: Arc<[u8]>,
     /// Whether the client has asked for it with a command.
     is_reply: bool,
 }
@@ -63,12 +64,13 @@ impl Frame {
         buffer.extend_from_slice(before);
         wire.encoding().write_reply(reply, &mut buffer)?;
         buffer.extend_from_slice(after);
+        // Many small frames may wait for a client, so each gets only the memory that it needs. To copy
+        // it costs less than to shrink the buffer.
         let bytes = match wire {
-            Wire::WebSocketJson => websocket_frame(OpCode::Text, buffer),
-            Wire::WebSocketProtobuf => websocket_frame(OpCode::Binary, buffer),
+            Wire::WebSocketJson => websocket_frame(OpCode::Text, &mut buffer),
+            Wire::WebSocketProtobuf => websocket_frame(OpCode::Binary, &mut buffer),
             Wire::HttpStreamJson | Wire::HttpStreamProtobuf | Wire::SseJson => {
-                buffer.shrink_to_fit();
-                buffer.into()
+                buffer.as_slice().into()
             }
         };
         let is_reply = reply.id != 0;
@@ -77,8 +79,9 @@ impl Frame {
 
     /// A control frame of WebSocket.
     pub fn control(op_code: OpCode, payload: &[u8]) -> Self {
+        let mut buffer = [&[0; MAX_HEADER_LEN], payload].concat();
         Self {
-            bytes: websocket_frame(op_code, [&[0; MAX_HEADER_LEN], payload].concat()),
+            bytes: websocket_frame(op_code, &mut buffer),
             is_reply: false,
         }
     }
@@ -99,7 +102,7 @@ impl Frame {
         Self::reply(wire, &push.into()).expect("a disconnect has no payload")
     }
 
-    pub fn as_bytes(&self) -> &Bytes {
+    pub fn as_bytes(&self) -> &Arc<[u8]> {
         &self.bytes
     }
 
@@ -109,21 +112,19 @@ impl Frame {
 }
 
 /// Takes a message with room for the longest header in front of it.
-fn websocket_frame(op_code: OpCode, mut buffer: Vec<u8>) -> Bytes {
+fn websocket_frame(op_code: OpCode, buffer: &mut [u8]) -> Arc<[u8]> {
     let mut header = [0; MAX_HEADER_LEN];
     let header_len = websocket::write_header(op_code, buffer.len() - MAX_HEADER_LEN, &mut header);
     let start = MAX_HEADER_LEN - header_len;
     buffer[start..MAX_HEADER_LEN].copy_from_slice(&header[..header_len]);
-    // Many small frames may wait for a client, and each would keep the room it did not need.
-    buffer.shrink_to_fit();
-    Bytes::from(buffer).slice(start..)
+    buffer[start..].into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn frame(wire: Wire) -> Bytes {
+    fn frame(wire: Wire) -> Arc<[u8]> {
         let reply = Reply {
             id: 1,
             ..Reply::default()
@@ -140,7 +141,7 @@ mod tests {
             (Wire::HttpStreamProtobuf, b"\x02\x08\x01"),
             (Wire::SseJson, b"data: {\"id\":1}\n\n"),
         ] {
-            assert_eq!(frame(wire), bytes, "{wire:?}");
+            assert_eq!(&*frame(wire), bytes, "{wire:?}");
         }
     }
 
@@ -151,9 +152,12 @@ mod tests {
                 .as_bytes()
                 .clone()
         };
-        assert_eq!(bytes(Wire::WebSocketProtobuf), b"\x88\x07\x0D\xAEstale"[..]);
         assert_eq!(
-            bytes(Wire::SseJson),
+            *bytes(Wire::WebSocketProtobuf),
+            b"\x88\x07\x0D\xAEstale"[..]
+        );
+        assert_eq!(
+            *bytes(Wire::SseJson),
             b"data: {\"push\":{\"disconnect\":{\"code\":3502,\"reason\":\"stale\"}}}\n\n"[..]
         );
     }

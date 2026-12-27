@@ -11,9 +11,12 @@ use jiff::Timestamp;
 use sqlx::{Executor, Row};
 
 use super::{
-    CreateOutcome, Engine, JobWork, Leased, RetryOutcome, Store, StoreError, WaitingLimits, Worker,
+    ANSWER_TIMEOUT, CreateOutcome, DeletedUpload, Deletion, DeletionEnd, Engine, JobWork, Leased,
+    RetryOutcome, Store, StoreError, WaitingLimits, Worker,
+    deletions::TAKE_DELETIONS,
     engine::UNTESTED_IDLE_TIME,
     jobs::TAKE_JOBS,
+    queues::PENDING_EVENTS,
     run_on,
     testing::{CheckReason, TestDatabase, new_job},
     uploads::{DUE_CHECKS, MAX_KEYS_OF_FILE, REQUEST_CHECK, of_keys},
@@ -24,7 +27,7 @@ use crate::{
         Metadata, Multipart, NewEvent, NewUpload, Output, Rejection, Upload, UploadStatus, new_id,
     },
     testing::{self, LEASE, NO_LIMITS, file},
-    webhooks::job_events,
+    webhooks::{job_events, upload_event},
 };
 
 fn new_upload(key: &str) -> NewUpload {
@@ -118,6 +121,19 @@ async fn gives_up_a_connection_that_gets_no_answer() {
         tokio::task::yield_now().await;
     }
     store.ping().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_ends_a_read_when_the_node_gives_up() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    if store.engine != Engine::Postgres {
+        return;
+    }
+    let query = "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'";
+    let query = sqlx::query_scalar::<_, String>(query);
+    let limit = query.fetch_one(&store.reader).await.unwrap();
+    assert_eq!(limit, ANSWER_TIMEOUT.as_millis().to_string());
 }
 
 /// Ends all connections of the nodes, like a server that restarts.
@@ -395,8 +411,12 @@ async fn create_expired(store: &Store, key: &str) -> String {
 
 /// Another request for the same bucket key.
 fn second_upload(key: &str) -> NewUpload {
+    second_upload_of(key, "second")
+}
+
+fn second_upload_of(key: &str, idempotency_key: &str) -> NewUpload {
     NewUpload {
-        idempotency_key: "second".to_owned(),
+        idempotency_key: idempotency_key.to_owned(),
         ..new_upload(key)
     }
 }
@@ -508,7 +528,7 @@ async fn keeps_a_rejected_key_until_its_file_is_deleted() {
     let next_deletion_at = Some(Timestamp::now());
     assert!(
         store
-            .finish_deletion(&deletion.lease, next_deletion_at)
+            .record_file_deleted(&deletion.lease, next_deletion_at)
             .await
             .unwrap()
     );
@@ -522,7 +542,7 @@ async fn keeps_a_rejected_key_until_its_file_is_deleted() {
         "a running deletion could remove the new file"
     );
     store
-        .finish_deletion(&second_deletion.lease, None)
+        .record_file_deleted(&second_deletion.lease, None)
         .await
         .unwrap();
     assert!(matches!(
@@ -716,6 +736,12 @@ fn checks_of(bucket: &str) -> Worker {
     }
 }
 
+fn deletions_of(bucket: &str) -> Worker {
+    Worker::Deletions {
+        bucket: bucket.to_owned(),
+    }
+}
+
 fn jobs_of(bucket: &str, class: JobClass) -> Worker {
     Worker::Jobs {
         bucket: bucket.to_owned(),
@@ -723,17 +749,21 @@ fn jobs_of(bucket: &str, class: JobClass) -> Worker {
     }
 }
 
-/// Runs `change`, and returns its result with the workers that it wakes.
-async fn woken_by<T>(store: &Store, change: impl Future<Output = T>) -> (T, Vec<Worker>) {
-    let workers = [
+fn workers() -> [Worker; 7] {
+    [
         checks_of("photos"),
         checks_of("videos"),
         jobs_of("photos", JobClass::Image),
         jobs_of("photos", JobClass::Video),
         jobs_of("videos", JobClass::Image),
         Worker::Deliveries,
-    ];
-    let waiting = workers.map(|worker| {
+        deletions_of("photos"),
+    ]
+}
+
+/// Runs `change`, and returns its result with the workers that it wakes.
+async fn woken_by<T>(store: &Store, change: impl Future<Output = T>) -> (T, Vec<Worker>) {
+    let waiting = workers().map(|worker| {
         let wanted = store.wanted(worker.clone()).notified_owned();
         (worker, wanted)
     });
@@ -1534,4 +1564,474 @@ async fn finds_due_jobs_through_the_index() {
     assert!(expected.iter().all(|part| plan.contains(part)), "{plan}");
     let others = ["SCAN", "TEMP", "Seq Scan", "Sort"];
     assert!(!others.iter().any(|part| plan.contains(part)), "{plan}");
+}
+
+async fn delete(store: &Store, id: &str) -> DeletedUpload {
+    store.delete(id).await
+}
+
+async fn take_deletion(store: &Store) -> Option<Leased<Deletion>> {
+    let taken = store.take_deletions("photos", 10, LEASE).await;
+    let mut taken = taken.unwrap();
+    assert!(taken.len() <= 1);
+    taken.pop()
+}
+
+fn kinds(events: Vec<Event>) -> Vec<String> {
+    events.into_iter().map(|event| event.kind).collect()
+}
+
+#[tokio::test]
+async fn cancels_a_waiting_upload_and_frees_its_place() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let upload = new_upload("a.png");
+    create(&store, &upload).await;
+    let (deleted, woken) = woken_by(&store, delete(&store, &upload.id)).await;
+    assert_eq!(woken, [checks_of("photos"), Worker::Deliveries]);
+    assert!(!deleted.is_done);
+    let cancelled = deleted.upload;
+    assert_eq!(cancelled.status, UploadStatus::Rejected);
+    assert_eq!(cancelled.rejection.unwrap().code, "cancelled");
+    assert!(cancelled.deleted_at.is_some());
+    assert_eq!(cancelled.finished_at, cancelled.deleted_at);
+
+    let only_one = WaitingLimits {
+        per_api_key: 1,
+        per_owner: 1,
+    };
+    let other = store.create_upload(new_upload("b.png"), only_one).await;
+    assert!(matches!(other.unwrap(), CreateOutcome::Created(_)));
+    let second = second_upload("a.png");
+    assert!(matches!(
+        create(&store, &second).await,
+        CreateOutcome::KeyTaken
+    ));
+
+    // A signal does not bring it back, and repeating the request changes nothing.
+    store.request_check("web", &upload.id).await.unwrap();
+    let (repeated, woken) = woken_by(&store, delete(&store, &upload.id)).await;
+    assert!(woken.is_empty());
+    assert!(!repeated.is_done);
+    assert_eq!(repeated.upload.deleted_at, cancelled.deleted_at);
+    let deletion = take_one(&store, CheckReason::Signal).await;
+    assert_eq!(deletion.item.status, UploadStatus::Rejected);
+    let recorded = store.record_file_deleted(&deletion.lease, Some(Timestamp::now()));
+    assert!(recorded.await.unwrap());
+    assert!(delete(&store, &upload.id).await.is_done);
+    let (_, events) = read(&store, &upload.id).await;
+    assert_eq!(kinds(events), ["upload.rejected"]);
+    assert!(matches!(
+        create(&store, &second).await,
+        CreateOutcome::Created(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_running_check_cannot_complete_a_cancelled_upload() {
+    let database = TestDatabase::new();
+    let nodes = [database.open().await, database.open().await];
+    let upload = new_upload("a.png");
+    create(&nodes[0], &upload).await;
+    let lease_duration = Duration::from_millis(300);
+    let check = nodes[0].take_checks("photos", 1, 1, lease_duration).await;
+    let check = check.unwrap().scheduled.pop().unwrap();
+    delete(&nodes[1], &upload.id).await;
+
+    let events = vec![event(EventType::UploadCompleted)];
+    let file = file();
+    let completed = nodes[0].complete_upload(&check.lease, &file, vec![], events);
+    assert!(!completed.await.unwrap());
+    let renewed = nodes[0].renew_lease(&check.lease, LEASE);
+    assert!(!renewed.await.unwrap());
+    // It may be joining the parts, so its lease has to end first.
+    assert!(take(&nodes[1], CheckReason::Signal).await.is_empty());
+    tokio::time::sleep(lease_duration).await;
+    take_one(&nodes[1], CheckReason::Signal).await;
+}
+
+/// The file that is at its key now was not there when it expired.
+#[tokio::test]
+async fn cancels_an_expired_upload_without_deleting_a_file() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let id = create_expired(&store, "a.png").await;
+    let other_id = create_expired(&store, "b.png").await;
+    create(&store, &second_upload("b.png")).await;
+    take_one(&store, CheckReason::Schedule).await;
+    // A signal has started a check of the first one.
+    store.request_check("web", &id).await.unwrap();
+    let check = take_one(&store, CheckReason::Signal).await;
+    store.request_check("web", &id).await.unwrap();
+
+    // The key of the other one has passed to a newer upload.
+    for id in [&id, &other_id] {
+        let (deleted, woken) = woken_by(&store, delete(&store, id)).await;
+        assert!(deleted.is_done);
+        assert_eq!(woken, [Worker::Deliveries]);
+        assert_eq!(deleted.upload.status, UploadStatus::Rejected);
+        assert_eq!(deleted.upload.rejection.unwrap().code, "cancelled");
+        assert_eq!(deleted.upload.finished_at, deleted.upload.deleted_at);
+        store.request_check("web", id).await.unwrap();
+        assert!(delete(&store, id).await.is_done);
+        let (_, events) = read(&store, id).await;
+        assert_eq!(kinds(events), ["upload.expired", "upload.rejected"]);
+    }
+    let events = vec![event(EventType::UploadCompleted)];
+    let file = file();
+    let completed = store.complete_upload(&check.lease, &file, vec![], events);
+    assert!(!completed.await.unwrap());
+    assert!(take(&store, CheckReason::Signal).await.is_empty());
+    let next = create(&store, &second_upload_of("a.png", "third")).await;
+    assert!(matches!(next, CreateOutcome::Created(_)));
+}
+
+/// Its file was moved away, so the key was free.
+#[tokio::test]
+async fn deletes_no_file_of_a_newer_upload() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let upload = new_upload("a.png");
+    create(&store, &upload).await;
+    let check = take_one(&store, CheckReason::Schedule).await;
+    let rejection = Rejection {
+        code: "size_mismatch".to_owned(),
+        message: "too small".to_owned(),
+    };
+    let rejected = event(EventType::UploadRejected);
+    let rejected = store.reject_upload(&check.lease, &rejection, false, rejected);
+    assert!(rejected.await.unwrap());
+    let next = create(&store, &second_upload("a.png")).await;
+    assert!(matches!(next, CreateOutcome::Created(_)));
+
+    let deleted = delete(&store, &upload.id).await;
+    assert!(deleted.is_done);
+    assert!(deleted.upload.deleted_at.is_some());
+    assert_eq!(deleted.upload.rejection, Some(rejection));
+    assert!(take(&store, CheckReason::Signal).await.is_empty());
+}
+
+#[tokio::test]
+async fn deletes_a_rejected_file_that_was_kept() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let upload = new_upload("a.png");
+    create(&store, &upload).await;
+    let check = take_one(&store, CheckReason::Schedule).await;
+    let rejection = Rejection {
+        code: "size_mismatch".to_owned(),
+        message: "too small".to_owned(),
+    };
+    let rejected = event(EventType::UploadRejected);
+    let rejected = store.reject_upload(&check.lease, &rejection, false, rejected);
+    assert!(rejected.await.unwrap());
+
+    let finished_at = read(&store, &upload.id).await.0.finished_at;
+    let deleted = delete(&store, &upload.id).await;
+    assert!(!deleted.is_done);
+    assert_eq!(deleted.upload.rejection, Some(rejection));
+    assert_eq!(deleted.upload.finished_at, finished_at);
+    let deletion = take_one(&store, CheckReason::Signal).await;
+    assert!(deletion.item.deleted_at.is_some());
+    let recorded = store.record_file_deleted(&deletion.lease, None);
+    assert!(recorded.await.unwrap());
+    assert!(delete(&store, &upload.id).await.is_done);
+    let (_, events) = read(&store, &upload.id).await;
+    assert_eq!(kinds(events), ["upload.rejected"]);
+}
+
+/// The first deletion is still to come, or only the second one.
+#[tokio::test]
+async fn leaves_the_deletion_of_a_rejected_file_as_it_is() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let upload = new_upload("a.png");
+    create(&store, &upload).await;
+    let check = take_one(&store, CheckReason::Schedule).await;
+    let rejection = Rejection {
+        code: "size_mismatch".to_owned(),
+        message: "too small".to_owned(),
+    };
+    let rejected = event(EventType::UploadRejected);
+    let rejected = store.reject_upload(&check.lease, &rejection, true, rejected);
+    assert!(rejected.await.unwrap());
+
+    let deletion = take_one(&store, CheckReason::Signal).await;
+    let deleted = delete(&store, &upload.id).await;
+    assert!(!deleted.is_done);
+    assert!(deleted.upload.deleted_at.is_some());
+    let next = Some(Timestamp::now());
+    let recorded = store.record_file_deleted(&deletion.lease, next);
+    assert!(recorded.await.unwrap(), "it keeps its lease");
+    let repeated = delete(&store, &upload.id).await;
+    assert!(repeated.is_done);
+    assert_eq!(repeated.upload.deleted_at, deleted.upload.deleted_at);
+    take_one(&store, CheckReason::Schedule).await;
+}
+
+#[tokio::test]
+async fn deletes_only_uploads_of_the_same_api_key() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let upload_id = upload_with_jobs(&store, "a.png", &[]).await;
+    for (api_key_id, id) in [("other", &*upload_id), ("web", "upl_unknown")] {
+        let deleted = store.delete_upload(api_key_id, id, LEASE, upload_event);
+        assert!(deleted.await.unwrap().is_none());
+    }
+    assert!(take_deletion(&store).await.is_none());
+}
+
+#[tokio::test]
+async fn ends_the_jobs_of_a_deleted_upload() {
+    let database = TestDatabase::new();
+    let nodes = [database.open().await, database.open().await];
+    let store = &nodes[0];
+    let upload_id = upload_with_jobs(store, "a.png", &["done", "running", "waiting"]).await;
+    let taken = store.take_jobs("photos", JobClass::Image, 2, LEASE).await;
+    let [done, running] = taken.unwrap().try_into().unwrap();
+    assert!(finish(store, &done, Ok(vec![output()])).await);
+
+    let started_at = Timestamp::now();
+    let requests = (0..6).map(|number| delete(&nodes[number % 2], &upload_id));
+    let deleted = futures_util::future::join_all(requests).await;
+    assert!(deleted.iter().all(|deleted| !deleted.is_done));
+    let upload = &deleted[0].upload;
+    assert_eq!(upload.status, UploadStatus::Completed);
+    assert!(upload.deleted_at.is_some());
+
+    assert!(!finish(store, &running, Ok(vec![output()])).await);
+    assert!(take_jobs(store, LEASE).await.is_empty());
+    let (jobs, _) = jobs_and_events(store, &upload_id).await;
+    for job in jobs {
+        let code = job.error.map(|error| error.code);
+        let (status, expected) = if job.id == done.item.id {
+            (JobStatus::Completed, None)
+        } else {
+            let retried = store.retry_job("web", &job.id).await.unwrap();
+            assert!(matches!(retried, RetryOutcome::UploadDeleted));
+            (JobStatus::Failed, Some("upload_deleted"))
+        };
+        assert_eq!((job.status, code.as_deref()), (status, expected));
+    }
+
+    // Until the running job has noticed, it may store outputs.
+    assert!(take_deletion(store).await.is_none());
+    let due_at = due_at_of_deletion(store, &upload_id).await;
+    assert!(due_at >= started_at.as_millisecond() + LEASE.as_millis() as i64);
+}
+
+async fn due_at_of_deletion(store: &Store, id: &str) -> i64 {
+    let query = sqlx::query_scalar("SELECT due_at FROM deletions WHERE id = $1");
+    query.bind(id).fetch_one(&store.reader).await.unwrap()
+}
+
+/// Its node had lost the database, but not the bucket.
+#[tokio::test]
+async fn waits_for_a_job_whose_lease_is_over_but_not_taken() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let upload_id = upload_with_jobs(&store, "a.png", &["web"]).await;
+    let running = take_jobs(&store, Duration::from_millis(1)).await;
+    assert_eq!(running.len(), 1);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let started_at = Timestamp::now();
+    delete(&store, &upload_id).await;
+    let due_at = due_at_of_deletion(&store, &upload_id).await;
+    assert!(due_at >= started_at.as_millisecond() + LEASE.as_millis() as i64);
+}
+
+#[tokio::test]
+async fn reports_a_deletion_once_and_keeps_the_key() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let upload_id = upload_with_jobs(&store, "a.png", &["web"]).await;
+    let (_, woken) = woken_by(&store, delete(&store, &upload_id)).await;
+    assert_eq!(woken, [deletions_of("photos")]);
+    let unfinished = async || store.unfinished_uploads().await.unwrap();
+    assert_eq!(unfinished().await, [("photos".to_owned(), 1)]);
+
+    let deletion = take_deletion(&store).await.unwrap();
+    let end =
+        async |lease, event, next| store.end_deletion(lease, event, next, LEASE).await.unwrap();
+    let deleted = || Some(event(EventType::UploadDeleted));
+    let next = Some(Timestamp::now());
+    let (ended, woken) = woken_by(&store, end(&deletion.lease, deleted(), next)).await;
+    assert_eq!(ended, DeletionEnd::Recorded);
+    assert_eq!(woken, [Worker::Deliveries]);
+    let repeated = end(&deletion.lease, deleted(), next).await;
+    assert_eq!(repeated, DeletionEnd::LeaseLost);
+    assert!(delete(&store, &upload_id).await.is_done);
+
+    let last = take_deletion(&store).await.unwrap();
+    assert!(last.item.is_reported);
+    assert_eq!(end(&last.lease, None, None).await, DeletionEnd::Recorded);
+    assert!(take_deletion(&store).await.is_none());
+    assert!(unfinished().await.is_empty());
+    assert!(delete(&store, &upload_id).await.is_done);
+
+    let (_, events) = jobs_and_events(&store, &upload_id).await;
+    assert_eq!(events, ["upload.completed", "upload.deleted"]);
+    let taken = create(&store, &second_upload("a.png")).await;
+    assert!(matches!(taken, CreateOutcome::KeyTaken));
+    let repeated = create(&store, &new_upload("a.png")).await;
+    assert!(matches!(repeated, CreateOutcome::Repeated(_)));
+}
+
+#[tokio::test]
+async fn an_older_node_neither_ends_a_deletion_nor_leaves_outputs_behind() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let upload_id = upload_with_jobs(&store, "a.png", &["web"]).await;
+    delete(&store, &upload_id).await;
+    // It takes everything that is due in the tables that it knows.
+    assert!(take(&store, CheckReason::Signal).await.is_empty());
+    assert!(take(&store, CheckReason::Schedule).await.is_empty());
+
+    let deletion = take_deletion(&store).await.unwrap();
+    // It does not know that the upload was deleted.
+    store.restart_jobs().await;
+    let running = take_job(&store).await;
+    let deleted = || Some(event(EventType::UploadDeleted));
+    let ended = store.end_deletion(&deletion.lease, deleted(), None, LEASE);
+    assert_eq!(ended.await.unwrap(), DeletionEnd::Repeated);
+    assert!(!finish(&store, &running, Ok(vec![output()])).await);
+    assert!(
+        take_deletion(&store).await.is_none(),
+        "until its lease ends"
+    );
+    assert!(!delete(&store, &upload_id).await.is_done);
+    let (_, events) = jobs_and_events(&store, &upload_id).await;
+    assert_eq!(events, ["upload.completed"]);
+}
+
+#[tokio::test]
+async fn finds_due_deletions_through_the_index() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let plan = query_plan(&store, TAKE_DELETIONS).await;
+    let expected: &[_] = match store.engine {
+        Engine::Sqlite => &["INDEX deletions_queue (bucket=? AND due_at<?)"],
+        Engine::Postgres => &["deletions_queue", "((bucket = $3) AND (due_at <= $4))"],
+    };
+    assert!(expected.iter().all(|part| plan.contains(part)), "{plan}");
+    let others = ["SCAN", "TEMP", "Seq Scan", "Sort"];
+    assert!(!others.iter().any(|part| plan.contains(part)), "{plan}");
+}
+
+/// The sizes of the queues that are not empty.
+async fn queue_sizes(store: &Store) -> Vec<(Worker, u64)> {
+    let mut sizes = Vec::new();
+    for worker in workers() {
+        let state = store.queue_state(&worker).await.unwrap();
+        if state.size > 0 {
+            sizes.push((worker, state.size));
+        } else {
+            assert_eq!(state.oldest_age, Duration::ZERO);
+        }
+    }
+    sizes
+}
+
+#[tokio::test]
+async fn measures_the_work_that_is_due_and_not_taken() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    assert_eq!(queue_sizes(&store).await, []);
+
+    let now = Timestamp::now();
+    let first_checks = [
+        ("photos", "old.png", now - Duration::from_secs(90)),
+        ("photos", "new.png", now - Duration::from_secs(5)),
+        ("photos", "later.png", now + Duration::from_secs(90)),
+        ("videos", "other.png", now),
+    ];
+    for (bucket, key, first_check_at) in first_checks {
+        let upload = NewUpload {
+            bucket: bucket.to_owned(),
+            first_check_at,
+            ..new_upload(key)
+        };
+        create(&store, &upload).await;
+    }
+    let sizes = |photos| [(checks_of("photos"), photos), (checks_of("videos"), 1)];
+    assert_eq!(queue_sizes(&store).await, sizes(2));
+    let state = store.queue_state(&checks_of("photos")).await.unwrap();
+    let age = state.oldest_age.as_secs();
+    assert!((90..100).contains(&age), "{age}");
+
+    // What is taken leaves the queue, and comes back when its lease ends.
+    let check = store.take_checks("photos", 1, 1, LEASE).await.unwrap();
+    let lease = &check.scheduled[0].lease;
+    assert_eq!(queue_sizes(&store).await, sizes(1));
+    store.renew_lease(lease, Duration::ZERO).await.unwrap();
+    assert_eq!(queue_sizes(&store).await, sizes(2));
+
+    // What waits for another try is not due.
+    let next = Some(now + Duration::from_secs(60));
+    assert!(store.postpone_check(lease, next).await.unwrap());
+    assert_eq!(queue_sizes(&store).await, sizes(1));
+}
+
+#[tokio::test]
+async fn measures_jobs_deletions_and_all_events_that_are_not_delivered() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let upload_id = upload_with_jobs(&store, "a.png", &["web", "small"]).await;
+    let image_jobs = jobs_of("photos", JobClass::Image);
+    let expected = [(image_jobs, 2), (Worker::Deliveries, 1)];
+    assert_eq!(queue_sizes(&store).await, expected);
+    assert_eq!(store.pending_events().await.unwrap(), 1);
+
+    for job in take_jobs(&store, LEASE).await {
+        assert!(finish(&store, &job, Ok(vec![])).await);
+    }
+    delete(&store, &upload_id).await;
+    let events = store.pending_events().await.unwrap();
+    let deletion = [(deletions_of("photos"), 1)];
+    let expected = [(Worker::Deliveries, events), deletion[0].clone()];
+    assert_eq!(queue_sizes(&store).await, expected);
+
+    // While they are sent, and between two tries, they are pending, but not due.
+    let taken = store.take_deliveries(100, LEASE).await.unwrap();
+    assert_eq!(taken.len() as u64, events);
+    assert_eq!(queue_sizes(&store).await, deletion);
+    assert_eq!(store.pending_events().await.unwrap(), events);
+    let next = Some(Timestamp::now() + Duration::from_secs(60));
+    for delivery in &taken {
+        let undelivered = store.record_undelivered(&delivery.lease, "status 500".into(), next);
+        assert!(undelivered.await.unwrap());
+    }
+    assert_eq!(queue_sizes(&store).await, deletion);
+    assert_eq!(store.pending_events().await.unwrap(), events);
+}
+
+#[tokio::test]
+async fn measures_the_waiting_work_through_the_indexes() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let checks = "uploads_check_queue (bucket=? AND check_requested=? AND due_at<?)";
+    let jobs = "jobs_queue (bucket=? AND class=? AND due_at<?)";
+    let queries = [
+        (checks_of("photos").queue().2, checks),
+        (jobs_of("photos", JobClass::Image).queue().2, jobs),
+        (
+            deletions_of("photos").queue().2,
+            "deletions_queue (bucket=? AND due_at<?)",
+        ),
+        (Worker::Deliveries.queue().2, "events_queue (due_at<?)"),
+        (PENDING_EVENTS, "events_queue (due_at>?)"),
+    ];
+    for (query, search) in queries {
+        let plan = query_plan(&store, query).await;
+        let is_expected = match store.engine {
+            Engine::Sqlite => plan.contains(&format!("COVERING INDEX {search}")),
+            // Without rows, it need not choose to read the index alone. A condition that the index
+            // does not cover would be a filter.
+            Engine::Postgres => {
+                let index = search.split(' ').next().unwrap();
+                plan.contains(index) && !plan.contains("Filter") && !plan.contains("Seq Scan")
+            }
+        };
+        assert!(is_expected, "{query}: {plan}");
+    }
 }
