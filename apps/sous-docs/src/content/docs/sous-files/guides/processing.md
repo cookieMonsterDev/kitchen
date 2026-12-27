@@ -1,10 +1,10 @@
 ---
 title: Processing
-description: Recipes that make thumbnails, convert images, video and audio, and prepare video for streaming.
+description: Recipes that make thumbnails, convert images, video and audio, prepare video for streaming, and find out dimensions and duration.
 order: 3
 ---
 
-sous-files can run jobs on a verified file with ffmpeg, and stores what they make in the same bucket. It makes thumbnails, converts images, video and audio, and prepares video for streaming.
+sous-files can run jobs on a verified file with ffmpeg, and stores what they make in the same bucket. It makes thumbnails, converts images, video and audio, and prepares video for streaming. It can also only [find out](#only-examine-files) the dimensions, duration and codecs of a file.
 
 ## Turn it on
 
@@ -79,7 +79,7 @@ A node refuses to start when a recipe asks for something that cannot work, for e
 | Field | Meaning |
 | --- | --- |
 | `name` | Required and unique in the recipe, with the same characters as above. It is part of the [output names](#outputs) |
-| `kind` | `thumbnail`, `convert` or `hls` |
+| `kind` | `thumbnail`, `convert`, `hls` or `probe` |
 | `format` | For `thumbnail` and `convert`: the [format](#conversions) to make |
 | `sizes` | For `thumbnail`: 1 to 10 different numbers from 16 to 8192 |
 | `resolutions` | For `hls`: 1 to 6 different numbers from 144 to 2160 |
@@ -89,6 +89,27 @@ All fields of a kind are required, and it accepts no others.
 - **`thumbnail`** makes one image for each size. The size limits the longer side in pixels, and the shorter one follows. An image is never enlarged.
 - **`convert`** makes one file with the resolution of the original.
 - **`hls`** makes a [stream](#streaming) in several resolutions, between which a player changes with the speed of the connection.
+- **`probe`** makes no file, and only [examines](#only-examine-files) the original. It has no other fields.
+
+### Only examine files
+
+Every job that can read a file fills [`file.media`](../../reference/api/#read-an-upload) with its dimensions, duration and codecs. If you need nothing else, for example because your app shows the originals, use a `probe`:
+
+```toml
+[[recipe]]
+name = "inspect"
+match = ["image/*", "video/*", "audio/*"]
+
+[[recipe.job]]
+name = "media"
+kind = "probe"
+```
+
+It supports every type in the [table below](#conversions), stores nothing in the bucket, and its `outputs` are empty. In a recipe with other jobs it adds nothing to `file.media`.
+
+A probe also tells whether other jobs could use the file. It fails with `invalid_file` when the file is damaged or has a codec that is [not supported](#codecs), and with `limit_exceeded` when the file is beyond the [limits](#limits). A GIF has only the limits of an image, so its conversion to video can still fail with `limit_exceeded`. A probe decodes an image completely, but only the first frame of a GIF, the first readable picture of a video, and the first readable sound of an audio file. It does not notice damage after that, or in the sound of a video.
+
+With several nodes, [upgrade all of them](../hosting/#upgrade) before you add the first `probe` to the recipes.
 
 ## Conversions
 
@@ -143,7 +164,7 @@ A `thumbnail` has one of these formats, too.
 | `avif` | `.avif` | `image/avif` | Kept | 65,535 pixels |
 
 - **Animated GIFs** become a still image of their first frame, or a video. An animated WebP is refused as `invalid_file`.
-- **An image of a video** shows the frame at one tenth of the duration, because many videos begin with black. If that frame cannot be read, or takes too long to reach, it is the first one.
+- **An image of a video** shows the frame at one tenth of the duration, because many videos begin with black. If that frame cannot be read, it is the next one that can. If there is none, or the frame takes too long to reach, it is the first readable one of the video.
 - **Orientation** is applied, so an output needs no EXIF data to be shown upright.
 - **Metadata** such as EXIF, GPS position and camera is removed. The original keeps it.
 - **Colors** look as in the original, also for a photo in a wide color space. A photo in CMYK can come out too vivid. An HDR video gives images with normal colors (SDR).
@@ -244,6 +265,7 @@ A failed job does not affect the others or the upload, which stays `completed`. 
 - **Memory and time** are limited for each run of ffmpeg. The [table below](#what-a-video-needs) says what a video needs.
 - **Threads** are not. A large HEIC image needs about 200, so do not limit the container to fewer than 256 for each image job, for example with `--pids-limit`.
 - **Jobs at the same time** are limited for each node, separately for those that make images and those that make video or audio. A poster therefore never waits for an hour of encoding.
+- **A `probe`** runs next to the jobs that make images, with their memory and time. For a video or audio file it has the limits of a conversion for pixels, duration and frame rate, such as `SOUS_FILES_MAX_VIDEO_PIXELS`.
 - **Jobs of one owner** are not limited. Those of a bucket run in the order in which their files completed, and the [limits for waiting uploads](../../reference/configuration/#api-keys) do not count them. One owner with many long videos therefore delays the videos of all others. If you do not know your users, limit in your backend how much each of them may send.
 - **Memory of the machine:** ffmpeg can use up to `SOUS_FILES_IMAGE_JOBS` times `SOUS_FILES_IMAGE_MEMORY_BYTES` plus `SOUS_FILES_VIDEO_JOBS` times `SOUS_FILES_VIDEO_MEMORY_BYTES`, in addition to the memory of the node itself. With the defaults that is 9 GiB, but only while it converts two images of 50 megapixels and a 4K video at once. If your machine has less, lower one of the limits: a node that runs out of memory is stopped by the system.
 

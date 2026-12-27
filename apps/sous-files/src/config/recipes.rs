@@ -93,7 +93,7 @@ fn resolve_job(entry: JobEntry, previous: &[RecipeJob]) -> Result<RecipeJob, Str
             MAX_RESOLUTIONS,
             MIN_RESOLUTION..=MAX_RESOLUTION,
         )?,
-        JobSpec::Convert { .. } => {}
+        JobSpec::Convert { .. } | JobSpec::Probe {} => {}
     }
     Ok(RecipeJob {
         name: entry.name,

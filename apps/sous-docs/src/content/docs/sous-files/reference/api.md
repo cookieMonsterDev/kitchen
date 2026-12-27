@@ -246,12 +246,12 @@ A rejection has one of these codes:
 | `checksum_mismatch` | The file has another SHA-256 checksum |
 | `unreadable` | The client archived the file, encrypted it with a key of its own, let the provider copy it from another place and the copy was not finished, or gave it a time at which it disappears. This is possible only at [Azure](../../providers/azure-blob-storage/#what-differs-from-s3) |
 
-`file.media` is `null` until a job has examined the file, so it stays `null` without a recipe. `width` and `height` are those of the image as it is displayed. The other fields are `null` for a still image. An animated GIF has a duration and the video codec `gif`.
+`file.media` is `null` until a job has examined the file, so it stays `null` without a recipe. A [`probe`](../../guides/processing/#only-examine-files) is a job that does only that. `width` and `height` are those of the image as it is displayed. The other fields are `null` for a still image. An animated GIF has a duration and the video codec `gif`.
 
 | `status` of a job | Meaning |
 | --- | --- |
 | `pending` | Waiting, running, or waiting for its next attempt |
-| `completed` | Its `outputs` are in the bucket |
+| `completed` | Its `outputs` are in the bucket. A `probe` has none, so the list is empty |
 | `failed` | It is not tried again by itself. `error` has a [`code`](../../guides/processing/#failures) and a `message` |
 
 An event is `pending` until your endpoint accepts it (`delivered`) or the retries end (`failed`).

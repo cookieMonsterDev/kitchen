@@ -83,7 +83,7 @@ To send to several services, or to one that accepts another format, put an [Open
 
 | Outcome of a job | Meaning |
 | --- | --- |
-| `completed` | The outputs are in the bucket |
+| `completed` | The outputs are in the bucket, if the job makes any |
 | `failed` | The job has ended without outputs |
 | `retried` | ffmpeg failed. Another attempt follows |
 | `postponed` | The bucket or the node failed. The job is repeated, and this attempt does not count |

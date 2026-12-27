@@ -83,12 +83,16 @@ One entry of a recipe applied to one upload, such as its thumbnails or a convers
 _Avoid_: task, step
 
 **Class**:
-The jobs that share one limit for running ffmpeg: those that make images, or those that make video or audio.
+The jobs that share one limit for running ffmpeg: those that make images or only examine a file, or those that make video or audio.
 _Avoid_: queue, type
 
 **Attempt**:
 One try at running a job, counted before the work starts. It is given back when the bucket or the node could not do its part.
 _Avoid_: run, execution
+
+**Probe**:
+A job that makes no outputs, and only finds out the media of a file and whether other jobs could use it.
+_Avoid_: inspection, check (which looks for the file of an upload)
 
 **Output**:
 A file a job stores in the bucket.

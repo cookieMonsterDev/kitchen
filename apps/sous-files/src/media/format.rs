@@ -200,6 +200,7 @@ impl InputFormat {
                 format: OutputFormat::Audio(_),
             } => matches!(self.kind(), Video | Audio),
             JobSpec::Hls { .. } => self.kind() == Video,
+            JobSpec::Probe {} => true,
         }
     }
 }
@@ -329,13 +330,14 @@ mod tests {
             JobSpec::Hls {
                 resolutions: vec![720],
             },
+            JobSpec::Probe {},
         ];
         for format in InputFormat::ALL {
             let expected = match format.kind() {
-                InputKind::Still => [true, true, false, false, false],
-                InputKind::Animation => [true, true, true, false, false],
-                InputKind::Video => [true; 5],
-                InputKind::Audio => [false, false, false, true, false],
+                InputKind::Still => [true, true, false, false, false, true],
+                InputKind::Animation => [true, true, true, false, false, true],
+                InputKind::Video => [true; 6],
+                InputKind::Audio => [false, false, false, true, false, true],
             };
             let supported = specs.each_ref().map(|spec| format.supports(spec));
             assert_eq!(supported, expected, "{format:?}");
