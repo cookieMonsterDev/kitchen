@@ -56,9 +56,7 @@ impl CreateRequest {
                  no segment that is empty, . or .., or ends in .outputs",
             )));
         }
-        // HTTP clients trim header values, and the presigned URL would then not match.
-        let is_trimmed = self.content_type.trim() == self.content_type;
-        if !is_trimmed || content_type::essence(&self.content_type).is_none() {
+        if !is_content_type(&self.content_type) {
             return Err(ApiError::invalid_request(
                 "content_type must look like image/png",
             ));
@@ -157,6 +155,11 @@ fn is_valid_key(key: &str) -> bool {
         })
 }
 
+/// HTTP clients trim header values, and a signature of more than that would not match.
+pub fn is_content_type(text: &str) -> bool {
+    text.trim() == text && content_type::essence(text).is_some()
+}
+
 fn is_name(text: &str) -> bool {
     (1..=MAX_NAME_BYTES).contains(&text.len()) && !text.contains(char::is_control)
 }
@@ -211,6 +214,8 @@ mod tests {
                 "metadata",
                 json!({ "note": "two\nlines", "tags": [1, null] }),
             ),
+            // 8192 bytes as JSON, but far fewer characters
+            ("metadata", json!({ "note": "é".repeat(4090) + "n" })),
         ] {
             let result = request(field, value.clone()).validate();
             assert!(result.is_ok(), "{field} {value}: {result:?}");
@@ -242,7 +247,8 @@ mod tests {
             ("owner", json!("o".repeat(256))),
             ("external_id", json!("")),
             ("external_id", json!("7\n")),
-            ("metadata", json!({ "note": "n".repeat(8192) })),
+            // 8193 bytes as JSON
+            ("metadata", json!({ "note": "é".repeat(4091) })),
         ] {
             let error = request(field, value.clone()).validate().unwrap_err();
             let message = format!("{error:?}");

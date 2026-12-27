@@ -3,7 +3,8 @@ name: sous-files-recipes
 description: >
   Use when sous-files should process uploaded files: writing recipes in TOML for thumbnails and
   video posters, converting images (JPEG, PNG, WebP, AVIF), video (MP4, WebM) or audio (MP3, AAC,
-  Opus, FLAC, WAV), making HLS streams, choosing sizes, formats and limits, using the outputs in an
+  Opus, FLAC, WAV), making HLS streams, finding out the dimensions, duration and codecs of files
+  without making others (probe), choosing sizes, formats and limits, using the outputs in an
   app, or fixing failed jobs such as invalid_file, limit_exceeded, missing_track or
   conversion_failed.
 metadata:
@@ -78,6 +79,7 @@ A node with an invalid recipe does not start, and says which job is wrong.
 | `thumbnail` | `format`, `sizes`      | One image for each size. The size limits the longer side                  |
 | `convert`   | `format`               | One file in the resolution of the original                                |
 | `hls`       | `resolutions`          | A stream in several resolutions. A resolution limits the shorter side     |
+| `probe`     | none                   | No file. Only fills `file.media`, and refuses damaged or too large files  |
 
 | Input              | `thumbnail` | `convert` to                        | `hls` |
 | ------------------ | ----------- | ----------------------------------- | ----- |
@@ -85,6 +87,20 @@ A node with an invalid recipe does not start, and says which job is wrong.
 | GIF                | yes         | images, `mp4`, `webm`               | no    |
 | Video              | yes         | images, `mp4`, `webm`, all audio    | yes   |
 | Audio              | no          | `mp3`, `aac`, `opus`, `flac`, `wav` | no    |
+
+A `probe` reads all of these types. Use it when the app needs only dimensions, duration or codecs, for
+example to reserve space for originals. Every other job fills `file.media` too, so do not add a probe
+to them:
+
+```toml
+[[recipe]]
+name = "inspect"
+match = ["image/*", "video/*", "audio/*"]
+
+[[recipe.job]]
+name = "media"
+kind = "probe"
+```
 
 Nothing is ever enlarged. Quality is fixed, and metadata such as GPS positions is removed from
 outputs. The original keeps it, so do not show that to other users.
@@ -106,8 +122,8 @@ Outputs go to the same bucket, under names you can compute:
 | `hls`       | `ann/dog.mov.outputs/stream/master.m3u8`, with its files next to it  |
 
 `jobs[].outputs` in `job.completed` and `file.ready` has the keys with size, dimensions and
-duration. `file.media` has those of the original. Use an output only after its job has
-`"status": "completed"`.
+duration. `file.media` has those of the original. A completed `probe` has `"outputs": []`. Use an
+output only after its job has `"status": "completed"`.
 
 For a stream, give the player the URL of `master.m3u8`. Safari plays it directly; elsewhere use
 [hls.js](https://github.com/video-dev/hls.js). The player must be able to read the whole folder, so
@@ -115,8 +131,9 @@ a presigned URL for the playlist alone is not enough. Open only the folder of th
 through your backend or a CDN with signed cookies, and keep the bucket private. Many players start
 with the first resolution of the recipe, so begin with the one that most viewers can load at once.
 
-sous-files does not serve files and never deletes outputs. When you delete the original, delete
-everything under `<key>.outputs/` too.
+Every other output can have a presigned download URL: send its key as `output_key` to
+`POST /v1/uploads/{id}/download` (see `sous-files-uploads`). To delete the original with all its
+outputs, delete the upload with `DELETE /v1/uploads/{id}`.
 
 ### Set the limits
 
@@ -127,7 +144,7 @@ everything under `<key>.outputs/` too.
 | More conversions at the same time      | `SOUS_FILES_IMAGE_JOBS`, `SOUS_FILES_VIDEO_JOBS`                  |
 
 The machine needs memory for `IMAGE_JOBS × IMAGE_MEMORY_BYTES + VIDEO_JOBS × VIDEO_MEMORY_BYTES`,
-9 GiB with the defaults.
+12 GiB with the defaults.
 [Processing](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/processing/#what-a-video-needs) has measured times: an hour of 4K at 60
 frames per second takes 1.5 hours and more on 6 fast cores.
 
@@ -144,6 +161,7 @@ frames per second takes 1.5 hours and more on 6 fast cores.
 | `conversion_failed` | Too slow, out of memory, or ffmpeg gave up, three times. Look at the limits       |
 | `interrupted`       | The node died during the last attempt. Look at its memory                        |
 | `unavailable`       | The bucket, disk or ffmpeg failed for 24 hours. Fix it, then retry               |
+| `upload_deleted`    | The upload was deleted before the job ended. It cannot be retried                |
 
 Retry with `POST /v1/jobs/{id}/retry`. The upload stays `completed` when a job fails.
 
@@ -156,6 +174,10 @@ Retry with `POST /v1/jobs/{id}/retry`. The upload stays `completed` when a job f
   behind before the job has succeeded.
 - **HIGH — Renaming or removing a recipe or a job while uploads wait.** Uploads that need the
   recipe do not complete until it is back. Job names are part of the output keys.
+- **HIGH — Adding the first `probe` while some nodes still run an older version.** Those do not start
+  with it. Upgrade all nodes first, then change the recipes.
+- **MEDIUM — Taking a completed `probe` for proof that a whole recording is intact.** It decodes only
+  its first readable picture or sound.
 - **MEDIUM — Expecting old files to follow a changed recipe.** A job keeps the settings from the
   moment its upload completed. A retry uses them again.
 - **MEDIUM — `convert` to `mp4` for playback on slow connections.** That is one large file in full
@@ -166,7 +188,8 @@ Retry with `POST /v1/jobs/{id}/retry`. The upload stays `completed` when a job f
 
 - The node starts with the recipes, and `/health/ready` answers `200`.
 - An upload of each type you support shows the expected `recipe` in its answer.
-- `file.ready` arrives with every job `completed`, and the output keys exist in the bucket.
+- `file.ready` arrives with every job `completed`, and the output keys exist in the bucket. After a
+  `probe`, `file.media` is filled.
 - The app copes with a job that failed: it shows a placeholder.
 
 ## References

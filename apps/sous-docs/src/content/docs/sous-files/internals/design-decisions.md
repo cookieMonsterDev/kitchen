@@ -18,13 +18,13 @@ Choices that are not obvious from the code, with the reason for each.
 
 **With PostgreSQL, too, only one transaction writes at a time.** Each one first takes an advisory lock, for which all nodes queue. Everything that a transaction reads then stays true until it ends: the limits for waiting uploads, who holds a key, and which job of a file was the last. Without the lock, each of these would need locks of its own, and transactions that hold several writes would block each other. The price is [throughput](../../reference/performance/#postgresql), because every statement of a write is a round trip. A transaction takes no more writes after a quarter of a second, so that the turn of the next node comes soon.
 
-**Every transaction of a running node has a time limit.** A server that fails, or a network that drops everything, sends no error, and the system would wait for many minutes. A node gives up after 10 seconds and closes the connection. When a node disappears during a write, PostgreSQL ends its transaction after 5 seconds, so that the others can write.
+**Every transaction of a running node has a time limit.** A server that fails, or a network that drops everything, sends no error, and the system would wait for many minutes. A node gives up after 10 seconds and closes the connection. PostgreSQL would go on with a query, so it ends each statement of a read after the same time. When a node disappears during a write, PostgreSQL ends its transaction after 5 seconds, so that the others can write.
 
 **A connection to PostgreSQL is only tested after a second without use.** A test takes a round trip, as long as most queries themselves. When the server restarts under load, the queries that take a connection right after that fail, like those that are running, and clients repeat them. For the same reason the writer keeps its connection from one transaction to the next.
 
 **New uploads take one statement.** It checks the limits for waiting uploads and whether the key and the idempotency key are free, and creates the upload. Only if it creates nothing do further statements find out why, or take the key over from an upload that expired.
 
-**Work queues are time columns.** Uploads (for checks), jobs and events (for deliveries) each have `due_at`. A row may be taken once that time has passed. Taking a row sets a lease token and moves the time to the end of the lease; renewing moves it again. When a node crashes, the row becomes due by itself.
+**Work queues are time columns.** Uploads (for checks), jobs, deletions and events (for deliveries) each have `due_at`. A row may be taken once that time has passed. Taking a row sets a lease token and moves the time to the end of the lease; renewing moves it again. When a node crashes, the row becomes due by itself.
 
 **A node writes through one connection.** Only one can write at a time. Queueing in the process is fair and cheap, while competing connections would wait and fail with `SQLITE_BUSY`.
 
@@ -74,11 +74,11 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A new upload asks the bucket about its key first.** Not every provider refuses to replace a file, and a client should learn about a taken key before it sends gigabytes. The price is one request to the bucket for each new upload.
 
-**A rejected file is deleted twice.** Its presigned URL still works until it expires, so a client could store the file again. The second deletion runs a minute after that. A new upload can take the key in between, which cancels the second deletion.
+**A rejected file is deleted twice.** Its presigned URL still works until it expires, so a client could store the file again. Providers look at the expiry only when a request starts, so a slow one can end long after it. The second deletion therefore runs a minute after the grace period, which exists for such requests. The same rule holds for cancelled and deleted uploads, whose URLs are no different. A new upload can take the key of a rejected one in between, which cancels the second deletion.
 
 **A URL can outlive its upload.** After a rejection, a new upload can take the key while the old URL still works, and the file sent to that URL is then verified as the new one. Waiting for the URL to expire would block a retry for an hour. Both clients were allowed to write this key, and a promised checksum rules it out.
 
-**A completed upload keeps its key for good**, even after your app deletes the file. One key then never stands for two files, so a late check of one upload cannot delete the file of another. Use a new key for each upload.
+**A completed upload keeps its key for good**, even after its file is deleted. One key then never stands for two files, so a late check of one upload cannot delete the file of another. Use a new key for each upload.
 
 **One bucket has one alias.** Taken keys are recorded by alias. With two aliases for a bucket, a rejected upload could delete the verified file of another.
 
@@ -87,6 +87,42 @@ Choices that are not obvious from the code, with the reason for each.
 **Clocks must be synchronized.** URLs, leases and schedules are times. The machine needs NTP, because the provider checks the times too; a few seconds of difference do no harm.
 
 **Records are kept forever.** Idempotency keys and events stay valid without a time limit. Deleting old rows is not implemented.
+
+### Deletions
+
+**A deletion has no status of its own.** Older nodes fail on a status they do not know, and one such row would stop a whole batch of their work. A cancelled upload is therefore `rejected` with a code of its own, and a deleted one stays `completed` and gets a `deleted_at`.
+
+**The file of a cancelled upload is deleted like that of a rejected one.** An older node can do that too during a rolling update, but it leaves the parts to the lifecycle rule of the bucket, and the file too if the bucket keeps rejected files. A check that is running loses its lease and cannot record its result. It may still be joining the parts, so the deletion starts when that lease would have ended, and the last one runs after the longest time that joining may take. The key is free after the first deletion, so parts that the provider is still joining can become a file at the key of a newer upload. That is verified like any other file, so where joining [refuses to replace a file](../../guides/storage/#multipart-uploads), at worst the newer upload is rejected and has to be repeated. Elsewhere, a join that outlasts its lease can also replace the file of a newer upload that has completed. Holding the key back would instead block each retry after a cancellation for at least 11 minutes, although a join is rarely running at that moment.
+
+**A deletion never guesses that a file belongs to the upload.** A file that stays costs a little money, while a file that somebody else has stored at the key since cannot be brought back. The database therefore records which rejected files were kept, because the bucket may have another `keep_rejected` by now. Without that record, a rejected upload only gets its `deleted_at`. An expired upload had no file at the end of its grace period, so cancelling it only deletes its parts, and at once: the queue for checks would also delete the file.
+
+**Completed uploads are deleted through a table of their own.** An older node takes a completed upload from the queue for checks and drops it, so a deletion there would be lost without a trace.
+
+**Outputs are found by listing the bucket.** The database knows only the playlists of a stream, not its segments, and nothing about the files of an attempt that failed. The files are deleted one by one, eight at the same time. A request for many files at once has another form at Azure than at S3, so it can follow when somebody needs it.
+
+**The files are deleted when no job can store more.** A node notices only when it renews its lease that a job was taken away, and may store files until then. If a job was running, the deletion therefore starts one lease after the request. The time at which the lease of the job ends does not help: a node that has lost the database works on past it until its next renewal. Deleting the original at once would need a second round for the outputs, and `upload.deleted` would come no earlier. An older node may start a job again after that, which leads to another round. One gap remains: a node that cannot reach the database for longer, but can reach the bucket, may still finish an upload of outputs, and those stay in the bucket.
+
+**A deletion is repeated until it succeeds.** Giving up would leave files that somebody wanted to be gone, and nobody would look for them. It costs one request to the bucket every 15 minutes, and a warning in the log. An answer to a listing that sous-files does not fully understand counts as a failure, never as an empty folder.
+
+**Keys with `.` or `..` between slashes are skipped, not deleted.** In a URL, `cat.png.outputs/../dog.png` means `dog.png`, a file of somebody else. sous-files never stores such keys, so these are not outputs, and an error would repeat forever. The log only counts them.
+
+### Downloads
+
+**sous-files signs downloads only for its own uploads.** An endpoint for any bucket and key would also sign files that were never verified, that were rejected but kept, or that belong to another API key. Files that were stored without sous-files need a signer of their own.
+
+**An output must be recorded.** Its key is compared with those in the database, and nothing is derived from its beginning. Under `<key>.outputs/` there can also be files of a failed attempt, and in a URL `cat.png.outputs/../dog.png` means `dog.png`. The segments of a stream are not recorded, so they get no URLs. A URL for each would be no help either, because a player finds them through the playlist.
+
+**The API key must still have the bucket and the prefix.** Everything else about an old upload stays possible without them. But a download hands out the bytes, and whoever takes a bucket away from an API key expects that to end.
+
+**Only a completed upload has downloads.** The answer for every other status is one code, `upload_not_completed`, because the caller can do nothing else about it. A deleted upload is refused from the moment of the request, although its files may exist for a little longer.
+
+**The URL names the verified version if the provider has one.** Some providers let a client [replace a file](../../guides/storage/#without-create-only-uploads) after the check. An ETag could protect the others only as a signed header, which a link in a browser cannot send.
+
+**Headers that a provider does not document are signed anyway.** Several lists of parameters lack [some of them](../../guides/storage/#download-urls), but that does not prove that the provider ignores them: the one of Ceph has none of the three, but its source code supports them all. A refusal would take away what may work. The price is that a header can have no effect, or that the provider refuses the URL, so the caller has to try it.
+
+**A name is written twice if it has to be.** The simple form of `Content-Disposition` can carry only ASCII, and browsers disagree about quotes, backslashes and `%` in it. These characters become `_` there, and the exact name follows in the form of RFC 8187, which every current browser prefers. Line breaks and other control characters are refused, and so are slashes.
+
+**Nothing about a download is recorded.** Signing needs no request to the bucket and no write to the database, so it is as fast as reading an upload. The URL appears only in the answer, never in a log or in telemetry. sous-files does not pass on the bytes itself: that would make a node the bottleneck of all downloads.
 
 ### Files in parts
 
@@ -128,7 +164,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **An attempt is counted before the work starts.** A file that crashes its node would otherwise be tried forever. The attempt is given back when its end says nothing about the file: after a failure of the bucket or the disk, when ffmpeg cannot start, and at a shutdown. A job that keeps failing for such a reason is repeated for a day. A hijacked ffmpeg can cause a full disk to get these attempts, but whoever sent its file could also just send more files.
 
-**A node that does not know a job leaves it to others.** During a rolling update a newer node may record a kind of job, or an option, that an older one does not know. The older one treats this like a failing bucket.
+**A node that does not know a job leaves it to others.** During a rolling update a newer node may record a kind of job, or an option, that an older one does not know. The older one treats this like a failing bucket. That works only within a class: a node never takes the job of a class that it does not know, and cannot answer a retry of it. A new kind of job therefore gets an existing class. Recipes are different: a node could not create a job that it does not know, so it does not start with such a recipe. That is why [all nodes are upgraded first](../../guides/hosting/#upgrade).
 
 **Each bucket has its own places for jobs, and all share the slots for ffmpeg.** A bucket that hangs fills only its own places. A bucket has twice as many places as there are slots, so that some jobs transfer files while others convert. More would only collect files on the disk.
 
@@ -139,6 +175,10 @@ Choices that are not obvious from the code, with the reason for each.
 **A job stores up to eight files at the same time.** With a bucket that answers after 50 ms, six thumbnails of a photo were ready after 0.5 seconds instead of 0.8. Each file is read in small pieces, so eight need about 14 MiB more memory than one, whatever their size. A playlist waits for the files that it names, so a player never looks for one that is not there yet.
 
 **Dimensions are known only after a job.** Verification decodes nothing, which keeps it fast and safe. Without a recipe, `file.media` therefore stays `null`.
+
+**A probe is a job like the others.** Its attempts, events and retries are the same, and only the outputs are missing. It takes the slots of the jobs that make images, because it decodes as little as they do and should not wait for an encoder.
+
+**A probe refuses what other jobs would refuse.** An app can then use it to decide about a file. For a video or audio file it therefore has the limits of a conversion, although it does not need them. A GIF is the exception: it has the limits of an image, and is mostly shown as one, so its conversion to video can still fail. ffprobe reads little more than the headers of such files and of HEIC and AVIF images, so a probe also decodes one picture or, without a picture, a little sound. Decoding everything would take minutes for a long video, and keep the slot from other jobs. One readable picture or sound is enough, because a recording can start with something unreadable, such as pictures before the first key frame. The price is that a video without any key frame is decoded until its end or the time limit.
 
 ## Images
 
@@ -156,9 +196,13 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A color profile is kept, other colors become sRGB.** Phones and cameras describe wide colors with an ICC profile, which every browser understands. Few programs understand the code points that some HEIC and AVIF files have instead. ffmpeg writes no profile into WebP and AVIF, so sous-files adds it itself. A profile of more than 2 MiB is dropped: compressed, it fits into a tiny file, and every thumbnail would carry it. Only a JPEG or PNG made from HEIC or AVIF keeps it, because ffprobe does not tell its size for those.
 
-**One ffmpeg process makes several sizes, up to the allowed number of pixels.** The file is then decoded once. More pixels at once would need more memory than the largest single image.
+**One ffmpeg process makes several sizes, up to half the allowed number of pixels.** The file is then decoded once. More pixels at once would need more memory than the largest single image, because the filters still make the last sizes while the first is encoded.
 
-**Every encoder of an image gets one thread.** The memory limit has no clear room for more: with two or four, the largest picture with transparency, converted at its own size, sometimes reserves 2488 of the 2560 MiB, instead of 2196. More threads would help while cores are idle. With the default of two jobs at once, on 6 cores, four threads made eight photos of 12 megapixels into AVIF in 2.2 seconds instead of 4.0. With a job for each core, they were not faster.
+**The filters of an image end before its encoders.** With `-frames:v 1`, ffmpeg keeps the decoded picture and every step of the filters in memory until the encoders are done. The filter `trim` lets go of them, which saves almost 2 GiB for some of the largest pictures. It comes before all other filters, and ffmpeg does not start them again for another size. A file whose pictures change their size therefore still gives one picture. When a turned video does so before the time of its poster, and not at a key frame, the poster shows the first picture.
+
+**libaom looks for repeated parts only in small pictures.** It does so when a picture has few colors, like a screenshot. An AVIF of text without smooth edges is up to 3.6 times larger without it. But it needs up to 120 bytes for each pixel, and twice that with transparency, which is a picture of its own in the file. That is three times as much as everything else. It is therefore allowed up to two fifths of the allowed number of pixels, or one fifth with transparency. With the defaults, that is enough for a 5K screenshot or a scanned page. These take about 30 seconds instead of one. Smooth text and resized pictures came out the same with and without it.
+
+**Every encoder of an image gets one thread.** The largest pictures leave little room in the memory limit, although four threads needed no more of it in measurements. More would help only while cores are idle. With the default of two jobs at once, on 6 cores, four threads made eight photos of 12 megapixels into AVIF in 2.2 seconds instead of 4.0. With a job for each core, they were not faster.
 
 **Quality is not configurable.** The defaults are those that look like the original at normal size. A setting can follow when somebody needs it.
 
@@ -172,7 +216,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A header is believed only as far as it is safe.** Reading it takes milliseconds in a file of any size. The whole file is read when the header has no duration or frame rate, always for MP3, whose duration ffprobe guesses from the first frames, and before a file is refused for its frame rate: for recordings of a browser, ffprobe can guess 1000 frames per second. Nothing is decoded for it.
 
-**An image of a video falls back to the first frame.** The picture can end before the sound does, or be damaged at that place. In a long video with a single key frame, reaching the frame can take longer than the time limit, because all frames before it must be decoded.
+**An image of a video falls back to the start of the video.** ffmpeg skips damage at the chosen place and takes the next readable frame, but there may be none: the picture can end before the sound does, or be damaged from there on. In a long video with a single key frame, reaching the frame can take longer than the time limit, because all frames before it must be decoded.
 
 **Pixels become square by growing.** The HTML standard asks the same of browsers, and no detail is lost.
 
@@ -216,7 +260,11 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Nodes ask for due work every 500 ms.** Work that a node creates itself wakes it at once. The interval matters only for work from other nodes and from the schedule.
 
-**Only the worker with new work wakes up.** Each bucket has a worker for its checks and one for each class of jobs. If all of them woke up whenever any work became due, each would write to the database to look for work, and a node with many buckets would mostly find none. A worker that is already as busy as it may be does not wake up, or ask every 500 ms, until some of its work ends.
+**Only the worker with new work wakes up.** Each bucket has a worker for its checks, one for its deletions and one for each class of jobs. If all of them woke up whenever any work became due, each would write to the database to look for work, and a node with many buckets would mostly find none. A worker that is already as busy as it may be does not wake up, or ask every 500 ms, until some of its work ends.
+
+**An outage of the database is one event for the whole node.** Every worker asks for work every 500 ms and fails, so a line for each failure would hide everything else in the log. All workers report to one place instead, which [logs](../../guides/telemetry/#when-the-database-fails) the beginning, a reminder every 5 minutes and the end.
+
+**An outage is over when work can be taken and no worker has failed for 30 seconds.** Asking for work can take 15 seconds to fail, so the success of one worker proves little while others still wait for an answer. A database that fails every second would also begin a new outage each time. The price is that an outage of only one kind of work lasts until that works again, and that the last line comes at least 30 seconds late, or later while all workers are busy and do not ask. The length in it is right, because it ends with the first success after the last failure.
 
 ## Storage
 
@@ -261,6 +309,14 @@ Choices that are not obvious from the code, with the reason for each.
 ## Telemetry
 
 **Spans use the OpenTelemetry API directly.** Spans of the `tracing` library would also appear in the JSON logs. Only log messages of sous-files itself are exported, because those of libraries may contain anything. The code that it shares with the other apps of the repository logs nothing, and hands what went wrong to sous-files.
+
+**The waiting work is read every 30 seconds.** OpenTelemetry asks for the value of a gauge in a function that cannot wait for the database, so a node keeps the last numbers for it. Finished work costs nothing, because it is not in the indexes that are read: with a million finished uploads, jobs and events each, a reading for two buckets took 0.1 ms with SQLite and 2 ms with PostgreSQL. With another million of each waiting, it took 83 ms with SQLite, and 0.2 to 0.4 seconds with PostgreSQL. At every 30 seconds, that is little even then, and new enough for the default of one export a minute.
+
+**Work that failed is not in the queue.** Its `due_at` is the time of its next try, so it is not late. A queue then shows one thing, whether the nodes keep up, and its numbers come from the index in which workers look for work. The price is that a bucket that refuses everything leaves its queue empty. The outcomes of checks and jobs show that. Only events have a number for everything that is not done: their tries go on for three days, up to 6 hours apart.
+
+**Every node measures every queue, whatever its role.** If only the nodes that do the work reported it, the queue of jobs would disappear together with the last node that runs them. The metrics are gauges, although a size is mostly an up-down counter in OpenTelemetry, because the sum of nodes that share a database means nothing.
+
+**After a failed reading, a node exports no numbers instead of the last ones.** An old number looks like a queue that does not change, and a zero like an empty one. A gap is what monitoring services can alert on. A node that stops does the same at once, because it may work on its last jobs for minutes while others empty the queues.
 
 **TLS uses aws-lc-rs.** rustls has deprecated its other provider, `ring`.
 

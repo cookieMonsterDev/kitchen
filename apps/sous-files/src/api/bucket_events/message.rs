@@ -150,8 +150,11 @@ pub fn possible_keys(key: &str) -> impl Iterator<Item = String> {
     let versioned = key.rsplit_once(".versions/v_");
     let keys: [_; MAX_KEYS_OF_FILE] = [
         Some(key.to_owned()),
-        decode(key),
-        decode(&key.replace('+', " ")),
+        // Without these characters, decoding only repeats another key of this list.
+        key.contains('%').then_some(key).and_then(decode),
+        key.contains('+')
+            .then(|| key.replace('+', " "))
+            .and_then(|key| decode(&key)),
         versioned.map(|(key, _)| key.to_owned()),
     ];
     keys.into_iter()

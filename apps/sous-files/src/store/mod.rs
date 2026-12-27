@@ -1,10 +1,12 @@
 //! Durable state in one SQLite file, which the nodes of a machine can share, or in PostgreSQL, for
 //! nodes on several machines.
 
+mod deletions;
 mod engine;
 mod events;
 mod jobs;
 mod lease;
+mod queues;
 mod row;
 #[cfg(test)]
 pub mod testing;
@@ -24,8 +26,10 @@ use engine::Engine;
 use wake::Wakers;
 use writer::Writer;
 
+pub use deletions::{DeletedUpload, Deletion, DeletionEnd};
 pub use jobs::{JobWork, RetryOutcome};
 pub use lease::{Lease, Leased, Queue};
+pub use queues::QueueState;
 pub use uploads::{CreateOutcome, MAX_KEYS_OF_FILE, TakenChecks, UploadDetails, WaitingLimits};
 pub use wake::Worker;
 

@@ -19,6 +19,8 @@ The endpoint follows from the region: `https://<region>.digitaloceanspaces.com`.
 
 A client can replace a file until its URL expires, even after the upload has completed. See [how to limit the damage](../../guides/storage/#without-create-only-uploads).
 
+[Storage](../../guides/storage/#download-urls) says which headers a download URL can replace at each provider.
+
 ## Permissions
 
 Use a key with read, write, list and delete access to this bucket only. The commands below [need more rights](../../guides/storage/#permissions).

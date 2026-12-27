@@ -12,7 +12,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{COMPLETION_EVENTS, PATIENCE, text};
+use super::{COMPLETION_EVENTS, PATIENCE, eventually, text};
 
 /// Calls the API with one API key.
 #[derive(Clone)]
@@ -80,6 +80,28 @@ impl Client {
     pub async fn check(&self, upload_id: &str) -> Answer {
         let path = format!("/v1/uploads/{upload_id}/check");
         Answer::to(self.request(Method::POST, &path)).await
+    }
+
+    /// Asks for a URL to download the file or an output.
+    pub async fn download(&self, upload_id: &str, body: &Value) -> Answer {
+        let path = format!("/v1/uploads/{upload_id}/download");
+        Answer::to(self.request(Method::POST, &path).json(body)).await
+    }
+
+    pub async fn delete(&self, upload_id: &str) -> Answer {
+        let path = format!("/v1/uploads/{upload_id}");
+        Answer::to(self.request(Method::DELETE, &path)).await
+    }
+
+    /// Repeats the request to delete an upload until nothing is left to do.
+    pub async fn wait_until_deleted(&self, upload_id: &str) -> Value {
+        let is_done = async || {
+            let answer = self.delete(upload_id).await;
+            (answer.status() != 202).then_some(answer)
+        };
+        eventually("the end of the deletion", is_done)
+            .await
+            .expect(200)
     }
 
     pub async fn retry_job(&self, job_id: &str) -> Answer {

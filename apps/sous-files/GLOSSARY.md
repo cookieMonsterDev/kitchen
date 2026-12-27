@@ -8,6 +8,18 @@ The domain language of this app. Use these words in code, docs, and reviews.
 One promise by a client to place one file at one key of a bucket. It is `pending` until it becomes `completed`, `rejected` or `expired`.
 _Avoid_: transfer, asset
 
+**Cancelled upload**:
+An upload that the user's backend deleted before it completed. It is `rejected` with the code `cancelled`.
+_Avoid_: aborted upload (which is said of multipart uploads)
+
+**Deleted upload**:
+An upload that the user's backend deleted after it completed. It stays `completed`, and its record stays too. The time of the request is in `deleted_at`, which cancelled and rejected uploads can also have.
+_Avoid_: removed upload
+
+**Deletion**:
+Removing the file of a completed upload and all its outputs from the bucket. It is repeated until nothing is left. Only completed uploads have one: deleting the file of a rejected or cancelled upload is part of its checks.
+_Avoid_: cleanup, purge
+
 **Waiting upload**:
 An upload that is `pending`. Limits count these.
 _Avoid_: open upload, active upload
@@ -23,6 +35,10 @@ _Avoid_: chunk, segment, block (except for Azure's own API)
 **File**:
 The bytes a client stored for an upload, together with what verification learned about them.
 _Avoid_: object, blob (except for the provider's own API)
+
+**Download URL**:
+A presigned URL with which anyone can read one file until it expires: that of a completed upload, or one output of a completed job.
+_Avoid_: link, signed URL, share
 
 **Bucket**:
 A storage container at a provider, known to clients only by its configured alias.
@@ -83,12 +99,16 @@ One entry of a recipe applied to one upload, such as its thumbnails or a convers
 _Avoid_: task, step
 
 **Class**:
-The jobs that share one limit for running ffmpeg: those that make images, or those that make video or audio.
+The jobs that share one limit for running ffmpeg: those that make images or only examine a file, or those that make video or audio.
 _Avoid_: queue, type
 
 **Attempt**:
 One try at running a job, counted before the work starts. It is given back when the bucket or the node could not do its part.
 _Avoid_: run, execution
+
+**Probe**:
+A job that makes no outputs, and only finds out the media of a file and whether other jobs could use it.
+_Avoid_: inspection, check (which looks for the file of an upload)
 
 **Output**:
 A file a job stores in the bucket.
@@ -145,7 +165,7 @@ Sending one event to the webhook endpoint, repeated until the endpoint accepts i
 _Avoid_: dispatch, push
 
 **Try**:
-One request to the webhook endpoint for a delivery, or one check since the last one that did not fail. Counting tries spaces out the next ones.
+One request to the webhook endpoint for a delivery, or one check or deletion since the last one that did not fail. Counting tries spaces out the next ones.
 _Avoid_: attempt (used for jobs)
 
 **Redelivery**:
@@ -159,13 +179,21 @@ One running sous-files process. Nodes share the work through their database: a f
 _Avoid_: instance, server
 
 **Worker**:
-The part of a node that takes one kind of work: the checks of a bucket, its jobs of one class, or the deliveries.
+The part of a node that takes one kind of work: the checks of a bucket, its deletions, its jobs of one class, or the deliveries.
 _Avoid_: consumer, loop
 
+**Queue**:
+The work for one kind of worker that is due, but that no node has taken yet.
+_Avoid_: backlog
+
+**Outage**:
+A time in which a node cannot take work, because its database fails. All its workers share one, and it ends only when none of them has failed for a while.
+_Avoid_: downtime, incident
+
 **Role**:
-What a node does: answer the API, with checks and deliveries, run jobs, or both.
+What a node does: answer the API, with checks, deletions and deliveries, run jobs, or both.
 _Avoid_: mode
 
 **Lease**:
-A node's time-limited, renewable right to work on one check, job or delivery. When it ends, another node may take the work.
+A node's time-limited, renewable right to work on one check, job, deletion or delivery. When it ends, another node may take the work.
 _Avoid_: lock, claim

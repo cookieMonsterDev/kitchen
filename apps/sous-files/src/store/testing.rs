@@ -7,12 +7,14 @@ use tokio::sync::OnceCell;
 use url::Url;
 use uuid::Uuid;
 
-use super::{Engine, Leased, Store, StoreError};
+use super::{DeletedUpload, Engine, Leased, Store, StoreError};
 use crate::{
     config::DatabaseConfig,
     media::{ImageFormat, OutputFormat},
     model::{JobClass, NewJob, Upload, new_id},
     recipes::JobSpec,
+    testing::LEASE,
+    webhooks::upload_event,
 };
 
 /// The URL of a PostgreSQL server that the tests use instead of SQLite.
@@ -72,6 +74,18 @@ pub enum CheckReason {
 }
 
 impl Store {
+    /// As an older node does it, also for a deleted upload.
+    pub async fn restart_jobs(&self) {
+        let restart = "UPDATE jobs SET status = 'pending', due_at = 1, error = NULL";
+        sqlx::query(restart).execute(&self.reader).await.unwrap();
+    }
+
+    /// Deletes an upload of the API key `web`.
+    pub async fn delete(&self, id: &str) -> DeletedUpload {
+        let deleted = self.delete_upload("web", id, LEASE, upload_event).await;
+        deleted.unwrap().unwrap()
+    }
+
     /// Leases due checks that this asked for. No signalled one may be due when scheduled ones are
     /// wanted, because it would come first.
     pub async fn take_checks_for(

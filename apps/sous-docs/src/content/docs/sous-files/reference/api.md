@@ -11,6 +11,8 @@ Requests and answers are JSON. Times are RFC 3339 in UTC, sizes are bytes and ch
 | [`POST /v1/uploads`](#create-an-upload) | Create an upload and get its presigned URLs |
 | [`GET /v1/uploads/{id}`](#read-an-upload) | Read an upload, its jobs and its events |
 | [`POST /v1/uploads/{id}/check`](#ask-for-a-check) | Report that the file was sent |
+| [`POST /v1/uploads/{id}/download`](#download-a-file) | Get a presigned URL to download the file or an output |
+| [`DELETE /v1/uploads/{id}`](#delete-an-upload) | Cancel an upload, or delete its file and outputs |
 | [`POST /v1/jobs/{id}/retry`](#retry-a-job) | Run a failed job again |
 | [`POST /v1/events/{id}/redeliver`](#redeliver-an-event) | Send a webhook event again |
 | [`POST /v1/bucket-events/{alias}`](#receive-a-bucket-event) | Receive a report of the bucket that it stored files |
@@ -76,6 +78,7 @@ Unknown fields are refused. The answer is `201`:
   "created_at": "2026-01-15T10:00:00Z",
   "expires_at": "2026-01-15T11:00:00Z",
   "finished_at": null,
+  "deleted_at": null,
   "file": null,
   "rejection": null,
   "request": {
@@ -119,7 +122,7 @@ await fetch(request.url, {
 
 Any `2xx` answer of the provider means that the file is stored. Then [ask for a check](#ask-for-a-check). `403` usually means that the URL has expired or the request differs from what was signed. `412`, or `409` at some providers, means that the key already has a file. Azure answers `403` for that too. After a repeated `PUT` that can be your own, so ask for a check as well.
 
-An upload keeps its key until it is `expired`, or `rejected` and its file is deleted. To try again after that, create a new upload with a new `Idempotency-Key`.
+An upload keeps its key until it is `expired`, or `rejected` and its file is deleted. A `completed` one keeps it for good, also after you [delete its files](#delete-an-upload). To try again, create a new upload with a new `Idempotency-Key`.
 
 ### Send a large file in parts
 
@@ -232,8 +235,8 @@ The answer is `200` with the upload as above, without `request` or `multipart`, 
 | `status` | Meaning |
 | --- | --- |
 | `pending` | Waiting for the file, or verifying it |
-| `completed` | The file is stored and verified. `file.version` identifies the verified bytes |
-| `rejected` | The file did not match the upload. `rejection` has a `code` and a `message` |
+| `completed` | The file is stored and verified. `file.version` identifies the verified bytes. With a `deleted_at`, the file is [deleted](#delete-an-upload) |
+| `rejected` | The file did not match the upload, or the upload was [cancelled](#delete-an-upload). `rejection` has a `code` and a `message` |
 | `expired` | No file arrived in time, or not all of its parts. It is only checked again when you ask for it or a [bucket event](../../guides/bucket-events/) names its key, and can then still become `completed`. Except at Azure, the parts of a multipart upload are deleted, so create a new upload instead |
 
 A rejection has one of these codes:
@@ -245,13 +248,14 @@ A rejection has one of these codes:
 | `content_mismatch` | The first bytes clearly belong to another type, such as HTML sent as `image/png` |
 | `checksum_mismatch` | The file has another SHA-256 checksum |
 | `unreadable` | The client archived the file, encrypted it with a key of its own, let the provider copy it from another place and the copy was not finished, or gave it a time at which it disappears. This is possible only at [Azure](../../providers/azure-blob-storage/#what-differs-from-s3) |
+| `cancelled` | You [deleted the upload](#delete-an-upload) before it completed |
 
-`file.media` is `null` until a job has examined the file, so it stays `null` without a recipe. `width` and `height` are those of the image as it is displayed. The other fields are `null` for a still image. An animated GIF has a duration and the video codec `gif`.
+`file.media` is `null` until a job has examined the file, so it stays `null` without a recipe. A [`probe`](../../guides/processing/#only-examine-files) is a job that does only that. `width` and `height` are those of the image as it is displayed. The other fields are `null` for a still image. An animated GIF has a duration and the video codec `gif`.
 
 | `status` of a job | Meaning |
 | --- | --- |
 | `pending` | Waiting, running, or waiting for its next attempt |
-| `completed` | Its `outputs` are in the bucket |
+| `completed` | Its `outputs` are in the bucket. A `probe` has none, so the list is empty |
 | `failed` | It is not tried again by itself. `error` has a [`code`](../../guides/processing/#failures) and a `message` |
 
 An event is `pending` until your endpoint accepts it (`delivered`) or the retries end (`failed`).
@@ -265,6 +269,66 @@ curl -X POST https://files.example.com/v1/uploads/upl_01a2a3e8f640704cb667567975
 
 Call this once, when the client reports that it has sent the file. The answer is `202` with the upload as it is now; the result follows as a webhook. Without this call the file of a `pending` upload is still found, only later. An `expired` upload is checked only after this call or a [bucket event](../../guides/bucket-events/), as long as no newer upload has its key. For a completed or rejected upload the call changes nothing.
 
+## Download a file
+
+```sh
+curl -X POST https://files.example.com/v1/uploads/upl_01a2a3e8f640704cb667567975fb636f/download \
+  -H "Authorization: Bearer $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "output_key": "ann/cat.png.outputs/web/file.avif",
+    "filename": "My cat.avif"
+  }'
+```
+
+The answer is `200` with a presigned URL. A `GET` downloads the file directly from the bucket, without an API key:
+
+```json
+{ "url": "https://…", "expires_at": "2026-01-15T10:05:00Z" }
+```
+
+Every field is optional. A request without a body gets a URL for the file of the upload, with the headers it is stored with.
+
+| Field | Rule |
+| --- | --- |
+| `output_key` | The `key` of one of the `outputs` in the [`jobs`](#read-an-upload) of the upload. Without it, the URL is for the file of the upload |
+| `lifetime_seconds` | How long the URL works: 1 up to [`SOUS_FILES_MAX_DOWNLOAD_URL_LIFETIME_SECONDS`](../configuration/). The default is `300`, or the maximum if that is shorter |
+| `filename` | The name under which a browser saves the file: 1 to 255 bytes, no control characters, no `/` and no `\`. Other characters than ASCII are allowed |
+| `disposition` | `attachment` to save the file, or `inline` to show it in the browser. The default is `attachment` if there is a `filename` |
+| `content_type` | The `Content-Type` of the download, such as `text/plain; charset=utf-8`. The rules are those of an upload |
+| `cache_control` | The `Cache-Control` of the download, such as `private, max-age=60`: 1 to 255 visible ASCII characters and spaces between them |
+
+- Only a `completed` upload that you have not [deleted](#delete-an-upload) has download URLs, and of its outputs only those of `completed` jobs.
+- The API key must still be allowed to use the bucket and the key of the upload. Otherwise the answer is `403`.
+- Whoever has the URL can use it until `expires_at`. It cannot be taken back, so keep it short-lived and out of logs, and ask for it only when a user who may see the file wants it.
+- The URL is signed with all of these fields. If somebody changes one, the bucket answers `403`. After `expires_at` most providers answer `403` too, and some, such as Garage, `400`.
+- The [provider](../../guides/storage/#download-urls) must support `filename`, `disposition`, `content_type` and `cache_control`. Not every one documents that.
+- With `inline`, or with neither `disposition` nor `filename`, an [HTML or SVG file](../../guides/storage/#html-and-svg) of a user can run scripts on the domain of the bucket.
+- A URL works for one file. For a [stream](../../guides/processing/#streaming), which has many, use a CDN or a proxy.
+
+## Delete an upload
+
+```sh
+curl -X DELETE https://files.example.com/v1/uploads/upl_01a2a3e8f640704cb667567975fb636f \
+  -H "Authorization: Bearer $API_KEY"
+```
+
+What this does depends on the `status` of the upload:
+
+- **`pending`:** the upload is cancelled. It becomes `rejected` with the code `cancelled`, and [`upload.rejected`](../../guides/webhooks/#events) is sent. Its parts are deleted, and so is a file that was already stored.
+- **`expired`:** the upload is cancelled too, so it can no longer complete. No file is deleted, because the last check found none: one that is at the key now can be somebody else's.
+- **`completed`:** the file and everything under `<key>.outputs/` are deleted. The upload stays `completed`, and `upload.deleted` is sent when all of it is gone. Jobs that have not ended fail with the code `upload_deleted`, and no failed job can be [retried](#retry-a-job).
+- **`rejected`:** the file is deleted if the bucket kept it because of [`keep_rejected`](../configuration/#buckets), whatever that setting is now. Otherwise it is gone already, and the upload only gets its `deleted_at`. No event is sent.
+
+The answer has the upload as it is now, with the time of the request in `deleted_at`. It is `202` while files are being deleted and `200` once they are gone, so you can repeat the call to follow the deletion, or after a timeout. When the bucket fails, sous-files tries again until it succeeds, at least every 15 minutes.
+
+- The upload, its `file`, `jobs` and `events` can still be read. The `outputs` of its jobs are those that were deleted.
+- Every upload keeps its `Idempotency-Key`, also a cancelled one. A completed upload keeps its bucket key too, while that of a cancelled one is free when its file is deleted.
+- [Download URLs](#download-a-file) stop working when the files are deleted, except in some [versioned buckets](../../guides/storage/#versioned-buckets).
+- If something else has replaced a rejected file that the bucket kept, the file that is at the key now is deleted. A file that was kept by a version of sous-files without this endpoint is not known, so delete it yourself.
+- Whoever has the presigned URL can store a file at the key again until the URL expires, and a slow request ends even later. sous-files therefore deletes the file once more, a minute after the [grace period](../configuration/) that follows `expires_at`. After the cancellation of a multipart upload this can take until 11 minutes after your request.
+- If a job was running, it may store outputs until it notices the deletion. The files then stay up to one [lease](../configuration/) longer, and `upload.deleted` comes after that. This is so for every kind of job, also for a `probe`.
+
 ## Retry a job
 
 ```sh
@@ -272,7 +336,7 @@ curl -X POST https://files.example.com/v1/jobs/job_01a2a3e91b0c7a30b5d1c2f4e6a71
   -H "Authorization: Bearer $API_KEY"
 ```
 
-Starts a `failed` job again with new attempts. The answer is `202` with the job, in the form shown under `jobs`. When it ends, its event and `file.ready` are sent, as [after the first run](../../guides/webhooks/#job-events). The job does what the recipe said when the upload completed, even if the recipe has changed since. For a job that has not failed the answer is `409 job_not_failed`.
+Starts a `failed` job again with new attempts. The answer is `202` with the job, in the form shown under `jobs`. When it ends, its event and `file.ready` are sent, as [after the first run](../../guides/webhooks/#job-events). The job does what the recipe said when the upload completed, even if the recipe has changed since. For a job that has not failed the answer is `409 job_not_failed`, and for one of a [deleted upload](#delete-an-upload) `409 upload_deleted`.
 
 ## Redeliver an event
 
@@ -306,12 +370,14 @@ Decide by `code`; the text of `message` may change.
 | `400` | `malformed_json` | The body is not JSON | No |
 | `400` | `unknown_event` | The body is not a [bucket event](#receive-a-bucket-event) of a supported sender | No |
 | `401` | `unauthorized` | The API key is missing or unknown, or a bucket event has no token | No |
-| `403` | `forbidden` | The API key may not use this bucket and key, or the bucket is not configured | No |
+| `403` | `forbidden` | The API key may not use this bucket and key, or no longer, or the bucket is not configured | No |
 | `404` | `not_found` | No such path, upload, job or event for this API key, or no bucket with this alias accepts this event token | No |
 | `405` | `method_not_allowed` | The path does not support the method | No |
 | `409` | `idempotency_conflict` | The `Idempotency-Key` belongs to a different request | With a new `Idempotency-Key` |
 | `409` | `key_taken` | Another file or upload has the key | With another `key` |
 | `409` | `job_not_failed` | Only a failed job can be retried | No |
+| `409` | `upload_not_completed` | Only the files of a `completed` upload can be [downloaded](#download-a-file) | After `upload.completed` |
+| `409` | `upload_deleted` | The upload, or that of this job, was [deleted](#delete-an-upload) | No |
 | `413` | `body_too_large` | The request body exceeds 64 KiB, or a bucket event exceeds 256 KiB or 1000 files | No |
 | `415` | `unsupported_media_type` | `Content-Type` is not `application/json` | No |
 | `422` | `invalid_request` | A field or the `Idempotency-Key` is invalid; `message` names it | No |
@@ -320,6 +386,7 @@ Decide by `code`; the text of `message` may change.
 | `422` | `content_type_not_allowed` | The bucket does not accept the `content_type` | No |
 | `422` | `unknown_recipe` | No recipe has the name in `recipe` | No |
 | `422` | `recipe_not_applicable` | The `recipe` has a job that does not support the `content_type` | No |
+| `422` | `unknown_output` | No `completed` job of the upload has an output with this `output_key` | No |
 | `429` | `rate_limited` | The API key sends too many requests, or has too many open at once. For [bucket events](../../guides/bucket-events/): all senders together have too many open | After `Retry-After` |
 | `429` | `too_many_waiting_uploads` | The API key or the owner has too many `pending` uploads | After `Retry-After` |
 | `503` | `unavailable` | The node is at capacity, a request took over 30 seconds, or the database or bucket is unavailable | After `Retry-After` |

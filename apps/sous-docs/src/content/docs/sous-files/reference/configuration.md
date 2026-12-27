@@ -19,16 +19,17 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | `SOUS_FILES_RECIPES` | none | [Recipes](../../guides/processing/#recipes), in TOML. Without them nothing is processed |
 | `SOUS_FILES_ROLE` | `all` | What the node does: `all`, `api` or `processing`. See [Roles](#roles) |
 | `SOUS_FILES_LISTEN_ADDR` | `0.0.0.0:8080` | Address of the HTTP server |
-| `SOUS_FILES_UPLOAD_URL_LIFETIME_SECONDS` | `3600` | How long presigned URLs work, at most 7 days. All [parts](../api/#send-a-large-file-in-parts) of a large file must be sent in this time |
-| `SOUS_FILES_UPLOAD_GRACE_SECONDS` | `3600` | How long to look for a file after its URL has expired |
+| `SOUS_FILES_UPLOAD_URL_LIFETIME_SECONDS` | `3600` | How long the presigned URLs of an upload work, at most 7 days. All [parts](../api/#send-a-large-file-in-parts) of a large file must be sent in this time |
+| `SOUS_FILES_MAX_DOWNLOAD_URL_LIFETIME_SECONDS` | `3600` | The longest lifetime that a request for a [download URL](../api/#download-a-file) may ask for, at most 7 days |
+| `SOUS_FILES_UPLOAD_GRACE_SECONDS` | `3600` | How long to look for a file after its URL has expired. The file of a rejected or deleted upload is deleted once more after that |
 | `SOUS_FILES_FIRST_CHECK_SECONDS` | `30` | Delay of the first scheduled check. Later delays double, up to 15 minutes |
-| `SOUS_FILES_SCHEDULED_CHECKS_PER_SECOND` | `50` | Scheduled checks a node starts per second for each bucket. Requested checks, and the first deletion of a rejected file, are not limited |
+| `SOUS_FILES_SCHEDULED_CHECKS_PER_SECOND` | `50` | Scheduled checks a node starts per second for each bucket. Requested checks, and the first deletion of a rejected or cancelled file, are not limited |
 | `SOUS_FILES_MAX_CONCURRENT_REQUESTS` | `1024` | Open API requests per node. More are answered with `503`. One API key can have half of them, and so can the senders of [bucket events](../../guides/bucket-events/) together. They get `429` beyond that |
 | `SOUS_FILES_MAX_CONCURRENT_DELIVERIES` | `128` | Open requests per node to the [webhook endpoint](../../guides/webhooks/#answer) |
-| `SOUS_FILES_IMAGE_JOBS` | `2` | [Jobs](../../guides/processing/#limits) that make images for which a node runs ffmpeg at the same time |
+| `SOUS_FILES_IMAGE_JOBS` | `2` | [Jobs](../../guides/processing/#limits) that make images, or only examine a file, for which a node runs ffmpeg at the same time |
 | `SOUS_FILES_IMAGE_TIMEOUT_SECONDS` | `120` | Time for each of these runs of ffmpeg |
-| `SOUS_FILES_IMAGE_MEMORY_BYTES` | `2684354560` | Memory for each of them, at least 256 MiB |
-| `SOUS_FILES_MAX_IMAGE_PIXELS` | `50000000` | The largest picture they accept, as width times height |
+| `SOUS_FILES_IMAGE_MEMORY_BYTES` | `4294967296` | Memory for each of them, at least 256 MiB |
+| `SOUS_FILES_MAX_IMAGE_PIXELS` | `50000000` | The largest picture they accept, as width times height. For a video or audio file, a [`probe`](../../guides/processing/#only-examine-files) has the three `MAX_VIDEO` limits below instead |
 | `SOUS_FILES_VIDEO_JOBS` | `1` | [Jobs](../../guides/processing/#limits) that make video or audio for which a node runs ffmpeg at the same time |
 | `SOUS_FILES_VIDEO_TIMEOUT_SECONDS` | `7200` | Time for each of these runs of ffmpeg |
 | `SOUS_FILES_VIDEO_MEMORY_BYTES` | `4294967296` | Memory for each of them, at least 256 MiB |
@@ -76,7 +77,7 @@ While the server does not answer, a running node answers `503` and is not ready.
 
 ## Roles
 
-| `SOUS_FILES_ROLE` | API | Checks and webhooks | Jobs |
+| `SOUS_FILES_ROLE` | API | Checks, deletions and webhooks | Jobs |
 | --- | --- | --- | --- |
 | `all` | yes | yes | yes |
 | `api` | yes | yes | no |
@@ -110,12 +111,12 @@ content_types = ["image/*", "application/pdf"]
 | `public_endpoint` | `endpoint` | Where clients reach it, when that is another address |
 | `max_file_bytes` | 5 GiB | The largest file an upload may promise, up to 5,368,709,120,000 bytes (1000 × 5 GiB). Files above 5 GiB must be [sent in parts](../api/#send-a-large-file-in-parts). For Azure, both limits count 4000 MiB instead of 5 GiB |
 | `content_types` | all | Accepted types, such as `image/png` or `image/*` |
-| `keep_rejected` | `false` | Keep files that fail verification instead of deleting them |
+| `keep_rejected` | `false` | Keep files that fail verification instead of deleting them, until you [delete the upload](../api/#delete-an-upload) |
 | `event_token_sha256` | none | SHA-256 of the event token, in hexadecimal. Turns on [bucket events](../../guides/bucket-events/) |
 
 The page of each [storage provider](../../guides/storage/#providers) has an example, and the permissions, the CORS rule and the lifecycle rule that the bucket needs.
 
-An alias must stay configured while uploads use it: their checks and jobs wait until it is back, and a node warns about them when it starts. Two aliases cannot share one bucket. To give clients different rights in it, use API keys with different prefixes.
+An alias must stay configured while uploads use it: their checks, jobs and deletions wait until it is back, and a node warns about them when it starts. Two aliases cannot share one bucket. To give clients different rights in it, use API keys with different prefixes.
 
 `image/*` includes SVG, which can contain scripts. If you serve files from the domain of your app, list the types you need instead.
 
@@ -141,7 +142,7 @@ key_prefixes = ["users/"]
 
 Only the hash is configured, so a leaked configuration does not reveal the secret. The hash is fast to compute, so the secret must be random rather than chosen. The hosting guide has the [commands](../../guides/hosting/#create-the-secrets) for both.
 
-To replace a secret without an interruption, add a second API key, with its secret in another file, and move your backend to it. Uploads belong to the API key that created them, so keep the old one until its uploads have ended. If the secret leaked, replace the hash of the same API key instead, and restart all nodes. An API key that loses a bucket or a prefix can create no more uploads there, but can still read, check, retry and redeliver its old ones.
+To replace a secret without an interruption, add a second API key, with its secret in another file, and move your backend to it. Uploads belong to the API key that created them, so keep the old one until its uploads have ended. If the secret leaked, replace the hash of the same API key instead, and restart all nodes. An API key that loses a bucket or a prefix can create no more uploads there, but can still read, check, retry, redeliver and delete its old ones. It gets no more [download URLs](../api/#download-a-file) for them.
 
 ## Stopping a node
 
