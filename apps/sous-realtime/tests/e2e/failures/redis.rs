@@ -793,6 +793,27 @@ fn with_channels(channels: &[&str]) -> Value {
     json!({ "token": token(&claims) })
 }
 
+/// A client that is let in needs its turn no longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
+async fn nobody_waits_for_a_turn_while_others_learn_who_has_joined() {
+    let redis = Redis::start().await;
+    let proxy = Proxy::start(&redis.address()).await;
+    let config = config().on_one_node().with_redis(&proxy.url());
+    let server = config.set("MAX_CONNECTS_IN_PROGRESS", 1).start().await;
+    proxy.stop_at_join();
+    // It hears that it is let in only after Redis has not answered for three seconds.
+    let first = Client::connect_with(server.address(), with_channels(&["room:1"]));
+    let second = async {
+        wait_until("a join has stopped", async || proxy.has_stopped()).await;
+        let start = Instant::now();
+        Client::connect(server.address()).await;
+        start.elapsed()
+    };
+    let (_, waited) = join!(first, second);
+    assert!(waited < Duration::from_secs(2), "{waited:?}");
+}
+
 /// Otherwise each short interruption would bring all of them back at the same time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs TEST_REDIS_IMAGE"]

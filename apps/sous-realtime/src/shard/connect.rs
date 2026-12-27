@@ -61,8 +61,6 @@ impl Shard {
         if connection.identity.get().is_some() {
             return Err(Disconnect::BAD_REQUEST);
         }
-        let turn = timeout(TURN_TIMEOUT, self.node.connects.acquire()).await;
-        let _turn = turn.map_err(|_| Disconnect::TOO_MANY_REQUESTS)?;
         let has_token = !request.token.is_empty();
         match self.admit(connection, request).await {
             Ok(result) => {
@@ -93,6 +91,8 @@ impl Shard {
         connection: &Rc<Connection>,
         request: ConnectRequest,
     ) -> Result<ConnectResult, Refusal> {
+        let turn = timeout(TURN_TIMEOUT, self.node.connects.acquire()).await;
+        let _turn = turn.map_err(|_| Disconnect::TOO_MANY_REQUESTS)?;
         if !connection.headers.borrow().have_room_for(&request.headers) {
             return Err(Disconnect::BAD_REQUEST.into());
         }
