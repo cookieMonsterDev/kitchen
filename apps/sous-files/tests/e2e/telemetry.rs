@@ -8,12 +8,14 @@ use std::{
 
 use axum::{
     Router,
+    body::Bytes,
     extract::State,
     http::{HeaderMap, Uri},
 };
 
 use crate::support::{
-    COMPLETION_EVENTS, Database, ServerConfig, WebhookReceiver, serve, upload_request,
+    COMPLETION_EVENTS, Database, SEAWEEDFS, ServerConfig, WebhookReceiver, eventually, serve,
+    upload_request,
 };
 
 const FILE: &[u8] = b"hello";
@@ -64,4 +66,47 @@ async fn exports_the_chosen_telemetry_with_a_token() {
         )
     });
     assert_eq!(*requests.lock().unwrap(), BTreeSet::from(expected));
+}
+
+/// Also of the jobs, although no node runs them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn a_node_for_the_api_exports_the_waiting_work_of_all() {
+    let database = Database::new();
+    let receiver = WebhookReceiver::start().await;
+    let exported = Arc::new(Mutex::new(Vec::new()));
+    let collect = async |State(exported): State<Arc<Mutex<Vec<u8>>>>, body: Bytes| {
+        exported.lock().unwrap().extend(body);
+    };
+    let router = Router::new().fallback(collect);
+    let collector = serve(router.with_state(Arc::clone(&exported))).await;
+    let server = ServerConfig::new(&database, &receiver)
+        .set("ROLE", "api")
+        .set("OTEL_ENABLED", true)
+        .set_standard("OTEL_EXPORTER_OTLP_ENDPOINT", collector)
+        .set_standard("OTEL_TRACES_EXPORTER", "none")
+        .set_standard("OTEL_LOGS_EXPORTER", "none")
+        .set_standard("OTEL_METRIC_EXPORT_INTERVAL", 100)
+        .start()
+        .await;
+    let expected = [
+        "sous_files.queue.size",
+        "sous_files.queue.oldest.age",
+        "sous_files.event.pending",
+        "checks",
+        "jobs",
+        "deletions",
+        "deliveries",
+        SEAWEEDFS.alias,
+        "image",
+        "video",
+    ];
+    // Protobuf has names as they are.
+    eventually("the waiting work", async || {
+        let exported = String::from_utf8_lossy(&exported.lock().unwrap()).into_owned();
+        let is_exported = expected.iter().all(|name| exported.contains(name));
+        is_exported.then_some(())
+    })
+    .await;
+    server.stop();
 }

@@ -16,6 +16,7 @@ use super::{
     deletions::TAKE_DELETIONS,
     engine::UNTESTED_IDLE_TIME,
     jobs::TAKE_JOBS,
+    queues::PENDING_EVENTS,
     run_on,
     testing::{CheckReason, TestDatabase, new_job},
     uploads::{DUE_CHECKS, MAX_KEYS_OF_FILE, REQUEST_CHECK, of_keys},
@@ -735,9 +736,8 @@ fn jobs_of(bucket: &str, class: JobClass) -> Worker {
     }
 }
 
-/// Runs `change`, and returns its result with the workers that it wakes.
-async fn woken_by<T>(store: &Store, change: impl Future<Output = T>) -> (T, Vec<Worker>) {
-    let workers = [
+fn workers() -> [Worker; 7] {
+    [
         checks_of("photos"),
         checks_of("videos"),
         jobs_of("photos", JobClass::Image),
@@ -745,8 +745,12 @@ async fn woken_by<T>(store: &Store, change: impl Future<Output = T>) -> (T, Vec<
         jobs_of("videos", JobClass::Image),
         Worker::Deliveries,
         deletions_of("photos"),
-    ];
-    let waiting = workers.map(|worker| {
+    ]
+}
+
+/// Runs `change`, and returns its result with the workers that it wakes.
+async fn woken_by<T>(store: &Store, change: impl Future<Output = T>) -> (T, Vec<Worker>) {
+    let waiting = workers().map(|worker| {
         let wanted = store.wanted(worker.clone()).notified_owned();
         (worker, wanted)
     });
@@ -1899,4 +1903,122 @@ async fn finds_due_deletions_through_the_index() {
     assert!(expected.iter().all(|part| plan.contains(part)), "{plan}");
     let others = ["SCAN", "TEMP", "Seq Scan", "Sort"];
     assert!(!others.iter().any(|part| plan.contains(part)), "{plan}");
+}
+
+/// The sizes of the queues that are not empty.
+async fn queue_sizes(store: &Store) -> Vec<(Worker, u64)> {
+    let mut sizes = Vec::new();
+    for worker in workers() {
+        let state = store.queue_state(&worker).await.unwrap();
+        if state.size > 0 {
+            sizes.push((worker, state.size));
+        } else {
+            assert_eq!(state.oldest_age, Duration::ZERO);
+        }
+    }
+    sizes
+}
+
+#[tokio::test]
+async fn measures_the_work_that_is_due_and_not_taken() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    assert_eq!(queue_sizes(&store).await, []);
+
+    let now = Timestamp::now();
+    let first_checks = [
+        ("photos", "old.png", now - Duration::from_secs(90)),
+        ("photos", "new.png", now - Duration::from_secs(5)),
+        ("photos", "later.png", now + Duration::from_secs(90)),
+        ("videos", "other.png", now),
+    ];
+    for (bucket, key, first_check_at) in first_checks {
+        let upload = NewUpload {
+            bucket: bucket.to_owned(),
+            first_check_at,
+            ..new_upload(key)
+        };
+        create(&store, &upload).await;
+    }
+    let sizes = |photos| [(checks_of("photos"), photos), (checks_of("videos"), 1)];
+    assert_eq!(queue_sizes(&store).await, sizes(2));
+    let state = store.queue_state(&checks_of("photos")).await.unwrap();
+    let age = state.oldest_age.as_secs();
+    assert!((90..100).contains(&age), "{age}");
+
+    // What is taken leaves the queue, and comes back when its lease ends.
+    let check = store.take_checks("photos", 1, 1, LEASE).await.unwrap();
+    let lease = &check.scheduled[0].lease;
+    assert_eq!(queue_sizes(&store).await, sizes(1));
+    store.renew_lease(lease, Duration::ZERO).await.unwrap();
+    assert_eq!(queue_sizes(&store).await, sizes(2));
+
+    // What waits for another try is not due.
+    let next = Some(now + Duration::from_secs(60));
+    assert!(store.postpone_check(lease, next).await.unwrap());
+    assert_eq!(queue_sizes(&store).await, sizes(1));
+}
+
+#[tokio::test]
+async fn measures_jobs_deletions_and_all_events_that_are_not_delivered() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let upload_id = upload_with_jobs(&store, "a.png", &["web", "small"]).await;
+    let image_jobs = jobs_of("photos", JobClass::Image);
+    let expected = [(image_jobs, 2), (Worker::Deliveries, 1)];
+    assert_eq!(queue_sizes(&store).await, expected);
+    assert_eq!(store.pending_events().await.unwrap(), 1);
+
+    for job in take_jobs(&store, LEASE).await {
+        assert!(finish(&store, &job, Ok(vec![])).await);
+    }
+    delete(&store, &upload_id).await;
+    let events = store.pending_events().await.unwrap();
+    let deletion = [(deletions_of("photos"), 1)];
+    let expected = [(Worker::Deliveries, events), deletion[0].clone()];
+    assert_eq!(queue_sizes(&store).await, expected);
+
+    // While they are sent, and between two tries, they are pending, but not due.
+    let taken = store.take_deliveries(100, LEASE).await.unwrap();
+    assert_eq!(taken.len() as u64, events);
+    assert_eq!(queue_sizes(&store).await, deletion);
+    assert_eq!(store.pending_events().await.unwrap(), events);
+    let next = Some(Timestamp::now() + Duration::from_secs(60));
+    for delivery in &taken {
+        let undelivered = store.record_undelivered(&delivery.lease, "status 500".into(), next);
+        assert!(undelivered.await.unwrap());
+    }
+    assert_eq!(queue_sizes(&store).await, deletion);
+    assert_eq!(store.pending_events().await.unwrap(), events);
+}
+
+#[tokio::test]
+async fn measures_the_waiting_work_through_the_indexes() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let checks = "uploads_check_queue (bucket=? AND check_requested=? AND due_at<?)";
+    let jobs = "jobs_queue (bucket=? AND class=? AND due_at<?)";
+    let queries = [
+        (checks_of("photos").queue().2, checks),
+        (jobs_of("photos", JobClass::Image).queue().2, jobs),
+        (
+            deletions_of("photos").queue().2,
+            "deletions_queue (bucket=? AND due_at<?)",
+        ),
+        (Worker::Deliveries.queue().2, "events_queue (due_at<?)"),
+        (PENDING_EVENTS, "events_queue (due_at>?)"),
+    ];
+    for (query, search) in queries {
+        let plan = query_plan(&store, query).await;
+        let is_expected = match store.engine {
+            Engine::Sqlite => plan.contains(&format!("COVERING INDEX {search}")),
+            // Without rows, it need not choose to read the index alone. A condition that the index
+            // does not cover would be a filter.
+            Engine::Postgres => {
+                let index = search.split(' ').next().unwrap();
+                plan.contains(index) && !plan.contains("Filter") && !plan.contains("Seq Scan")
+            }
+        };
+        assert!(is_expected, "{query}: {plan}");
+    }
 }

@@ -95,6 +95,11 @@ Without a node of the role `processing` or `all`, jobs wait forever.
 - When events show `timeout` although your backend has handled them, it gets too many at once. Lower
   `SOUS_FILES_MAX_CONCURRENT_DELIVERIES`.
 - Alert on webhooks that fail for hours, on jobs that end with `unavailable`, and on a full disk.
+- With metrics, alert when `sous_files.queue.oldest.age` stays above a few minutes: the nodes do not
+  keep up. Also alert when `sous_files.event.pending` keeps growing, on deliveries, checks and
+  deletions with the outcome `failed`, and on jobs with `postponed`. Nodes that share a database
+  report the same numbers: take the highest, not the sum. See
+  [Work that waits](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/telemetry/#work-that-waits).
 - An outage of the database logs `cannot take work` once, `still cannot take work` every 5 minutes, and
   `can take work again` at its end.
 

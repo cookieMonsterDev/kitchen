@@ -182,6 +182,10 @@ _Avoid_: instance, server
 The part of a node that takes one kind of work: the checks of a bucket, its deletions, its jobs of one class, or the deliveries.
 _Avoid_: consumer, loop
 
+**Queue**:
+The work for one kind of worker that is due, but that no node has taken yet.
+_Avoid_: backlog
+
 **Outage**:
 A time in which a node cannot take work, because its database fails. All its workers share one, and it ends only when none of them has failed for a while.
 _Avoid_: downtime, incident

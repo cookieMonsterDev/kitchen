@@ -310,6 +310,14 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Spans use the OpenTelemetry API directly.** Spans of the `tracing` library would also appear in the JSON logs. Only log messages of sous-files itself are exported, because those of libraries may contain anything. The code that it shares with the other apps of the repository logs nothing, and hands what went wrong to sous-files.
 
+**The waiting work is read every 30 seconds.** OpenTelemetry asks for the value of a gauge in a function that cannot wait for the database, so a node keeps the last numbers for it. Finished work costs nothing, because it is not in the indexes that are read: with a million finished uploads, jobs and events each, a reading for two buckets took 0.1 ms with SQLite and 2 ms with PostgreSQL. With another million of each waiting, it took 83 ms with SQLite, and 0.2 to 0.4 seconds with PostgreSQL. At every 30 seconds, that is little even then, and new enough for the default of one export a minute.
+
+**Work that failed is not in the queue.** Its `due_at` is the time of its next try, so it is not late. A queue then shows one thing, whether the nodes keep up, and its numbers come from the index in which workers look for work. The price is that a bucket that refuses everything leaves its queue empty. The outcomes of checks and jobs show that. Only events have a number for everything that is not done: their tries go on for three days, up to 6 hours apart.
+
+**Every node measures every queue, whatever its role.** If only the nodes that do the work reported it, the queue of jobs would disappear together with the last node that runs them. The metrics are gauges, although a size is mostly an up-down counter in OpenTelemetry, because the sum of nodes that share a database means nothing.
+
+**After a failed reading, a node exports no numbers instead of the last ones.** An old number looks like a queue that does not change, and a zero like an empty one. A gap is what monitoring services can alert on. A node that stops does the same at once, because it may work on its last jobs for minutes while others empty the queues.
+
 **TLS uses aws-lc-rs.** rustls has deprecated its other provider, `ring`.
 
 ## Configuration

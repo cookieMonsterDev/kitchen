@@ -2,6 +2,7 @@
 //! in sous-docs lists what is exported.
 
 mod export;
+mod queues;
 #[cfg(test)]
 mod tests;
 
@@ -20,7 +21,9 @@ use tracing_subscriber::EnvFilter;
 
 pub use kitchen_telemetry::current_traceparent;
 
+use crate::store::Store;
 use export::APP;
+use queues::QueueMetrics;
 
 /// Seconds. A check may read a whole large file.
 const WORK_BUCKETS: [f64; 12] = [
@@ -92,6 +95,17 @@ impl Telemetry {
         S: Clone + Send + Sync + 'static,
     {
         self.shared.record_requests(routes)
+    }
+
+    /// Measures the work that waits for these buckets. `None` when metrics are not exported.
+    pub fn queue_metrics<'a>(
+        &self,
+        store: &Store,
+        buckets: impl Iterator<Item = &'a String>,
+    ) -> Option<QueueMetrics> {
+        let meter = self.shared.meter()?;
+        let is_exported = self.shared.exports_metrics();
+        is_exported.then(|| QueueMetrics::new(meter, store.clone(), buckets))
     }
 
     /// Runs `work` in a span that continues the trace of the stored `traceparent`, and
