@@ -218,6 +218,10 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Only the worker with new work wakes up.** Each bucket has a worker for its checks and one for each class of jobs. If all of them woke up whenever any work became due, each would write to the database to look for work, and a node with many buckets would mostly find none. A worker that is already as busy as it may be does not wake up, or ask every 500 ms, until some of its work ends.
 
+**An outage of the database is one event for the whole node.** Every worker asks for work every 500 ms and fails, so a line for each failure would hide everything else in the log. All workers report to one place instead, which [logs](../../guides/telemetry/#when-the-database-fails) the beginning, a reminder every 5 minutes and the end.
+
+**An outage is over when work can be taken and no worker has failed for 30 seconds.** Asking for work can take 15 seconds to fail, so the success of one worker proves little while others still wait for an answer. A database that fails every second would also begin a new outage each time. The price is that an outage of only one kind of work lasts until that works again, and that the last line comes at least 30 seconds late, or later while all workers are busy and do not ask. The length in it is right, because it ends with the first success after the last failure.
+
 ## Storage
 
 **sous-files signs requests itself.** Google's create-only header needs Google's variant of Signature V4, which the AWS SDK does not have. The two differ only in names, so one small signer covers every provider. The published examples of both are part of the tests.

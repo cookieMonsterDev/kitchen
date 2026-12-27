@@ -141,6 +141,8 @@ async fn goes_on_after_the_database_was_locked() {
     lock.close().await.unwrap();
     client.create("later", &later).await.expect(201);
     client.wait_until_delivered(id, &COMPLETION_EVENTS).await;
+    // All workers together, although each has failed.
+    assert_eq!(server.output().matches("cannot take work").count(), 1);
 }
 
 /// Otherwise nobody could see why it is not ready.

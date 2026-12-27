@@ -1,6 +1,6 @@
 //! Valid records and settings for the unit tests. Tests change the fields they are about.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use jiff::Timestamp;
 use kitchen_config::Secret;
@@ -133,5 +133,6 @@ pub fn lease_keeper(store: &Store, shutdown: &Shutdown) -> LeaseKeeper {
         store: store.clone(),
         duration: LEASE,
         abort: shutdown.abort.clone(),
+        outage_log: Arc::default(),
     }
 }

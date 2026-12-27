@@ -118,6 +118,7 @@ async fn run_with(
                     bucket: alias.clone(),
                     class,
                 }),
+                Arc::clone(&keeper.outage_log),
                 shutdown.clone(),
                 async move |limit| {
                     let store = &keeper.store;
