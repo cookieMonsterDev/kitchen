@@ -506,24 +506,34 @@ async fn a_call_that_was_made_is_never_reported_as_failed() {
 #[tokio::test]
 async fn a_publication_waits_while_the_node_is_congested() {
     let mut server = Server::new("");
-    server.congest().await;
-    let waiting = server.received().len();
-    {
-        let body = json!({"commands": [{"publish": {"channel": "a", "data": 1}}]});
-        let mut call = pin!(server.call("batch", body));
-        let short = Duration::from_millis(20);
-        assert!(tokio::time::timeout(short, &mut call).await.is_err());
-        server.node.relieve();
-        assert_eq!(call.await, json!({"replies": [{"publish": {}}]}));
+    for (command, reply) in [
+        (
+            json!({"publish": {"channel": "a", "data": 1}}),
+            json!({"publish": {}}),
+        ),
+        (
+            json!({"broadcast": {"channels": ["a"], "data": 1}}),
+            json!({"broadcast": {"responses": [{"result": {}}]}}),
+        ),
+    ] {
+        server.congest().await;
+        let waiting = server.received().len();
+        {
+            let mut call = pin!(server.call("batch", json!({"commands": [command]})));
+            let short = Duration::from_millis(20);
+            assert!(tokio::time::timeout(short, &mut call).await.is_err());
+            server.node.relieve();
+            assert_eq!(call.await, json!({"replies": [reply]}));
+        }
+        assert!(waiting > 0);
+        assert_eq!(server.received().len(), 1);
     }
-    assert!(waiting > 0);
-    assert_eq!(server.received().len(), 1);
 }
 
 #[tokio::test]
 async fn few_calls_are_made_at_once_and_answered_in_order() {
     const COUNT: usize = 50;
-    for at_once in [1, MAX_CALLS_AT_ONCE] {
+    for at_once in [1, MAX_AT_ONCE] {
         let in_progress = Cell::new(0);
         let most = Cell::new(0);
         let calls = (0..COUNT).map(async |index| {
@@ -549,8 +559,8 @@ async fn a_call_of_a_batch_waits_for_those_before_it_unless_they_are_parallel_an
     server.received();
     for (parallel, waiting, is_made) in [
         (false, 1, false),
-        (true, MAX_CALLS_AT_ONCE - 1, true),
-        (true, MAX_CALLS_AT_ONCE, false),
+        (true, MAX_AT_ONCE - 1, true),
+        (true, MAX_AT_ONCE, false),
     ] {
         let mut commands = vec![json!({"publish": {"channel": "a", "data": 1}}); waiting];
         commands.push(json!({"disconnect": {"user": "42"}}));

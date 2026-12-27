@@ -17,6 +17,8 @@ pub struct Proxy {
     silent_below: watch::Sender<usize>,
     opened: Arc<watch::Sender<usize>>,
     is_cut: Arc<watch::Sender<bool>>,
+    /// Whether everything from Redis waits.
+    is_held: watch::Sender<bool>,
 }
 
 impl Proxy {
@@ -26,6 +28,8 @@ impl Proxy {
         let silent_below = watch::Sender::new(0);
         let opened = Arc::new(watch::Sender::new(0));
         let is_cut = Arc::new(watch::Sender::new(false));
+        let is_held = watch::Sender::new(false);
+        let held = is_held.subscribe();
         let (silent, count, cut, target) = (
             silent_below.subscribe(),
             Arc::clone(&opened),
@@ -40,10 +44,10 @@ impl Proxy {
                 if !*cut.borrow()
                     && let Ok(redis) = TcpStream::connect(&target).await
                 {
-                    let silent = silent.clone();
+                    let (silent, held) = (silent.clone(), held.clone());
                     tokio::spawn(async move {
                         select! {
-                            () = forward(node, redis, number, silent) => {}
+                            () = forward(node, redis, number, silent, held) => {}
                             _ = cut.wait_for(|is_cut| *is_cut) => {}
                         }
                     });
@@ -55,6 +59,7 @@ impl Proxy {
             silent_below,
             opened,
             is_cut,
+            is_held,
         }
     }
 
@@ -72,9 +77,20 @@ impl Proxy {
     pub fn silence_subscribers(&self) {
         self.silent_below.send_replace(*self.opened.borrow());
     }
+
+    /// Lets everything from Redis wait, or no longer does that.
+    pub fn hold_answers(&self, is_held: bool) {
+        self.is_held.send_replace(is_held);
+    }
 }
 
-async fn forward(node: TcpStream, redis: TcpStream, number: usize, silent: watch::Receiver<usize>) {
+async fn forward(
+    node: TcpStream,
+    redis: TcpStream,
+    number: usize,
+    silent: watch::Receiver<usize>,
+    mut held: watch::Receiver<bool>,
+) {
     let is_subscriber = AtomicBool::new(false);
     let (mut from_node, mut to_node) = node.into_split();
     let (mut from_redis, mut to_redis) = redis.into_split();
@@ -98,6 +114,7 @@ async fn forward(node: TcpStream, redis: TcpStream, number: usize, silent: watch
     let answers = async {
         let mut buffer = vec![0; 64 * 1024];
         while let Ok(count @ 1..) = from_redis.read(&mut buffer).await {
+            let _ = held.wait_for(|is_held| !is_held).await;
             if !pass().await || to_node.write_all(&buffer[..count]).await.is_err() {
                 break;
             }

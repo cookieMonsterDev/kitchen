@@ -387,7 +387,7 @@ object! {
 pub struct Command<'a>(pub Option<(ApiMethod, Call<'a>)>);
 
 impl Command<'_> {
-    /// The number of channels that it publishes to at once.
+    /// The number of channels to which it broadcasts.
     pub fn channels(&self) -> usize {
         match &self.0 {
             Some((_, Call::Broadcast(request))) => request

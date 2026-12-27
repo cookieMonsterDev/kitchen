@@ -2,12 +2,13 @@
 
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
+use futures_util::future::join_all;
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::value::{RawValue, to_raw_value};
 
 use super::requests::{
     Call, ChannelRequest, ChannelsRequest, ControlRequest, Outgoing, PublishRequest, StatusRequest,
-    StatusUpdateRequest, payload,
+    StatusUpdateRequest, Text, payload,
 };
 use crate::{
     access::{self, Extension, Grant, Overrides, is_over},
@@ -20,11 +21,17 @@ use crate::{
     },
 };
 
+/// Bytes of a broadcast that are on the way to Redis at the same time, unless a single message has
+/// more. One that takes too long ends the connection to Redis that all of the node share.
+const BYTES_AT_ONCE: usize = 4 * 1024 * 1024;
+
 /// A node, and the key with which the backend may use it.
 #[derive(Clone, Copy)]
 pub struct KeyedNode<'a> {
     pub node: &'a Arc<Node>,
     pub key: &'a Arc<ApiKey>,
+    /// To how many channels a broadcast publishes at the same time, if the message is not large.
+    pub channels_at_once: usize,
 }
 
 /// An object with either what a call returned, under `name`, or an error.
@@ -134,6 +141,7 @@ impl KeyedNode<'_> {
             options,
             is_json,
         } = request.try_into()?;
+        self.node.admit().await;
         self.send(&channel.0, Cow::Owned(publication), &options, is_json)
             .await
     }
@@ -151,14 +159,17 @@ impl KeyedNode<'_> {
             options,
             is_json,
         } = &request.try_into()?;
+        let send = async |channel: &Text<'_>| Answer {
+            name: "result",
+            result: self
+                .send(&channel.0, Cow::Borrowed(publication), options, *is_json)
+                .await,
+        };
         let mut responses = Vec::with_capacity(channels.len());
-        for channel in &channels {
-            let publication = Cow::Borrowed(publication);
-            let result = self.send(&channel.0, publication, options, *is_json);
-            responses.push(Answer {
-                name: "result",
-                result: result.await,
-            });
+        for channels in channels.chunks(at_once(publication, self.channels_at_once)) {
+            // Once for all of them, so that they begin in this order. A channel can be there twice.
+            self.node.admit().await;
+            responses.extend(join_all(channels.iter().map(&send)).await);
         }
         Ok(BroadcastResult { responses })
     }
@@ -174,7 +185,6 @@ impl KeyedNode<'_> {
         if !namespace.accepts(|| is_json) {
             return Err(ClientError::BAD_REQUEST);
         }
-        self.node.admit().await;
         let published = self.node.publish(channel, namespace, publication, options);
         let position = published.await?;
         Ok(PublishResult {
@@ -387,6 +397,13 @@ fn allows_channel(node: &Node, key: &ApiKey, channel: &str) -> bool {
     }
 }
 
+/// To how many channels the message goes at the same time, which is at most `most`.
+fn at_once(message: &Publication, most: usize) -> usize {
+    let tags = message.tags.iter();
+    let tag_bytes: usize = tags.map(|(name, value)| name.len() + value.len()).sum();
+    (BYTES_AT_ONCE / (message.data.len() + tag_bytes).max(1)).clamp(1, most)
+}
+
 /// Fails when a payload from the history or the presence is not JSON.
 fn json<T: Serialize>(name: &'static str, result: T) -> Result<Box<RawValue>, ClientError> {
     let result = Ok(result);
@@ -447,5 +464,26 @@ mod tests {
             serde_json::to_string(&answer).unwrap(),
             r#"{"error":{"code":100,"message":"internal server error","temporary":true}}"#
         );
+    }
+
+    #[test]
+    fn a_large_message_goes_to_fewer_channels_at_once() {
+        const MIB: usize = 1024 * 1024;
+        for (data, tag, expected) in [
+            (0, 0, 8),
+            (MIB / 2, 0, 8),
+            (MIB, 0, 4),
+            (MIB, MIB, 2),
+            (0, 3 * MIB, 1),
+            (32 * MIB, 0, 1),
+        ] {
+            let message = Publication {
+                data: Bytes::from(vec![b'1'; data]),
+                tags: BTreeMap::from([(String::new(), "a".repeat(tag))]),
+                ..Publication::default()
+            };
+            assert_eq!(at_once(&message, 8), expected, "{data} {tag}");
+            assert_eq!(at_once(&message, 1), 1, "{data} {tag}");
+        }
     }
 }

@@ -38,8 +38,9 @@ use crate::{
 use calls::{Answer, KeyedNode};
 use requests::{BatchRequest, Command, MAX_CHANNELS};
 
-/// Calls of one batch that are made at the same time. Each can have a large answer.
-const MAX_CALLS_AT_ONCE: usize = 8;
+/// Calls of one batch that are made at the same time, of which each can have a large answer. Also the
+/// channels to which all broadcasts of a request publish at the same time.
+const MAX_AT_ONCE: usize = 8;
 
 #[derive(Clone)]
 pub struct Api {
@@ -145,6 +146,7 @@ async fn answer(
     let keyed = KeyedNode {
         node: &node,
         key: &caller.key,
+        channels_at_once: MAX_AT_ONCE,
     };
     let name = "result";
     let answer = match call {
@@ -212,9 +214,16 @@ async fn batch(State(node): State<Arc<Node>>, caller: Caller, body: Bytes) -> Re
         let reason = format!("the commands have more than {MAX_CHANNELS} channels");
         return (StatusCode::BAD_REQUEST, reason).into_response();
     }
+    let at_once = match request.parallel {
+        Some(true) => MAX_AT_ONCE,
+        _ => 1,
+    };
+    let broadcasts = commands.iter().filter(|command| command.channels() > 0);
     let keyed = KeyedNode {
         node: &node,
         key: &caller.key,
+        // The broadcasts that run at the same time share the limit.
+        channels_at_once: MAX_AT_ONCE / broadcasts.count().clamp(1, at_once),
     };
     // What the answers take together. A short request can ask for the same large history many times.
     // An answer that exceeds the limit stays, because its call was made.
@@ -236,10 +245,6 @@ async fn batch(State(node): State<Arc<Node>>, caller: Caller, body: Bytes) -> Re
             },
         }
     });
-    let at_once = match request.parallel {
-        Some(true) => MAX_CALLS_AT_ONCE,
-        _ => 1,
-    };
     let replies = run_calls(calls, at_once).await;
     Json(BatchResult { replies }).into_response()
 }
