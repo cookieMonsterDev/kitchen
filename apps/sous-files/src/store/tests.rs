@@ -11,8 +11,8 @@ use jiff::Timestamp;
 use sqlx::{Executor, Row};
 
 use super::{
-    CreateOutcome, DeletedUpload, Deletion, DeletionEnd, Engine, JobWork, Leased, RetryOutcome,
-    Store, StoreError, WaitingLimits, Worker,
+    ANSWER_TIMEOUT, CreateOutcome, DeletedUpload, Deletion, DeletionEnd, Engine, JobWork, Leased,
+    RetryOutcome, Store, StoreError, WaitingLimits, Worker,
     deletions::TAKE_DELETIONS,
     engine::UNTESTED_IDLE_TIME,
     jobs::TAKE_JOBS,
@@ -121,6 +121,19 @@ async fn gives_up_a_connection_that_gets_no_answer() {
         tokio::task::yield_now().await;
     }
     store.ping().await.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_ends_a_read_when_the_node_gives_up() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    if store.engine != Engine::Postgres {
+        return;
+    }
+    let query = "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'";
+    let query = sqlx::query_scalar::<_, String>(query);
+    let limit = query.fetch_one(&store.reader).await.unwrap();
+    assert_eq!(limit, ANSWER_TIMEOUT.as_millis().to_string());
 }
 
 /// Ends all connections of the nodes, like a server that restarts.

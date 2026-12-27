@@ -36,6 +36,10 @@ pub const UNTESTED_IDLE_TIME: Duration = Duration::from_secs(1);
 const POSTGRES_TIME_LIMITS: &str =
     "SET lock_timeout = '5s'; SET idle_in_transaction_session_timeout = '5s'";
 
+/// For connections that read. The node gives up after the same time, but PostgreSQL would go on with
+/// the query.
+const POSTGRES_READ_LIMIT: &str = "SET statement_timeout = '10s'";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Engine {
     Sqlite,
@@ -130,7 +134,17 @@ impl Engine {
     /// Connections for reads, which run next to each other and to a write. In the rare moments when
     /// SQLite locks the whole file, such as after a crash, they wait 5 seconds, the default of sqlx.
     pub async fn readers(self, options: AnyConnectOptions) -> sqlx::Result<AnyPool> {
-        self.pool(READERS).connect_with(options).await
+        let pool = self.pool(READERS);
+        let pool = match self {
+            Self::Sqlite => pool,
+            Self::Postgres => pool.after_connect(|connection, _| {
+                Box::pin(async move {
+                    connection.execute(POSTGRES_READ_LIMIT).await?;
+                    Ok(())
+                })
+            }),
+        };
+        pool.connect_with(options).await
     }
 
     /// The connection for writes. They run one at a time, so more would only wait.
