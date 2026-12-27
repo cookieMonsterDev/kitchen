@@ -4,6 +4,8 @@ mod access;
 mod azure;
 mod bucket_events;
 mod conversions;
+mod deletion;
+mod downloads;
 mod expiry;
 mod fixtures;
 mod multipart;

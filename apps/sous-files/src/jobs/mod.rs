@@ -118,6 +118,7 @@ async fn run_with(
                     bucket: alias.clone(),
                     class,
                 }),
+                Arc::clone(&keeper.outage_log),
                 shutdown.clone(),
                 async move |limit| {
                     let store = &keeper.store;
@@ -254,7 +255,7 @@ impl Runner {
             media,
         } = product;
         let file = media::open_made_file(&directory.join(&name))?;
-        let key = format!("{}.outputs/{}/{name}", job.upload.key, job.name);
+        let key = format!("{}{}/{name}", job.upload.outputs_prefix(), job.name);
         let file = fs::File::from_std(file);
         let size = self.bucket.store(&key, content_type, file).await?;
         Ok(media.map(|media| Output {

@@ -9,7 +9,7 @@ The repository has skills that teach coding agents, such as Claude Code, to work
 | Skill | What it teaches |
 | --- | --- |
 | [`sous-files`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-files/skills/sous-files/SKILL.md) | The rules for every task, and which skill to read next |
-| [`sous-files-uploads`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-files/skills/sous-files-uploads/SKILL.md) | Request uploads, and receive and verify webhooks |
+| [`sous-files-uploads`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-files/skills/sous-files-uploads/SKILL.md) | Request, download, cancel and delete uploads, and receive and verify webhooks |
 | [`sous-files-recipes`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-files/skills/sous-files-recipes/SKILL.md) | Thumbnails, conversion, HLS and file dimensions |
 | [`sous-files-hosting`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-files/skills/sous-files-hosting/SKILL.md) | Docker, buckets and several nodes |
 

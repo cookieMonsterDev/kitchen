@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering::SeqCst},
+use std::{
+    future::pending,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
 };
 
 use tokio::{
@@ -10,6 +13,10 @@ use tokio::{
     sync::watch,
 };
 
+/// How the message starts that a client has joined a channel, in a command for Redis: its kind,
+/// no offset and no epoch, as in `src/node/redis/messages.rs`.
+const JOIN: &[u8] = b"\r\nj 0  ";
+
 /// Stands between a node and Redis.
 pub struct Proxy {
     port: u16,
@@ -17,6 +24,7 @@ pub struct Proxy {
     silent_below: watch::Sender<usize>,
     opened: Arc<watch::Sender<usize>>,
     is_cut: Arc<watch::Sender<bool>>,
+    stops_at_join: Arc<AtomicBool>,
     /// Whether everything from Redis waits.
     is_held: watch::Sender<bool>,
 }
@@ -28,12 +36,14 @@ impl Proxy {
         let silent_below = watch::Sender::new(0);
         let opened = Arc::new(watch::Sender::new(0));
         let is_cut = Arc::new(watch::Sender::new(false));
+        let stops_at_join = Arc::new(AtomicBool::new(false));
         let is_held = watch::Sender::new(false);
         let held = is_held.subscribe();
-        let (silent, count, cut, target) = (
+        let (silent, count, cut, stops, target) = (
             silent_below.subscribe(),
             Arc::clone(&opened),
             Arc::clone(&is_cut),
+            Arc::clone(&stops_at_join),
             target.to_owned(),
         );
         tokio::spawn(async move {
@@ -45,9 +55,10 @@ impl Proxy {
                     && let Ok(redis) = TcpStream::connect(&target).await
                 {
                     let (silent, held) = (silent.clone(), held.clone());
+                    let stops = Arc::clone(&stops);
                     tokio::spawn(async move {
                         select! {
-                            () = forward(node, redis, number, silent, held) => {}
+                            () = forward(node, redis, number, silent, &stops, held) => {}
                             _ = cut.wait_for(|is_cut| *is_cut) => {}
                         }
                     });
@@ -59,6 +70,7 @@ impl Proxy {
             silent_below,
             opened,
             is_cut,
+            stops_at_join,
             is_held,
         }
     }
@@ -78,6 +90,16 @@ impl Proxy {
         self.silent_below.send_replace(*self.opened.borrow());
     }
 
+    /// Stops the connection on which a node tells next that a client has joined a channel.
+    pub fn stop_at_join(&self) {
+        self.stops_at_join.store(true, SeqCst);
+    }
+
+    /// Whether that has happened since [`Self::stop_at_join`].
+    pub fn has_stopped(&self) -> bool {
+        !self.stops_at_join.load(SeqCst)
+    }
+
     /// Lets everything from Redis wait, or no longer does that.
     pub fn hold_answers(&self, is_held: bool) {
         self.is_held.send_replace(is_held);
@@ -89,6 +111,7 @@ async fn forward(
     redis: TcpStream,
     number: usize,
     silent: watch::Receiver<usize>,
+    stops_at_join: &AtomicBool,
     mut held: watch::Receiver<bool>,
 ) {
     let is_subscriber = AtomicBool::new(false);
@@ -105,6 +128,10 @@ async fn forward(
             let bytes = &buffer[..count];
             if bytes.windows(9).any(|word| word == b"SUBSCRIBE") {
                 is_subscriber.store(true, SeqCst);
+            }
+            let is_join = bytes.windows(JOIN.len()).any(|start| start == JOIN);
+            if is_join && stops_at_join.swap(false, SeqCst) {
+                pending::<()>().await;
             }
             if !pass().await || to_redis.write_all(bytes).await.is_err() {
                 break;

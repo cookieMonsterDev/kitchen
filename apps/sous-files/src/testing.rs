@@ -1,6 +1,6 @@
 //! Valid records and settings for the unit tests. Tests change the fields they are about.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use jiff::Timestamp;
 use kitchen_config::Secret;
@@ -122,6 +122,7 @@ pub fn api_key(id: &str) -> ApiKey {
 pub fn upload_settings() -> UploadSettings {
     UploadSettings {
         url_lifetime: Duration::from_secs(60),
+        max_download_url_lifetime: Duration::from_secs(600),
         grace_period: Duration::from_secs(60),
         first_check_after: Duration::from_secs(30),
         scheduled_checks_per_second: 10.try_into().unwrap(),
@@ -133,5 +134,6 @@ pub fn lease_keeper(store: &Store, shutdown: &Shutdown) -> LeaseKeeper {
         store: store.clone(),
         duration: LEASE,
         abort: shutdown.abort.clone(),
+        outage_log: Arc::default(),
     }
 }

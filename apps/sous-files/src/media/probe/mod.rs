@@ -63,6 +63,17 @@ pub struct Picture {
     pub motion: Option<Motion>,
 }
 
+impl Picture {
+    /// The `filters` for only the first picture of an input with [`picture_arguments`].
+    ///
+    /// `trim` comes before all others, because most filters fail when the next picture has another
+    /// size. `-frames:v 1` would keep the decoded picture and all steps of the filters in memory
+    /// until the encoders are done.
+    pub fn first_picture_filters(&self) -> String {
+        self.filters.replace("]null", "]trim=end_frame=1")
+    }
+}
+
 /// How a picture moves.
 #[derive(Debug, PartialEq)]
 pub struct Motion {
@@ -180,7 +191,7 @@ const SKIP_DAMAGED_START: &str = "-abort_on empty_output -max_error_rate 1";
 /// when it could not decode a frame.
 pub async fn check_picture(source: Source<'_>, picture: &Picture) -> Result<(), MediaError> {
     let mut arguments = picture_arguments(source, picture);
-    arguments.extend(["-filter_complex", &picture.filters].map(OsString::from));
+    arguments.extend(["-filter_complex", &picture.first_picture_filters()].map(OsString::from));
     // Without `-an`, ffmpeg would also decode the default sound, and fail when it may not.
     arguments.extend(split("-an -frames:v 1 -f null -"));
     decode(source, &arguments).await
@@ -213,6 +224,9 @@ pub fn picture_arguments(source: Source<'_>, picture: &Picture) -> Vec<OsString>
         // One wrong frame does not spoil a video, but a photo.
         arguments.push("-xerror".into());
     }
+    // Otherwise ffmpeg starts the filters again when a picture has another size, and `trim` lets
+    // that one through too.
+    arguments.extend(split("-reinit_filter 0"));
     arguments.extend(picture.options.iter().map(OsString::from));
     arguments.extend(input_arguments(
         source,
@@ -537,5 +551,19 @@ mod tests {
             assert_eq!(has(InputFormat::Heic, option), of_photo, "{option}");
             assert_eq!(has(InputFormat::Mp4, option), !of_photo, "{option}");
         }
+    }
+
+    #[test]
+    fn stops_every_input_after_the_first_picture() {
+        let picture = Picture {
+            filters: "[0:g:0]null,crop=9:9:0:0[color];[0:1]null[alpha];[color][alpha]alphamerge"
+                .to_owned(),
+            ..video(1, 1, 30.0)
+        };
+        assert_eq!(
+            picture.first_picture_filters(),
+            "[0:g:0]trim=end_frame=1,crop=9:9:0:0[color];[0:1]trim=end_frame=1[alpha];\
+            [color][alpha]alphamerge"
+        );
     }
 }

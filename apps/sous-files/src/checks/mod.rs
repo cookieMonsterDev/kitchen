@@ -21,8 +21,10 @@ use crate::{
     webhooks::{file_ready, upload_event},
     worker::{self, LeaseKeeper, Shutdown},
 };
-use schedule::{DueChecks, next_check_at, next_deletion_at, retry_at};
+use schedule::{DueChecks, next_check_at, retry_at};
 use verification::{Finding, inspect};
+
+pub use schedule::{next_deletion_at, retry_delay};
 
 /// Checks a node runs at the same time for one bucket. Every bucket has its own places, so
 /// that one that hangs does not delay the others. A check mostly waits for two answers of the
@@ -78,6 +80,7 @@ pub async fn run(
             keeper.store.wanted(Worker::Checks {
                 bucket: alias.clone(),
             }),
+            Arc::clone(&keeper.outage_log),
             shutdown.clone(),
             async move |limit| due_checks.take(limit).await,
             start_check,
@@ -265,19 +268,25 @@ impl Checker {
         lease: &Lease,
         upload: &Upload,
     ) -> (Outcome, Result<bool, StoreError>) {
-        if self.bucket.config.keeps_rejected {
-            return (
-                Ok("rejected"),
-                self.store.finish_deletion(lease, None).await,
-            );
+        if self.bucket.config.keeps_rejected && upload.deleted_at.is_none() {
+            return (Ok("rejected"), self.store.record_file_kept(lease).await);
         }
         let started_at = Timestamp::now();
-        if let Err(error) = self.bucket.delete(&upload.key).await {
+        let mut result = Ok(());
+        // Otherwise the check that rejected the file did this.
+        if let Some(multipart) = &upload.multipart
+            && upload.is_cancelled()
+        {
+            result = self.bucket.abort_multipart(&upload.key, multipart).await;
+        }
+        let deleted = self.bucket.delete(&upload.key).await;
+        if let Err(error) = result.and(deleted) {
             return (Err("failed"), self.retry_later(lease, upload, &error).await);
         }
         info!(upload_id = upload.id, "deleted a rejected file");
         let next = next_deletion_at(upload, started_at);
-        (Ok("deleted"), self.store.finish_deletion(lease, next).await)
+        let recorded = self.store.record_file_deleted(lease, next).await;
+        (Ok("deleted"), recorded)
     }
 
     /// A failure says nothing about the file, so it changes only the time of the next try.
@@ -782,18 +791,103 @@ mod tests {
         assert_eq!(events, [EventType::UploadRejected.as_str()]);
     }
 
+    /// Also when the bucket keeps rejected files.
     #[tokio::test]
-    async fn keeps_a_rejected_file_when_the_bucket_is_changed_to_keep_them() {
-        let mut fixture = Fixture::new().await;
-        fixture.create().await;
+    async fn aborts_and_deletes_a_cancelled_upload() {
+        for (abort_status, expected) in [(204, Ok("deleted")), (503, Err("failed"))] {
+            let script = move |operation: &str| match operation {
+                "DELETE uploadId" => (abort_status, ""),
+                _ => (204, ""),
+            };
+            let (mut bucket, requests) = scripted_bucket(Provider::Garage, script).await;
+            bucket.config.keeps_rejected = true;
+            let fixture = Fixture::with_bucket(bucket).await;
+            let id = fixture.create_with(new_multipart_upload()).await;
+            let store = &fixture.checker.store;
+            store.delete(&id).await;
+
+            let (lease, upload) = fixture.take(CheckReason::Signal).await.unwrap();
+            assert_eq!(fixture.checker.run(&lease, upload).await, expected);
+            assert_eq!(requests.take_operations(), ["DELETE uploadId", "DELETE"]);
+            let deleted = store.delete(&id).await;
+            assert_eq!(deleted.is_done, expected.is_ok());
+        }
+    }
+
+    /// An upload in a bucket that has its file, which was just rejected.
+    async fn rejected(files: &MemoryBucket, keeps_rejected: bool) -> (Fixture, String) {
+        files.put("a.png", "image/png", "rejected");
+        let mut bucket = files.start().await;
+        bucket.config.keeps_rejected = keeps_rejected;
+        let fixture = Fixture::with_bucket(bucket).await;
+        let id = fixture.create().await;
         let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
         let checker = &fixture.checker;
         assert!(checker.reject(&lease, upload, rejection()).await.unwrap());
+        (fixture, id)
+    }
 
-        fixture.checker.bucket = Arc::new(bucket_that_keeps_rejected());
-        let (lease, upload) = fixture.take(CheckReason::Signal).await.unwrap();
-        assert_eq!(fixture.checker.run(&lease, upload).await, Ok("rejected"));
-        fixture.assert_nothing_is_due().await;
+    /// The setting of the bucket may change after the file was kept, and before it would have been
+    /// deleted.
+    #[tokio::test]
+    async fn deletes_a_kept_file_only_after_a_request() {
+        for (keeps_first, keeps_later) in [(true, true), (true, false), (false, true)] {
+            let files = MemoryBucket::default();
+            let (mut fixture, id) = rejected(&files, keeps_first).await;
+            let mut bucket = files.start().await;
+            bucket.config.keeps_rejected = keeps_later;
+            fixture.checker.bucket = Arc::new(bucket);
+            let checker = &fixture.checker;
+            if !keeps_first {
+                let (lease, upload) = fixture.take(CheckReason::Signal).await.unwrap();
+                assert_eq!(checker.run(&lease, upload).await, Ok("rejected"));
+            }
+            fixture.assert_nothing_is_due().await;
+            assert_eq!(files.files().len(), 1);
+
+            assert!(!checker.store.delete(&id).await.is_done);
+            let (lease, upload) = fixture.take(CheckReason::Signal).await.unwrap();
+            assert_eq!(upload.rejection, Some(rejection()));
+            assert_eq!(checker.run(&lease, upload).await, Ok("deleted"));
+            assert!(files.files().is_empty());
+            assert!(checker.store.delete(&id).await.is_done);
+        }
+    }
+
+    /// Whoever stored it, also if the bucket has kept rejected files since, before or after the
+    /// second deletion would have come.
+    #[tokio::test]
+    async fn deletes_no_later_file_at_the_key_of_a_rejected_upload() {
+        for has_second_deletion in [false, true] {
+            let files = MemoryBucket::default();
+            let (mut fixture, id) = rejected(&files, false).await;
+            let (lease, mut upload) = fixture.take(CheckReason::Signal).await.unwrap();
+            // Its last deletion is this one, or it is due at once.
+            upload.checks_end_at = if has_second_deletion {
+                Timestamp::now() - Duration::from_secs(59)
+            } else {
+                Timestamp::now() - Duration::from_secs(3600)
+            };
+            let checker = &fixture.checker;
+            assert_eq!(checker.run(&lease, upload).await, Ok("deleted"));
+            assert!(files.files().is_empty());
+
+            files.put("a.png", "image/png", "of the backend");
+            let mut bucket = files.start().await;
+            bucket.config.keeps_rejected = true;
+            fixture.checker.bucket = Arc::new(bucket);
+            let checker = &fixture.checker;
+            if has_second_deletion {
+                sleep(Duration::from_secs(1)).await;
+                let (lease, upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+                assert_eq!(checker.run(&lease, upload).await, Ok("rejected"));
+            }
+            let deleted = checker.store.delete(&id).await;
+            assert!(deleted.is_done);
+            assert!(deleted.upload.deleted_at.is_some());
+            fixture.assert_nothing_is_due().await;
+            assert_eq!(files.files().len(), 1);
+        }
     }
 
     #[tokio::test]

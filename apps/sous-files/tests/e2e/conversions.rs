@@ -258,6 +258,9 @@ async fn check_images(kitchen: &Kitchen, fixture: &Fixture, data: &Value) {
                 fixture.check_pixels(&pixels, keeps_alpha, &format!("{}: {name}", fixture.name));
                 let has_profile = contains(&file, profile_marker);
                 assert_eq!(has_profile, fixture.has_profile, "{name}");
+                // Only files with several pictures have these parts, in WebP and in AVIF.
+                let is_animated = contains(&file, b"ANMF") || contains(&file, b"moov");
+                assert!(!is_animated, "{}: {name}", fixture.name);
             }
         }
     }

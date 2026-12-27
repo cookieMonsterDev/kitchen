@@ -2,6 +2,7 @@
 //! in sous-docs lists what is exported.
 
 mod export;
+mod queues;
 #[cfg(test)]
 mod tests;
 
@@ -20,7 +21,9 @@ use tracing_subscriber::EnvFilter;
 
 pub use kitchen_telemetry::current_traceparent;
 
+use crate::store::Store;
 use export::APP;
+use queues::QueueMetrics;
 
 /// Seconds. A check may read a whole large file.
 const WORK_BUCKETS: [f64; 12] = [
@@ -37,6 +40,7 @@ pub enum Work {
     Check,
     Job { kind: String },
     Delivery,
+    Deletion,
 }
 
 /// How work ended, as one of the words in the telemetry guide. `Err` marks the span as failed.
@@ -54,6 +58,7 @@ struct WorkDurations {
     check: Histogram<f64>,
     job: Histogram<f64>,
     delivery: Histogram<f64>,
+    deletion: Histogram<f64>,
 }
 
 impl WorkDurations {
@@ -69,6 +74,10 @@ impl WorkDurations {
             delivery: duration(
                 "sous_files.delivery.try.duration",
                 "Duration of single tries to deliver an event",
+            ),
+            deletion: duration(
+                "sous_files.deletion.duration",
+                "Duration of deletions of the files of an upload",
             ),
         }
     }
@@ -86,6 +95,17 @@ impl Telemetry {
         S: Clone + Send + Sync + 'static,
     {
         self.shared.record_requests(routes)
+    }
+
+    /// Measures the work that waits for these buckets. `None` when metrics are not exported.
+    pub fn queue_metrics<'a>(
+        &self,
+        store: &Store,
+        buckets: impl Iterator<Item = &'a String>,
+    ) -> Option<QueueMetrics> {
+        let meter = self.shared.meter()?;
+        let is_exported = self.shared.exports_metrics();
+        is_exported.then(|| QueueMetrics::new(meter, store.clone(), buckets))
     }
 
     /// Runs `work` in a span that continues the trace of the stored `traceparent`, and
@@ -107,6 +127,7 @@ impl Telemetry {
                 attributes.push(KeyValue::new("kind", kind));
                 ("job", SpanKind::Internal, &durations.job)
             }
+            Work::Deletion => ("deletion", SpanKind::Internal, &durations.deletion),
             Work::Delivery => ("delivery", SpanKind::Client, &durations.delivery),
         };
         let span = SpanBuilder::from_name(name).with_kind(span_kind);

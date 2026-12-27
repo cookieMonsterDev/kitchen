@@ -16,6 +16,7 @@ pub enum Worker {
     Checks { bucket: String },
     Jobs { bucket: String, class: JobClass },
     Deliveries,
+    Deletions { bucket: String },
 }
 
 pub type Wakers = Arc<Mutex<HashMap<Worker, Arc<Notify>>>>;

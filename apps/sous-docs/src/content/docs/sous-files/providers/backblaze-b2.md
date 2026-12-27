@@ -21,6 +21,8 @@ The endpoint follows from the region: `https://s3.<region>.backblazeb2.com`.
 - **SHA-256:** B2 does not list the header for `PutObject`, and a provider that rejects it would refuse every upload, so it is not sent. To verify a promised checksum, sous-files downloads the file once.
 - **Files in parts:** the large files of B2 need at least two parts, so use `multipart` only above 16 MiB.
 
+[Storage](../../guides/storage/#download-urls) says which headers a download URL can replace at each provider.
+
 ## Permissions
 
 Use a key with read, write, list and delete access to this bucket only. The commands below [need more rights](../../guides/storage/#permissions).

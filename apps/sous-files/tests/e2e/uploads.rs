@@ -71,6 +71,7 @@ async fn completes_an_upload(database: &Database, bucket: &Bucket, create_only: 
         "created_at": created["created_at"],
         "expires_at": created["expires_at"],
         "finished_at": null,
+        "deleted_at": null,
         "file": null,
         "rejection": null,
         "request": created["request"],
