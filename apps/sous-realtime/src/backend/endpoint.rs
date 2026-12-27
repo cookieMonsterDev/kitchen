@@ -110,14 +110,14 @@ impl Endpoint {
         headers: &ClientHeaders,
         question: &Question<'_>,
     ) -> Result<Answer<T>, Cause> {
-        let mut all_headers = self.settings.headers.clone();
-        headers.pass_on(&self.settings, &mut all_headers);
+        let client = http_client()?;
+        let request = client.post(self.settings.url.clone()).json(question);
+        let mut request = request.build()?;
+        let all_headers = request.headers_mut();
+        all_headers.extend(self.settings.headers.clone());
+        headers.pass_on(&self.settings, all_headers);
         all_headers.extend(outgoing::json_headers());
-        let request = http_client()?
-            .post(self.settings.url.clone())
-            .headers(all_headers)
-            .json(question);
-        let response = request.send().await?;
+        let response = client.execute(request).await?;
         let status = response.status();
         if (self.refuses)(status) {
             return Ok(Err(ClientError::PERMISSION_DENIED.into()));
