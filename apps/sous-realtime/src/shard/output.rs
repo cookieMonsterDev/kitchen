@@ -1,4 +1,4 @@
-use std::{cell::RefCell, collections::VecDeque, io, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, io, rc::Rc, sync::Arc};
 
 use bytes::Bytes;
 use tokio::net::tcp::OwnedWriteHalf;
@@ -96,7 +96,7 @@ impl Output {
     pub fn take(&mut self) -> Option<Bytes> {
         let first = self.frames.front()?.as_bytes();
         let bytes = if self.frames.len() == 1 || first.len() > WRITE_BYTES {
-            first.clone()
+            Bytes::from_owner(Arc::clone(first))
         } else {
             COMBINED.with_borrow_mut(|buffer| {
                 let len = self.combine(buffer);
