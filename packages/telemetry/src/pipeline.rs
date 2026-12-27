@@ -141,7 +141,7 @@ impl Telemetry {
     /// ends with the last clone of its context.
     pub fn start_span(&self, span: SpanBuilder, parent: &Context) -> Context {
         match &self.0 {
-            Some(pipeline) => pipeline.start_span(span, parent),
+            Some(pipeline) => pipeline.start_span(|| span, parent),
             None => parent.clone(),
         }
     }
@@ -181,9 +181,10 @@ impl Telemetry {
 }
 
 impl Pipeline {
-    pub fn start_span(&self, span: SpanBuilder, parent: &Context) -> Context {
+    /// Calls `span` only when traces are exported.
+    pub fn start_span(&self, span: impl FnOnce() -> SpanBuilder, parent: &Context) -> Context {
         match &self.tracer {
-            Some(tracer) => parent.with_span(span.start_with_context(tracer, parent)),
+            Some(tracer) => parent.with_span(span().start_with_context(tracer, parent)),
             None => parent.clone(),
         }
     }

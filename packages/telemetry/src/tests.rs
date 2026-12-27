@@ -5,14 +5,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::{Router, routing::get};
+use axum::{
+    Router,
+    http::{Method, StatusCode},
+    routing::{any, get},
+};
 use opentelemetry::trace::SpanBuilder;
 use opentelemetry_proto::tonic::{
     collector::{
         logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
         trace::v1::ExportTraceServiceRequest,
     },
+    common::v1::KeyValue,
     resource::v1::Resource,
+    trace::v1::{span::SpanKind, status},
 };
 use tokio::net::TcpListener;
 use tracing::{info, warn};
@@ -21,6 +27,8 @@ use crate::{
     App, ExportFailure, Telemetry, context_of, current_traceparent,
     testing::{Collector, export_logs, serve, telemetry_to, text, traceparent_of, url_of},
 };
+
+const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
 
 pub const APP: App = App {
     name: "test-app",
@@ -66,11 +74,10 @@ async fn exports_in_the_name_of_the_app() {
 
 #[tokio::test]
 async fn continues_a_trace_only_when_traces_are_exported() {
-    let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
     let collector = Collector::start().await;
     let telemetry = collector.telemetry(&APP);
     let start = |telemetry: &Telemetry| {
-        let parent = context_of(Some(traceparent.to_owned()));
+        let parent = context_of(Some(TRACEPARENT.to_owned()));
         telemetry.start_span(SpanBuilder::from_name("work"), &parent)
     };
     let continued = {
@@ -82,7 +89,7 @@ async fn continues_a_trace_only_when_traces_are_exported() {
     assert_eq!(continued, Some(traceparent_of(span)));
     assert_eq!(
         &traceparent_of(span)[..36],
-        &traceparent[..36],
+        &TRACEPARENT[..36],
         "another trace"
     );
 
@@ -91,10 +98,58 @@ async fn continues_a_trace_only_when_traces_are_exported() {
         collector.telemetry_without_traces(&APP),
     ] {
         let _context = start(&telemetry).attach();
-        assert_eq!(current_traceparent().as_deref(), Some(traceparent));
+        assert_eq!(current_traceparent().as_deref(), Some(TRACEPARENT));
     }
     let _context = context_of(None).attach();
     assert_eq!(current_traceparent(), None);
+}
+
+#[tokio::test]
+async fn describes_a_request_without_its_path_or_an_unknown_method() {
+    let collector = Collector::start().await;
+    let telemetry = collector.telemetry(&APP);
+    let failing = any(async || StatusCode::INTERNAL_SERVER_ERROR);
+    let router = telemetry.record_requests(Router::new().route("/items/{id}", failing));
+    let url = serve(router).await;
+    for method in [Method::GET, Method::from_bytes(b"BREW").unwrap()] {
+        let request = reqwest::Client::new().request(method, format!("{url}/items/7"));
+        request.send().await.unwrap();
+    }
+    assert!(telemetry.shutdown().await);
+
+    let spans = collector.spans();
+    for (name, method) in [("GET /items/{id}", "GET"), ("HTTP /items/{id}", "_OTHER")] {
+        let span = &spans[name][0];
+        assert_eq!(span.kind(), SpanKind::Server);
+        assert_eq!(
+            span.status.as_ref().unwrap().code(),
+            status::StatusCode::Error
+        );
+        let attributes: Vec<_> = span.attributes.iter().cloned().map(name_and_text).collect();
+        let expected = [
+            ("http.request.method", method),
+            ("http.route", "/items/{id}"),
+            ("url.scheme", "http"),
+            ("http.response.status_code", "500"),
+        ];
+        assert_eq!(
+            attributes,
+            expected.map(|(name, value)| (name.to_owned(), value.to_owned()))
+        );
+    }
+}
+
+#[tokio::test]
+async fn hands_on_the_trace_of_the_caller_when_traces_are_not_exported() {
+    let collector = Collector::start().await;
+    let telemetry = collector.telemetry_without_traces(&APP);
+    let routes = Router::new().route("/", get(async || current_traceparent().unwrap_or_default()));
+    let url = serve(telemetry.record_requests(routes)).await;
+    let request = reqwest::Client::new()
+        .get(url)
+        .header("traceparent", TRACEPARENT);
+    let response = request.send().await.unwrap();
+    assert_eq!(response.text().await.unwrap(), TRACEPARENT);
 }
 
 #[tokio::test]
@@ -132,7 +187,9 @@ async fn call(telemetry: &Telemetry) {
 
 fn attributes_of(resource: Resource) -> BTreeMap<String, String> {
     let attributes = resource.attributes.into_iter();
-    attributes
-        .map(|attribute| (attribute.key, text(attribute.value.unwrap().value)))
-        .collect()
+    attributes.map(name_and_text).collect()
+}
+
+fn name_and_text(attribute: KeyValue) -> (String, String) {
+    (attribute.key, text(attribute.value.unwrap().value))
 }
