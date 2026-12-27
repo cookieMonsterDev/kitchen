@@ -104,6 +104,7 @@ pub fn new_job(name: &str) -> NewJob {
         class: JobClass::Image,
         spec: JobSpec::Convert {
             format: OutputFormat::Image(ImageFormat::Webp),
+            quality: None,
         },
     }
 }

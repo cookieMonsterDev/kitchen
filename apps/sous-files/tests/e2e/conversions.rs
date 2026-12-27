@@ -1,10 +1,10 @@
 //! Every supported conversion. They need the ffmpeg of the Docker image, so these tests do
 //! nothing when the built binary is tested.
 
-use std::time::Duration;
+use std::{io::Cursor, time::Duration};
 
 use futures_util::future::join_all;
-use image::{ImageFormat, RgbaImage};
+use image::{ImageFormat, Rgb, RgbImage, RgbaImage};
 use serde_json::{Value, json};
 
 use crate::{
@@ -349,6 +349,55 @@ fn check_hole(pixels: &RgbaImage, name: &str) {
     let width = (0..side).filter(is_hole).count();
     let distance = width.abs_diff(side as usize / 3);
     assert!(distance <= 2, "{name}: {width} of {side}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn less_quality_makes_smaller_images() {
+    if !is_image_tested() {
+        return;
+    }
+    let formats = ["jpeg", "webp", "avif"];
+    let jobs = formats.map(|format| {
+        let job = |name: &str, options: &str| {
+            format!(
+                "[[recipe.job]]\nname = \"{format}-{name}\"\nformat = \"{format}\"\n{options}\n"
+            )
+        };
+        job("low", "kind = \"convert\"\nquality = 30")
+            + &job("usual", "kind = \"convert\"")
+            + &job("high", "kind = \"convert\"\nquality = 100")
+            // At this size it is the same image as that of the first job.
+            + &job("small", "kind = \"thumbnail\"\nquality = 30\nsizes = [320]")
+    });
+    let kitchen = Kitchen::open(&["image/png"], &jobs.concat()).await;
+
+    // Has details everywhere, of which an encoder can leave out some.
+    let picture = RgbImage::from_fn(320, 240, |x, y| {
+        let wave = |step: u32| (127.0 + 120.0 * f64::from(x * y / step).sin()) as u8;
+        Rgb([wave(40), wave(60), wave(90)])
+    });
+    let mut file = Cursor::new(Vec::new());
+    picture.write_to(&mut file, ImageFormat::Png).unwrap();
+    let fixture = Fixture {
+        name: "waves.png",
+        file: file.into_inner().leak(),
+        has_alpha: false,
+        ..TRANSPARENT_PNG
+    };
+    let data = kitchen.process(&fixture).await;
+    let jobs = data["jobs"].as_array().unwrap();
+    for (jobs, format) in jobs.chunks(4).zip(formats) {
+        let sizes: Vec<_> = jobs
+            .iter()
+            .map(|job| outputs(job)[0]["size"].as_u64().unwrap())
+            .collect();
+        let [low, usual, high, small] = sizes[..] else {
+            panic!("{data:#}");
+        };
+        assert!(low < usual && usual < high, "{format}: {sizes:?}");
+        assert_eq!(small, low, "{format}");
+    }
 }
 
 /// Decodes without ffmpeg where that is possible.

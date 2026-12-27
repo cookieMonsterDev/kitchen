@@ -103,12 +103,16 @@ name = "media"
 kind = "probe"
 ```
 
-With the optional `fit = "cover"`, a `thumbnail` makes squares from the center of the picture. Use it
-for avatars and grids. The default, `contain`, shows the whole picture.
+Two fields are optional:
 
-Nothing is ever enlarged: a square is smaller than its size when the picture is. Quality is fixed, and
-metadata such as GPS positions is removed from outputs. The original keeps it, so do not show that to
-other users.
+- `fit = "cover"` makes the images of a `thumbnail` square, from the center of the picture. Use it for
+  avatars and grids. The default, `contain`, shows the whole picture.
+- `quality`, from 1 to 100, is for `thumbnail` and `convert` to `jpeg`, `webp` or `avif`. The default is
+  80, and the same number looks about the same in each format. A node with a `quality` for `png`, video
+  or audio does not start.
+
+Nothing is ever enlarged: a square is smaller than its size when the picture is. Metadata such as GPS
+positions is removed from outputs. The original keeps it, so do not show that to other users.
 
 ### Choose the recipe of an upload
 
@@ -177,8 +181,8 @@ Retry with `POST /v1/jobs/{id}/retry`. The upload stays `completed` when a job f
   behind before the job has succeeded.
 - **HIGH — Renaming or removing a recipe or a job while uploads wait.** Uploads that need the
   recipe do not complete until it is back. Job names are part of the output keys.
-- **HIGH — Adding the first `probe` or `fit` while some nodes still run an older version.** Those do not
-  start with it. Upgrade all nodes first, then change the recipes.
+- **HIGH — Adding the first `probe`, `fit` or `quality` while some nodes still run an older version.**
+  Those do not start with it. Upgrade all nodes first, then change the recipes.
 - **MEDIUM — Taking a completed `probe` for proof that a whole recording is intact.** It decodes only
   its first readable picture or sound.
 - **MEDIUM — Expecting old files to follow a changed recipe.** A job keeps the settings from the

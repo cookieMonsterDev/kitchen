@@ -502,9 +502,11 @@ pub mod tests {
             format: ImageFormat::Webp,
             sizes: vec![320, 1280],
             fit: Fit::Contain,
+            quality: None,
         };
         let web = JobSpec::Convert {
             format: OutputFormat::Image(ImageFormat::Avif),
+            quality: None,
         };
         assert_eq!(jobs, [("thumbnail", &thumbnail), ("web", &web)]);
         let stream = JobSpec::Hls {
@@ -517,6 +519,7 @@ pub mod tests {
             format: ImageFormat::Jpeg,
             sizes: vec![128],
             fit: Fit::Cover,
+            quality: None,
         };
         assert_eq!(avatar.jobs[0].spec, square);
     }
@@ -540,6 +543,7 @@ pub mod tests {
             format: ImageFormat::Webp,
             sizes: vec![320],
             fit: Fit::Contain,
+            quality: None,
         };
         let limits = |spec: &JobSpec, format| {
             let limits = settings.limits(spec, format);
@@ -615,6 +619,36 @@ pub mod tests {
             ("sizes = [320, 1280]", "", "missing field `sizes`"),
             ("\"cover\"", "\"hunter2\"", "expected `contain` or `cover`"),
             ("\"avif\"", "\"avif\"\nfit = \"cover\"", "expected `format`"),
+            (
+                "\"avif\"",
+                "\"avif\"\nquality = 101",
+                "expected a whole number from 1 to 100",
+            ),
+            (
+                "\"avif\"",
+                "\"avif\"\nquality = 'x, expected hunter2'",
+                "expected a whole number from 1 to 100",
+            ),
+            (
+                "\"avif\"",
+                "\"png\"\nquality = 50",
+                "recipe photo: job web: quality works only with jpeg, webp and avif",
+            ),
+            (
+                "\"webp\"",
+                "\"png\"\nquality = 50",
+                "recipe photo: job thumbnail: quality works only with",
+            ),
+            (
+                "kind = \"hls\"\nresolutions = [1080, 720, 360]",
+                "kind = \"convert\"\nformat = \"mp4\"\nquality = 50",
+                "recipe film: job stream: quality works only with",
+            ),
+            (
+                "kind = \"hls\"\nresolutions = [1080, 720, 360]",
+                "kind = \"convert\"\nformat = \"mp3\"\nquality = 50",
+                "recipe film: job stream: quality works only with",
+            ),
         ] {
             let recipes = documented_recipes().replacen(original, replacement, 1);
             let message = problem(&[("RECIPES", &recipes)]);

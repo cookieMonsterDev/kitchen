@@ -3,7 +3,7 @@
 use std::{borrow::Cow, ffi::OsString};
 
 use super::{
-    Contents, Fit, ImageFormat, InputKind, MediaError, ON_WHITE, OUTPUT, Product, Source,
+    Contents, Fit, ImageFormat, InputKind, MediaError, ON_WHITE, OUTPUT, Product, Quality, Source,
     color_profile::{self, AddProfile},
     probe::{self, Colors, Picture},
     process::{self, Tool, split},
@@ -32,6 +32,7 @@ pub async fn thumbnails(
     source: Source<'_>,
     contents: &Contents,
     target: ImageFormat,
+    quality: Quality,
     sizes: &[u32],
     fit: Fit,
 ) -> Result<Vec<Product>, MediaError> {
@@ -50,13 +51,14 @@ pub async fn thumbnails(
             }
         })
         .collect();
-    make(source, &picture, contents.duration, target, images).await
+    make(source, &picture, contents.duration, target, quality, images).await
 }
 
 pub async fn convert(
     source: Source<'_>,
     contents: &Contents,
     target: ImageFormat,
+    quality: Quality,
 ) -> Result<Vec<Product>, MediaError> {
     let picture = contents.picture()?;
     let image = Image {
@@ -64,7 +66,8 @@ pub async fn convert(
         width: picture.width,
         height: picture.height,
     };
-    make(source, picture, contents.duration, target, vec![image]).await
+    let images = vec![image];
+    make(source, picture, contents.duration, target, quality, images).await
 }
 
 fn center_square(picture: &Picture) -> Picture {
@@ -96,6 +99,7 @@ async fn make(
     picture: &Picture,
     duration: Option<f64>,
     target: ImageFormat,
+    quality: Quality,
     images: Vec<Image>,
 ) -> Result<Vec<Product>, MediaError> {
     let max_side = target.max_side();
@@ -116,13 +120,13 @@ async fn make(
         _ => 0.0,
     };
     for batch in batches(&images, source.limits.max_pixels) {
-        let mut result = encode(source, picture, target, batch, start_seconds).await;
+        let mut result = encode(source, picture, target, quality, batch, start_seconds).await;
         if start_seconds > 0.0
             && let Err(MediaError::Failed(_) | MediaError::Stopped(_)) = result
         {
             // The picture can end before the sound, be damaged there, or take too long to reach.
             start_seconds = 0.0;
-            result = encode(source, picture, target, batch, start_seconds).await;
+            result = encode(source, picture, target, quality, batch, start_seconds).await;
         }
         if (is_video || source.format.is_heif()) && matches!(result, Err(MediaError::Failed(_))) {
             probe::check_picture(source, picture).await?;
@@ -133,8 +137,9 @@ async fn make(
         let carrier = source.directory.join(CARRIER);
         let output = source.directory.join(OUTPUT);
         let files = images.iter().map(|image| output.join(&image.name));
-        // Compressed colors need less than a byte for each pixel, and transparency about one.
-        let max_bytes = 2 * source.limits.max_pixels + (1 << 20);
+        // Even noise in the best quality needs less than 1.5 bytes for the colors of each pixel, and
+        // about one for its transparency.
+        let max_bytes = 3 * source.limits.max_pixels + (1 << 20);
         color_profile::copy(carrier, files.collect(), add_profile, max_bytes).await?;
     }
 
@@ -157,6 +162,7 @@ async fn encode(
     source: Source<'_>,
     picture: &Picture,
     target: ImageFormat,
+    quality: Quality,
     images: &[Image],
     start_seconds: f64,
 ) -> Result<(), MediaError> {
@@ -166,7 +172,7 @@ async fn encode(
         arguments.extend(["-ss".into(), format!("{start_seconds:.3}").into()]);
     }
     arguments.extend(probe::picture_arguments(source, picture));
-    arguments.extend(output_arguments(picture, target, images));
+    arguments.extend(output_arguments(picture, target, quality, images));
     process::run(Tool::Ffmpeg, &arguments, source).await?;
     Ok(())
 }
@@ -197,21 +203,19 @@ fn batches(images: &[Image], max_pixels: u64) -> Vec<&[Image]> {
     batches
 }
 
-fn output_arguments(picture: &Picture, target: ImageFormat, images: &[Image]) -> Vec<OsString> {
+fn output_arguments(
+    picture: &Picture,
+    target: ImageFormat,
+    quality: Quality,
+    images: &[Image],
+) -> Vec<OsString> {
     let mut arguments: Vec<OsString> = vec![
         "-filter_complex_threads".into(),
         "1".into(),
         "-filter_complex".into(),
         filter_graph(picture, target, images).into(),
     ];
-    let encoder = match target {
-        ImageFormat::Jpeg => "-c:v mjpeg -q:v 3 -update 1 -f image2",
-        ImageFormat::Png => "-c:v png -pred mixed -compression_level 4 -update 1 -f image2",
-        ImageFormat::Webp => "-c:v libwebp -quality 80 -f webp",
-        ImageFormat::Avif => {
-            "-c:v libaom-av1 -still-picture 1 -usage allintra -cpu-used 6 -crf 26 -f avif"
-        }
-    };
+    let encoder = quality.encoder(target);
     for (index, image) in images.iter().enumerate() {
         arguments.extend(["-map".into(), format!("[image{index}]").into()]);
         if picture.has_alpha && target == ImageFormat::Avif {
@@ -386,7 +390,9 @@ mod tests {
                     sound: None,
                     duration: None,
                 };
-                let error = convert(source, &contents, target).await.unwrap_err();
+                let error = convert(source, &contents, target, Quality::default())
+                    .await
+                    .unwrap_err();
                 let is_limit = matches!(error, MediaError::LimitExceeded(_));
                 assert_eq!(is_limit, is_refused, "{target:?} {side}: {error}");
             }
@@ -470,6 +476,7 @@ mod tests {
         let arguments = output_arguments(
             &picture(true, Colors::Srgb),
             ImageFormat::Avif,
+            Quality::default(),
             &[image("40.avif", 40, 30), image("80.avif", 80, 60)],
         );
         let options = "-map_metadata -1 -frames:v 1 -threads 1 -c:v libaom-av1 -still-picture 1 \

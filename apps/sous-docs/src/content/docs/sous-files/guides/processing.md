@@ -84,6 +84,7 @@ A node refuses to start when a recipe asks for something that cannot work, for e
 | `format` | For `thumbnail` and `convert`: the [format](#conversions) to make |
 | `sizes` | For `thumbnail`: 1 to 10 different numbers from 16 to 8192 |
 | `fit` | For `thumbnail`, optional: `contain` (default) or `cover` |
+| `quality` | For `thumbnail` and `convert` to `jpeg`, `webp` or `avif`, optional: a [quality](#images) from 1 to 100, by default 80 |
 | `resolutions` | For `hls`: 1 to 6 different numbers from 144 to 2160 |
 
 A kind needs all of its fields that are not optional, and accepts no others.
@@ -97,7 +98,7 @@ A kind needs all of its fields that are not optional, and accepts no others.
 - **`hls`** makes a [stream](#streaming) in several resolutions, between which a player changes with the speed of the connection.
 - **`probe`** makes no file, and only [examines](#only-examine-files) the original. It has no other fields.
 
-With several nodes, [upgrade all of them](../hosting/#upgrade) before you use `fit` for the first time.
+With several nodes, [upgrade all of them](../hosting/#upgrade) before you use `fit` or `quality` for the first time.
 
 ### Only examine files
 
@@ -178,7 +179,7 @@ A `thumbnail` has one of these formats, too.
 - **Colors** look as in the original, also for a photo in a wide color space. A photo in CMYK can come out too vivid. An HDR video gives images with normal colors (SDR).
 - **Transparency** of a video is kept only from ProRes, not from WebM.
 - **Pixels that are not square**, as on a DVD, become square by making one side longer: 720x576 in 16:9 gives 1024x576.
-- **Quality** is fixed: 80 of 100 for WebP and about the same for JPEG and AVIF. PNG has no loss, but 8 bits per color.
+- **Quality** is 80 of 100, unless the job has another `quality`. The same number looks about the same in JPEG, WebP and AVIF. 100 is the best that sous-files makes, but not without loss, and gives files 2 to 4 times as large as 80. An AVIF then also takes up to twice as long. JPEG has only about 30 steps, so neighboring numbers can give the same file. PNG has no loss, but 8 bits per color, and accepts no `quality`.
 
 ### Video
 

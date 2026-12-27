@@ -192,12 +192,15 @@ impl InputFormat {
             JobSpec::Thumbnail { .. }
             | JobSpec::Convert {
                 format: OutputFormat::Image(_),
+                ..
             } => matches!(self.kind(), Still | Animation | Video),
             JobSpec::Convert {
                 format: OutputFormat::Video(_),
+                ..
             } => matches!(self.kind(), Animation | Video),
             JobSpec::Convert {
                 format: OutputFormat::Audio(_),
+                ..
             } => matches!(self.kind(), Video | Audio),
             JobSpec::Hls { .. } => self.kind() == Video,
             JobSpec::Probe {} => true,
@@ -274,6 +277,11 @@ impl ImageFormat {
         }
     }
 
+    /// Whether its files can have more or less quality.
+    pub fn is_lossy(self) -> bool {
+        self != Self::Png
+    }
+
     /// The most pixels its files, or the encoder for them, can have on one side.
     pub fn max_side(self) -> u32 {
         match self {
@@ -335,12 +343,16 @@ mod tests {
 
     #[test]
     fn supports_the_documented_conversions() {
-        let convert = |format| JobSpec::Convert { format };
+        let convert = |format| JobSpec::Convert {
+            format,
+            quality: None,
+        };
         let specs = [
             JobSpec::Thumbnail {
                 format: ImageFormat::Webp,
                 sizes: vec![320],
                 fit: Fit::Contain,
+                quality: None,
             },
             convert(OutputFormat::Image(ImageFormat::Png)),
             convert(OutputFormat::Video(VideoFormat::Mp4)),

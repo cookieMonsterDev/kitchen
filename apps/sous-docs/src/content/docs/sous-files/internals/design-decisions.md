@@ -166,7 +166,20 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Every encoder of an image gets one thread.** The memory limit has no clear room for more: with two or four, the largest picture with transparency, converted at its own size, sometimes reserves 2488 of the 2560 MiB, instead of 2196. More threads would help while cores are idle. With the default of two jobs at once, on 6 cores, four threads made eight photos of 12 megapixels into AVIF in 2.2 seconds instead of 4.0. With a job for each core, they were not faster.
 
-**Quality is not configurable.** The defaults are those that look like the original at normal size. A setting can follow when somebody needs it.
+**One scale of quality stands for the scales of all encoders.** A recipe can then change its format and keep its `quality`. The scale is that of WebP. The values for JPEG and AVIF were chosen by the similarity of three photos to their originals (SSIM), which is close to that of WebP in every row. Those between the rows are on straight lines:
+
+| `quality` | JPEG (`-q:v`) | WebP (`-quality`) | AVIF (`-crf`) |
+| --- | --- | --- | --- |
+| 1 | 31 | 1 | 58 |
+| 10 | 20 | 10 | 54 |
+| 30 | 11 | 30 | 46 |
+| 50 | 7 | 50 | 38 |
+| 80 | 3 | 80 | 26 |
+| 100 | 1 | 100 | 4 |
+
+80 is the default, because it looks like the original at normal size. 100 is not without loss: AVIF files nearly double between 4 and 1, and hardly look better. If you need every pixel, use PNG.
+
+**`quality` is refused where it changes nothing or is not supported.** PNG has no loss, and video and audio have a quality that fits every player and small servers. Whoever sets it there expects an effect, so the node does not start.
 
 ## Video and audio
 
