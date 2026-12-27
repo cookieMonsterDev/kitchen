@@ -8,6 +8,7 @@ mod http_client;
 mod jobs;
 mod media;
 mod model;
+mod outage;
 mod rate;
 mod recipes;
 mod sandbox;

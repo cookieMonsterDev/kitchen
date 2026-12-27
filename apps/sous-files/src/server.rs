@@ -70,6 +70,7 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
         store: store.clone(),
         duration: config.lease_duration,
         abort: shutdown.abort.clone(),
+        outage_log: Arc::default(),
     };
     let api = ApiConfig {
         api_keys: config.api_keys,

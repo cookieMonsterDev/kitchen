@@ -80,6 +80,7 @@ pub async fn run(
             keeper.store.wanted(Worker::Checks {
                 bucket: alias.clone(),
             }),
+            Arc::clone(&keeper.outage_log),
             shutdown.clone(),
             async move |limit| due_checks.take(limit).await,
             start_check,

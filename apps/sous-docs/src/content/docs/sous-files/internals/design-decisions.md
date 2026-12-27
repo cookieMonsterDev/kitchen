@@ -146,7 +146,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **An attempt is counted before the work starts.** A file that crashes its node would otherwise be tried forever. The attempt is given back when its end says nothing about the file: after a failure of the bucket or the disk, when ffmpeg cannot start, and at a shutdown. A job that keeps failing for such a reason is repeated for a day. A hijacked ffmpeg can cause a full disk to get these attempts, but whoever sent its file could also just send more files.
 
-**A node that does not know a job leaves it to others.** During a rolling update a newer node may record a kind of job, or an option, that an older one does not know. The older one treats this like a failing bucket.
+**A node that does not know a job leaves it to others.** During a rolling update a newer node may record a kind of job, or an option, that an older one does not know. The older one treats this like a failing bucket. That works only within a class: a node never takes the job of a class that it does not know, and cannot answer a retry of it. A new kind of job therefore gets an existing class. Recipes are different: a node could not create a job that it does not know, so it does not start with such a recipe. That is why [all nodes are upgraded first](../../guides/hosting/#upgrade).
 
 **Each bucket has its own places for jobs, and all share the slots for ffmpeg.** A bucket that hangs fills only its own places. A bucket has twice as many places as there are slots, so that some jobs transfer files while others convert. More would only collect files on the disk.
 
@@ -157,6 +157,10 @@ Choices that are not obvious from the code, with the reason for each.
 **A job stores up to eight files at the same time.** With a bucket that answers after 50 ms, six thumbnails of a photo were ready after 0.5 seconds instead of 0.8. Each file is read in small pieces, so eight need about 14 MiB more memory than one, whatever their size. A playlist waits for the files that it names, so a player never looks for one that is not there yet.
 
 **Dimensions are known only after a job.** Verification decodes nothing, which keeps it fast and safe. Without a recipe, `file.media` therefore stays `null`.
+
+**A probe is a job like the others.** Its attempts, events and retries are the same, and only the outputs are missing. It takes the slots of the jobs that make images, because it decodes as little as they do and should not wait for an encoder.
+
+**A probe refuses what other jobs would refuse.** An app can then use it to decide about a file. For a video or audio file it therefore has the limits of a conversion, although it does not need them. A GIF is the exception: it has the limits of an image, and is mostly shown as one, so its conversion to video can still fail. ffprobe reads little more than the headers of such files and of HEIC and AVIF images, so a probe also decodes one picture or, without a picture, a little sound. Decoding everything would take minutes for a long video, and keep the slot from other jobs. One readable picture or sound is enough, because a recording can start with something unreadable, such as pictures before the first key frame. The price is that a video without any key frame is decoded until its end or the time limit.
 
 ## Images
 
@@ -190,7 +194,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A header is believed only as far as it is safe.** Reading it takes milliseconds in a file of any size. The whole file is read when the header has no duration or frame rate, always for MP3, whose duration ffprobe guesses from the first frames, and before a file is refused for its frame rate: for recordings of a browser, ffprobe can guess 1000 frames per second. Nothing is decoded for it.
 
-**An image of a video falls back to the first frame.** The picture can end before the sound does, or be damaged at that place. In a long video with a single key frame, reaching the frame can take longer than the time limit, because all frames before it must be decoded.
+**An image of a video falls back to the start of the video.** ffmpeg skips damage at the chosen place and takes the next readable frame, but there may be none: the picture can end before the sound does, or be damaged from there on. In a long video with a single key frame, reaching the frame can take longer than the time limit, because all frames before it must be decoded.
 
 **Pixels become square by growing.** The HTML standard asks the same of browsers, and no detail is lost.
 
@@ -235,6 +239,10 @@ Choices that are not obvious from the code, with the reason for each.
 **Nodes ask for due work every 500 ms.** Work that a node creates itself wakes it at once. The interval matters only for work from other nodes and from the schedule.
 
 **Only the worker with new work wakes up.** Each bucket has a worker for its checks, one for its deletions and one for each class of jobs. If all of them woke up whenever any work became due, each would write to the database to look for work, and a node with many buckets would mostly find none. A worker that is already as busy as it may be does not wake up, or ask every 500 ms, until some of its work ends.
+
+**An outage of the database is one event for the whole node.** Every worker asks for work every 500 ms and fails, so a line for each failure would hide everything else in the log. All workers report to one place instead, which [logs](../../guides/telemetry/#when-the-database-fails) the beginning, a reminder every 5 minutes and the end.
+
+**An outage is over when work can be taken and no worker has failed for 30 seconds.** Asking for work can take 15 seconds to fail, so the success of one worker proves little while others still wait for an answer. A database that fails every second would also begin a new outage each time. The price is that an outage of only one kind of work lasts until that works again, and that the last line comes at least 30 seconds late, or later while all workers are busy and do not ask. The length in it is right, because it ends with the first success after the last failure.
 
 ## Storage
 

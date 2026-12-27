@@ -51,6 +51,7 @@ pub async fn run(
             keeper.store.wanted(Worker::Deletions {
                 bucket: alias.clone(),
             }),
+            Arc::clone(&keeper.outage_log),
             shutdown.clone(),
             async move |limit| {
                 let store = &taker.store;

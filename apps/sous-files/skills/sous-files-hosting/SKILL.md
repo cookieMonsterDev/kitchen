@@ -94,6 +94,8 @@ Without a node of the role `processing` or `all`, jobs wait forever.
 - When events show `timeout` although your backend has handled them, it gets too many at once. Lower
   `SOUS_FILES_MAX_CONCURRENT_DELIVERIES`.
 - Alert on webhooks that fail for hours, on jobs that end with `unavailable`, and on a full disk.
+- An outage of the database logs `cannot take work` once, `still cannot take work` every 5 minutes, and
+  `can take work again` at its end.
 
 ### Back up, upgrade and rotate secrets
 
@@ -102,6 +104,7 @@ The guide has the steps to [back up](https://cookiemonsterdev.github.io/kitchen/
 
 - Never copy the database file of a running node: the copy can be incomplete.
 - Replace one node after the other. A new version works with the database next to the previous one.
+  Change the recipes to something new only after all nodes have the new version.
 - Keep an old secret until nothing uses it. If an API key leaked, replace its hash under the same
   name at once.
 

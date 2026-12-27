@@ -84,7 +84,7 @@ To send to several services, or to one that accepts another format, put an [Open
 
 | Outcome of a job | Meaning |
 | --- | --- |
-| `completed` | The outputs are in the bucket |
+| `completed` | The outputs are in the bucket, if the job makes any |
 | `failed` | The job has ended without outputs |
 | `retried` | ffmpeg failed. Another attempt follows |
 | `postponed` | The bucket or the node failed. The job is repeated, and this attempt does not count |
@@ -133,3 +133,17 @@ Each webhook request carries a `traceparent` that your handler can continue. Wit
 Requests, checks, jobs, deletions and deliveries do not wait for the collector. What cannot be exported is dropped, and `cannot export telemetry` is logged with the reason, at most every 5 minutes for each kind of telemetry.
 
 A node exports what is left when it [stops](../../reference/configuration/#stopping-a-node).
+
+## When the database fails
+
+A node that cannot take work from its database asks again all the time, but does not log every failure. All its workers together log one outage:
+
+| Message | Level | When |
+| --- | --- | --- |
+| `cannot take work` | `WARN` | The outage begins |
+| `still cannot take work` | `WARN` | Every 5 minutes while it lasts |
+| `can take work again` | `INFO` | Work can be taken, and nothing has failed for 30 seconds |
+
+`outage_seconds` is the time since the first failure, and in the last message the length of the outage, without those 30 seconds. `failures` counts how often any of the workers asked for work and got an error. The warnings also have the `error` of the latest failure and its `worker`: `checks`, `jobs`, `deletions` or `webhooks`. If the reminders keep naming the same `worker` and `error` while other work goes on, only that kind of work fails, not the whole database.
+
+Requests, health probes and work that was running when the outage began log their own failures. When the lease on such work cannot be renewed several times in a row, only the first failure is logged.

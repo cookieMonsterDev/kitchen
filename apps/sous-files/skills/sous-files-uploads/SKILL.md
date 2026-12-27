@@ -148,6 +148,9 @@ export async function POST(request: Request): Promise<Response> {
 | `job.completed`, `job.failed` | One job ended. Can be ignored when you wait for `file.ready`             |
 | `file.ready`                  | All jobs ended. Look at the `status` of each. Sent again after a retry   |
 
+`file.media` is `null` unless a job has examined the file. If the app needs only dimensions or duration,
+add a `probe` job (see `sous-files-recipes`).
+
 Answer `2xx` within 15 seconds, also to types you do not know, and do slow work afterwards. Of two
 `file.ready` events for one upload, the later `timestamp` counts. Compare it as a time, not as text.
 

@@ -10,6 +10,7 @@ mod fixtures;
 mod multipart;
 mod nodes;
 mod outages;
+mod probing;
 mod processing;
 mod sandbox;
 mod shutdown;

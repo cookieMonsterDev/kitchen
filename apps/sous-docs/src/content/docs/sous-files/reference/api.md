@@ -249,12 +249,12 @@ A rejection has one of these codes:
 | `unreadable` | The client archived the file, encrypted it with a key of its own, let the provider copy it from another place and the copy was not finished, or gave it a time at which it disappears. This is possible only at [Azure](../../providers/azure-blob-storage/#what-differs-from-s3) |
 | `cancelled` | You [deleted the upload](#delete-an-upload) before it completed |
 
-`file.media` is `null` until a job has examined the file, so it stays `null` without a recipe. `width` and `height` are those of the image as it is displayed. The other fields are `null` for a still image. An animated GIF has a duration and the video codec `gif`.
+`file.media` is `null` until a job has examined the file, so it stays `null` without a recipe. A [`probe`](../../guides/processing/#only-examine-files) is a job that does only that. `width` and `height` are those of the image as it is displayed. The other fields are `null` for a still image. An animated GIF has a duration and the video codec `gif`.
 
 | `status` of a job | Meaning |
 | --- | --- |
 | `pending` | Waiting, running, or waiting for its next attempt |
-| `completed` | Its `outputs` are in the bucket |
+| `completed` | Its `outputs` are in the bucket. A `probe` has none, so the list is empty |
 | `failed` | It is not tried again by itself. `error` has a [`code`](../../guides/processing/#failures) and a `message` |
 
 An event is `pending` until your endpoint accepts it (`delivered`) or the retries end (`failed`).
@@ -288,7 +288,7 @@ The answer has the upload as it is now, with the time of the request in `deleted
 - Every upload keeps its `Idempotency-Key`, also a cancelled one. A completed upload keeps its bucket key too, while that of a cancelled one is free when its file is deleted.
 - If something else has replaced a rejected file that the bucket kept, the file that is at the key now is deleted. A file that was kept by a version of sous-files without this endpoint is not known, so delete it yourself.
 - Whoever has the presigned URL can store a file at the key again until the URL expires, and a slow request ends even later. sous-files therefore deletes the file once more, a minute after the [grace period](../configuration/) that follows `expires_at`. After the cancellation of a multipart upload this can take until 11 minutes after your request.
-- If a job was running, it may store outputs until it notices the deletion. The files then stay up to one [lease](../configuration/) longer, and `upload.deleted` comes after that.
+- If a job was running, it may store outputs until it notices the deletion. The files then stay up to one [lease](../configuration/) longer, and `upload.deleted` comes after that. This is so for every kind of job, also for a `probe`.
 
 ## Retry a job
 

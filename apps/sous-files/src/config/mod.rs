@@ -157,7 +157,7 @@ fn upload_settings(env: &mut EnvReader) -> UploadSettings {
 pub mod tests {
     use super::*;
     use crate::{
-        media::{ImageFormat, OutputFormat},
+        media::{ImageFormat, InputFormat, OutputFormat},
         recipes::JobSpec,
     };
 
@@ -459,7 +459,12 @@ pub mod tests {
             (
                 "RECIPES",
                 "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'b'\nkind = 'hunter2'",
-                "line 3: expected one of `thumbnail`, `convert`, `hls`",
+                "line 3: expected one of `thumbnail`, `convert`, `hls`, `probe`",
+            ),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'b'\nkind = 'probe'\nhunter2 = 1",
+                "line 3: is not valid TOML for this setting",
             ),
             (
                 "RECIPES",
@@ -506,6 +511,41 @@ pub mod tests {
         };
         assert_eq!(recipes.matching("video/mp4").unwrap().jobs[1].spec, stream);
         assert!(recipes.named("avatar").unwrap().patterns.is_empty());
+    }
+
+    #[test]
+    fn a_probe_supports_every_type() {
+        let recipe = "[[recipe]]\nname = 'inspect'\nmatch = ['image/*', 'video/*', 'audio/*']\n\
+            [[recipe.job]]\nname = 'media'\nkind = 'probe'";
+        let recipes = load(&[("RECIPES", recipe)]).unwrap().recipes;
+        for content_type in ["image/heic", "video/mp4", "audio/flac"] {
+            let recipe = recipes.matching(content_type).unwrap();
+            assert_eq!(recipe.jobs[0].spec, JobSpec::Probe {});
+            assert!(recipe.supports(content_type));
+        }
+    }
+
+    #[test]
+    fn a_probe_accepts_the_files_that_other_jobs_accept() {
+        let settings = load(&[]).unwrap().processing;
+        let poster = JobSpec::Thumbnail {
+            format: ImageFormat::Webp,
+            sizes: vec![320],
+        };
+        let limits = |spec: &JobSpec, format| {
+            let limits = settings.limits(spec, format);
+            let playback = limits.playback.map(|playback| playback.max_frame_rate);
+            (limits.timeout.as_secs(), limits.max_pixels, playback)
+        };
+        for format in [InputFormat::Jpeg, InputFormat::Gif] {
+            assert_eq!(limits(&JobSpec::Probe {}, format), (120, 50_000_000, None));
+        }
+        for format in [InputFormat::Mp4, InputFormat::Mp3] {
+            let expected = (120, 8_912_896, Some(60));
+            assert_eq!(limits(&JobSpec::Probe {}, format), expected);
+        }
+        let video = InputFormat::Mp4;
+        assert_eq!(limits(&poster, video), (120, 50_000_000, None));
     }
 
     #[test]

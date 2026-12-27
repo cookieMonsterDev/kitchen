@@ -95,12 +95,16 @@ One entry of a recipe applied to one upload, such as its thumbnails or a convers
 _Avoid_: task, step
 
 **Class**:
-The jobs that share one limit for running ffmpeg: those that make images, or those that make video or audio.
+The jobs that share one limit for running ffmpeg: those that make images or only examine a file, or those that make video or audio.
 _Avoid_: queue, type
 
 **Attempt**:
 One try at running a job, counted before the work starts. It is given back when the bucket or the node could not do its part.
 _Avoid_: run, execution
+
+**Probe**:
+A job that makes no outputs, and only finds out the media of a file and whether other jobs could use it.
+_Avoid_: inspection, check (which looks for the file of an upload)
 
 **Output**:
 A file a job stores in the bucket.
@@ -173,6 +177,10 @@ _Avoid_: instance, server
 **Worker**:
 The part of a node that takes one kind of work: the checks of a bucket, its deletions, its jobs of one class, or the deliveries.
 _Avoid_: consumer, loop
+
+**Outage**:
+A time in which a node cannot take work, because its database fails. All its workers share one, and it ends only when none of them has failed for a while.
+_Avoid_: downtime, incident
 
 **Role**:
 What a node does: answer the API, with checks, deletions and deliveries, run jobs, or both.
