@@ -162,6 +162,8 @@ Choices that are not obvious from the code, with the reason for each.
 
 **One ffmpeg process makes several sizes, up to the allowed number of pixels.** The file is then decoded once. More pixels at once would need more memory than the largest single image.
 
+**`cover` makes only squares.** Avatars and grids need them, and one number for each size is enough. Another shape would need a second setting, which can follow when somebody needs it. The square is cut from the upright picture, so a turned photo keeps its center.
+
 **Every encoder of an image gets one thread.** The memory limit has no clear room for more: with two or four, the largest picture with transparency, converted at its own size, sometimes reserves 2488 of the 2560 MiB, instead of 2196. More threads would help while cores are idle. With the default of two jobs at once, on 6 cores, four threads made eight photos of 12 megapixels into AVIF in 2.2 seconds instead of 4.0. With a job for each core, they were not faster.
 
 **Quality is not configurable.** The defaults are those that look like the original at normal size. A setting can follow when somebody needs it.

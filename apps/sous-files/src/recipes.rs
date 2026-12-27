@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     content_type::ContentTypePattern,
-    media::{ImageFormat, InputFormat, OutputFormat},
+    media::{Fit, ImageFormat, InputFormat, OutputFormat},
     model::{JobClass, NewJob, new_id},
 };
 
@@ -17,10 +17,13 @@ pub const NO_RECIPE: &str = "none";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum JobSpec {
-    /// One image for each size, which limits its longer side.
+    /// One image for each size.
     Thumbnail {
         format: ImageFormat,
         sizes: Vec<u32>,
+        // Left out when it is the default, so that older versions can read the job.
+        #[serde(default, skip_serializing_if = "Fit::is_default")]
+        fit: Fit,
     },
     Convert {
         format: OutputFormat,
@@ -123,6 +126,15 @@ mod tests {
                 JobSpec::Thumbnail {
                     format: ImageFormat::Webp,
                     sizes: vec![320, 1280],
+                    fit: Fit::Contain,
+                },
+            ),
+            (
+                r#"{"kind":"thumbnail","format":"webp","sizes":[320],"fit":"cover"}"#,
+                JobSpec::Thumbnail {
+                    format: ImageFormat::Webp,
+                    sizes: vec![320],
+                    fit: Fit::Cover,
                 },
             ),
             (
@@ -158,6 +170,7 @@ mod tests {
                 JobSpec::Thumbnail {
                     format: ImageFormat::Webp,
                     sizes: vec![320],
+                    fit: Fit::Contain,
                 },
                 JobClass::Image,
             ),
@@ -188,6 +201,8 @@ mod tests {
     #[test]
     fn does_not_ignore_the_options_of_a_newer_version() {
         for stored in [
+            r#"{"kind":"thumbnail","format":"jpeg","sizes":[320],"position":"top"}"#,
+            r#"{"kind":"thumbnail","format":"jpeg","sizes":[320],"fit":"fill"}"#,
             r#"{"kind":"convert","format":"jpeg","quality":50}"#,
             r#"{"kind":"probe","quality":50}"#,
         ] {

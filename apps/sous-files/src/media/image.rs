@@ -1,9 +1,9 @@
 //! Still images, also from a video.
 
-use std::ffi::OsString;
+use std::{borrow::Cow, ffi::OsString};
 
 use super::{
-    Contents, ImageFormat, InputKind, MediaError, ON_WHITE, OUTPUT, Product, Source,
+    Contents, Fit, ImageFormat, InputKind, MediaError, ON_WHITE, OUTPUT, Product, Source,
     color_profile::{self, AddProfile},
     probe::{self, Colors, Picture},
     process::{self, Tool, split},
@@ -23,18 +23,26 @@ impl Image {
     }
 }
 
-/// Makes one image for each size, which limits its longer side.
+/// Cuts out the largest square in the center. Without `exact`, ffmpeg rounds an odd side down, and
+/// the image would then be stretched.
+const CENTER_SQUARE: &str = ",crop='min(iw,ih)':ow:exact=1";
+
+/// Makes one image for each size, which limits the longer side of what it shows.
 pub async fn thumbnails(
     source: Source<'_>,
     contents: &Contents,
     target: ImageFormat,
     sizes: &[u32],
+    fit: Fit,
 ) -> Result<Vec<Product>, MediaError> {
-    let picture = contents.picture()?;
+    let picture = match fit {
+        Fit::Contain => Cow::Borrowed(contents.picture()?),
+        Fit::Cover => Cow::Owned(center_square(contents.picture()?)),
+    };
     let images = sizes
         .iter()
         .map(|&size| {
-            let (width, height) = fit(picture.width, picture.height, size);
+            let (width, height) = shrink(picture.width, picture.height, size);
             Image {
                 name: format!("{size}.{}", target.extension()),
                 width,
@@ -42,7 +50,7 @@ pub async fn thumbnails(
             }
         })
         .collect();
-    make(source, contents, target, images).await
+    make(source, &picture, contents.duration, target, images).await
 }
 
 pub async fn convert(
@@ -56,30 +64,40 @@ pub async fn convert(
         width: picture.width,
         height: picture.height,
     };
-    make(source, contents, target, vec![image]).await
+    make(source, picture, contents.duration, target, vec![image]).await
+}
+
+fn center_square(picture: &Picture) -> Picture {
+    let side = picture.width.min(picture.height);
+    Picture {
+        filters: format!("{}{CENTER_SQUARE}", picture.filters),
+        width: side,
+        height: side,
+        ..picture.clone()
+    }
 }
 
 /// Shrinks a size until its longer side is at most `limit`.
-fn fit(width: u32, height: u32, limit: u32) -> (u32, u32) {
+fn shrink(width: u32, height: u32, limit: u32) -> (u32, u32) {
     let longer = width.max(height);
     if longer <= limit {
         return (width, height);
     }
-    let shrink = |side: u32| {
+    let scale = |side: u32| {
         let rounded =
             (u64::from(side) * u64::from(limit) + u64::from(longer) / 2) / u64::from(longer);
         u32::try_from(rounded).unwrap_or(limit).max(1)
     };
-    (shrink(width), shrink(height))
+    (scale(width), scale(height))
 }
 
 async fn make(
     source: Source<'_>,
-    contents: &Contents,
+    picture: &Picture,
+    duration: Option<f64>,
     target: ImageFormat,
     images: Vec<Image>,
 ) -> Result<Vec<Product>, MediaError> {
-    let picture = contents.picture()?;
     let max_side = target.max_side();
     if images
         .iter()
@@ -92,7 +110,7 @@ async fn make(
     }
 
     let is_video = source.format.kind() == InputKind::Video;
-    let mut start_seconds = match contents.duration {
+    let mut start_seconds = match duration {
         // Many videos begin with black.
         Some(duration) if is_video => duration / 10.0,
         _ => 0.0,
@@ -322,7 +340,7 @@ mod tests {
             ((1, 5000), 320, (1, 320)),
             ((u32::MAX, u32::MAX), 16, (16, 16)),
         ] {
-            assert_eq!(fit(size.0, size.1, limit), expected, "{size:?} {limit}");
+            assert_eq!(shrink(size.0, size.1, limit), expected, "{size:?} {limit}");
         }
     }
 
@@ -390,6 +408,22 @@ mod tests {
             ;[copy1]scale=400:300:out_color_matrix=bt601:out_range=tv,format=yuv420p[image1]\
             ;[profile]scale=16:16,format=yuvj420p[carrier]"
         );
+    }
+
+    #[test]
+    fn a_square_is_cut_after_the_picture_is_upright() {
+        let turned = Picture {
+            filters: "[0:0]null,transpose=clock".to_owned(),
+            ..picture(true, Colors::Srgb)
+        };
+        let square = center_square(&turned);
+        assert_eq!((square.width, square.height), (300, 300));
+        let graph = |side| filter_graph(&square, ImageFormat::Png, &[image("a", side, side)]);
+        let small = graph(100);
+        let start = "[0:0]null,transpose=clock,crop='min(iw,ih)':ow:exact=1,sidedata";
+        assert!(small.contains(start), "{small}");
+        assert!(small.contains(",unpremultiply"), "{small}");
+        assert!(!graph(300).contains("premultiply"));
     }
 
     #[test]

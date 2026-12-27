@@ -8,7 +8,10 @@ use image::{ImageFormat, RgbaImage};
 use serde_json::{Value, json};
 
 use crate::{
-    fixtures::{ANIMATION, EARLY_END, FASTER, Fixture, IMAGES, PITCH, SOUNDS, UNEVEN, VIDEOS},
+    fixtures::{
+        ANIMATION, EARLY_END, FASTER, Fixture, IMAGES, PITCH, SOUNDS, TILED_HEIC, TRANSPARENT_PNG,
+        TURNED_JPEG, UNEVEN, VIDEO, VIDEOS,
+    },
     support::{Database, SEAWEEDFS, Server, ServerConfig, WebhookReceiver, is_image_tested, text},
 };
 
@@ -262,6 +265,90 @@ async fn check_images(kitchen: &Kitchen, fixture: &Fixture, data: &Value) {
         }
     }
     assert_eq!(jobs.next(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn cuts_squares_from_the_center() {
+    if !is_image_tested() {
+        return;
+    }
+    let jobs = IMAGE_FORMATS.map(|(format, ..)| {
+        format!(
+            "[[recipe.job]]\nname = \"{format}\"\nkind = \"thumbnail\"\nformat = \"{format}\"\n\
+             sizes = [64, 2000]\nfit = \"cover\"\n"
+        )
+    });
+    let kitchen = Kitchen::open(&["image/*", "video/*"], &jobs.concat()).await;
+    let fixtures = [TURNED_JPEG, TRANSPARENT_PNG, TILED_HEIC, VIDEO];
+    join_all(fixtures.iter().map(async |fixture| {
+        let data = kitchen.process(fixture).await;
+        check_squares(&kitchen, fixture, &data).await;
+    }))
+    .await;
+}
+
+async fn check_squares(kitchen: &Kitchen, fixture: &Fixture, data: &Value) {
+    let (width, height) = fixture.size.unwrap();
+    let jobs = data["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), IMAGE_FORMATS.len());
+    for (job, (format, extension, profile_marker)) in jobs.iter().zip(IMAGE_FORMATS) {
+        let made = outputs(job);
+        assert_eq!(made.len(), 2);
+        // A square is never enlarged.
+        for (made, (name, side)) in made.iter().zip([(64, 64), (2000, width.min(height))]) {
+            let name = format!("{format}/{name}.{extension}");
+            let content_type = format!("image/{format}");
+            let size = (side, side);
+            let file = download(data, made, &name, &content_type, Some(size)).await;
+            let keeps_alpha = format != "jpeg";
+            let pixels = decode(kitchen, format, &file, fixture.has_alpha && keeps_alpha);
+            let name = format!("{}: {name}", fixture.name);
+            assert_eq!(pixels.dimensions(), size, "{name}");
+            fixture.check_pixels(&pixels, keeps_alpha, &name);
+            check_center(&pixels, &name);
+            if fixture.has_alpha {
+                check_hole(&pixels, &name);
+            }
+            assert_eq!(
+                contains(&file, profile_marker),
+                fixture.has_profile,
+                "{name}"
+            );
+        }
+    }
+}
+
+/// The four quarters of a picture meet in its center.
+fn check_center(pixels: &RgbaImage, name: &str) {
+    let side = pixels.width();
+    // From red to green, and from red to blue.
+    let column = (0..side).position(|x| {
+        let pixel = pixels.get_pixel(x, side / 5);
+        pixel[1] > pixel[0]
+    });
+    let row = (0..side).position(|y| {
+        let pixel = pixels.get_pixel(side / 5, y);
+        pixel[2] > pixel[0]
+    });
+    for found in [column, row] {
+        let distance = found.unwrap().abs_diff(side as usize / 2);
+        assert!(distance <= 2, "{name}: {column:?} {row:?} of {side}");
+    }
+}
+
+/// The hole is a quarter as wide as the landscape picture, and so a third as wide as its square. In
+/// a picture that was squeezed into a square, it would still be a quarter.
+fn check_hole(pixels: &RgbaImage, name: &str) {
+    let side = pixels.width();
+    let is_hole = |x: &u32| {
+        let [red, _, blue, alpha] = pixels.get_pixel(*x, side / 2).0;
+        // White where the format has no transparency.
+        alpha < 64 || (red > 200 && blue > 200)
+    };
+    let width = (0..side).filter(is_hole).count();
+    let distance = width.abs_diff(side as usize / 3);
+    assert!(distance <= 2, "{name}: {width} of {side}");
 }
 
 /// Decodes without ffmpeg where that is possible.

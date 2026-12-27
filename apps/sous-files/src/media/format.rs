@@ -227,6 +227,17 @@ pub enum ImageFormat {
     Avif,
 }
 
+/// What a thumbnail shows of the picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fit {
+    /// All of it. The size limits the longer side.
+    #[default]
+    Contain,
+    /// The largest square in its center. The size limits both sides.
+    Cover,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VideoFormat {
@@ -271,6 +282,12 @@ impl ImageFormat {
             Self::Webp => 16_383,
             Self::Avif => 65_535,
         }
+    }
+}
+
+impl Fit {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -323,6 +340,7 @@ mod tests {
             JobSpec::Thumbnail {
                 format: ImageFormat::Webp,
                 sizes: vec![320],
+                fit: Fit::Contain,
             },
             convert(OutputFormat::Image(ImageFormat::Png)),
             convert(OutputFormat::Video(VideoFormat::Mp4)),

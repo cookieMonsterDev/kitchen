@@ -50,6 +50,7 @@ name = "square"
 kind = "thumbnail"
 format = "jpeg"
 sizes = [128]
+fit = "cover"
 ```
 
 The Docker image contains ffmpeg. Outside of it, `ffmpeg` and `ffprobe` must be in the `PATH`. The image has version 9.1, and 7.1 is too old. A node that has recipes and runs jobs does not start without them. [Configuration](../../reference/configuration/) lists the variables for limits, and the bucket credentials need [write access](../storage/#permissions).
@@ -82,14 +83,21 @@ A node refuses to start when a recipe asks for something that cannot work, for e
 | `kind` | `thumbnail`, `convert`, `hls` or `probe` |
 | `format` | For `thumbnail` and `convert`: the [format](#conversions) to make |
 | `sizes` | For `thumbnail`: 1 to 10 different numbers from 16 to 8192 |
+| `fit` | For `thumbnail`, optional: `contain` (default) or `cover` |
 | `resolutions` | For `hls`: 1 to 6 different numbers from 144 to 2160 |
 
-All fields of a kind are required, and it accepts no others.
+A kind needs all of its fields that are not optional, and accepts no others.
 
-- **`thumbnail`** makes one image for each size. The size limits the longer side in pixels, and the shorter one follows. An image is never enlarged.
+- **`thumbnail`** makes one image for each size, in pixels. `fit` says what the size means:
+  - `contain` shows the whole picture. The size limits the longer side, and the shorter one follows.
+  - `cover` makes a square, for example for an avatar. It shows the center of the picture, and what is beyond the square on the longer side is cut off.
+
+  An image is never enlarged. With `cover`, a photo of 300x200 therefore gives a square of 128x128 for the size 128, and one of 200x200 for the size 640.
 - **`convert`** makes one file with the resolution of the original.
 - **`hls`** makes a [stream](#streaming) in several resolutions, between which a player changes with the speed of the connection.
 - **`probe`** makes no file, and only [examines](#only-examine-files) the original. It has no other fields.
+
+With several nodes, [upgrade all of them](../hosting/#upgrade) before you use `fit` for the first time.
 
 ### Only examine files
 

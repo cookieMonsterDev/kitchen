@@ -17,7 +17,9 @@ use std::{fs::File, io, os::unix::fs::OpenOptionsExt, path::Path, time::Duration
 
 use rustix::fs::OFlags;
 
-pub use format::{AudioFormat, ImageFormat, InputFormat, InputKind, OutputFormat, VideoFormat};
+pub use format::{
+    AudioFormat, Fit, ImageFormat, InputFormat, InputKind, OutputFormat, VideoFormat,
+};
 pub use probe::Contents;
 
 use crate::{model::Media, recipes::JobSpec};
@@ -126,8 +128,8 @@ pub async fn produce(
     contents: &Contents,
 ) -> Result<Vec<Stage>, MediaError> {
     let products = match spec {
-        JobSpec::Thumbnail { format, sizes } => {
-            image::thumbnails(source, contents, *format, sizes).await
+        JobSpec::Thumbnail { format, sizes, fit } => {
+            image::thumbnails(source, contents, *format, sizes, *fit).await
         }
         JobSpec::Convert { format } => match *format {
             OutputFormat::Image(format) => image::convert(source, contents, format).await,

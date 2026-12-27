@@ -110,8 +110,12 @@ _Avoid_: batch, phase
 An image of one frame of a video.
 _Avoid_: preview, still
 
+**Fit**:
+What a thumbnail shows of the picture: all of it (`contain`), or a square from its center (`cover`).
+_Avoid_: crop mode, scaling
+
 **Resolution**:
-The number of pixels on the shorter side of a video, as in 720p. The size of a thumbnail is that of the longer side.
+The number of pixels on the shorter side of a video, as in 720p. The size of a thumbnail is that of its longer side.
 _Avoid_: quality, rendition
 
 **Track**:

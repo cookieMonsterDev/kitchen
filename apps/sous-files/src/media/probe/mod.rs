@@ -43,7 +43,7 @@ pub struct Sound {
 }
 
 /// Everything a conversion has to know about the picture in a file.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Picture {
     /// The start of a filter graph, which joins the tiles and the transparency of the
     /// picture, makes its pixels square, and turns it upright.
@@ -64,7 +64,7 @@ pub struct Picture {
 }
 
 /// How a picture moves.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Motion {
     pub codec: String,
     /// The average number of frames in a second.

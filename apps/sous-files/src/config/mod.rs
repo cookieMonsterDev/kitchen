@@ -157,7 +157,7 @@ fn upload_settings(env: &mut EnvReader) -> UploadSettings {
 pub mod tests {
     use super::*;
     use crate::{
-        media::{ImageFormat, InputFormat, OutputFormat},
+        media::{Fit, ImageFormat, InputFormat, OutputFormat},
         recipes::JobSpec,
     };
 
@@ -501,6 +501,7 @@ pub mod tests {
         let thumbnail = JobSpec::Thumbnail {
             format: ImageFormat::Webp,
             sizes: vec![320, 1280],
+            fit: Fit::Contain,
         };
         let web = JobSpec::Convert {
             format: OutputFormat::Image(ImageFormat::Avif),
@@ -510,7 +511,14 @@ pub mod tests {
             resolutions: vec![1080, 720, 360],
         };
         assert_eq!(recipes.matching("video/mp4").unwrap().jobs[1].spec, stream);
-        assert!(recipes.named("avatar").unwrap().patterns.is_empty());
+        let avatar = recipes.named("avatar").unwrap();
+        assert!(avatar.patterns.is_empty());
+        let square = JobSpec::Thumbnail {
+            format: ImageFormat::Jpeg,
+            sizes: vec![128],
+            fit: Fit::Cover,
+        };
+        assert_eq!(avatar.jobs[0].spec, square);
     }
 
     #[test]
@@ -531,6 +539,7 @@ pub mod tests {
         let poster = JobSpec::Thumbnail {
             format: ImageFormat::Webp,
             sizes: vec![320],
+            fit: Fit::Contain,
         };
         let limits = |spec: &JobSpec, format| {
             let limits = settings.limits(spec, format);
@@ -604,6 +613,8 @@ pub mod tests {
                 "recipe photo: job web: resolutions must list",
             ),
             ("sizes = [320, 1280]", "", "missing field `sizes`"),
+            ("\"cover\"", "\"hunter2\"", "expected `contain` or `cover`"),
+            ("\"avif\"", "\"avif\"\nfit = \"cover\"", "expected `format`"),
         ] {
             let recipes = documented_recipes().replacen(original, replacement, 1);
             let message = problem(&[("RECIPES", &recipes)]);
