@@ -72,7 +72,7 @@ pub async fn convert(
     // Opens the file again for its sound. With only one input, ffmpeg keeps all that it makes of
     // the picture in memory while it looks for the rest of a sound that has ended.
     let mut options = match contents.sound {
-        Some(_) => encoding::input_options(source),
+        Some(_) => encoding::input_options(source, Some(picture)),
         None => Vec::new(),
     };
     let sound = contents.sound.as_ref();

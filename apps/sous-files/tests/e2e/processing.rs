@@ -3,15 +3,17 @@
 
 use std::{
     fs::{self, Permissions},
+    io::Cursor,
     os::unix::fs::PermissionsExt,
 };
 
+use image::{GrayImage, ImageFormat};
 use serde_json::json;
 
 use crate::{
     fixtures::{
-        Fixture, M4A_SOUND, PORTRAIT_VIDEO, TILED_HEIC, TRANSPARENT_PNG, TRANSPARENT_WEBP,
-        TURNED_JPEG, VIDEO,
+        Fixture, IMAGES, M4A_SOUND, PORTRAIT_VIDEO, TILED_HEIC, TRANSPARENT_PNG, TRANSPARENT_WEBP,
+        TURNED_JPEG, VIDEO, VIDEOS,
     },
     support::{
         AZURITE, COMPLETION_EVENTS, Database, GARAGE, JOB_EVENTS, SEAWEEDFS, ServerConfig,
@@ -332,6 +334,77 @@ async fn converts_no_video_beyond_the_limits() {
         let error = json!({ "code": "limit_exceeded", "message": message });
         assert_eq!(jobs[1]["error"], error);
         assert_eq!(jobs[1]["attempts"], 1);
+    }
+}
+
+fn black_png(width: u32, height: u32) -> Vec<u8> {
+    let mut file = Cursor::new(Vec::new());
+    GrayImage::new(width, height)
+        .write_to(&mut file, ImageFormat::Png)
+        .unwrap();
+    file.into_inner()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn calls_no_file_damaged_because_of_its_size() {
+    if !is_image_tested() {
+        return;
+    }
+    let film = r#"
+        [[recipe]]
+        name = "film"
+        match = ["video/*"]
+
+        [[recipe.job]]
+        name = "poster"
+        kind = "thumbnail"
+        format = "jpeg"
+        sizes = [100]
+
+        [[recipe.job]]
+        name = "video"
+        kind = "convert"
+        format = "mp4"
+
+        [[recipe.job]]
+        name = "stream"
+        kind = "hls"
+        resolutions = [180]
+    "#;
+    // ffmpeg rounds this width up before it compares the pixels with its limit.
+    let (width, height) = (180, 320);
+    let limit = width * height;
+    let within = Fixture {
+        name: "black.png",
+        file: black_png(width, height).leak(),
+        size: Some((width, height)),
+        ..TRANSPARENT_PNG
+    };
+    let database = Database::new();
+    let receiver = WebhookReceiver::start().await;
+    let server = ServerConfig::new(&database, &receiver)
+        .set("RECIPES", format!("{THUMBNAIL}{film}"))
+        .set("MAX_IMAGE_PIXELS", limit)
+        .set("MAX_VIDEO_PIXELS", limit)
+        .start()
+        .await;
+    for fixture in [&within].into_iter().chain(&IMAGES).chain(&VIDEOS) {
+        let request = fixture.upload_request();
+        let id = server.client().upload(&request, fixture.file).await;
+        let ready = receiver.first_try(&id, "file.ready").await;
+        let (width, height) = fixture.size.unwrap();
+        for job in ready.event["data"]["jobs"].as_array().unwrap() {
+            let name = format!("{} of {}", job["name"], fixture.name);
+            if width * height <= limit {
+                assert_eq!(job["status"], "completed", "{name}: {}", job["error"]);
+                continue;
+            }
+            assert_eq!(job["error"]["code"], "limit_exceeded", "{name}");
+            let message = text(&job["error"]["message"]);
+            let reason = format!(" pixels, more than the allowed {limit}");
+            assert!(message.ends_with(&reason), "{name}: {message}");
+        }
     }
 }
 

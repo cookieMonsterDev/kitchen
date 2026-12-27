@@ -126,6 +126,8 @@ pub struct Layer<'a> {
     pub left: u32,
     pub top: u32,
     pub is_cropped: bool,
+    /// On which ffmpeg joins the tiles, if there are any.
+    pub canvas: Option<(u32, u32)>,
     pub image: &'a Image,
     pub side_data: &'a [SideData],
     pub options: Vec<String>,
@@ -156,6 +158,7 @@ impl Answer {
             left,
             top,
             is_cropped: (width, height) != (image.width, image.height),
+            canvas: None,
             image,
             side_data: &image.side_data_list,
             options: Vec::new(),
@@ -177,6 +180,7 @@ impl Answer {
             left: grid.horizontal_offset,
             top: grid.vertical_offset,
             is_cropped: (grid.width, grid.height) != (grid.coded_width, grid.coded_height),
+            canvas: Some((grid.coded_width, grid.coded_height)),
             image: &tile.image,
             side_data: &group.side_data_list,
             options: vec![
@@ -347,11 +351,16 @@ pub fn picture(color: &Layer, alpha: Option<&Layer>) -> Picture {
     } else {
         (width, height)
     };
+    let layers = || [Some(color), alpha].into_iter().flatten();
     Picture {
         filters,
         options,
         width,
         height,
+        decoded_sizes: layers()
+            .map(|layer| (layer.image.width, layer.image.height))
+            .collect(),
+        canvas_sizes: layers().filter_map(|layer| layer.canvas).collect(),
         has_alpha: alpha.is_some(),
         colors: color.image.colors(color.side_data),
         motion: None,

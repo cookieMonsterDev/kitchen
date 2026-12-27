@@ -32,6 +32,8 @@ pub fn video(width: u32, height: u32, frame_rate: f64) -> Picture {
         options: Vec::new(),
         width,
         height,
+        decoded_sizes: vec![(width, height)],
+        canvas_sizes: Vec::new(),
         has_alpha: false,
         colors: Colors::Srgb,
         motion: Some(Motion {

@@ -68,7 +68,11 @@ fn png(file: &mut impl BufRead) -> io::Result<Option<(u32, u32)>> {
     if &read::<8>(file)? != b"\x89PNG\r\n\x1a\n" {
         return Ok(None);
     }
-    let [_length, _type] = [read::<4>(file)?, read(file)?];
+    let [_length, kind] = [read::<4>(file)?, read(file)?];
+    // ffmpeg skips chunks before the header, and would then see another size than this one.
+    if &kind != b"IHDR" {
+        return Ok(None);
+    }
     let width = u32::from_be_bytes(read(file)?);
     let height = u32::from_be_bytes(read(file)?);
     Ok(Some((width, height)))
@@ -190,6 +194,7 @@ mod tests {
                 b"\xff\xd8\xff\xe1\xff\xffExif",
                 b"\xff\xd8\xff\xda\0\x04\0\0\xff\xc0\0\x11\x08\x02\x58\x03\x20",
                 b"\x89PNG\r\n\x1a\n\0\0",
+                b"\x89PNG\r\n\x1a\n\0\0\0\rtEXt\0\0\0\x01\0\0\0\x01",
                 b"GIF89",
                 b"RIFF\0\0\0\0WEBPVP8X",
                 b"RIFF\0\0\0\0WAVEfmt \0\0\0\0\0\0\0\0\0\0\0\0\0\0",

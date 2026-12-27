@@ -8,9 +8,9 @@ use std::{
 use tokio::task::spawn_blocking;
 
 use super::{
-    Colors, Contents, Motion, Picture,
+    ANY_SIZE, Colors, Contents, Motion, Picture,
     answer::{Answer, Layer, picture, ratio},
-    ask, check_pixels, invalid,
+    ask, check_pixels, decoder_limit, invalid,
 };
 use crate::media::{INPUT, InputFormat, MediaError, Source, header};
 
@@ -28,7 +28,7 @@ pub const HEIF_ENTRIES: &str = "stream=index,nb_frames,width,height,pix_fmt,colo
 pub async fn examine(source: Source<'_>) -> Result<Contents, MediaError> {
     let format = source.format;
     let contents = if format.is_heif() {
-        let answer = ask(source, HEIF_ENTRIES, &[]).await?;
+        let answer = ask(source, ANY_SIZE, HEIF_ENTRIES, &[]).await?;
         heif_picture(&answer).map(Contents::still)
     } else {
         // Before a decoder allocates memory for a huge image.
@@ -38,9 +38,12 @@ pub async fn examine(source: Source<'_>) -> Result<Contents, MediaError> {
             header::declared_size(&mut file, format)
         });
         let size = size.await.map_err(io::Error::other)??;
-        check_pixels(size.ok_or_else(|| invalid(format))?, source)?;
+        let size = size.ok_or_else(|| invalid(format))?;
+        check_pixels(size, source)?;
         // Orientation and profile are known only after decoding.
-        let answer = ask(source, FRAME_ENTRIES, &["-read_intervals", "%+#1"]).await?;
+        let max_pixels = decoder_limit(&[size], source);
+        let options = ["-read_intervals", "%+#1"];
+        let answer = ask(source, max_pixels, FRAME_ENTRIES, &options).await?;
         frame_contents(&answer, format)
     };
     // ffprobe does not fail for most damaged files, it only has less to say.
@@ -60,6 +63,7 @@ fn frame_contents(answer: &Answer, format: InputFormat) -> Option<Contents> {
         left: 0,
         top: 0,
         is_cropped: false,
+        canvas: None,
         image: frame,
         side_data: &frame.side_data_list,
         options: Vec::new(),
@@ -137,6 +141,8 @@ mod tests {
                     .into(),
                 width: 240,
                 height: 320,
+                decoded_sizes: vec![(320, 240)],
+                canvas_sizes: Vec::new(),
                 has_alpha: false,
                 colors: Colors::Srgb,
                 motion: None,
@@ -246,6 +252,8 @@ mod tests {
             ["-noautorotate:g:0", "-apply_cropping:g:0", "0"]
         );
         assert_eq!((picture.width, picture.height), (900, 1300));
+        assert_eq!(picture.decoded_sizes, [(512, 512)]);
+        assert_eq!(picture.canvas_sizes, [(1536, 1024)]);
         assert_eq!(picture.colors, Colors::Profile);
     }
 
@@ -271,6 +279,8 @@ mod tests {
             [color][alpha]alphamerge"
         );
         assert_eq!((picture.width, picture.height), (17, 33));
+        assert_eq!(picture.decoded_sizes, [(18, 34), (18, 34)]);
+        assert_eq!(picture.canvas_sizes, []);
         assert!(picture.has_alpha);
     }
 

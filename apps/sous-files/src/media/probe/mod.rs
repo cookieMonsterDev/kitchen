@@ -18,6 +18,10 @@ use crate::model::Media;
 /// The options that only a recent ffprobe knows.
 pub const NEWEST_OPTIONS: [&str; 4] = ["-c:v", "png", "-show_entries", image::HEIF_ENTRIES];
 
+/// The most pixels that ffmpeg has a number for. For finding out the size of a picture: with less,
+/// ffprobe cannot tell that of a larger one.
+const ANY_SIZE: u64 = i32::MAX as u64;
+
 /// What a file holds.
 #[derive(Debug, PartialEq)]
 pub struct Contents {
@@ -49,6 +53,10 @@ pub struct Picture {
     /// As displayed.
     pub width: u32,
     pub height: u32,
+    /// The sizes in which decoders give the picture, or a tile of it, and its transparency.
+    pub decoded_sizes: Vec<(u32, u32)>,
+    /// The sizes of what ffmpeg joins from tiles, before it crops that to the picture.
+    pub canvas_sizes: Vec<(u32, u32)>,
     pub has_alpha: bool,
     pub colors: Colors,
     /// `None` for a still image.
@@ -123,7 +131,7 @@ pub async fn examine(source: Source<'_>) -> Result<Contents, MediaError> {
         if picture.width == 0 || picture.height == 0 {
             return Err(invalid(source.format));
         }
-        check_pixels((picture.width, picture.height), source)?;
+        check_sizes(picture, source)?;
     }
     if let Some(limits) = source.limits.playback {
         check_playback(&contents, limits)?;
@@ -132,8 +140,13 @@ pub async fn examine(source: Source<'_>) -> Result<Contents, MediaError> {
 }
 
 /// Asks ffprobe for some entries of its answer.
-async fn ask(source: Source<'_>, entries: &str, options: &[&str]) -> Result<Answer, MediaError> {
-    let mut arguments = input_arguments(source, 1);
+async fn ask(
+    source: Source<'_>,
+    max_pixels: u64,
+    entries: &str,
+    options: &[&str],
+) -> Result<Answer, MediaError> {
+    let mut arguments = input_arguments(source, max_pixels, 1);
     arguments.extend(options.iter().map(OsString::from));
     arguments.extend(["-of", "json", "-show_entries", entries].map(OsString::from));
     let answer = process::run(Tool::Ffprobe, &arguments, source)
@@ -144,7 +157,8 @@ async fn ask(source: Source<'_>, entries: &str, options: &[&str]) -> Result<Answ
 }
 
 /// Tells whether the file is the reason why a job failed, by decoding only one picture.
-/// ffprobe has read only the headers of HEIF files and videos.
+/// Of HEIF files and videos, ffprobe has read little more than the headers, and it does not say
+/// when it could not decode a frame.
 pub async fn check_picture(source: Source<'_>, picture: &Picture) -> Result<(), MediaError> {
     let mut arguments = picture_arguments(source, picture);
     arguments.extend(["-filter_complex", &picture.filters].map(OsString::from));
@@ -165,16 +179,41 @@ pub fn picture_arguments(source: Source<'_>, picture: &Picture) -> Vec<OsString>
         arguments.push("-xerror".into());
     }
     arguments.extend(picture.options.iter().map(OsString::from));
-    arguments.extend(input_arguments(source, 1));
+    arguments.extend(input_arguments(
+        source,
+        decoder_limit(&picture.decoded_sizes, source),
+        1,
+    ));
     arguments
+}
+
+/// The `max_pixels` with which ffmpeg decodes pictures of these sizes, which [`check_sizes`] has
+/// accepted. ffmpeg rounds the width up before it compares, so near the limit it needs more.
+///
+/// A file can lie about its size, so this is never more than an eighth above the limit. That is
+/// enough for the rounding of every width from 504. ffmpeg can still refuse a narrower picture near
+/// the limit, which is then very tall unless the limit is low.
+pub fn decoder_limit(sizes: &[(u32, u32)], source: Source<'_>) -> u64 {
+    /// The largest `STRIDE_ALIGN` of ffmpeg, which it has on amd64. On arm64 it is 16.
+    const WIDTH_STEP: u64 = 64;
+    let rounded = |&(width, height): &(u32, u32)| {
+        u64::from(width).next_multiple_of(WIDTH_STEP) * u64::from(height)
+    };
+    let needed = sizes.iter().map(rounded).max().unwrap_or_default();
+    let limit = source.limits.max_pixels;
+    // Not less than the limit, because for a small MPEG-4 video ffmpeg also compares a buffer that
+    // is larger than the picture.
+    needed
+        .clamp(limit, limit.saturating_add(limit / 8))
+        .min(ANY_SIZE)
 }
 
 /// The options that select and limit an input, for ffmpeg and ffprobe. Every decoder gets this
 /// many threads.
-pub fn input_arguments(source: Source<'_>, threads: u32) -> Vec<OsString> {
+pub fn input_arguments(source: Source<'_>, max_pixels: u64, threads: u32) -> Vec<OsString> {
     let demuxer = source.format.demuxer();
     let decoders = source.format.decoders();
-    let max_pixels = source.limits.max_pixels.to_string();
+    let max_pixels = max_pixels.to_string();
     let threads = threads.to_string();
     let error_detection = match source.format.kind() {
         // Only for decoders: many cameras write metadata that is slightly wrong.
@@ -208,9 +247,35 @@ pub fn input_arguments(source: Source<'_>, threads: u32) -> Vec<OsString> {
     arguments.into_iter().map(OsString::from).collect()
 }
 
+/// The canvas that tiles may always cover, because they do not shrink with the limit. Most have 512
+/// pixels on each side. They cover more than this and more than twice the picture only when one of
+/// its sides is over 7 times as long as the other.
+const SMALL_CANVAS_PIXELS: u64 = 1 << 22;
+
+/// Also checks what is not displayed: a file can crop a small picture out of a huge one.
+fn check_sizes(picture: &Picture, source: Source<'_>) -> Result<(), MediaError> {
+    check_pixels((picture.width, picture.height), source)?;
+    for &size in &picture.decoded_sizes {
+        check_pixels(size, source)?;
+    }
+    // The last tiles of a photo extend beyond it, so a canvas may be larger than the limit.
+    let max_canvas_pixels = source.limits.max_pixels.saturating_mul(2);
+    let max_canvas_pixels = max_canvas_pixels.max(SMALL_CANVAS_PIXELS);
+    for &size in &picture.canvas_sizes {
+        if pixels(size) > max_canvas_pixels {
+            check_pixels(size, source)?;
+        }
+    }
+    Ok(())
+}
+
+fn pixels((width, height): (u32, u32)) -> u64 {
+    u64::from(width) * u64::from(height)
+}
+
 fn check_pixels((width, height): (u32, u32), source: Source<'_>) -> Result<(), MediaError> {
     let max_pixels = source.limits.max_pixels;
-    if u64::from(width) * u64::from(height) > max_pixels {
+    if pixels((width, height)) > max_pixels {
         let name = match source.format.kind() {
             InputKind::Video => "video",
             _ => "image",
@@ -328,6 +393,69 @@ mod tests {
         assert!(check_pixels((u32::MAX, u32::MAX), image).is_err());
         let error = check_pixels((101, 1), video).unwrap_err();
         assert!(error.to_string().starts_with("the video has 101x1"));
+    }
+
+    #[test]
+    fn limits_what_a_small_picture_is_cropped_from() {
+        let check = |max_pixels, (width, height), decoded_size, canvas_sizes: &[(u32, u32)]| {
+            let source = source(Limits {
+                max_pixels,
+                ..LIMITS
+            });
+            let picture = Picture {
+                decoded_sizes: vec![(2, 2), decoded_size],
+                canvas_sizes: canvas_sizes.to_vec(),
+                ..video(width, height, 30.0)
+            };
+            check_sizes(&picture, source).map_err(|error| error.to_string())
+        };
+        let refused = |size, limit| {
+            Err(format!(
+                "the video has {size} pixels, more than the allowed {limit}"
+            ))
+        };
+        assert_eq!(check(100, (2, 2), (10, 10), &[]), Ok(()));
+        assert_eq!(check(100, (2, 2), (101, 1), &[]), refused("101x1", 100));
+
+        // As macOS stores photos just below the limit.
+        let tile = (512, 512);
+        assert_eq!(check(1_000_000, (1949, 513), tile, &[(2048, 1024)]), Ok(()));
+        let tile = (1024, 832);
+        assert_eq!(
+            check(50_000_000, (8660, 5772), tile, &[(9216, 5824)]),
+            Ok(())
+        );
+        assert_eq!(
+            check(1_000_000, (2, 2), (512, 512), &[(2, 2), (2560, 2048)]),
+            refused("2560x2048", 1_000_000)
+        );
+        assert_eq!(
+            check(50_000_000, (2, 2), (512, 512), &[(10_240, 10_240)]),
+            refused("10240x10240", 50_000_000)
+        );
+    }
+
+    #[test]
+    fn ffmpeg_gets_room_for_the_rounding_of_a_width() {
+        let limit = |max_pixels, sizes: &[(u32, u32)]| {
+            let limits = Limits {
+                max_pixels,
+                ..LIMITS
+            };
+            decoder_limit(sizes, source(limits))
+        };
+        // 8704x5772
+        assert_eq!(limit(50_000_000, &[(8660, 5772)]), 50_239_488);
+        // The transparency can have another size.
+        assert_eq!(limit(57_600, &[(64, 64), (180, 320)]), 61_440);
+        // A smaller picture needs no room, and neither does a width that is a multiple of 64.
+        assert_eq!(limit(50_000_000, &[(4033, 3024)]), 50_000_000);
+        assert_eq!(limit(2_073_600, &[(1920, 1080)]), 2_073_600);
+        assert_eq!(limit(100, &[]), 100);
+        // The rounding would allow a picture 64 times as large.
+        assert_eq!(limit(50_000_000, &[(1, 33_554_431)]), 56_250_000);
+        assert_eq!(limit(8_912_896, &[(16, 550_000)]), 10_027_008);
+        assert_eq!(limit(u32::MAX.into(), &[(u32::MAX, 1)]), ANY_SIZE);
     }
 
     #[test]
