@@ -162,7 +162,7 @@ services:
     environment: { <<: *variables, SOUS_FILES_ROLE: api }
   processing:
     <<: *node
-    mem_limit: 10g
+    mem_limit: 13g
     environment: { <<: *variables, SOUS_FILES_ROLE: processing }
 ```
 

@@ -47,7 +47,7 @@ pub fn http_url(text: &str) -> Option<Url> {
 pub fn json_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    if let Some(trace) = current_traceparent().and_then(|trace| trace.parse().ok()) {
+    if let Some(trace) = current_traceparent().and_then(|trace| trace.try_into().ok()) {
         headers.insert("traceparent", trace);
     }
     headers

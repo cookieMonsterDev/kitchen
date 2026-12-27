@@ -5,9 +5,10 @@ use std::{
     fs::{self, Permissions},
     io::Cursor,
     os::unix::fs::PermissionsExt,
+    time::Duration,
 };
 
-use image::{GrayImage, ImageFormat};
+use image::{GrayImage, ImageFormat, Rgba, RgbaImage};
 use serde_json::json;
 
 use crate::{
@@ -422,6 +423,59 @@ async fn calls_no_file_damaged_because_of_its_size() {
             assert!(message.ends_with(&reason), "{name}: {message}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn makes_a_large_avif_image_of_a_transparent_screenshot() {
+    if !is_image_tested() {
+        return;
+    }
+    let recipe = r#"
+        [[recipe]]
+        name = "photo"
+        match = ["image/*"]
+
+        [[recipe.job]]
+        name = "large"
+        kind = "thumbnail"
+        format = "avif"
+        sizes = [8192]
+    "#;
+    let database = Database::new();
+    let mut receiver = WebhookReceiver::start().await;
+    // The time that ffmpeg has by default.
+    receiver.patience = Duration::from_secs(120);
+    let server = ServerConfig::new(&database, &receiver)
+        .set("RECIPES", recipe)
+        .start()
+        .await;
+
+    // libaom takes few colors and many edges for a screenshot, and would look for repeated parts.
+    // It would do so twice, because an AVIF file has the transparency as a second picture. The
+    // picture is as wide as its thumbnail, because a change of size would blur the edges.
+    let squares = RgbaImage::from_fn(1024, 762, |x, y| match (x + y) % 2 {
+        0 => Rgba([20, 30, 60, 255]),
+        _ => Rgba([240, 240, 230, 128]),
+    });
+    let mut file = Cursor::new(Vec::new());
+    squares.write_to(&mut file, ImageFormat::Png).unwrap();
+    // ffmpeg tells the format of a picture from the name of its file.
+    let enlarge = "cat > /tmp/squares.png && ffmpeg -v error -i /tmp/squares.png -sws_flags neighbor \
+        -vf scale=8192:6096,format=rgba64be -c:v png -f image2 -update 1 pipe:1";
+    let file = server.pipe_through(&["sh", "-c", enlarge], file.get_ref());
+
+    let request = TRANSPARENT_PNG.upload_request_for(&file);
+    let id = server.client().upload(&request, &file).await;
+    let ready = receiver.first_try(&id, "file.ready").await;
+    let job = &ready.event["data"]["jobs"][0];
+    assert_eq!(job["status"], "completed", "{}", job["error"]);
+    assert_eq!(job["attempts"], 1);
+    let output = &job["outputs"][0];
+    assert_eq!(
+        (&output["width"], &output["height"]),
+        (&json!(8192), &json!(6096))
+    );
 }
 
 /// Makes an MP4 file with H.264 claim another codec.

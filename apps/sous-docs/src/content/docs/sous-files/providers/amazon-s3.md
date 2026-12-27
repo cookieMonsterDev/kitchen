@@ -46,7 +46,7 @@ Give the user or role of the access key this policy:
 }
 ```
 
-- `s3:ListBucket` is required. Without it S3 answers 403 instead of 404 for a missing file, and sous-files cannot tell that the file has not arrived.
+- `s3:ListBucket` is required. Without it S3 answers 403 instead of 404 for a missing file, and sous-files cannot tell that the file has not arrived. It also needs the right to find the outputs of an upload that you [delete](../../reference/api/#delete-an-upload).
 - `s3:PutObject` is for the presigned uploads and for the [outputs](../../guides/processing/#outputs) of jobs, which are under `<key>.outputs/`. If you limit it to some keys, include these.
 - `s3:ListMultipartUploadParts` and `s3:AbortMultipartUpload` are needed only for [multipart uploads](../../guides/storage/#multipart-uploads).
 - A bucket policy that demands `if-none-match` for every `PUT` refuses outputs, because a repeated job replaces them. It also refuses parts, unless it [exempts them](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes-enforce.html).

@@ -94,6 +94,8 @@ Without a node of the role `processing` or `all`, jobs wait forever.
 - When events show `timeout` although your backend has handled them, it gets too many at once. Lower
   `SOUS_FILES_MAX_CONCURRENT_DELIVERIES`.
 - Alert on webhooks that fail for hours, on jobs that end with `unavailable`, and on a full disk.
+- An outage of the database logs `cannot take work` once, `still cannot take work` every 5 minutes, and
+  `can take work again` at its end.
 
 ### Back up, upgrade and rotate secrets
 

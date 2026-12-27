@@ -16,8 +16,9 @@ use crate::{
     config::{ApiKey, BucketConfig},
     model::{Event, File, Job, Metadata, NewUpload, Rejection, Upload, UploadStatus, new_id},
     storage::{Bucket, PresignedRequest, PutConditions},
-    store::{CreateOutcome, UploadDetails, WaitingLimits},
+    store::{CreateOutcome, DeletedUpload, UploadDetails, WaitingLimits},
     telemetry::current_traceparent,
+    webhooks::upload_event,
 };
 use request::{idempotency_key, traceparent};
 
@@ -42,6 +43,7 @@ pub struct UploadBody {
     created_at: Timestamp,
     expires_at: Timestamp,
     finished_at: Option<Timestamp>,
+    deleted_at: Option<Timestamp>,
     file: Option<File>,
     rejection: Option<Rejection>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,6 +80,7 @@ impl From<Upload> for UploadBody {
             created_at: upload.created_at,
             expires_at: upload.expires_at,
             finished_at: upload.finished_at,
+            deleted_at: upload.deleted_at,
             file: upload.file,
             rejection: upload.rejection,
             request: None,
@@ -220,6 +223,36 @@ pub async fn check(
         .await?
         .ok_or_else(no_such_upload)?;
     Ok((StatusCode::ACCEPTED, Json(upload.into())))
+}
+
+pub async fn delete(
+    State(api): State<Arc<Api>>,
+    Extension(api_key): Extension<Arc<ApiKey>>,
+    Id(id): Id,
+) -> Result<(StatusCode, Json<UploadBody>), ApiError> {
+    let DeletedUpload { upload, is_done } = api
+        .store
+        .delete_upload(&api_key.id, &id, api.lease_duration, upload_event)
+        .await?
+        .ok_or_else(no_such_upload)?;
+    // For an expired upload, the check that found no file has done this, unless the bucket failed. No
+    // further check can do it, because an older node would delete the file at the key as well.
+    if let Some(multipart) = &upload.multipart
+        && is_done
+        && upload.is_cancelled()
+        && let Some(bucket) = api.buckets.get(&upload.bucket)
+    {
+        let aborted = bucket.abort_multipart(&upload.key, multipart).await;
+        if let Err(error) = aborted {
+            warn!(upload_id = upload.id, %error, "cannot abort a multipart upload");
+        }
+    }
+    let status = if is_done {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((status, Json(upload.into())))
 }
 
 fn is_allowed(api_key: &ApiKey, request: &CreateRequest) -> bool {

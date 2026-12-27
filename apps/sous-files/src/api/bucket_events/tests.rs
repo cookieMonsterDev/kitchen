@@ -151,6 +151,7 @@ fn reads_a_key_as_it_is_and_decoded() {
     for (sent, expected) in [
         ("a.txt", vec!["a.txt"]),
         ("a+b", vec!["a b", "a+b"]),
+        ("a%20b", vec!["a b", "a%20b"]),
         ("a%2Bb+c", vec!["a%2Bb+c", "a+b c", "a+b+c"]),
         ("50%", vec!["50%"]),
         ("%ff", vec!["%ff"]),

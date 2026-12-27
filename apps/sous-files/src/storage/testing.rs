@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -16,6 +16,7 @@ use axum::{
     routing::get,
 };
 use tokio::time::sleep;
+use url::form_urlencoded;
 
 use super::Bucket;
 use crate::{
@@ -44,7 +45,11 @@ pub struct StoredBytes {
 impl MemoryBucket {
     pub async fn start(&self) -> Bucket {
         let router = Router::new()
-            .route("/files/{*key}", get(Self::read).put(Self::write))
+            .route("/files", get(Self::list))
+            .route(
+                "/files/{*key}",
+                get(Self::read).put(Self::write).delete(Self::delete),
+            )
             .with_state(self.clone());
         bucket_at(Provider::Garage, router).await
     }
@@ -101,6 +106,45 @@ impl MemoryBucket {
         }
     }
 
+    /// The keys must need no escapes. The last one of a page is the token for the next.
+    async fn list(State(bucket): State<Self>, uri: Uri) -> Response {
+        if bucket.fails.load(Ordering::Relaxed) {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        let query = uri.query().unwrap_or_default().as_bytes();
+        let query: HashMap<_, _> = form_urlencoded::parse(query).collect();
+        let limit = query["max-keys"].parse().unwrap();
+        let keys = bucket.files().into_keys().filter(|key| {
+            let last = query.get("continuation-token");
+            key.starts_with(&*query["prefix"]) && last.is_none_or(|last| **key > **last)
+        });
+        let mut keys: Vec<_> = keys.take(limit + 1).collect();
+        let is_truncated = keys.len() > limit;
+        keys.truncate(limit);
+        let next = keys
+            .last()
+            .filter(|_| is_truncated)
+            .map(|last| format!("<NextContinuationToken>{last}</NextContinuationToken>"));
+        let next = next.unwrap_or_default();
+        let files: String = keys
+            .iter()
+            .map(|key| format!("<Contents><Key>{key}</Key></Contents>"))
+            .collect();
+        format!(
+            "<ListBucketResult><IsTruncated>{is_truncated}</IsTruncated>{next}{files}\
+             </ListBucketResult>"
+        )
+        .into_response()
+    }
+
+    async fn delete(State(bucket): State<Self>, Path(key): Path<String>) -> StatusCode {
+        if bucket.fails.load(Ordering::Relaxed) {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+        bucket.files.lock().unwrap().remove(&key);
+        StatusCode::NO_CONTENT
+    }
+
     async fn write(
         State(bucket): State<Self>,
         Path(key): Path<String>,
@@ -128,8 +172,8 @@ async fn bucket_at(provider: Provider, router: Router) -> Bucket {
 pub struct Requests(Arc<Mutex<Vec<ReceivedRequest>>>);
 
 pub struct ReceivedRequest {
-    /// The method, followed by the parameter that makes it about a multipart upload, such as
-    /// `POST uploads`, `GET uploadId` or, at Azure, `PUT comp`.
+    /// The method, followed by the parameter that makes it about a multipart upload or a list,
+    /// such as `POST uploads`, `GET uploadId`, `GET list-type` or, at Azure, `PUT comp`.
     pub operation: String,
     pub query: String,
     pub headers: HeaderMap,
@@ -172,7 +216,7 @@ pub async fn answering_bucket(
     let received = requests.clone();
     let handle = async move |method: Method, uri: Uri, headers: HeaderMap, body: String| {
         let query = uri.query().unwrap_or_default().to_owned();
-        let parameter = ["uploads", "uploadId", "comp"]
+        let parameter = ["uploads", "uploadId", "comp", "list-type"]
             .into_iter()
             .find(|name| query.contains(&format!("{name}=")));
         let words: Vec<_> = [method.as_str()].into_iter().chain(parameter).collect();

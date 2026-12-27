@@ -51,6 +51,7 @@ pub async fn run(
         "webhooks",
         concurrency,
         store.wanted(Worker::Deliveries),
+        Arc::clone(&keeper.outage_log),
         shutdown,
         // Borrowing here would make the future of this function not `Send`.
         async move |limit| store.take_deliveries(limit, lease_duration).await,

@@ -100,7 +100,7 @@ async fn exports_few_metrics_with_few_attributes() {
     let job = Work::Job {
         kind: "thumbnail".to_owned(),
     };
-    for work in [Work::Check, job] {
+    for work in [Work::Check, Work::Deletion, job] {
         let failure = async { Err("failed") };
         telemetry.clone().record_work(work, None, failure).await;
     }
@@ -120,6 +120,7 @@ async fn exports_few_metrics_with_few_attributes() {
             "sous_files.check.duration",
             vec!["outcome=completed 1", "outcome=failed 1"],
         ),
+        ("sous_files.deletion.duration", vec!["outcome=failed 1"]),
         (
             "sous_files.delivery.try.duration",
             vec!["outcome=delivered 2"],
@@ -228,6 +229,7 @@ impl Journey {
             max_concurrent_requests: 10,
             client: http.clone(),
             telemetry: telemetry.clone(),
+            lease_duration: crate::testing::LEASE,
         };
         let router = api::router(store.clone(), Arc::clone(&buckets), api);
 

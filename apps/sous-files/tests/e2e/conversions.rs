@@ -195,6 +195,11 @@ async fn download(
     file
 }
 
+/// Only files with several pictures have these parts, in WebP and in AVIF.
+fn is_animated(file: &[u8]) -> bool {
+    contains(file, b"ANMF") || contains(file, b"moov")
+}
+
 fn contains(file: &[u8], text: &[u8]) -> bool {
     file.windows(text.len()).any(|bytes| bytes == text)
 }
@@ -261,6 +266,7 @@ async fn check_images(kitchen: &Kitchen, fixture: &Fixture, data: &Value) {
                 fixture.check_pixels(&pixels, keeps_alpha, &format!("{}: {name}", fixture.name));
                 let has_profile = contains(&file, profile_marker);
                 assert_eq!(has_profile, fixture.has_profile, "{name}");
+                assert!(!is_animated(&file), "{}: {name}", fixture.name);
             }
         }
     }
@@ -280,8 +286,11 @@ async fn cuts_squares_from_the_center() {
         )
     });
     let kitchen = Kitchen::open(&["image/*", "video/*"], &jobs.concat()).await;
+    let changing_size = IMAGES
+        .iter()
+        .find(|image| image.name == "changing-size.avif");
     let fixtures = [TURNED_JPEG, TRANSPARENT_PNG, TILED_HEIC, VIDEO];
-    join_all(fixtures.iter().map(async |fixture| {
+    join_all(fixtures.iter().chain(changing_size).map(async |fixture| {
         let data = kitchen.process(fixture).await;
         check_squares(&kitchen, fixture, &data).await;
     }))
@@ -310,6 +319,7 @@ async fn check_squares(kitchen: &Kitchen, fixture: &Fixture, data: &Value) {
             if fixture.has_alpha {
                 check_hole(&pixels, &name);
             }
+            assert!(!is_animated(&file), "{name}");
             assert_eq!(
                 contains(&file, profile_marker),
                 fixture.has_profile,

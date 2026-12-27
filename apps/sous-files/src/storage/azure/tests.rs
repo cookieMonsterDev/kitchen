@@ -200,6 +200,56 @@ async fn understands_why_blocks_were_not_joined() {
     }
 }
 
+#[tokio::test]
+async fn lists_blobs_page_by_page() {
+    const PAGE: &str = "<?xml version=\"1.0\"?><EnumerationResults><Prefix>a/</Prefix><Blobs>\
+        <Blob><Name>a/&lt;1&gt;</Name><Properties><Etag>1</Etag></Properties></Blob>\
+        <Blob><Name Encoded=\"true\">a/%EF%BF%BE%20b</Name></Blob></Blobs>\
+        <NextMarker>2!92&amp;</NextMarker></EnumerationResults>";
+    let (bucket, requests) = scripted_azure(200, PAGE).await;
+    let page = bucket.list("a/", None, 2).await.unwrap();
+    assert_eq!(page.keys, ["a/<1>", "a/\u{FFFE} b"]);
+    assert_eq!(page.next.as_deref(), Some("2!92&"));
+    bucket.list("a/", Some("1"), 2).await.unwrap();
+    let [first, second] = requests.take().try_into().ok().unwrap();
+    let start = "restype=container&comp=list&prefix=a%2F&maxresults=2&";
+    assert!(first.query.starts_with(&format!("{start}sv=")));
+    assert!(first.query.contains("&sr=c&sp=l&sig="), "{}", first.query);
+    assert!(second.query.starts_with(&format!("{start}marker=1&sv=")));
+}
+
+#[tokio::test]
+async fn never_takes_an_unclear_answer_for_an_empty_list() {
+    for (status, answer, is_clear) in [
+        (
+            200,
+            "<EnumerationResults><Blobs /><NextMarker /></EnumerationResults>",
+            true,
+        ),
+        (
+            200,
+            "<EnumerationResults><NextMarker></NextMarker></EnumerationResults>",
+            true,
+        ),
+        (
+            200,
+            "<EnumerationResults><Blobs /></EnumerationResults>",
+            false,
+        ),
+        (200, "<EnumerationResults><NextMarker/>", false),
+        (200, "", false),
+        (404, "<Error><Code>ContainerNotFound</Code></Error>", false),
+    ] {
+        let (bucket, _) = scripted_azure(status, answer).await;
+        let listed = bucket.list("a/", None, 1000).await;
+        assert_eq!(
+            listed.is_ok_and(|page| page.next.is_none()),
+            is_clear,
+            "{answer}"
+        );
+    }
+}
+
 /// Tests against Azurite, in addition to those that all providers share.
 mod live {
     use super::*;
