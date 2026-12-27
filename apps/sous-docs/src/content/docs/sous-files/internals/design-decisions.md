@@ -148,6 +148,12 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Nothing is decoded outside the sandbox.** sous-files itself reads only the size that an image declares, before a decoder needs memory for all pixels, and the structure of the files that ffmpeg made, to add a color profile. Both have limits.
 
+**sous-files compares the pixels with the limit, and ffmpeg gets a little room.** ffmpeg rounds the width up to a multiple of 64 or less, depending on the processor, before it compares. With the same limit, it refused pictures just below it, which then seemed to be damaged. The headers of a file can be wrong, so ffmpeg never decodes more than an eighth above the limit, whatever they say. That is enough for the rounding of every width from 504. A narrower picture near the limit can still seem to be damaged. For a picture far below the limit, ffmpeg keeps the whole limit: it needs more than the size of the picture for a small MPEG-4 video.
+
+**The tiles of a HEIC or AVIF image may cover twice the limit, and always 4 million pixels.** The last ones extend beyond the picture, so a photo just below the limit needs more than that. They do not shrink with the limit: macOS stores 1949x513 as tiles that cover 2048x1024. Without any limit, a file could crop a tiny picture out of a huge one.
+
+**ffprobe may read a HEIC, AVIF or video file of any size.** With the limit, it cannot tell the size of a larger picture, and the file would seem to be damaged. For some files, such as AVIF, it decodes the first frame. Its memory is limited like that of a conversion.
+
 **A color profile is kept, other colors become sRGB.** Phones and cameras describe wide colors with an ICC profile, which every browser understands. Few programs understand the code points that some HEIC and AVIF files have instead. ffmpeg writes no profile into WebP and AVIF, so sous-files adds it itself. A profile of more than 2 MiB is dropped: compressed, it fits into a tiny file, and every thumbnail would carry it. Only a JPEG or PNG made from HEIC or AVIF keeps it, because ffprobe does not tell its size for those.
 
 **One ffmpeg process makes several sizes, up to the allowed number of pixels.** The file is then decoded once. More pixels at once would need more memory than the largest single image.

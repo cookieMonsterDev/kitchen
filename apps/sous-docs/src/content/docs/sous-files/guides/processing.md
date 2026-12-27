@@ -239,7 +239,7 @@ A failed job does not affect the others or the upload, which stays `completed`. 
 
 [Configuration](../../reference/configuration/) has the variables and their defaults.
 
-- **Pixels** are checked before the image is decoded, because a small file can hold a huge image. Conversions need memory for every pixel, about 50 bytes in the worst case. Change `SOUS_FILES_IMAGE_MEMORY_BYTES` together with `SOUS_FILES_MAX_IMAGE_PIXELS`.
+- **Pixels** are checked before the image is converted, because a small file can hold a huge image. Conversions need memory for every pixel, about 50 bytes in the worst case. Change `SOUS_FILES_IMAGE_MEMORY_BYTES` together with `SOUS_FILES_MAX_IMAGE_PIXELS`.
 - **Duration and frame rate** are checked before a video or its sound is converted. An image of a video has no such limit. The frame rate is the average, and half a frame per second more is accepted.
 - **Memory and time** are limited for each run of ffmpeg. The [table below](#what-a-video-needs) says what a video needs.
 - **Threads** are not. A large HEIC image needs about 200, so do not limit the container to fewer than 256 for each image job, for example with `--pids-limit`.

@@ -38,14 +38,15 @@ pub async fn run(
     if let Some(picture) = picture {
         arguments.extend(picture.options.iter().map(OsString::from));
     }
-    arguments.extend(input_options(source));
+    arguments.extend(input_options(source, picture));
     arguments.extend(options);
     let reports = process::run(Tool::Ffmpeg, &arguments, source).await?;
     Ok(String::from_utf8_lossy(&reports).into_owned())
 }
 
-pub fn input_options(source: Source<'_>) -> Vec<OsString> {
-    probe::input_arguments(source, THREADS)
+pub fn input_options(source: Source<'_>, picture: Option<&Picture>) -> Vec<OsString> {
+    let sizes = picture.map_or([].as_slice(), |picture| &picture.decoded_sizes);
+    probe::input_arguments(source, probe::decoder_limit(sizes, source), THREADS)
 }
 
 /// Rounds down to even sides, because colors are stored for blocks of 2x2 pixels.
