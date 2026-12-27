@@ -64,7 +64,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **The request for SSE may only connect.** Everything of it is in the URL, and any page can make a browser open that with the cookies of the user. Older browsers do not say which page it was.
 
-**Many clients at once wait for a turn.** By default, at most 256 are let in at the same time, which protects the backend from a storm of questions after an interruption. Who has waited for 3 seconds is told to come back later. SDKs do so after a random time that grows with each attempt, so the storm spreads out. Clients that the server has to subscribe again because a history is lost wait in the same line, but as long as it takes, because they are connected already.
+**Many clients at once wait for a turn.** By default, at most 256 are let in at the same time, which protects the backend from a storm of questions after an interruption. A turn ends when the client is let in, and does not wait until the other nodes have learned that it has joined a channel. Who has waited for 3 seconds is told to come back later. SDKs do so after a random time that grows with each attempt, so the storm spreads out. Clients that the server has to subscribe again because a history is lost wait in the same line, but as long as it takes, because they are connected already.
 
 **Limits of commands count with one number.** It says when all commands so far would have ended if each took its share of a second. This needs 8 bytes for each connection and no timer. Refused commands count too, so a client that does not slow down is disconnected.
 

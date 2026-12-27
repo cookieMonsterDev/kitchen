@@ -87,7 +87,7 @@ pub struct Node {
     events: Events,
     pub id: Uuid,
     pub users: Users,
-    /// Has a permit for each client whose `connect` may be handled at the same time.
+    /// Has a permit for each client that may be let in at the same time.
     pub connects: Semaphore,
     started_at: Instant,
     redis: Option<Redis>,
