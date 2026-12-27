@@ -33,6 +33,10 @@ const NAMESPACES: &str = "
     presence = true
     [binary]
     data_format = 'binary'
+    [binary_history]
+    data_format = 'binary'
+    history_size = 10
+    history_ttl = '1m'
 ";
 
 const MAX_BODY_BYTES: usize = 1_000_000;
@@ -778,6 +782,46 @@ async fn history_needs_a_namespace_that_has_one() {
     let body = json!({"channel": "with_history:1"});
     let answer = server.call("history_remove", body).await;
     assert_eq!(answer, json!({"result": {}}));
+}
+
+/// Centrifugo answers a whole batch with the status 500 then.
+#[tokio::test]
+async fn a_history_that_is_not_json_fails_only_its_own_call() {
+    let server = Server::new("");
+    for (channel, data) in [("binary_history:1", "eA=="), ("binary_history:2", "MQ==")] {
+        let body = json!({"channel": channel, "b64data": data});
+        assert!(server.call("publish", body).await["result"].is_object());
+    }
+    let history = |channel: &str| json!({"channel": channel, "limit": -1});
+    let unreadable = history("binary_history:1");
+    let answer = server.call("history", unreadable.clone()).await;
+    assert_eq!(answer, not_available());
+
+    let mut request = request("history", ("x-api-key", "secret"), unreadable.to_string());
+    let mode = "transport".parse().unwrap();
+    let headers = request.headers_mut();
+    headers.insert("x-centrifugo-error-mode", mode);
+    let expected = r#"{"code":108,"message":"not available"}"#;
+    assert_eq!(server.send(request).await, (400, expected.to_owned()));
+
+    let commands = [unreadable, history("binary_history:2")].map(|one| json!({"history": one}));
+    let answer = server.call("batch", json!({"commands": commands})).await;
+    assert_eq!(answer["replies"][0], not_available());
+    let publications = &answer["replies"][1]["history"]["publications"];
+    assert_eq!(*publications, json!([{"data": 1, "offset": 1}]));
+}
+
+#[tokio::test]
+async fn an_answer_says_that_it_is_json() {
+    let server = Server::new("");
+    for body in ["{}", r#"{"channel":"chat:1","data":1}"#] {
+        let mut request = request("publish", ("x-api-key", "secret"), body);
+        server.api.authorize(&mut request);
+        let router = TowerToHyperService::new(server.api.router.clone());
+        let response = router.call(request).await.unwrap();
+        let types = response.headers().get_all(CONTENT_TYPE);
+        assert!(types.iter().eq(["application/json"]), "{body}");
+    }
 }
 
 /// Answers the question of a node for its channels.

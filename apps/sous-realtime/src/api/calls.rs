@@ -91,30 +91,31 @@ struct NodeResult {
 }
 
 impl KeyedNode<'_> {
-    /// Returns the result as JSON.
+    /// Returns the whole answer as JSON, with the result under `name`.
     pub async fn call(
         self,
         method: ApiMethod,
+        name: &'static str,
         call: Call<'_>,
     ) -> Result<Box<RawValue>, ClientError> {
         if !self.key.allows_method(method) {
             return Err(ClientError::PERMISSION_DENIED);
         }
         match call {
-            Call::Publish(request) => json(&self.publish(request).await?),
-            Call::Broadcast(request) => json(&self.broadcast(request).await?),
-            Call::Subscribe(request) => json(&self.subscribe(request).await?),
-            Call::Unsubscribe(request) => json(&self.unsubscribe(request).await?),
-            Call::Disconnect(request) => json(&self.disconnect(request).await?),
-            Call::Refresh(request) => json(&self.refresh(request).await?),
-            Call::Presence(request) => json(&self.presence(request).await?),
-            Call::PresenceStats(request) => json(&self.presence_stats(request).await?),
-            Call::History(request) => json(&self.history(request).await?),
-            Call::HistoryRemove(request) => json(&self.remove_history(request).await?),
-            Call::Channels(request) => json(&self.channels(request).await?),
-            Call::Info => json(&self.info().await?),
-            Call::Status(request) => json(&self.status(request).await?),
-            Call::StatusUpdate(request) => json(&self.update_status(request).await?),
+            Call::Info => json(name, self.info().await?),
+            Call::Publish(request) => json(name, self.publish(request).await?),
+            Call::Broadcast(request) => json(name, self.broadcast(request).await?),
+            Call::Subscribe(request) => json(name, self.subscribe(request).await?),
+            Call::Unsubscribe(request) => json(name, self.unsubscribe(request).await?),
+            Call::Disconnect(request) => json(name, self.disconnect(request).await?),
+            Call::Refresh(request) => json(name, self.refresh(request).await?),
+            Call::Presence(request) => json(name, self.presence(request).await?),
+            Call::PresenceStats(request) => json(name, self.presence_stats(request).await?),
+            Call::History(request) => json(name, self.history(request).await?),
+            Call::HistoryRemove(request) => json(name, self.remove_history(request).await?),
+            Call::Channels(request) => json(name, self.channels(request).await?),
+            Call::Status(request) => json(name, self.status(request).await?),
+            Call::StatusUpdate(request) => json(name, self.update_status(request).await?),
         }
     }
 
@@ -375,8 +376,9 @@ fn allows_channel(node: &Node, key: &ApiKey, channel: &str) -> bool {
 }
 
 /// Fails when a payload from the history or the presence is not JSON.
-fn json<T: Serialize>(result: &T) -> Result<Box<RawValue>, ClientError> {
-    to_raw_value(result).map_err(|_| ClientError::NOT_AVAILABLE)
+fn json<T: Serialize>(name: &'static str, result: T) -> Result<Box<RawValue>, ClientError> {
+    let result = Ok(result);
+    to_raw_value(&Answer { name, result }).map_err(|_| ClientError::NOT_AVAILABLE)
 }
 
 /// The time at which something ends. Zero and less mean never.
@@ -391,9 +393,10 @@ mod tests {
     use super::*;
     use crate::protocol::{ClientInfo, Publication};
 
-    fn history(data: &'static str) -> Result<Box<RawValue>, ClientError> {
+    #[test]
+    fn writes_results_as_centrifugo_does() {
         let publication = Publication {
-            data: Bytes::from(data),
+            data: Bytes::from(r#"{"text":"hello"}"#),
             info: Some(ClientInfo {
                 user: "42".to_owned(),
                 client: "c".to_owned(),
@@ -402,22 +405,13 @@ mod tests {
             offset: 2,
             tags: BTreeMap::new(),
         };
-        json(&HistoryResult {
+        let history = HistoryResult {
             publications: vec![publication],
             epoch: "qFhv".to_owned(),
             offset: 4,
-        })
-    }
-
-    #[test]
-    fn writes_results_as_centrifugo_does() {
-        let result = history(r#"{"text":"hello"}"#);
-        let answer = Answer {
-            name: "result",
-            result,
         };
         assert_eq!(
-            serde_json::to_string(&answer).unwrap(),
+            json("result", history).unwrap().get(),
             r#"{"result":{"publications":[{"data":{"text":"hello"},"info":{"user":"42","client":"c"},"offset":2}],"epoch":"qFhv","offset":4}}"#
         );
         let result = Ok(PublishResult {
@@ -441,11 +435,5 @@ mod tests {
             serde_json::to_string(&answer).unwrap(),
             r#"{"error":{"code":100,"message":"internal server error","temporary":true}}"#
         );
-    }
-
-    /// Centrifugo answers the whole request with the status 500.
-    #[test]
-    fn a_payload_that_is_not_json_fails_only_its_own_call() {
-        assert_eq!(history("x").err(), Some(ClientError::NOT_AVAILABLE));
     }
 }

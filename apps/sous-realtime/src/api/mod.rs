@@ -13,7 +13,11 @@ use std::sync::{
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, FromRequestParts, State},
-    http::{HeaderMap, Request, StatusCode, header::AUTHORIZATION, request::Parts},
+    http::{
+        HeaderMap, Request, StatusCode,
+        header::{AUTHORIZATION, CONTENT_TYPE},
+        request::Parts,
+    },
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -142,16 +146,21 @@ async fn answer(
         node: &node,
         key: &caller.key,
     };
-    let result = match call {
-        Some(call) => keyed.call(method, call).await,
+    let name = "result";
+    let answer = match call {
+        Some(call) => keyed.call(method, name, call).await,
         None => Err(ClientError::BAD_REQUEST),
     };
-    match result {
+    match answer {
+        Ok(answer) => {
+            let headers = [(CONTENT_TYPE, "application/json")];
+            (headers, String::from(Box::<str>::from(answer))).into_response()
+        }
         Err(error) if caller.wants_status => {
             (status_of(&error), Json(ErrorReply::from(error))).into_response()
         }
-        result => {
-            let name = "result";
+        Err(error) => {
+            let result = Err::<(), _>(error);
             Json(Answer { name, result }).into_response()
         }
     }
@@ -183,7 +192,14 @@ fn status_of(error: &ClientError) -> StatusCode {
 #[derive(Serialize)]
 struct BatchResult {
     /// In the order of the commands.
-    replies: Vec<Answer<Box<RawValue>>>,
+    replies: Vec<Reply>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Reply {
+    Answer(Box<RawValue>),
+    Error { error: ErrorReply },
 }
 
 async fn batch(State(node): State<Arc<Node>>, caller: Caller, body: Bytes) -> Response {
@@ -204,25 +220,22 @@ async fn batch(State(node): State<Arc<Node>>, caller: Caller, body: Bytes) -> Re
     // An answer that exceeds the limit stays, because its call was made.
     let used_bytes = AtomicUsize::new(0);
     let max_bytes = node.config.limits.api_request_bytes.get();
-    let calls = commands
-        .into_iter()
-        .map(async |Command(command)| match command {
-            Some((method, _)) if used_bytes.load(Relaxed) >= max_bytes => Answer {
-                name: method.name(),
-                result: Err(ClientError::LIMIT_EXCEEDED),
-            },
-            Some((method, call)) => {
-                let result = keyed.call(method, call).await;
-                let len = result.as_ref().map_or(0, |answer| answer.get().len());
-                used_bytes.fetch_add(len, Relaxed);
-                let name = method.name();
-                Answer { name, result }
+    let calls = commands.into_iter().map(async |Command(command)| {
+        let answer = match command {
+            Some(_) if used_bytes.load(Relaxed) >= max_bytes => Err(ClientError::LIMIT_EXCEEDED),
+            Some((method, call)) => keyed.call(method, method.name(), call).await,
+            None => Err(ClientError::METHOD_NOT_FOUND),
+        };
+        match answer {
+            Ok(answer) => {
+                used_bytes.fetch_add(answer.get().len(), Relaxed);
+                Reply::Answer(answer)
             }
-            None => Answer {
-                name: "error",
-                result: Err(ClientError::METHOD_NOT_FOUND),
+            Err(error) => Reply::Error {
+                error: error.into(),
             },
-        });
+        }
+    });
     let at_once = match request.parallel {
         Some(true) => MAX_CALLS_AT_ONCE,
         _ => 1,
