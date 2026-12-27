@@ -19,9 +19,9 @@ use crate::model::{
     Event, File, Job, Media, NewEvent, NewJob, NewUpload, Rejection, Upload, UploadStatus,
 };
 
-const COLUMNS: &str = "id, bucket, key, content_type, size, \
+pub(super) const COLUMNS: &str = "id, bucket, key, content_type, size, \
     checksum_sha256, owner, external_id, recipe, metadata, multipart, traceparent, status, \
-    created_at, expires_at, checks_end_at, tries, file, rejection, finished_at";
+    created_at, expires_at, checks_end_at, tries, file, rejection, finished_at, deleted_at";
 
 /// Asks for a check now, at `$1`. The lease of a running check stays; it ends with another
 /// check.
@@ -238,11 +238,12 @@ impl Store {
         Ok(())
     }
 
-    /// Counts the uploads of each bucket that still need a check or a job.
+    /// Counts the uploads of each bucket that still need a check, a job or a deletion.
     pub async fn unfinished_uploads(&self) -> Result<Vec<(String, i64)>, StoreError> {
         let query = "SELECT bucket, COUNT(*) FROM ( \
                 SELECT bucket, id FROM uploads WHERE due_at IS NOT NULL \
-                UNION SELECT bucket, upload_id FROM jobs WHERE due_at IS NOT NULL) AS unfinished \
+                UNION SELECT bucket, upload_id FROM jobs WHERE due_at IS NOT NULL \
+                UNION SELECT bucket, id FROM deletions) AS unfinished \
             GROUP BY bucket ORDER BY bucket";
         self.read(async |connection| sqlx::query_as(query).fetch_all(connection).await)
             .await
@@ -364,7 +365,7 @@ impl Store {
             let changes = "status = 'rejected', rejection = $5, deletes_file = 1, tries = 0,";
             (changes, NextCheck::AtOnce)
         } else {
-            let changes = "status = 'rejected', rejection = $5,";
+            let changes = "status = 'rejected', rejection = $5, is_file_kept = 1,";
             (changes, NextCheck::Only(None))
         };
         let end = CheckEnd {
@@ -375,8 +376,8 @@ impl Store {
         self.end_check(lease, end).await
     }
 
-    /// Reports that a rejected file is gone and schedules the next deletion, if any.
-    pub async fn finish_deletion(
+    /// Ends a check that deleted the file of a rejected upload. The next one deletes it again.
+    pub async fn record_file_deleted(
         &self,
         lease: &Lease,
         next_deletion_at: Option<Timestamp>,
@@ -387,6 +388,14 @@ impl Store {
             CheckEnd::new("deletes_file = 0, tries = 0,", next_check),
         )
         .await
+    }
+
+    /// Ends a check of a rejected upload whose bucket now keeps such files. This one is still there
+    /// only if it was never deleted, so before a second deletion it does not count as kept.
+    pub async fn record_file_kept(&self, lease: &Lease) -> Result<bool, StoreError> {
+        let changes = "is_file_kept = deletes_file, deletes_file = 0, tries = 0,";
+        self.end_check(lease, CheckEnd::new(changes, NextCheck::Only(None)))
+            .await
     }
 
     /// Records the end of a check and ends the lease in one transaction. Returns `false`,
@@ -591,7 +600,7 @@ async fn find_repeated_request(
     Ok(Some(CreateOutcome::Repeated(Box::new(upload))))
 }
 
-async fn find_upload(
+pub(super) async fn find_upload(
     connection: &mut AnyConnection,
     api_key_id: &str,
     id: &str,
@@ -617,7 +626,7 @@ pub async fn upload_of_job(
     upload_from_row(&row.await?)
 }
 
-pub async fn uploads_of_jobs(
+pub async fn uploads_by_id(
     connection: &mut AnyConnection,
     upload_ids: &BTreeSet<&str>,
 ) -> sqlx::Result<HashMap<String, Upload>> {
@@ -660,7 +669,7 @@ pub async fn record_media(
     upload_from_row(&row)
 }
 
-fn upload_from_row(row: &AnyRow) -> sqlx::Result<Upload> {
+pub(super) fn upload_from_row(row: &AnyRow) -> sqlx::Result<Upload> {
     Ok(Upload {
         id: row.try_get("id")?,
         bucket: row.try_get("bucket")?,
@@ -682,5 +691,6 @@ fn upload_from_row(row: &AnyRow) -> sqlx::Result<Upload> {
         file: optional_json(row, "file")?,
         rejection: optional_json(row, "rejection")?,
         finished_at: optional_timestamp(row, "finished_at")?,
+        deleted_at: optional_timestamp(row, "deleted_at")?,
     })
 }

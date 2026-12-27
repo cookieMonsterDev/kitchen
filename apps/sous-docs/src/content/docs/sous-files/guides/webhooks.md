@@ -20,15 +20,18 @@ The folder keeps other users out. The file itself stays readable, because the Do
 | Type | Sent when |
 | --- | --- |
 | `upload.completed` | The file is in the bucket and passed verification |
-| `upload.rejected` | A file arrived but differs from what the upload promised |
+| `upload.rejected` | A file arrived but differs from what the upload promised, or you [cancelled](../../reference/api/#delete-an-upload) the upload |
 | `upload.expired` | No file, or not every part of it, arrived before the end of the grace period |
+| `upload.deleted` | The file of a completed upload and all its outputs are gone, after you [deleted the upload](../../reference/api/#delete-an-upload) |
 | `job.completed` | A [job](../processing/) stored its outputs |
 | `job.failed` | A job failed and is not tried again by itself |
 | `file.ready` | All jobs of the file have ended, whether they completed or failed. Without jobs this comes right after `upload.completed` |
 
 An API that only needs the finished file can wait for `file.ready` and ignore the job events. After a [retried job](../../reference/api/#retry-a-job), its event and `file.ready` are sent again.
 
-An upload can still complete after it expired, when its file is found later. This needs a [request for a check](../../reference/api/#ask-for-a-check) or a [bucket event](../bucket-events/), because an expired upload is no longer checked by itself. Treat `upload.completed` as final and `upload.expired` as "no file so far".
+An upload can still complete after it expired, when its file is found later. This needs a [request for a check](../../reference/api/#ask-for-a-check) or a [bucket event](../bucket-events/), because an expired upload is no longer checked by itself. Treat `upload.expired` as "no file so far", and `upload.completed` as final until you delete the upload.
+
+Jobs that a deletion ends send neither `job.failed` nor `file.ready`. Events that were recorded before the deletion are still sent, and can arrive after `upload.deleted`. None of them may undo it.
 
 Answer `2xx` to types you do not know and ignore fields you do not know. Both may be added.
 
@@ -84,7 +87,7 @@ Answer `2xx` to types you do not know and ignore fields you do not know. Both ma
 }
 ```
 
-`upload.expired` has the same `upload` with the status `expired`, and `"file": null`.
+`upload.expired` has the same `upload` with the status `expired`, and `"file": null`. `upload.deleted` has the same body as `upload.completed`, with the file that was deleted.
 
 ### Job events
 
@@ -204,7 +207,7 @@ Answer with any `2xx` status within 15 seconds. Store the event and do slow work
 Everything else is a failed try: another status, a timeout, a connection error, or a redirect, which is never followed.
 
 - **Expect duplicates.** Every event is delivered at least once. An event is repeated when your answer gets lost, for example. Remember each `webhook-id` you handled, ideally in the same transaction as its effect, and answer `2xx` to one you know.
-- **Expect any order.** Events are sent [in parallel](../../reference/configuration/) and retried separately, so `file.ready` can arrive before `upload.completed`. Decide by `data.upload.status`, not by arrival. Of two `file.ready` events for one upload, the one with the later `timestamp` counts.
+- **Expect any order.** Events are sent [in parallel](../../reference/configuration/) and retried separately, so `file.ready` can arrive before `upload.completed`. Decide by `data.upload.status`, not by arrival. The exception is `upload.deleted`, whose status is `completed`: decide by its `type`, and let no other event of that upload undo it. Of two `file.ready` events for one upload, the one with the later `timestamp` counts.
 
 Each node sends up to [`SOUS_FILES_MAX_CONCURRENT_DELIVERIES`](../../reference/configuration/) events at once. An endpoint that cannot answer that many within 15 seconds handles events whose try has already failed, and gets them again. The events then show `timeout` as their last error although you have handled them. Lower the setting in this case, or raise it when many files arrive and [your endpoint is slow but can answer more at once](../../reference/performance/#limits).
 

@@ -71,6 +71,10 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, code, message, None)
     }
 
+    pub fn upload_deleted() -> Self {
+        Self::conflict("upload_deleted", "the files of this upload were deleted")
+    }
+
     pub fn invalid_request(message: impl Into<Cow<'static, str>>) -> Self {
         Self::unprocessable("invalid_request", message)
     }

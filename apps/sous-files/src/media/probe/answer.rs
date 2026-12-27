@@ -199,6 +199,8 @@ impl Answer {
 }
 
 impl Layer<'_> {
+    /// Starts with `null`, for which [`Picture::first_picture_filters`] has another filter.
+    ///
     /// ffmpeg would crop to even sizes, and its own way to add transparency then fails.
     fn filters(&self) -> String {
         let Self {
@@ -210,7 +212,7 @@ impl Layer<'_> {
             ..
         } = self;
         if self.is_cropped {
-            format!("[{label}]crop={width}:{height}:{left}:{top}:exact=1")
+            format!("[{label}]null,crop={width}:{height}:{left}:{top}:exact=1")
         } else {
             format!("[{label}]null")
         }

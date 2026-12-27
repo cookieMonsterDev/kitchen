@@ -4,8 +4,8 @@ description: >
   Use when an app sends files to a bucket through sous-files, a self-hosted server that issues
   presigned URLs, verifies uploaded files, processes them with ffmpeg and reports through
   webhooks: requesting uploads, handling its webhooks, writing recipes for thumbnails, conversion,
-  HLS or file dimensions, hosting it, or choosing between the task skills listed in this file. Read
-  first, before any other sous-files skill.
+  HLS or file dimensions, letting users download files, hosting it, or choosing between the task
+  skills listed in this file. Read first, before any other sous-files skill.
 metadata:
   purpose: >-
     Entry point for sous-files. States the rules every task shares (who talks to whom, what is
@@ -39,6 +39,7 @@ It has no client library: every call is plain HTTP with JSON.
 | Need to…                                                                  | Read                 |
 | ------------------------------------------------------------------------- | -------------------- |
 | Request an upload, send the file, receive and verify webhooks             | `sous-files-uploads` |
+| Let a user download or open a file or an output                           | `sous-files-uploads` |
 | Make thumbnails, convert images, video or audio, stream video with HLS    | `sous-files-recipes` |
 | Find out the dimensions, duration and codecs of files                     | `sous-files-recipes` |
 | Run the Docker image, set up buckets, events, CORS, several nodes         | `sous-files-hosting` |
@@ -46,19 +47,21 @@ It has no client library: every call is plain HTTP with JSON.
 ## Rules for every task
 
 - **Only the backend talks to sous-files.** An API key never goes into a browser or an app. Those
-  get only the presigned request of one upload.
-- **A presigned URL is a secret until it expires.** Whoever has it can store the file. Keep it out
-  of logs, analytics and error reports.
+  get only the presigned request of one upload, or a download URL of one file.
+- **A presigned URL is a secret until it expires.** Whoever has it can store the file, or read
+  it with a download URL. Keep it out of logs, analytics and error reports.
 - **Create your own record first** and send its ID as `external_id`. Every answer and webhook
   returns it.
 - **Every create needs an `Idempotency-Key`.** Repeat a request that timed out with the same key
   and the same body, and you get the same upload.
 - **Decide by `status` and `code`.** The texts in `message` are for people and may change. Ignore
   fields and event types you do not know.
-- **`upload.completed` is final, `upload.expired` is not.** An expired upload can still complete
-  when its file is found later. At some providers, the client can still
+- **`upload.completed` is final until you delete the upload, `upload.expired` is not.** An expired
+  upload can still complete when its file is found later. At some providers, the client can still
   [replace a completed file](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/#without-create-only-uploads) until its URL
   expires.
+- **Delete files through sous-files**, with `DELETE /v1/uploads/{id}`. It also deletes the outputs and
+  stops running jobs.
 - **Webhooks arrive at least once and in any order.** Handle each `webhook-id` once.
 - **Aliases and names are part of stored data.** Do not rename a bucket alias, an API key or a
   recipe while uploads use it.

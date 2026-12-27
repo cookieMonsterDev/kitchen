@@ -49,6 +49,7 @@ text_enum!(EventType {
     UploadCompleted => "upload.completed",
     UploadRejected => "upload.rejected",
     UploadExpired => "upload.expired",
+    UploadDeleted => "upload.deleted",
     JobCompleted => "job.completed",
     JobFailed => "job.failed",
     FileReady => "file.ready",
@@ -125,6 +126,20 @@ pub struct Upload {
     pub file: Option<File>,
     pub rejection: Option<Rejection>,
     pub finished_at: Option<Timestamp>,
+    /// When the API was asked to cancel the upload or to delete its file.
+    pub deleted_at: Option<Timestamp>,
+}
+
+impl Upload {
+    /// How the keys of all files start that jobs store.
+    pub fn outputs_prefix(&self) -> String {
+        format!("{}.outputs/", self.key)
+    }
+
+    /// Whether it was deleted while it waited for its file.
+    pub fn is_cancelled(&self) -> bool {
+        self.rejection == Some(Rejection::cancelled())
+    }
 }
 
 impl From<NewUpload> for Upload {
@@ -150,6 +165,7 @@ impl From<NewUpload> for Upload {
             file: None,
             rejection: None,
             finished_at: None,
+            deleted_at: None,
         }
     }
 }
@@ -197,6 +213,16 @@ pub struct FileVersion {
 pub struct Rejection {
     pub code: String,
     pub message: String,
+}
+
+impl Rejection {
+    /// Of an upload that was deleted while it waited for its file.
+    pub fn cancelled() -> Self {
+        Self {
+            code: "cancelled".to_owned(),
+            message: "the upload was deleted before it completed".to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

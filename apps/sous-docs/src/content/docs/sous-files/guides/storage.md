@@ -27,7 +27,7 @@ Buckets are configured by alias in [`SOUS_FILES_BUCKETS`](../../reference/config
 
 - **Endpoint and region:** the table shows the defaults. Set `endpoint` or `region` to override them. The bucket name is always part of the URL path, not of the host name.
 - **SHA-256:** when the provider does not report it for a stored file, sous-files downloads the file once to verify a promised checksum.
-- **Other headers:** a client can add headers such as `Content-Disposition`, `Cache-Control` and `Content-Encoding` to its `PUT`. No URL forbids them, and sous-files does not look at them. Set the ones you need yourself when you serve the files.
+- **Other headers:** a client can add headers such as `Content-Disposition`, `Cache-Control` and `Content-Encoding` to its `PUT`. No URL forbids them, and sous-files does not look at them. A download has them too, unless you [replace them](#download-urls).
 - **File version:** later reads name this version, so they never return other bytes. With an ETag, or in a bucket without versioning, a replaced file can no longer be read and counts as changed.
 
 ### Without create-only uploads
@@ -40,7 +40,7 @@ With Backblaze B2, Spaces, Wasabi and Garage, a `PUT` can replace a file until i
 
 With create-only uploads, a URL works again once its file has been deleted, until it expires.
 
-While an upload is waiting, its key belongs to sous-files. A file that something else stores there is verified like any other, and deleted when it does not match. After a rejection this lasts until a minute after the URL has expired.
+While an upload is waiting, its key belongs to sous-files. A file that something else stores there is verified like any other, and deleted when it does not match. After a rejection or a [deletion](../../reference/api/#delete-an-upload) this lasts until a minute after the [grace period](../../reference/configuration/) of the URL, and for a cancelled multipart upload at least until 11 minutes after the cancellation. Deleting an upload whose rejected file was kept removes the file that is at the key then, whoever stored it. Deleting an expired upload removes none.
 
 ## Multipart uploads
 
@@ -61,7 +61,7 @@ Only SeaweedFS, Garage and Azure's local server were tested.
 
 ### Unfinished uploads
 
-sous-files deletes the parts of an upload that expires, except at Azure. Parts can stay behind when the bucket refuses that, or when the database is lost. They cost money but are missing from the list of files, so add a lifecycle rule. Its number of days must be longer than the [lifetime of the URLs and the grace period](../../reference/configuration/) together.
+sous-files deletes the parts of an upload that expires or is cancelled, except at Azure. Parts can stay behind when the bucket refuses that, or when the database is lost. They cost money but are missing from the list of files, so add a lifecycle rule. Its number of days must be longer than the [lifetime of the URLs and the grace period](../../reference/configuration/) together.
 
 Most providers take the rule in the format of S3. Save it as `lifecycle.json`, and send it with the command on the page of your provider. That replaces all lifecycle rules of the bucket, so include those it already has:
 
@@ -77,6 +77,34 @@ Most providers take the rule in the format of S3. Save it as `lifecycle.json`, a
   ]
 }
 ```
+
+## Download URLs
+
+Your backend can ask for a [download URL](../../reference/api/#download-a-file) for a completed file or one of its outputs. sous-files signs it without a request to the bucket. The URL can replace three headers with which the file is stored, if the provider supports that:
+
+| Provider | `filename`, `disposition` | `content_type` | `cache_control` |
+| --- | --- | --- | --- |
+| Amazon S3, Azure | yes | yes | yes |
+| SeaweedFS, Garage | yes, tested | yes, tested | yes, tested |
+| Ceph | in its source | in its source | in its source |
+| Google Cloud Storage | yes | yes | not documented |
+| Backblaze B2 | not documented | yes | yes |
+| DigitalOcean Spaces | not documented | yes | not documented |
+| Cloudflare R2, Wasabi | not documented | not documented | not documented |
+
+**Not documented** means that sous-files signs the header, but the provider may ignore it or refuse the URL. **In its source** means that Ceph does not document it either, but its source code supports it. Neither was tested, so try it with your bucket first. A URL without these fields does not need that.
+
+- **Replaced files:** when the provider reported a [version ID](#providers) for the file of the upload, the URL names it, so it never returns other bytes. Otherwise it returns the file that is at the key when it is used. The URL of an output always does that.
+- **Long lifetimes:** a URL signed for S3 works for at most 7 days. sous-files has this limit at every provider, also at Azure. When you replace the access key of the bucket, all URLs signed with the old one end.
+- **Scripts:** a link, an image or a video needs no CORS rule. To read a download with `fetch`, allow `GET` in the [rule of the bucket](#browser-uploads).
+
+### HTML and SVG
+
+A browser runs the scripts in an HTML page or an SVG image that it opens. With `inline`, or with neither `disposition` nor `filename`, a file of one user can then run scripts for another one, on the domain of the bucket. The check does not prevent this: it only compares a file with the promised type, and `text/html` or `image/svg+xml` can be promised.
+
+- Use `"disposition": "attachment"` for everything that you need not show, and `inline` only for types that you know, such as images, video, audio and PDF.
+- Never set `content_type` to `text/html` or `image/svg+xml` for a file of a user.
+- Give the bucket, its [`public_endpoint`](#another-address-for-clients) or your CDN a domain of its own, not that of your app or a subdomain of it. Scripts there could otherwise reach cookies of your app.
 
 ## Another address for clients
 
@@ -110,12 +138,12 @@ Most providers take the rule in the format of S3. Save it as `cors.json`, and se
 
 ## Permissions
 
-Keep the bucket private. In a public one, everybody can open a file before it was checked, and the originals with metadata such as GPS positions. Serve files through your backend, or a CDN with signed URLs or cookies, once their upload has completed.
+Keep the bucket private. In a public one, everybody can open a file before it was checked, and the originals with metadata such as GPS positions. Serve files with [download URLs](#download-urls), through your backend, or with a CDN that has signed URLs or cookies, once their upload has completed.
 
-Use credentials that reach only the configured buckets, with the rights to read, write, list and delete. They also write the [outputs](../processing/#outputs) of jobs, which are under `<key>.outputs/`.
+Use credentials that reach only the configured buckets, with the rights to read, write, list and delete. They also write the [outputs](../processing/#outputs) of jobs, which are under `<key>.outputs/`. [Deleting an upload](../../reference/api/#delete-an-upload) lists that folder to find them.
 
 The commands that set CORS, lifecycle rules and events need more rights than that. Run them with your own credentials, and never give those to sous-files.
 
 ## Versioned buckets
 
-Deleting a rejected file hides it, but its bytes remain as an old version, and so do those of a replaced file or output. Add a lifecycle rule that removes old versions.
+Deleting a file hides it, but its bytes remain as an old version, and so do those of a replaced file or output. Add a lifecycle rule that removes old versions. Until then, a [download URL](#download-urls) for the file of an upload still works after the deletion, because it names the version, but not longer than its lifetime. One for an output ends with the deletion.
