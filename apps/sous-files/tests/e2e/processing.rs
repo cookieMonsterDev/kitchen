@@ -13,8 +13,8 @@ use serde_json::json;
 
 use crate::{
     fixtures::{
-        Fixture, IMAGES, M4A_SOUND, PORTRAIT_VIDEO, TILED_HEIC, TRANSPARENT_PNG, TRANSPARENT_WEBP,
-        TURNED_JPEG, VIDEO, VIDEOS,
+        FASTER, Fixture, IMAGES, M4A_SOUND, PORTRAIT_VIDEO, TILED_HEIC, TRANSPARENT_PNG,
+        TRANSPARENT_WEBP, TURNED_JPEG, VIDEO, VIDEOS,
     },
     support::{
         AZURITE, COMPLETION_EVENTS, Database, GARAGE, JOB_EVENTS, SEAWEEDFS, ServerConfig,
@@ -264,6 +264,11 @@ async fn names_the_reason_why_a_video_has_no_thumbnail() {
             "the video codec is vp8, which is not supported in MP4 files",
         ),
         (
+            with_damaged_data(VIDEO.file, 1),
+            "invalid_file",
+            "the file is damaged, or not in the MP4 format",
+        ),
+        (
             M4A_SOUND.file.to_vec(),
             "missing_track",
             "the file has no picture",
@@ -276,6 +281,11 @@ async fn names_the_reason_why_a_video_has_no_thumbnail() {
         assert_eq!(job["error"], json!({ "code": code, "message": message }));
         assert_eq!(job["attempts"], 1);
     }
+    // Only the start of this one is unreadable.
+    let file = with_damaged_data(FASTER.file, 4);
+    let request = FASTER.upload_request_for(&file);
+    let id = server.client().upload(&request, &file).await;
+    receiver.first_try(&id, "job.completed").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -299,6 +309,10 @@ async fn converts_no_video_beyond_the_limits() {
         name = "sound"
         kind = "convert"
         format = "mp3"
+
+        [[recipe.job]]
+        name = "media"
+        kind = "probe"
     "#;
     for (variable, limit, fixture, message) in [
         (
@@ -333,8 +347,10 @@ async fn converts_no_video_beyond_the_limits() {
         let jobs = &ready.event["data"]["jobs"];
         assert_eq!(jobs[0]["status"], "completed", "a poster has no such limit");
         let error = json!({ "code": "limit_exceeded", "message": message });
-        assert_eq!(jobs[1]["error"], error);
-        assert_eq!(jobs[1]["attempts"], 1);
+        for job in [&jobs[1], &jobs[2]] {
+            assert_eq!(job["error"], error, "{}", job["name"]);
+            assert_eq!(job["attempts"], 1);
+        }
     }
 }
 
@@ -463,10 +479,25 @@ async fn makes_a_large_avif_image_of_a_transparent_screenshot() {
 }
 
 /// Makes an MP4 file with H.264 claim another codec.
-fn with_codec(file: &[u8], codec: &[u8; 4]) -> Vec<u8> {
+pub fn with_codec(file: &[u8], codec: &[u8; 4]) -> Vec<u8> {
+    replace(file, b"avc1", codec)
+}
+
+/// Makes the first part of the pictures and sounds in an MP4 file unreadable, such as a quarter
+/// for 4.
+pub fn with_damaged_data(file: &[u8], part: usize) -> Vec<u8> {
     let mut file = file.to_vec();
-    while let Some(start) = file.windows(4).position(|bytes| bytes == b"avc1") {
-        file[start..start + 4].copy_from_slice(codec);
+    let name = file.windows(4).position(|bytes| bytes == b"mdat").unwrap();
+    let size = u32::from_be_bytes(file[name - 4..name].try_into().unwrap()) as usize;
+    file[name + 4..][..(size - 8) / part].fill(0xff);
+    file
+}
+
+/// Replaces some bytes everywhere in a file by others of the same length.
+pub fn replace(file: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    let mut file = file.to_vec();
+    while let Some(start) = file.windows(old.len()).position(|bytes| bytes == old) {
+        file[start..start + old.len()].copy_from_slice(new);
     }
     file
 }

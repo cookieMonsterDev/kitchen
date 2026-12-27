@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use kitchen_http::Throttle;
 use kitchen_webhooks::{SigningKeys, parse_retry_after};
 use reqwest::{Client, Response, Url};
-use serde_json::{Value, json};
+use serde::Serialize;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -46,26 +46,58 @@ pub struct Failure {
     pub retry_after: Option<Duration>,
 }
 
-/// Several events in the form of one.
-fn batch(events: &[Event], timestamp: Timestamp) -> Value {
-    let events: Vec<_> = events.iter().map(message).collect();
-    json!({ "type": "batch", "timestamp": timestamp, "data": { "events": events } })
+/// An event or several, as Standard Webhooks describes them.
+#[derive(Serialize)]
+struct Message<'a> {
+    data: Data<'a>,
+    timestamp: Timestamp,
+    r#type: &'static str,
 }
 
-fn message(event: &Event) -> Value {
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Data<'a> {
+    Batch {
+        events: Vec<Message<'a>>,
+    },
+    Channel {
+        channel: &'a str,
+    },
+    User {
+        id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_active: Option<u64>,
+    },
+}
+
+/// Several events in the form of one.
+fn batch(events: &[Event], timestamp: Timestamp) -> Message<'_> {
+    let events = events.iter().map(message).collect();
+    Message {
+        data: Data::Batch { events },
+        timestamp,
+        r#type: "batch",
+    }
+}
+
+fn message(event: &Event) -> Message<'_> {
     let (r#type, data) = match (&event.subject, event.is_there) {
-        (Subject::Channel(name), true) => ("channel.occupied", json!({ "channel": name })),
-        (Subject::Channel(name), false) => ("channel.empty", json!({ "channel": name })),
-        (Subject::User(id), true) => ("user.online", json!({ "id": id })),
+        (Subject::Channel(channel), true) => ("channel.occupied", Data::Channel { channel }),
+        (Subject::Channel(channel), false) => ("channel.empty", Data::Channel { channel }),
+        (Subject::User(id), true) => {
+            let last_active = None;
+            ("user.online", Data::User { id, last_active })
+        }
         (Subject::User(id), false) => {
-            let data = match event.last_active {
-                Some(time) => json!({ "id": id, "last_active": time }),
-                None => json!({ "id": id }),
-            };
-            ("user.offline", data)
+            let last_active = event.last_active;
+            ("user.offline", Data::User { id, last_active })
         }
     };
-    json!({ "type": r#type, "timestamp": event.timestamp, "data": data })
+    Message {
+        data,
+        timestamp: event.timestamp,
+        r#type,
+    }
 }
 
 impl Webhooks {
@@ -104,7 +136,7 @@ impl Webhooks {
 
     async fn request(&self, events: &[Event]) -> Result<(), Failure> {
         let now = Timestamp::now();
-        let body = batch(events, now).to_string().into_bytes();
+        let body = serde_json::to_vec(&batch(events, now)).expect("texts can be JSON");
         let id = format!("msg_{}", Uuid::new_v4().simple());
         let timestamp = now.as_second();
         let signature = self.keys.sign(&id, timestamp, &body);
@@ -141,6 +173,8 @@ fn retry_after(response: &Response) -> Option<Duration> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
 
     #[test]
@@ -152,6 +186,10 @@ mod tests {
             timestamp,
             last_active: Some(1_798_201_600),
         };
+        let never_active = Event {
+            last_active: None,
+            ..event(Subject::User("new".into()), false)
+        };
         let channel = Subject::Channel("chat:1".into());
         let robot = Subject::User("robot-7".into());
         let events = [
@@ -159,6 +197,7 @@ mod tests {
             event(channel, false),
             event(robot.clone(), true),
             event(robot, false),
+            never_active,
         ];
         let time = "2026-12-25T12:27:42.345Z";
         let message =
@@ -171,8 +210,10 @@ mod tests {
                 message("channel.empty", json!({ "channel": "chat:1" })),
                 message("user.online", json!({ "id": "robot-7" })),
                 message("user.offline", json!({ "id": "robot-7", "last_active": 1_798_201_600 })),
+                message("user.offline", json!({ "id": "new" })),
             ] },
         });
-        assert_eq!(batch(&events, timestamp), expected);
+        let batch = serde_json::to_value(batch(&events, timestamp)).unwrap();
+        assert_eq!(batch, expected);
     }
 }

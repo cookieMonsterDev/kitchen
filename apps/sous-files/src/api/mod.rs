@@ -11,7 +11,7 @@ mod jobs;
 mod tests;
 mod uploads;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -37,6 +37,8 @@ pub struct ApiConfig {
     pub uploads: UploadSettings,
     pub recipes: Arc<Recipes>,
     pub max_concurrent_requests: u32,
+    /// That of the jobs.
+    pub lease_duration: Duration,
     pub client: reqwest::Client,
     pub telemetry: Telemetry,
 }
@@ -47,6 +49,7 @@ struct Api {
     buckets: Arc<Buckets>,
     uploads: UploadSettings,
     recipes: Arc<Recipes>,
+    lease_duration: Duration,
     admission: Admission,
     client: reqwest::Client,
 }
@@ -55,6 +58,7 @@ pub fn router(store: Store, buckets: Arc<Buckets>, config: ApiConfig) -> Router 
     let api = Arc::new(Api {
         store: store.clone(),
         buckets,
+        lease_duration: config.lease_duration,
         uploads: config.uploads,
         recipes: config.recipes,
         admission: Admission::new(config.api_keys, config.max_concurrent_requests),
@@ -66,7 +70,10 @@ pub fn router(store: Store, buckets: Arc<Buckets>, config: ApiConfig) -> Router 
         .route_layer(from_fn_with_state(Arc::clone(&api), admit_sender));
     let routes = Router::new()
         .route("/v1/uploads", post(uploads::create))
-        .route("/v1/uploads/{id}", get(uploads::read))
+        .route(
+            "/v1/uploads/{id}",
+            get(uploads::read).delete(uploads::delete),
+        )
         .route("/v1/uploads/{id}/check", post(uploads::check))
         .route("/v1/jobs/{id}/retry", post(jobs::retry))
         .route("/v1/events/{id}/redeliver", post(events::redeliver))

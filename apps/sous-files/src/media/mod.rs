@@ -22,7 +22,7 @@ pub use probe::Contents;
 
 use crate::{model::Media, recipes::JobSpec};
 
-/// What one class of jobs may use.
+/// What a job may use, and which files it accepts.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// For each start of ffmpeg.
@@ -32,11 +32,12 @@ pub struct Limits {
     pub max_pixels: u64,
     /// Of each file that ffmpeg writes.
     pub max_file_bytes: u64,
-    /// `None` when only one picture of a video is needed.
+    /// `None` for a job that accepts recordings of any length and frame rate, because it needs only
+    /// one picture.
     pub playback: Option<PlaybackLimits>,
 }
 
-/// Limits for what a job plays from start to end.
+/// Limits for the recordings that can be played from start to end.
 #[derive(Clone, Copy, Debug)]
 pub struct PlaybackLimits {
     pub max_duration: Duration,
@@ -134,6 +135,10 @@ pub async fn produce(
             OutputFormat::Audio(format) => audio::convert(source, contents, format).await,
         },
         JobSpec::Hls { resolutions } => return hls::convert(source, contents, resolutions).await,
+        JobSpec::Probe {} => {
+            probe::check(source, contents).await?;
+            return Ok(Vec::new());
+        }
     };
     Ok(vec![products?])
 }

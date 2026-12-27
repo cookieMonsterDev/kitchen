@@ -135,6 +135,17 @@ impl Bucket {
         }
     }
 
+    /// The keys of the stored files that start with `prefix`, of an S3 server.
+    pub async fn keys(&self, prefix: &str) -> Vec<String> {
+        let query = format!("&list-type=2&prefix={}", encode(prefix));
+        let response = reqwest::get(self.signed_url(&Method::GET, "", &query)).await;
+        let response = response.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "GET {query}");
+        let list = response.text().await.unwrap();
+        let files = list.split("<Contents>").skip(1);
+        files.map(|xml| element(xml, "Key")).collect()
+    }
+
     pub async fn etag(&self, key: &str) -> String {
         let headers = self.head(key).await.expect("the file is stored");
         headers["etag"].to_str().unwrap().to_owned()

@@ -214,7 +214,7 @@ A plain copy of the file can be incomplete. The image has no `sqlite3`, so anoth
 
 ## Upgrade
 
-Change the version in the Compose file, or build your image again, and run `docker compose up --detach`. Without Docker, install the new program and restart the service. With several nodes, replace one after the other, with `docker compose up --detach --no-deps <service>` for each: a new version works with the database next to the previous one. A variable that an older version does not know is only logged, so a rollback starts too. Give each node [45 seconds to stop](../../reference/configuration/#stopping-a-node).
+Change the version in the Compose file, or build your image again, and run `docker compose up --detach`. Without Docker, install the new program and restart the service. With several nodes, replace one after the other, with `docker compose up --detach --no-deps <service>` for each: a new version works with the database next to the previous one. A variable that an older version does not know is only logged, so a rollback starts too. A recipe that it does not know stops it: give the nodes recipes with something new, such as a [`probe`](../processing/#only-examine-files), only after all of them have the new version, and take it out before a rollback. Give each node [45 seconds to stop](../../reference/configuration/#stopping-a-node).
 
 ## Rotate secrets
 

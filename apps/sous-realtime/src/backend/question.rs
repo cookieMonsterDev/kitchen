@@ -1,6 +1,7 @@
 use base64::{Engine, prelude::BASE64_STANDARD};
 use serde::Serialize;
 use serde_json::value::RawValue;
+use uuid::Uuid;
 
 use super::Caller;
 use crate::{codes::ClientError, config::EndpointSettings, protocol::Encoding};
@@ -8,7 +9,7 @@ use crate::{codes::ClientError, config::EndpointSettings, protocol::Encoding};
 /// What the backend is asked. Fields that are empty or `None` are left out.
 #[derive(Default, Serialize)]
 pub struct Question<'a> {
-    pub client: String,
+    pub client: Uuid,
     pub transport: &'a str,
     pub protocol: &'a str,
     pub encoding: &'a str,
@@ -42,7 +43,7 @@ impl<'a> Question<'a> {
     ) -> Result<Self, ClientError> {
         let is_binary = settings.base64;
         Ok(Self {
-            client: caller.client.to_string(),
+            client: caller.client,
             transport: caller.transport,
             protocol: match caller.encoding {
                 Encoding::Json => "json",

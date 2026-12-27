@@ -1,6 +1,7 @@
 //! Azure Blob Storage.
 
 mod blocks;
+mod list;
 mod signer;
 #[cfg(test)]
 mod tests;
@@ -20,6 +21,7 @@ use crate::{config::BucketConfig, model::FileVersion};
 use signer::{Grant, Permission, Signer};
 
 pub use blocks::start_multipart;
+pub use list::listed_blobs;
 
 /// Every `PUT` of a whole file must name the kind of blob.
 const BLOB_TYPE: (&str, &str) = ("x-ms-blob-type", "BlockBlob");

@@ -7,6 +7,7 @@ use jiff::Timestamp;
 use crate::{
     model::{Upload, UploadStatus},
     rate::RateLimiter,
+    storage::JOIN_TIMEOUT,
     store::{Leased, Store, StoreError, TakenChecks},
 };
 
@@ -16,8 +17,8 @@ const MAX_DELAY: Duration = Duration::from_secs(15 * 60);
 /// How long after its expiry an expired upload is still retried when its bucket fails.
 const EXPIRED_RETRY_PERIOD: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Time between the expiry of a URL and the last deletion of a rejected file. It covers
-/// clocks that differ and uploads that finish late.
+/// Time between the moment when no more file is expected and the last deletion. It covers clocks
+/// that differ.
 const LAST_DELETION_DELAY: Duration = Duration::from_secs(60);
 
 /// When to look again for a file that is not there yet. Waiting as long again as the upload
@@ -36,15 +37,27 @@ pub fn retry_at(upload: &Upload, now: Timestamp) -> Option<Timestamp> {
         _ => None,
     };
     let is_given_up = expired_at.is_some_and(|at| now >= at + EXPIRED_RETRY_PERIOD);
-    let doublings = upload.tries.saturating_sub(1);
-    let delay = FIRST_RETRY_DELAY * 2_u32.saturating_pow(doublings);
-    (!is_given_up).then(|| now + delay.min(MAX_DELAY))
+    (!is_given_up).then(|| now + retry_delay(upload.tries))
 }
 
-/// When to delete a rejected file again after a deletion at `now`. A client can store the
-/// file once more for as long as the URL works.
+/// How long to wait after this many failures of the bucket in a row.
+pub fn retry_delay(tries: u32) -> Duration {
+    let doublings = tries.saturating_sub(1);
+    let delay = FIRST_RETRY_DELAY * 2_u32.saturating_pow(doublings);
+    delay.min(MAX_DELAY)
+}
+
+/// When to delete a file again after a deletion at `now`. A client can store it once more for as
+/// long as the URL works. Providers look at the expiry when a request starts, so a slow one ends
+/// later, for which there is the grace period. When the upload was cancelled while a check joined
+/// its parts, the provider can store the file too.
 pub fn next_deletion_at(upload: &Upload, now: Timestamp) -> Option<Timestamp> {
-    (now < upload.expires_at).then(|| upload.expires_at + LAST_DELETION_DELAY)
+    let may_be_joined = upload.is_cancelled() && upload.multipart.is_some();
+    let joined_at = upload.deleted_at.filter(|_| may_be_joined);
+    let joined_at = joined_at.map(|deleted_at| deleted_at + JOIN_TIMEOUT);
+    let end = upload.checks_end_at.max(joined_at.unwrap_or_default());
+    let last = end + LAST_DELETION_DELAY;
+    (now < last).then_some(last)
 }
 
 /// Takes the due checks of a bucket: signalled ones first and without a rate limit, then
@@ -96,6 +109,7 @@ impl DueChecks {
 mod tests {
     use super::*;
     use crate::{
+        model::{Multipart, Rejection},
         store::testing::TestDatabase,
         testing::{LEASE, NO_LIMITS, new_upload, upload},
     };
@@ -149,11 +163,30 @@ mod tests {
     }
 
     #[test]
-    fn deletes_again_only_while_the_url_works() {
+    fn deletes_again_until_a_slow_request_has_ended() {
         let upload = upload();
-        let last = upload.expires_at + Duration::from_secs(60);
-        assert_eq!(next_deletion_at(&upload, upload.created_at), Some(last));
-        assert_eq!(next_deletion_at(&upload, upload.expires_at), None);
+        assert!(upload.expires_at < upload.checks_end_at);
+        let last = upload.checks_end_at + Duration::from_secs(60);
+        for now in [upload.created_at, upload.expires_at, upload.checks_end_at] {
+            assert_eq!(next_deletion_at(&upload, now), Some(last));
+        }
+        assert_eq!(next_deletion_at(&upload, last), None);
+    }
+
+    #[test]
+    fn deletes_again_after_a_check_may_have_joined_the_parts() {
+        let mut upload = upload();
+        upload.multipart = Some(Multipart {
+            id: "id".to_owned(),
+            part_size: 5,
+        });
+        let now = upload.checks_end_at + Duration::from_secs(60);
+        upload.deleted_at = Some(now);
+        assert_eq!(next_deletion_at(&upload, now), None, "it was completed");
+        upload.rejection = Some(Rejection::cancelled());
+        let last = now + JOIN_TIMEOUT + Duration::from_secs(60);
+        assert_eq!(next_deletion_at(&upload, now), Some(last));
+        assert_eq!(next_deletion_at(&upload, last), None);
     }
 
     #[tokio::test]

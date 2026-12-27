@@ -233,6 +233,71 @@ async fn starts_a_multipart_upload_only_with_a_usable_id() {
     }
 }
 
+#[tokio::test]
+async fn lists_keys_page_by_page() {
+    const FIRST: &str = "<?xml version=\"1.0\"?><ListBucketResult><Name>files</Name>\
+        <IsTruncated>true</IsTruncated><NextContinuationToken>1/a+b&amp;c=</NextContinuationToken>\
+        <Contents><Key>a &amp; b/1</Key><Size>1</Size></Contents>\
+        <Contents><ETag>&quot;1&quot;</ETag><Key>a &amp; b/2</Key></Contents></ListBucketResult>";
+    const LAST: &str = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+    let (bucket, requests) = scripted_bucket(Provider::Aws, |_| (200, FIRST)).await;
+    let page = bucket.list("a & b/", None, 2).await.unwrap();
+    assert_eq!(page.keys, ["a & b/1", "a & b/2"]);
+    let next = page.next.as_deref();
+    assert_eq!(next, Some("1/a+b&c="));
+    let query = requests.take().pop().unwrap().query;
+    assert!(query.contains("&list-type=2&max-keys=2&prefix=a%20%26%20b%2F"));
+    // It would never end.
+    assert!(bucket.list("a & b/", next, 2).await.is_err());
+
+    let (bucket, requests) = scripted_bucket(Provider::Aws, |_| (200, LAST)).await;
+    let page = bucket.list("a & b/", next, 2).await.unwrap();
+    assert_eq!((page.keys.len(), page.next), (0, None));
+    let query = requests.take().pop().unwrap().query;
+    assert!(query.contains("&continuation-token=1%2Fa%2Bb%26c%3D&list-type=2&"));
+}
+
+#[tokio::test]
+async fn leaves_out_keys_that_no_request_can_name() {
+    const PAGE: &str = "<ListBucketResult><IsTruncated>false</IsTruncated>\
+        <Contents><Key>a/../b</Key></Contents><Contents><Key>a/1</Key></Contents>\
+        </ListBucketResult>";
+    let (bucket, _) = scripted_bucket(Provider::Aws, |_| (200, PAGE)).await;
+    let page = bucket.list("a/", None, 2).await.unwrap();
+    assert_eq!(page.keys, ["a/1"]);
+    assert_eq!(page.unusable, 1);
+}
+
+#[tokio::test]
+async fn never_takes_an_unclear_answer_for_an_empty_list() {
+    for (status, answer) in [
+        (200, ""),
+        (200, "<html></html>"),
+        (200, "<ListBucketResult></ListBucketResult>"),
+        (200, "<ListBucketResult><IsTruncated>false</IsTruncated>"),
+        (
+            200,
+            "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>",
+        ),
+        (
+            200,
+            "<ListBucketResult><IsTruncated>false</IsTruncated><Contents></Contents>\
+             </ListBucketResult>",
+        ),
+        (
+            200,
+            "<ListBucketResult><IsTruncated>false</IsTruncated>\
+             <Contents><Key>b</Key></Contents></ListBucketResult>",
+        ),
+        (404, "<Error><Code>NoSuchBucket</Code></Error>"),
+        (403, "<Error><Code>AccessDenied</Code></Error>"),
+    ] {
+        let (bucket, _) = scripted_bucket(Provider::Aws, move |_| (status, answer)).await;
+        let listed = bucket.list("a/", None, 1000).await;
+        assert!(listed.is_err(), "{answer}");
+    }
+}
+
 /// Google documents that it accepts a presigned `POST` only for resumable uploads.
 #[tokio::test]
 async fn presigns_no_post_for_google() {

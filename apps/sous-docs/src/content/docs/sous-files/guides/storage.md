@@ -40,7 +40,7 @@ With Backblaze B2, Spaces, Wasabi and Garage, a `PUT` can replace a file until i
 
 With create-only uploads, a URL works again once its file has been deleted, until it expires.
 
-While an upload is waiting, its key belongs to sous-files. A file that something else stores there is verified like any other, and deleted when it does not match. After a rejection this lasts until a minute after the URL has expired.
+While an upload is waiting, its key belongs to sous-files. A file that something else stores there is verified like any other, and deleted when it does not match. After a rejection or a [deletion](../../reference/api/#delete-an-upload) this lasts until a minute after the [grace period](../../reference/configuration/) of the URL, and for a cancelled multipart upload at least until 11 minutes after the cancellation. Deleting an upload whose rejected file was kept removes the file that is at the key then, whoever stored it. Deleting an expired upload removes none.
 
 ## Multipart uploads
 
@@ -61,7 +61,7 @@ Only SeaweedFS, Garage and Azure's local server were tested.
 
 ### Unfinished uploads
 
-sous-files deletes the parts of an upload that expires, except at Azure. Parts can stay behind when the bucket refuses that, or when the database is lost. They cost money but are missing from the list of files, so add a lifecycle rule. Its number of days must be longer than the [lifetime of the URLs and the grace period](../../reference/configuration/) together.
+sous-files deletes the parts of an upload that expires or is cancelled, except at Azure. Parts can stay behind when the bucket refuses that, or when the database is lost. They cost money but are missing from the list of files, so add a lifecycle rule. Its number of days must be longer than the [lifetime of the URLs and the grace period](../../reference/configuration/) together.
 
 Most providers take the rule in the format of S3. Save it as `lifecycle.json`, and send it with the command on the page of your provider. That replaces all lifecycle rules of the bucket, so include those it already has:
 
@@ -112,10 +112,10 @@ Most providers take the rule in the format of S3. Save it as `cors.json`, and se
 
 Keep the bucket private. In a public one, everybody can open a file before it was checked, and the originals with metadata such as GPS positions. Serve files through your backend, or a CDN with signed URLs or cookies, once their upload has completed.
 
-Use credentials that reach only the configured buckets, with the rights to read, write, list and delete. They also write the [outputs](../processing/#outputs) of jobs, which are under `<key>.outputs/`.
+Use credentials that reach only the configured buckets, with the rights to read, write, list and delete. They also write the [outputs](../processing/#outputs) of jobs, which are under `<key>.outputs/`. [Deleting an upload](../../reference/api/#delete-an-upload) lists that folder to find them.
 
 The commands that set CORS, lifecycle rules and events need more rights than that. Run them with your own credentials, and never give those to sous-files.
 
 ## Versioned buckets
 
-Deleting a rejected file hides it, but its bytes remain as an old version, and so do those of a replaced file or output. Add a lifecycle rule that removes old versions.
+Deleting a file hides it, but its bytes remain as an old version, and so do those of a replaced file or output. Add a lifecycle rule that removes old versions.

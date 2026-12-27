@@ -11,7 +11,7 @@ sous-files is a self-hosted server that replaces the cloud functions apps use to
 1. Your backend [creates an upload](../../reference/api/#create-an-upload), with the ID of its own record of the file, and passes the presigned URL to the browser or app.
 2. The client sends the file directly to your bucket.
 3. sous-files finds the file, after your backend or the [bucket](../../guides/bucket-events/) reported it or by itself. It verifies the file, and tells your API with a [webhook](../../guides/webhooks/), which names your record.
-4. If you configured a [recipe](../../guides/processing/), sous-files makes thumbnails, converts the file or prepares it for streaming, stores these outputs next to the file in your bucket, and sends another webhook.
+4. If you configured a [recipe](../../guides/processing/), sous-files makes thumbnails, converts the file or prepares it for streaming, stores these outputs next to the file in your bucket, and sends another webhook. A recipe can also only find out the dimensions, duration and codecs of the file.
 
 ## What it needs
 

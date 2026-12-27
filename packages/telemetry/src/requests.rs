@@ -26,30 +26,33 @@ pub async fn record_request(
     next: Next,
 ) -> Response {
     let method = known_method(request.method());
-    let mut attributes = vec![
+    let route: Arc<str> = route.as_str().into();
+    let attributes = [
         KeyValue::new("http.request.method", method.unwrap_or("_OTHER")),
-        KeyValue::new("http.route", route.as_str().to_owned()),
+        KeyValue::new("http.route", Arc::clone(&route)),
         KeyValue::new("url.scheme", "http"),
     ];
     let parent = TraceContextPropagator::new().extract(&HeaderExtractor(request.headers()));
-    let name = format!("{} {}", method.unwrap_or("HTTP"), route.as_str());
-    let span = SpanBuilder::from_name(name)
-        .with_kind(SpanKind::Server)
-        .with_attributes(attributes.clone());
+    let span = || {
+        SpanBuilder::from_name(format!("{} {route}", method.unwrap_or("HTTP")))
+            .with_kind(SpanKind::Server)
+            .with_attributes(attributes.clone())
+    };
     let context = pipeline.start_span(span, &parent);
 
     let started_at = Instant::now();
     let response = next.run(request).with_context(context.clone()).await;
     let status = response.status();
-    let attribute = KeyValue::new("http.response.status_code", i64::from(status.as_u16()));
-    context.span().set_attribute(attribute.clone());
+    let status_code = KeyValue::new("http.response.status_code", i64::from(status.as_u16()));
+    context.span().set_attribute(status_code.clone());
     if status.is_server_error() {
         context.span().set_status(Status::error(""));
     }
-    attributes.push(attribute);
-    pipeline
-        .request_duration
-        .record(started_at.elapsed().as_secs_f64(), &attributes);
+    let [method, route, scheme] = attributes;
+    pipeline.request_duration.record(
+        started_at.elapsed().as_secs_f64(),
+        &[method, route, scheme, status_code],
+    );
     response
 }
 

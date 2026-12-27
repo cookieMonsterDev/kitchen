@@ -8,6 +8,7 @@ use tokio::{net::TcpListener, task::JoinHandle, time::sleep};
 use super::*;
 use crate::{
     config::{ClassSettings, Provider},
+    media::Limits,
     model::{File, Job, JobStatus, NewUpload},
     storage::testing::MemoryBucket,
     store::{
@@ -50,6 +51,7 @@ fn follow_instructions(
                     sleep(Duration::from_millis(5)).await;
                 }
             }
+            "make nothing" => return Ok(Vec::new()),
             "link to a secret" => symlink("/etc/passwd", path("small.webp")).unwrap(),
             "stream" | "stream without its end" => {
                 return Ok(stream(&output, instruction == "stream"));
@@ -156,12 +158,19 @@ impl Fixture {
     }
 
     fn runner(&self) -> Runner {
+        let class = ClassSettings {
+            concurrency: 1.try_into().unwrap(),
+            limits: LIMITS,
+        };
         Runner {
             keeper: lease_keeper(&self.store, &self.shutdown),
             bucket: Arc::clone(&self.bucket),
             workspace: Arc::new(Workspace::create(self.temp.path()).unwrap()),
             slots: Arc::new(Semaphore::new(1)),
-            limits: LIMITS,
+            settings: ProcessingSettings {
+                image: class,
+                video: class,
+            },
             process: follow_instructions,
         }
     }
@@ -273,6 +282,18 @@ async fn stores_the_outputs_and_records_them() {
     assert_eq!(job.outputs, outputs);
     assert_eq!(event_types(&details), ["job.completed", "file.ready"]);
     assert_eq!(details.upload.file.unwrap().media, Some(media(4, 3)));
+}
+
+#[tokio::test]
+async fn records_what_a_job_without_outputs_learned() {
+    let fixture = Fixture::new().await;
+    let (outcome, details) = fixture.run_one("make nothing").await;
+    assert_eq!(outcome, Ok("completed"));
+    let job = &details.jobs[0];
+    assert_eq!((job.status, &*job.outputs), (JobStatus::Completed, &[][..]));
+    assert_eq!(event_types(&details), ["job.completed", "file.ready"]);
+    assert_eq!(details.upload.file.unwrap().media, Some(media(4, 3)));
+    assert_eq!(fixture.files.files().len(), 1, "only the file itself");
 }
 
 #[tokio::test]

@@ -211,6 +211,8 @@ mod tests {
                 "metadata",
                 json!({ "note": "two\nlines", "tags": [1, null] }),
             ),
+            // 8192 bytes as JSON, but far fewer characters
+            ("metadata", json!({ "note": "é".repeat(4090) + "n" })),
         ] {
             let result = request(field, value.clone()).validate();
             assert!(result.is_ok(), "{field} {value}: {result:?}");
@@ -242,7 +244,8 @@ mod tests {
             ("owner", json!("o".repeat(256))),
             ("external_id", json!("")),
             ("external_id", json!("7\n")),
-            ("metadata", json!({ "note": "n".repeat(8192) })),
+            // 8193 bytes as JSON
+            ("metadata", json!({ "note": "é".repeat(4091) })),
         ] {
             let error = request(field, value.clone()).validate().unwrap_err();
             let message = format!("{error:?}");
