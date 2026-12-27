@@ -271,9 +271,10 @@ impl Shard {
             return self.sees_everybody(connection);
         };
         let may_watch = connection.with_subscription(STATUS_CHANNEL, |subscription| {
-            let is_allowed = |user: &str| allowed.iter().any(|id| id == user);
+            // Both can be long lists.
+            let allowed: BTreeSet<&str> = allowed.iter().map(String::as_str).collect();
             let mut users = subscription.watched().iter();
-            users.all(|(user, _)| is_allowed(user))
+            users.all(|(user, _)| allowed.contains(&**user))
         });
         may_watch != Some(false)
     }
