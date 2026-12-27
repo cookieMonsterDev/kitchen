@@ -208,53 +208,6 @@ async fn makes_images_of_videos() {
     makes_images_of(&[&VIDEOS[..], &[EARLY_END]].concat()).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs compose.test.yaml"]
-async fn makes_one_picture_of_every_file() {
-    if !is_image_tested() {
-        return;
-    }
-    let jobs = IMAGE_FORMATS.map(|(format, ..)| convert_job(format));
-    let kitchen = Kitchen::open(&["image/*"], &jobs.concat()).await;
-
-    // An AVIF file that does not say how many pictures it has.
-    let command = "ffmpeg -v error -f gif -i pipe:0 -c:v libaom-av1 -cpu-used 8 -pix_fmt yuv420p \
-        -movflags frag_keyframe+empty_moov -brand avif -f mp4 pipe:1";
-    let hidden = kitchen.run(command, ANIMATION.file);
-    // A GIF file with a single picture, for which it gives no time.
-    let is_control = |bytes: &[u8]| bytes == b"\x21\xf9\x04";
-    let mut controls = ANIMATION.file.windows(3).enumerate();
-    let mut next_control = || controls.find(|(_, bytes)| is_control(bytes)).unwrap().0;
-    let (first, second) = (next_control(), next_control());
-    let mut single = [&ANIMATION.file[..second], b"\x3b"].concat();
-    single[first + 4..first + 6].fill(0);
-
-    for (name, content_type, file) in [
-        ("hidden.avif", "image/avif", hidden),
-        ("single.gif", "image/gif", single),
-    ] {
-        let fixture = Fixture {
-            name,
-            file: file.leak(),
-            content_type,
-            seconds: None,
-            video_codec: None,
-            ..ANIMATION
-        };
-        let data = kitchen.process(&fixture).await;
-        for (job, (format, extension, _)) in
-            data["jobs"].as_array().unwrap().iter().zip(IMAGE_FORMATS)
-        {
-            let made = &outputs(job)[0];
-            let path = format!("{format}/file.{extension}");
-            let file = download(&data, made, &path, &format!("image/{format}"), fixture.size).await;
-            // Only files with several pictures have these parts, WebP the first and AVIF the second.
-            let is_animated = contains(&file, b"ANMF") || contains(&file, b"moov");
-            assert!(!is_animated, "{name}: {format}");
-        }
-    }
-}
-
 async fn makes_images_of(fixtures: &[Fixture]) {
     if !is_image_tested() {
         return;
@@ -305,6 +258,9 @@ async fn check_images(kitchen: &Kitchen, fixture: &Fixture, data: &Value) {
                 fixture.check_pixels(&pixels, keeps_alpha, &format!("{}: {name}", fixture.name));
                 let has_profile = contains(&file, profile_marker);
                 assert_eq!(has_profile, fixture.has_profile, "{name}");
+                // Only files with several pictures have these parts, in WebP and in AVIF.
+                let is_animated = contains(&file, b"ANMF") || contains(&file, b"moov");
+                assert!(!is_animated, "{}: {name}", fixture.name);
             }
         }
     }

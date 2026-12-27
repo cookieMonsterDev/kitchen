@@ -201,7 +201,8 @@ fn output_arguments(
             "-c:v libaom-av1 -still-picture 1 -usage allintra -cpu-used 6 -crf 26 -f avif"
         }
     };
-    let block_copy = if target == ImageFormat::Avif && !can_copy_blocks(images, max_pixels) {
+    let can_copy_blocks = can_copy_blocks(picture.has_alpha, images, max_pixels);
+    let no_block_copy = if target == ImageFormat::Avif && !can_copy_blocks {
         "-enable-intrabc 0"
     } else {
         ""
@@ -214,7 +215,7 @@ fn output_arguments(
             arguments.extend(["-map".into(), format!("[alpha{index}]").into()]);
         }
         arguments.extend(split(&format!(
-            "-map_metadata -1 {timing} -threads 1 {block_copy} {encoder}"
+            "-map_metadata -1 {timing} -threads 1 {no_block_copy} {encoder}"
         )));
         arguments.push(format!("{OUTPUT}/{}", image.name).into());
     }
@@ -227,11 +228,13 @@ fn output_arguments(
     arguments
 }
 
-/// Whether libaom may look for parts that repeat in pictures with few colors. That makes text without
-/// smooth edges up to 3.6 times smaller, but needs up to 240 bytes for each pixel. Other steps need
-/// a third of that for the largest picture.
-fn can_copy_blocks(images: &[Image], max_pixels: u64) -> bool {
-    images.iter().map(Image::pixels).sum::<u64>() <= max_pixels / 5
+/// Whether libaom may look for parts that repeat in an image with few colors, such as a screenshot.
+/// That makes the file much smaller, but needs more memory for each pixel than everything else.
+fn can_copy_blocks(has_alpha: bool, images: &[Image], max_pixels: u64) -> bool {
+    let pixels: u64 = images.iter().map(Image::pixels).sum();
+    // The transparency is a second picture.
+    let encoded_pixels = if has_alpha { 2 * pixels } else { pixels };
+    encoded_pixels <= max_pixels / 5 * 2
 }
 
 /// Describes how the picture becomes the streams `image0`, `image1` and so on, and for AVIF
@@ -240,12 +243,10 @@ fn filter_graph(picture: &Picture, target: ImageFormat, images: &[Image]) -> Str
     const FULL_RANGE: &str = ":out_color_matrix=bt601:out_range=pc";
     const LIMITED_RANGE: &str = ":out_color_matrix=bt601:out_range=tv";
 
-    // `-frames:v 1` would keep the decoded picture and all steps of this graph in memory until the
-    // encoders are done. `trim` ends the graph before that.
     // The picture is upright already. 31 is EXIF, which has no name here.
     let mut shared = format!(
-        "{},trim=end_frame=1,sidedata=mode=delete:type=31,sidedata=mode=delete:type=DISPLAYMATRIX",
-        picture.filters
+        "{},sidedata=mode=delete:type=31,sidedata=mode=delete:type=DISPLAYMATRIX",
+        picture.first_picture_filters()
     );
     shared += match picture.colors {
         Colors::Profile => "",
@@ -296,6 +297,7 @@ fn filter_graph(picture: &Picture, target: ImageFormat, images: &[Image]) -> Str
             graph += &format!("{scale},format=gbrap,unpremultiply=inplace=1,");
         }
         if keeps_alpha && target == ImageFormat::Avif {
+            // `unpremultiply` leaves the planes of `gbrap`, and to pack them would need another copy.
             graph += &format!(
                 "format=rgba|gbrap,split[color{index}][both{index}];\
                 [both{index}]alphaextract,format=gray[alpha{index}];[color{index}]"
@@ -407,7 +409,7 @@ mod tests {
                 &[image("a", 40, 30), image("b", 400, 300)],
             ),
             "sws_flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp;\
-            [0:0]null,trim=end_frame=1,sidedata=mode=delete:type=31,sidedata=mode=delete:type=DISPLAYMATRIX\
+            [0:0]trim=end_frame=1,sidedata=mode=delete:type=31,sidedata=mode=delete:type=DISPLAYMATRIX\
             ,split=3[copy0][copy1][profile]\
             ;[copy0]scale=40:30:out_color_matrix=bt601:out_range=tv,format=yuv420p[image0]\
             ;[copy1]scale=400:300:out_color_matrix=bt601:out_range=tv,format=yuv420p[image1]\
@@ -475,16 +477,22 @@ mod tests {
 
     #[test]
     fn libaom_looks_for_repeated_parts_only_in_small_pictures() {
-        let is_allowed = |target, images: &[Image]| {
-            let arguments = output_arguments(&picture(true, Colors::Srgb), target, images, 6000);
+        let is_allowed = |has_alpha, target, images: &[Image]| {
+            let picture = picture(has_alpha, Colors::Srgb);
+            let arguments = output_arguments(&picture, target, images, 3000);
             !text(&arguments).contains("-enable-intrabc 0")
         };
         let small = || image("a", 40, 30);
-        assert!(is_allowed(ImageFormat::Avif, &[small()]));
-        assert!(!is_allowed(ImageFormat::Avif, &[image("a", 40, 31)]));
-        // Their encoders run at the same time.
-        assert!(!is_allowed(ImageFormat::Avif, &[small(), small()]));
+        assert!(is_allowed(false, ImageFormat::Avif, &[small()]));
+        assert!(!is_allowed(false, ImageFormat::Avif, &[image("a", 40, 31)]));
+        // The transparency has an encoder of its own, and so has each image of a run.
+        assert!(!is_allowed(true, ImageFormat::Avif, &[small()]));
+        assert!(!is_allowed(false, ImageFormat::Avif, &[small(), small()]));
         // Others do not know the option.
-        assert!(is_allowed(ImageFormat::Webp, &[image("a", 400, 300)]));
+        assert!(is_allowed(
+            false,
+            ImageFormat::Webp,
+            &[image("a", 400, 300)]
+        ));
     }
 }

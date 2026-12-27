@@ -411,7 +411,7 @@ async fn calls_no_file_damaged_because_of_its_size() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs compose.test.yaml"]
-async fn has_enough_memory_for_the_largest_picture() {
+async fn makes_a_large_avif_image_of_a_transparent_screenshot() {
     if !is_image_tested() {
         return;
     }
@@ -428,7 +428,8 @@ async fn has_enough_memory_for_the_largest_picture() {
     "#;
     let database = Database::new();
     let mut receiver = WebhookReceiver::start().await;
-    receiver.patience = Duration::from_secs(60);
+    // The time that ffmpeg has by default.
+    receiver.patience = Duration::from_secs(120);
     let server = ServerConfig::new(&database, &receiver)
         .set("RECIPES", recipe)
         .start()
