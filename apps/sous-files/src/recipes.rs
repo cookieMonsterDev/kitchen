@@ -29,17 +29,21 @@ pub enum JobSpec {
     Hls {
         resolutions: Vec<u32>,
     },
+    /// Makes nothing, and only finds out what the file holds. With braces, because Serde ignores
+    /// unknown fields of a variant without them.
+    Probe {},
 }
 
 impl JobSpec {
-    /// Depends on what the job makes, so an image of a video does not wait for encoders of
-    /// video.
+    /// Only jobs that encode video or sound are in the class for them, so an image of a video does
+    /// not wait for those. A new class would strand its jobs: older versions never take them.
     pub fn class(&self) -> JobClass {
         match self {
             Self::Thumbnail { .. }
             | Self::Convert {
                 format: OutputFormat::Image(_),
-            } => JobClass::Image,
+            }
+            | Self::Probe {} => JobClass::Image,
             Self::Convert {
                 format: OutputFormat::Video(_) | OutputFormat::Audio(_),
             }
@@ -139,15 +143,15 @@ mod tests {
                     resolutions: vec![1080, 360],
                 },
             ),
+            (r#"{"kind":"probe"}"#, JobSpec::Probe {}),
         ] {
             assert_eq!(serde_json::to_string(&spec).unwrap(), stored);
             assert_eq!(serde_json::from_str::<JobSpec>(stored).unwrap(), spec);
         }
     }
 
-    /// The class decides which limits apply.
     #[test]
-    fn only_images_have_the_limits_of_images() {
+    fn only_jobs_that_make_video_or_sound_are_in_the_video_class() {
         let convert = |format| JobSpec::Convert { format };
         for (spec, class) in [
             (
@@ -175,6 +179,7 @@ mod tests {
                 },
                 JobClass::Video,
             ),
+            (JobSpec::Probe {}, JobClass::Image),
         ] {
             assert_eq!(spec.class(), class, "{spec:?}");
         }
@@ -182,8 +187,12 @@ mod tests {
 
     #[test]
     fn does_not_ignore_the_options_of_a_newer_version() {
-        let stored = r#"{"kind":"convert","format":"jpeg","quality":50}"#;
-        assert!(serde_json::from_str::<JobSpec>(stored).is_err());
+        for stored in [
+            r#"{"kind":"convert","format":"jpeg","quality":50}"#,
+            r#"{"kind":"probe","quality":50}"#,
+        ] {
+            assert!(serde_json::from_str::<JobSpec>(stored).is_err(), "{stored}");
+        }
     }
 
     /// The store returns the jobs of an upload sorted by ID.

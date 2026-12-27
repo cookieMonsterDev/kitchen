@@ -68,7 +68,7 @@ Answer `2xx` to types you do not know and ignore fields you do not know. Both ma
 - `recipe` is the [recipe](../processing/#recipes) that runs on the file, or `null`.
 - `checksum_sha256` is base64, or `null` when it is not known.
 - `version` identifies the exact bytes that were verified. `version_id` is `null` in a bucket without versioning.
-- `media` has the dimensions of the file once a job has examined it, and is `null` before.
+- `media` has the dimensions, duration and codecs of the file once a job has examined it, and is `null` before. If you need them but no other files, use a [`probe`](../processing/#only-examine-files).
 
 `upload.rejected` has no file and gives the reason. `code` is for programs, `message` for people. The [API](../../reference/api/#read-an-upload) lists the codes:
 
@@ -123,6 +123,8 @@ Answer `2xx` to types you do not know and ignore fields you do not know. Both ma
   }
 }
 ```
+
+A `probe` has `"outputs": []` also when it is `completed`: what it found out is in `file.media`.
 
 A failed job has no outputs and gives the reason. [Processing](../processing/#failures) lists the codes:
 

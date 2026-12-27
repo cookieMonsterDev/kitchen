@@ -3,9 +3,9 @@ name: sous-files
 description: >
   Use when an app sends files to a bucket through sous-files, a self-hosted server that issues
   presigned URLs, verifies uploaded files, processes them with ffmpeg and reports through
-  webhooks: requesting uploads, handling its webhooks, writing recipes for thumbnails, conversion
-  or HLS, hosting it, or choosing between the task skills listed in this file. Read first, before
-  any other sous-files skill.
+  webhooks: requesting uploads, handling its webhooks, writing recipes for thumbnails, conversion,
+  HLS or file dimensions, hosting it, or choosing between the task skills listed in this file. Read
+  first, before any other sous-files skill.
 metadata:
   purpose: >-
     Entry point for sous-files. States the rules every task shares (who talks to whom, what is
@@ -40,6 +40,7 @@ It has no client library: every call is plain HTTP with JSON.
 | ------------------------------------------------------------------------- | -------------------- |
 | Request an upload, send the file, receive and verify webhooks             | `sous-files-uploads` |
 | Make thumbnails, convert images, video or audio, stream video with HLS    | `sous-files-recipes` |
+| Find out the dimensions, duration and codecs of files                     | `sous-files-recipes` |
 | Run the Docker image, set up buckets, events, CORS, several nodes         | `sous-files-hosting` |
 
 ## Rules for every task

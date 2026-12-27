@@ -156,6 +156,21 @@ async fn ask(
         .map_err(|_| MediaError::Failed("ffprobe gave an unknown answer".to_owned()))
 }
 
+/// Finds damage that [`examine`] does not see, by decoding one picture, or a little sound when
+/// there is no picture. A video without readable sound can still be converted.
+pub async fn check(source: Source<'_>, contents: &Contents) -> Result<(), MediaError> {
+    match (&contents.picture, &contents.sound) {
+        // ffprobe has decoded the other images already.
+        (Some(picture), _)
+            if source.format.kind() == InputKind::Video || source.format.is_heif() =>
+        {
+            check_picture(source, picture).await
+        }
+        (None, Some(sound)) => check_sound(source, sound).await,
+        _ => Ok(()),
+    }
+}
+
 /// Lets ffmpeg skip what it cannot decode at the start of a recording, such as pictures before the
 /// first key frame, and fail only when it can decode nothing.
 const SKIP_DAMAGED_START: &str = "-abort_on empty_output -max_error_rate 1";
@@ -168,7 +183,22 @@ pub async fn check_picture(source: Source<'_>, picture: &Picture) -> Result<(), 
     arguments.extend(["-filter_complex", &picture.filters].map(OsString::from));
     // Without `-an`, ffmpeg would also decode the default sound, and fail when it may not.
     arguments.extend(split("-an -frames:v 1 -f null -"));
-    process::run(Tool::Ffmpeg, &arguments, source)
+    decode(source, &arguments).await
+}
+
+async fn check_sound(source: Source<'_>, sound: &Sound) -> Result<(), MediaError> {
+    let mut arguments = split(&format!("-nostdin {SKIP_DAMAGED_START}"));
+    arguments.extend(input_arguments(source, source.limits.max_pixels, 1));
+    arguments.extend(split(&format!(
+        "-map 0:{} -frames:a 1 -f null -",
+        sound.track
+    )));
+    decode(source, &arguments).await
+}
+
+/// Runs ffmpeg only to see whether it can read the file.
+async fn decode(source: Source<'_>, arguments: &[OsString]) -> Result<(), MediaError> {
+    process::run(Tool::Ffmpeg, arguments, source)
         .await
         .map(|_| ())
         .map_err(|error| damaged(error, source.format))

@@ -18,7 +18,7 @@ use tracing::{field, info, warn};
 
 use crate::{
     config::ProcessingSettings,
-    media::{self, InputFormat, Limits, MediaError, Product, Source, Stage},
+    media::{self, InputFormat, MediaError, Product, Source, Stage},
     model::{JobClass, MAX_ATTEMPTS, Media, Output},
     recipes::JobSpec,
     storage::{Bucket, Buckets},
@@ -95,11 +95,11 @@ async fn run_with(
 ) {
     let workspace = Arc::new(workspace);
     let mut loops = Vec::new();
-    for (class, settings) in [
-        (JobClass::Image, settings.image),
-        (JobClass::Video, settings.video),
+    for (class, concurrency) in [
+        (JobClass::Image, settings.image.concurrency),
+        (JobClass::Video, settings.video.concurrency),
     ] {
-        let concurrency = settings.concurrency.get() as usize;
+        let concurrency = concurrency.get() as usize;
         let slots = Arc::new(Semaphore::new(concurrency));
         for (alias, bucket) in buckets.iter() {
             let runner = Runner {
@@ -107,7 +107,7 @@ async fn run_with(
                 bucket: Arc::clone(bucket),
                 workspace: Arc::clone(&workspace),
                 slots: Arc::clone(&slots),
-                limits: settings.limits,
+                settings: settings.clone(),
                 process,
             };
             let (keeper, alias, telemetry) = (keeper.clone(), alias.clone(), telemetry.clone());
@@ -145,7 +145,7 @@ struct Runner {
     workspace: Arc<Workspace>,
     /// Held while ffmpeg runs. The runners of all buckets share them.
     slots: Arc<Semaphore>,
-    limits: Limits,
+    settings: ProcessingSettings,
     process: Process,
 }
 
@@ -208,7 +208,7 @@ impl Runner {
             source: Source {
                 directory,
                 format,
-                limits: self.limits,
+                limits: self.settings.limits(spec, format),
             },
             media,
         };

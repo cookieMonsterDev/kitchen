@@ -102,6 +102,7 @@ The guide has the steps to [back up](https://cookiemonsterdev.github.io/kitchen/
 
 - Never copy the database file of a running node: the copy can be incomplete.
 - Replace one node after the other. A new version works with the database next to the previous one.
+  Change the recipes to something new only after all nodes have the new version.
 - Keep an old secret until nothing uses it. If an API key leaked, replace its hash under the same
   name at once.
 
