@@ -3,11 +3,11 @@ name: sous-files-uploads
 description: >
   Use when an app's backend requests uploads from sous-files or receives its webhooks: POST
   /v1/uploads, Idempotency-Key, external_id, presigned PUT from a browser or app, large files in
-  parts, asking for a check, presigned download URLs with a file name for files and outputs,
-  cancelling an upload or deleting its files, verifying Standard Webhooks signatures, handling
-  upload.completed, upload.rejected, upload.expired, upload.deleted, job.completed, job.failed and
-  file.ready, listing uploads, failed jobs or failed events, or debugging an upload that stays
-  pending or was rejected.
+  parts, importing files that are in the bucket already, asking for a check, presigned download
+  URLs with a file name for files and outputs, cancelling an upload or deleting its files,
+  verifying Standard Webhooks signatures, handling upload.completed, upload.rejected,
+  upload.expired, upload.deleted, job.completed, job.failed and file.ready, listing uploads, failed
+  jobs or failed events, or debugging an upload that stays pending or was rejected.
 metadata:
   purpose: >-
     Writes the backend endpoint that creates uploads, the client code that sends the file, the
@@ -149,7 +149,7 @@ export async function POST(request: Request): Promise<Response> {
 | `upload.expired`              | No file so far. Must not undo `upload.completed`                         |
 | `upload.deleted`              | Its file and outputs are gone. Final, though its `status` is `completed` |
 | `job.completed`, `job.failed` | One job ended. Can be ignored when you wait for `file.ready`             |
-| `file.ready`                  | All jobs ended. Look at the `status` of each. Sent again after a retry   |
+| `file.ready`                  | All jobs ended. Look at the `status` of each. A retry or run repeats it  |
 
 `file.media` is `null` unless a job has examined the file. If the app needs only dimensions or duration,
 add a `probe` job (see `sous-files-recipes`).
@@ -195,6 +195,36 @@ export async function downloadUrl(record: FileRecord, outputKey?: string): Promi
 - Not every provider documents that a URL can replace these headers. See
   [Storage](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/#download-urls).
 - A URL works for one file, so not for an HLS stream. See `sous-files-recipes`.
+
+### Import a file that is in the bucket already
+
+For files from before sous-files. The key, the `Idempotency-Key` and your own record work as for a
+new upload, but there is no `size` and no presigned URL:
+
+```ts
+await fetch(`${process.env.SOUS_FILES_URL}/v1/uploads/import`, {
+  method: 'POST',
+  headers: {
+    authorization: `Bearer ${process.env.SOUS_FILES_API_KEY}`,
+    'content-type': 'application/json',
+    'idempotency-key': `import-${record.id}`,
+  },
+  body: JSON.stringify({
+    bucket: 'photos',
+    key: record.key, // as it is in the bucket
+    content_type: record.contentType, // optional if the file is stored with the right type
+    owner: record.userId,
+    external_id: record.id,
+  }),
+});
+```
+
+- The answer is `201` with a `completed` upload and its `jobs`. The webhooks are the usual ones.
+- An error stores nothing and never changes the file. `422` names what is wrong with it:
+  `file_not_found`, `content_type_mismatch`, `content_mismatch`, `unreadable` or a limit.
+- `DELETE /v1/uploads/{id}` deletes the file. Do not import files that must outlive their record.
+- `409 outputs_exist` means that files are under `<key>.outputs/`, where jobs would replace them.
+- For many files, send a few requests at a time: each one waits for the bucket.
 
 ### Cancel an upload or delete its files
 
@@ -252,7 +282,8 @@ export async function redeliverFailedEvents() {
 | ------------------------------ | ------------------------------------------------------ | ----------------------------- |
 | `409 idempotency_conflict`     | The key belongs to a request with another body         | With a new `Idempotency-Key`  |
 | `409 key_taken`                | The bucket key has a file or belongs to another upload | With another `key`            |
-| `409 upload_not_completed`     | Only files of a completed upload can be downloaded     | After `upload.completed`      |
+| `409 outputs_exist`            | Files are where the outputs of an import would go      | After you moved them          |
+| `409 upload_not_completed`     | Only completed uploads can be downloaded or processed  | After `upload.completed`      |
 | `409 upload_deleted`           | The upload, or that of the job to retry, was deleted   | No                            |
 | `422 unknown_output`           | No completed job of the upload has this `output_key`   | No                            |
 | `422 multipart_required`       | The file is too large for a single `PUT`               | With `"multipart": true`      |

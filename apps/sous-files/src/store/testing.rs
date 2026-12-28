@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Mutex, time::Duration};
 
 use futures_util::future::try_join_all;
 use kitchen_config::Secret;
@@ -8,6 +8,15 @@ use sqlx::{
 };
 use tempfile::TempDir;
 use tokio::sync::OnceCell;
+use tracing::{
+    Event, Subscriber,
+    field::{Field, Visit},
+    instrument::{WithDispatch, WithSubscriber},
+};
+use tracing_subscriber::{
+    layer::{Context, Layer, SubscriberExt},
+    registry,
+};
 use url::Url;
 use uuid::Uuid;
 
@@ -100,6 +109,49 @@ pub async fn query_plan(store: &Store, query: &str) -> String {
     let steps = connection.fetch_all(query).await.unwrap();
     let steps = steps.iter().map(|step| step.get(step.len() - 1));
     steps.collect::<Vec<&str>>().join("\n")
+}
+
+/// Calls `action` between two queries of `work`: after the first one that contains `query`, and
+/// before `work` goes on. Only PostgreSQL logs its queries on the thread that waits for them, which
+/// this relies on.
+pub fn act_after<W>(
+    query: &'static str,
+    action: impl FnOnce() + Send + 'static,
+    work: W,
+) -> WithDispatch<W> {
+    let action = Mutex::new(Some(action));
+    work.with_subscriber(registry().with(AfterQuery { query, action }))
+}
+
+struct AfterQuery<A> {
+    query: &'static str,
+    action: Mutex<Option<A>>,
+}
+
+impl<S: Subscriber, A: FnOnce() + Send + 'static> Layer<S> for AfterQuery<A> {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        let mut query = Query(String::new());
+        event.record(&mut query);
+        if query.0.contains(self.query) {
+            let action = self.action.lock().unwrap().take();
+            if let Some(action) = action {
+                action();
+            }
+        }
+    }
+}
+
+/// The text of a query in the log.
+struct Query(String);
+
+impl Visit for Query {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "db.statement" {
+            value.clone_into(&mut self.0);
+        }
+    }
+
+    fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
 }
 
 /// What asked for a check.

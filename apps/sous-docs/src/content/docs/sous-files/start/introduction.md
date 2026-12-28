@@ -14,6 +14,8 @@ sous-files is a self-hosted server that replaces the cloud functions apps use to
 4. If you configured a [recipe](../../guides/processing/), sous-files makes thumbnails, converts the file or prepares it for streaming, stores these outputs next to the file in your bucket, and sends another webhook. A recipe can also only find out the dimensions, duration and codecs of the file.
 5. When a user wants the file or an output, your backend asks for a short-lived [download URL](../../reference/api/#download-a-file).
 
+Files that were in the bucket before, and files whose recipe has changed, can be [processed](../../guides/processing/#process-files-again) without sending them again.
+
 ## What it needs
 
 - A bucket at one of the [supported providers](../../guides/storage/#providers), or your own SeaweedFS, Garage or Ceph.

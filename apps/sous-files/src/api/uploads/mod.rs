@@ -1,4 +1,6 @@
 mod download;
+mod import;
+mod process;
 mod request;
 
 use std::{sync::Arc, time::Duration};
@@ -32,6 +34,8 @@ use crate::{
 use request::{idempotency_key, traceparent};
 
 pub use download::download;
+pub use import::import;
+pub use process::process;
 pub use request::{CreateRequest, check_name};
 
 /// Waiting uploads end when their files arrive or the grace period ends, which takes a while.
@@ -121,7 +125,14 @@ pub async fn create(
         return answer(outcome, bucket);
     }
     // Only now, so that a repeated request succeeds even if a limit or recipe has changed.
-    check_bucket_limits(&bucket.config, &request)?;
+    check_bucket_limits(&bucket.config, request.size, &request.content_type)?;
+    let max_put_bytes = bucket.config.provider.max_put_bytes();
+    if request.size > max_put_bytes && !request.multipart {
+        return Err(ApiError::unprocessable(
+            "multipart_required",
+            format!("a file of more than {max_put_bytes} bytes needs \"multipart\": true"),
+        ));
+    }
     let recipe = request.resolve_recipe(&api.recipes)?;
     if bucket.is_taken(&request.key).await? {
         return Err(key_taken());
@@ -178,17 +189,16 @@ fn answer(
     outcome: CreateOutcome,
     bucket: &Bucket,
 ) -> Result<(StatusCode, Json<UploadBody>), ApiError> {
+    let (status, upload) = recorded(outcome)?;
+    Ok((status, Json(with_request(upload, bucket))))
+}
+
+/// The upload that a request created, now or before.
+fn recorded(outcome: CreateOutcome) -> Result<(StatusCode, Upload), ApiError> {
     match outcome {
-        CreateOutcome::Created(upload) => {
-            Ok((StatusCode::CREATED, Json(with_request(*upload, bucket))))
-        }
-        CreateOutcome::Repeated(upload) => {
-            Ok((StatusCode::OK, Json(with_request(*upload, bucket))))
-        }
-        CreateOutcome::IdempotencyConflict => Err(ApiError::conflict(
-            "idempotency_conflict",
-            "the Idempotency-Key was used for a different request",
-        )),
+        CreateOutcome::Created(upload) => Ok((StatusCode::CREATED, *upload)),
+        CreateOutcome::Repeated(upload) => Ok((StatusCode::OK, *upload)),
+        CreateOutcome::IdempotencyConflict => Err(idempotency_conflict()),
         CreateOutcome::KeyTaken => Err(key_taken()),
         CreateOutcome::TooManyWaiting => Err(ApiError::too_many(
             "too_many_waiting_uploads",
@@ -244,13 +254,18 @@ pub async fn read(
     Extension(api_key): Extension<Arc<ApiKey>>,
     Id(id): Id,
 ) -> Result<Json<UploadBody>, ApiError> {
+    describe(&api, &api_key, &id).await
+}
+
+/// An upload with its jobs and events.
+async fn describe(api: &Api, api_key: &ApiKey, id: &str) -> Result<Json<UploadBody>, ApiError> {
     let UploadDetails {
         upload,
         jobs,
         events,
     } = api
         .store
-        .upload(&api_key.id, &id)
+        .upload(&api_key.id, id)
         .await?
         .ok_or_else(no_such_upload)?;
     Ok(Json(UploadBody {
@@ -319,26 +334,23 @@ fn permitted_bucket<'a>(
     }
 }
 
-fn check_bucket_limits(bucket: &BucketConfig, request: &CreateRequest) -> Result<(), ApiError> {
-    if request.size > bucket.max_file_bytes {
+fn check_bucket_limits(
+    bucket: &BucketConfig,
+    size: u64,
+    content_type: &str,
+) -> Result<(), ApiError> {
+    if size > bucket.max_file_bytes {
         let limit = bucket.max_file_bytes;
         return Err(ApiError::unprocessable(
             "file_too_large",
             format!("size must be at most {limit} for this bucket"),
         ));
     }
-    let max_put_bytes = bucket.provider.max_put_bytes();
-    if request.size > max_put_bytes && !request.multipart {
-        return Err(ApiError::unprocessable(
-            "multipart_required",
-            format!("a file of more than {max_put_bytes} bytes needs \"multipart\": true"),
-        ));
-    }
     let is_accepted = bucket.content_types.is_empty()
         || bucket
             .content_types
             .iter()
-            .any(|pattern| pattern.matches(&request.content_type));
+            .any(|pattern| pattern.matches(content_type));
     if !is_accepted {
         return Err(ApiError::unprocessable(
             "content_type_not_allowed",
@@ -382,6 +394,17 @@ fn with_request(upload: Upload, bucket: &Bucket) -> UploadBody {
         multipart,
         ..upload.into()
     }
+}
+
+fn idempotency_conflict() -> ApiError {
+    ApiError::conflict(
+        "idempotency_conflict",
+        "the Idempotency-Key was used for a different request",
+    )
+}
+
+fn not_completed(message: &'static str) -> ApiError {
+    ApiError::conflict("upload_not_completed", message)
 }
 
 fn key_taken() -> ApiError {

@@ -18,13 +18,14 @@ use crate::{
     storage::{Bucket, Buckets, Parts, StorageError},
     store::{Lease, Leased, Store, StoreError, Worker},
     telemetry::{Outcome, Telemetry, Work},
-    webhooks::{file_ready, upload_event},
+    webhooks::{completion_events, upload_event},
     worker::{self, LeaseKeeper, Shutdown},
 };
 use schedule::{DueChecks, next_check_at, retry_at};
 use verification::{Finding, inspect};
 
 pub use schedule::{next_deletion_at, retry_delay};
+pub use verification::{ImportFinding, inspect_for_import};
 
 /// Checks a node runs at the same time for one bucket. Every bucket has its own places, so
 /// that one that hangs does not delay the others. A check mostly waits for two answers of the
@@ -202,11 +203,7 @@ impl Checker {
     ) -> Result<bool, StoreError> {
         upload.status = UploadStatus::Completed;
         upload.file = Some(file.clone());
-        let mut events = vec![upload_event(EventType::UploadCompleted, &upload)];
-        // Otherwise the last job reports it.
-        if jobs.is_empty() {
-            events.push(file_ready(&upload, &[]));
-        }
+        let events = completion_events(&upload, &jobs);
         let is_recorded = self
             .store
             .complete_upload(lease, &file, jobs, events)
@@ -652,6 +649,33 @@ mod tests {
         assert_eq!(waiting.status, UploadStatus::Pending);
         assert!(events.is_empty());
         fixture.wait_for_retry().await;
+    }
+
+    /// Only the owner of an S3 bucket can archive a file, and can also restore it.
+    #[tokio::test]
+    async fn never_deletes_an_archived_file_at_s3() {
+        const FILE: &str = "hello";
+        let script = |operation: &str| match operation {
+            "HEAD" => (200, FILE),
+            _ => (403, "<Code>InvalidObjectState</Code>"),
+        };
+        let (bucket, requests) = scripted_bucket(Provider::Aws, script).await;
+        let fixture = Fixture::with_bucket(bucket).await;
+        let upload = NewUpload {
+            content_type: "text/plain".to_owned(),
+            size: FILE.len() as u64,
+            ..new_upload("a.txt")
+        };
+        let id = fixture.create_with(upload).await;
+        let (lease, mut upload) = fixture.take(CheckReason::Schedule).await.unwrap();
+        // Not even at the end of the grace period.
+        upload.checks_end_at = upload.created_at;
+        assert_eq!(fixture.checker.run(&lease, upload).await, Err("failed"));
+
+        let (waiting, events) = fixture.read(&id).await;
+        assert_eq!(waiting.status, UploadStatus::Pending);
+        assert!(events.is_empty());
+        assert_eq!(requests.take_operations(), ["HEAD", "GET"]);
     }
 
     #[tokio::test]

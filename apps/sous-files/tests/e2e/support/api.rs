@@ -62,14 +62,31 @@ impl Client {
         connection
     }
 
-    pub async fn create(&self, idempotency_key: &str, upload: &Value) -> Answer {
-        let request = self.request(Method::POST, "/v1/uploads");
+    async fn post(&self, path: &str, idempotency_key: &str, body: &Value) -> Answer {
+        let request = self.request(Method::POST, path);
         Answer::to(
             request
                 .header("idempotency-key", idempotency_key)
-                .json(upload),
+                .json(body),
         )
         .await
+    }
+
+    pub async fn create(&self, idempotency_key: &str, upload: &Value) -> Answer {
+        self.post("/v1/uploads", idempotency_key, upload).await
+    }
+
+    /// Imports a file that is in the bucket already.
+    pub async fn import(&self, idempotency_key: &str, import: &Value) -> Answer {
+        self.post("/v1/uploads/import", idempotency_key, import)
+            .await
+    }
+
+    /// Runs a recipe on the file of a completed upload.
+    pub async fn process(&self, idempotency_key: &str, upload_id: &str, recipe: &str) -> Answer {
+        let path = format!("/v1/uploads/{upload_id}/process");
+        self.post(&path, idempotency_key, &json!({ "recipe": recipe }))
+            .await
     }
 
     pub async fn read(&self, upload_id: &str) -> Answer {
@@ -181,6 +198,12 @@ impl Answer {
 
     pub fn status(&self) -> u16 {
         self.status
+    }
+
+    /// The status, and the code of an error, such as `409 key_taken`.
+    pub fn outcome(&self) -> String {
+        let code = self.body["error"]["code"].as_str().unwrap_or_default();
+        format!("{} {code}", self.status).trim_end().to_owned()
     }
 
     /// Returns the body of an answer with this status.

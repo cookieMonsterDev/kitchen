@@ -4,9 +4,11 @@
 mod deletions;
 mod engine;
 mod events;
+mod imports;
 mod jobs;
 mod lease;
 mod lists;
+mod process_requests;
 mod queues;
 mod row;
 #[cfg(test)]
@@ -28,9 +30,11 @@ use wake::Wakers;
 use writer::Writer;
 
 pub use deletions::{DeletedUpload, Deletion, DeletionEnd};
+pub use imports::NewImport;
 pub use jobs::{JobWork, RetryOutcome};
 pub use lease::{Lease, Leased, Queue};
 pub use lists::{EventFilter, JobFilter, PageRequest, UploadFilter};
+pub use process_requests::{NewProcessRequest, ProcessOutcome};
 pub use queues::QueueState;
 pub use uploads::{CreateOutcome, MAX_KEYS_OF_FILE, TakenChecks, UploadDetails, WaitingLimits};
 pub use wake::Worker;

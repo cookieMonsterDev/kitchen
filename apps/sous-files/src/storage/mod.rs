@@ -79,7 +79,8 @@ pub enum StorageError {
     /// The file is gone, or its bytes are no longer the ones that were verified.
     #[error("the file changed or was deleted")]
     Changed,
-    /// Only at Azure, where a client can choose this for its file.
+    /// The file is there, but the provider does not give out its bytes. At Azure a client can choose
+    /// this for its file.
     #[error("the file is archived, encrypted with another key, being copied, or set to expire")]
     Unreadable,
     /// Any other failure. Trying again later can help, also after a configuration fix.
@@ -522,7 +523,8 @@ impl Refusal {
             )
     }
 
-    /// Whether the client stored the file in a way that nobody else can read.
+    /// Whether the file is stored in a way in which it cannot be read. The last code is that of S3
+    /// for an archived file, whose properties it still reports.
     fn is_unreadable_file(&self) -> bool {
         matches!(
             self.code.as_deref(),
@@ -532,6 +534,7 @@ impl Refusal {
                     | "BlobUsesCustomerSpecifiedEncryption"
                     | "OperationNotAllowedOnIncrementalCopyBlob"
                     | "PendingCopyOperation"
+                    | "InvalidObjectState"
             )
         )
     }

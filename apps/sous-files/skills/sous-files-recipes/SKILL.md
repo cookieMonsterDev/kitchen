@@ -4,9 +4,9 @@ description: >
   Use when sous-files should process uploaded files: writing recipes in TOML for thumbnails and
   video posters, converting images (JPEG, PNG, WebP, AVIF), video (MP4, WebM) or audio (MP3, AAC,
   Opus, FLAC, WAV), making HLS streams, finding out the dimensions, duration and codecs of files
-  without making others (probe), choosing sizes, formats and limits, using the outputs in an
-  app, or fixing failed jobs such as invalid_file, limit_exceeded, missing_track or
-  conversion_failed.
+  without making others (probe), running a changed recipe on old files, choosing sizes, formats
+  and limits, using the outputs in an app, or fixing failed jobs such as invalid_file,
+  limit_exceeded, missing_track or conversion_failed.
 metadata:
   purpose: >-
     Writes recipes that start, match the intended uploads and make files the app can use, and
@@ -144,6 +144,30 @@ Every other output can have a presigned download URL: send its key as `output_ke
 `POST /v1/uploads/{id}/download` (see `sous-files-uploads`). To delete the original with all its
 outputs, delete the upload with `DELETE /v1/uploads/{id}`.
 
+### Run a recipe on old files
+
+A changed recipe applies to new uploads only. Restart every node with it, then ask for each old file.
+`GET /v1/uploads?status=completed` lists their IDs (see `sous-files-uploads`). Skip those with a
+`deleted_at` or with a `content_type` that the recipe does not support:
+
+```sh
+curl -X POST "$SOUS_FILES_URL/v1/uploads/$UPLOAD_ID/process" \
+  -H "Authorization: Bearer $SOUS_FILES_API_KEY" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: photo-v2-$UPLOAD_ID" \
+  -d '{ "recipe": "photo" }'
+```
+
+- Each job replaces the one with the same name and its outputs, under the same keys. A CDN or browser
+  can show the old files until its cache is cleared. For a new URL, give the job another name.
+- Files that the job no longer makes stay in the bucket until the upload is deleted, but are not in
+  `outputs` any more.
+- `409 job_pending`: a job with one of these names has not ended. Wait for `file.ready`.
+- `file.ready` arrives again, with all jobs of the upload. Its job IDs are those in the answer.
+- Send a few at a time: the jobs share the queue with those of new uploads.
+- A file that sous-files does not know must be imported first (see `sous-files-uploads`), which runs a
+  recipe too.
+
 ### Set the limits
 
 | Need                                   | Variable                                                          |
@@ -166,7 +190,7 @@ frames per second takes 1.5 hours and more on 6 fast cores.
 | `invalid_file`      | The file is damaged or has an unsupported codec. Ask the user for another one    |
 | `limit_exceeded`    | Raise the limit that `message` names, then retry. Or accept the refusal          |
 | `missing_track`     | The job needs sound or a picture that the file does not have                     |
-| `file_changed`      | The file was replaced, archived or deleted. Upload it again under a new key      |
+| `file_changed`      | Replaced or deleted: upload it under a new key. Archived: restore it, then retry |
 | `conversion_failed` | Too slow, out of memory, or ffmpeg gave up, three times. Look at the limits       |
 | `interrupted`       | The node died during the last attempt. Look at its memory                        |
 | `unavailable`       | The bucket, disk or ffmpeg failed for 24 hours. Fix it, then retry               |
@@ -189,7 +213,7 @@ frames per second takes 1.5 hours and more on 6 fast cores.
 - **MEDIUM — Taking a completed `probe` for proof that a whole recording is intact.** It decodes only
   its first readable picture or sound.
 - **MEDIUM — Expecting old files to follow a changed recipe.** A job keeps the settings from the
-  moment its upload completed. A retry uses them again.
+  moment it was created, and a retry uses them again. Ask to process the file again instead.
 - **MEDIUM — `convert` to `mp4` for playback on slow connections.** That is one large file in full
   resolution. Use `hls`.
 - **MEDIUM — AVIF or HLS on a tiny server without measuring.** They need the most processor time.

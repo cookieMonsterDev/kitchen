@@ -1,38 +1,56 @@
 //! Requests against the router with a real store. Requests that reach the bucket are
 //! covered by the end-to-end tests.
 
-use std::{num::NonZeroU32, time::Duration};
+use std::{
+    num::NonZeroU32,
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, Request, StatusCode},
+    response::IntoResponse,
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
 use futures_util::{StreamExt, future::join_all};
 use jiff::Timestamp;
+use kitchen_config::Secret;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::Executor;
+use tokio::{runtime::Handle, task::block_in_place};
 use tower::ServiceExt;
 
 use super::{admission::OPEN_LISTS, *};
 use crate::{
+    checks::next_deletion_at,
     config::{BucketConfig, Provider},
     model::{
         EventType, JobClass, JobError, Multipart, NewJob, NewUpload, Output, Rejection, Upload,
     },
-    storage::{Bucket, testing::scripted_bucket},
+    recipes::Recipe,
+    storage::{
+        Bucket,
+        testing::{MemoryBucket, Requests, answering_bucket, scripted_bucket},
+    },
     store::{
         CreateOutcome,
         testing::{CheckReason, TestDatabase, new_job},
     },
-    testing::{LEASE, NO_LIMITS, api_key, bucket_config, file, new_upload, upload_settings},
+    testing::{
+        LEASE, NO_LIMITS, api_key, bucket_config, file, new_upload, recipe, upload_settings,
+    },
     webhooks::{job_events, upload_event},
 };
 
 struct Node {
     router: Router,
     store: Store,
-    _database: TestDatabase,
+    database: Arc<TestDatabase>,
 }
 
 struct Answer {
@@ -88,12 +106,31 @@ impl Node {
         api_keys: Vec<ApiKey>,
         max_concurrent_requests: u32,
     ) -> Self {
-        let database = TestDatabase::new();
+        Self::with_recipes(photos, api_keys, max_concurrent_requests, vec![]).await
+    }
+
+    async fn with_recipes(
+        photos: Bucket,
+        api_keys: Vec<ApiKey>,
+        max_concurrent_requests: u32,
+        recipes: Vec<Recipe>,
+    ) -> Self {
+        let database = Arc::new(TestDatabase::new());
+        Self::on(database, photos, api_keys, max_concurrent_requests, recipes).await
+    }
+
+    async fn on(
+        database: Arc<TestDatabase>,
+        photos: Bucket,
+        api_keys: Vec<ApiKey>,
+        max_concurrent_requests: u32,
+        recipes: Vec<Recipe>,
+    ) -> Self {
         let store = database.open().await;
         let config = ApiConfig {
             api_keys,
             uploads: upload_settings(),
-            recipes: Arc::default(),
+            recipes: Arc::new(Recipes(recipes)),
             max_concurrent_requests,
             lease_duration: LEASE,
             client: reqwest::Client::new(),
@@ -105,7 +142,7 @@ impl Node {
         Self {
             router: router(store.clone(), Arc::new(Buckets::from(buckets)), config),
             store,
-            _database: database,
+            database,
         }
     }
 
@@ -139,6 +176,22 @@ impl Node {
             .header("content-type", "application/json")
             .body(body.to_string().into());
         self.send(request.unwrap()).await
+    }
+
+    async fn import(&self, idempotency_key: &str, body: &Value) -> Answer {
+        self.post("web", "/v1/uploads/import", idempotency_key, body)
+            .await
+    }
+
+    /// Asks to process the upload of [`Self::record`].
+    async fn process(&self, idempotency_key: &str, recipe: &str) -> Answer {
+        let (path, body) = ("/v1/uploads/upl_1/process", json!({ "recipe": recipe }));
+        self.post("web", path, idempotency_key, &body).await
+    }
+
+    async fn post(&self, api_key: &str, path: &str, idempotency_key: &str, body: &Value) -> Answer {
+        let request = post_request(api_key, path, idempotency_key, body.to_string());
+        self.send(request).await
     }
 
     async fn create(&self, body: &Value) -> Answer {
@@ -209,10 +262,19 @@ fn upload_request() -> Value {
 }
 
 fn create_request(api_key: &str, body: impl Into<Body>) -> Request<Body> {
-    Request::post("/v1/uploads")
+    post_request(api_key, "/v1/uploads", "request-1", body)
+}
+
+fn post_request(
+    api_key: &str,
+    path: &str,
+    idempotency_key: &str,
+    body: impl Into<Body>,
+) -> Request<Body> {
+    Request::post(path)
         .header("authorization", format!("Bearer {api_key}-secret"))
         .header("content-type", "application/json")
-        .header("idempotency-key", "request-1")
+        .header("idempotency-key", idempotency_key)
         .body(body.into())
         .unwrap()
 }
@@ -247,6 +309,8 @@ async fn requires_a_known_api_key() {
         ("POST", "/v1/uploads"),
         ("POST", "/v1/uploads/upl_1/check"),
         ("POST", "/v1/uploads/upl_1/download"),
+        ("POST", "/v1/uploads/upl_1/process"),
+        ("POST", "/v1/uploads/import"),
         ("POST", "/v1/jobs/job_1/retry"),
         ("POST", "/v1/events/evt_1/redeliver"),
     ] {
@@ -394,6 +458,9 @@ async fn answers_every_failure_as_json() {
             .await
             .assert_error(404, "not_found");
         node.call("POST", &format!("/v1/uploads/{id}/download"))
+            .await
+            .assert_error(404, "not_found");
+        node.call("POST", &format!("/v1/uploads/{id}/process"))
             .await
             .assert_error(404, "not_found");
         node.call("POST", &format!("/v1/jobs/{id}/retry"))
@@ -587,6 +654,7 @@ async fn shows_an_upload_only_to_its_api_key() {
         ("DELETE", "/v1/uploads/upl_1".to_owned()),
         ("POST", "/v1/uploads/upl_1/check".to_owned()),
         ("POST", "/v1/uploads/upl_1/download".to_owned()),
+        ("POST", "/v1/uploads/upl_1/process".to_owned()),
         ("POST", format!("/v1/events/{event_id}/redeliver")),
     ] {
         let answer = node.call_as("limited", method, &path).await;
@@ -1238,4 +1306,446 @@ async fn answers_the_handshake_of_event_grid() {
     let answer = node.send(request).await;
     assert_eq!(answer.status, 200);
     assert_eq!(answer.body, json!({ "validationResponse": "512d38b6" }));
+}
+
+const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+fn import_request() -> Value {
+    json!({ "bucket": "photos", "key": "ann/cat.png", "owner": "ann" })
+}
+
+/// A bucket with one file, which refuses everything that is not a read, and with `outputs` listed
+/// under its outputs.
+async fn bucket_with_file(
+    provider: Provider,
+    content_type: &'static str,
+    bytes: &'static [u8],
+    outputs: usize,
+) -> (Bucket, Requests) {
+    bucket_that_lists(provider, content_type, bytes, move || outputs).await
+}
+
+/// Asks `outputs` how many there are each time they are listed.
+async fn bucket_that_lists(
+    provider: Provider,
+    content_type: &'static str,
+    bytes: &'static [u8],
+    outputs: impl Fn() -> usize + Clone + Send + Sync + 'static,
+) -> (Bucket, Requests) {
+    let (mut bucket, requests) = answering_bucket(provider, move |request| {
+        let etag = file().version.etag;
+        match request.operation.as_str() {
+            "GET" => ([("etag", etag)], &bytes[..bytes.len().min(512)]).into_response(),
+            "HEAD" => (
+                [("content-type", content_type.to_owned()), ("etag", etag)],
+                bytes,
+            )
+                .into_response(),
+            "GET list-type" => {
+                let key = "<Contents><Key>ann/cat.png.outputs/a</Key></Contents>".repeat(outputs());
+                format!(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated>{key}</ListBucketResult>"
+                )
+                .into_response()
+            }
+            "GET comp" => {
+                let blob = "<Blob><Name>ann/cat.png.outputs/a</Name></Blob>".repeat(outputs());
+                format!(
+                    "<EnumerationResults><Blobs>{blob}</Blobs><NextMarker/></EnumerationResults>"
+                )
+                .into_response()
+            }
+            _ => StatusCode::IM_A_TEAPOT.into_response(),
+        }
+    })
+    .await;
+    if provider == Provider::Azure {
+        // Azure's are in base64.
+        bucket.config.secret_access_key = Secret::new("a2V5");
+    }
+    bucket.config.content_types = vec!["image/*".to_owned().try_into().unwrap()];
+    (bucket, requests)
+}
+
+/// The bucket sees nothing but reads, so whatever fails, the file stays as it is. No upload waits
+/// for it either, because another node would reject that and delete the file.
+#[tokio::test]
+async fn an_import_only_reads_the_bucket() {
+    for provider in [Provider::Seaweedfs, Provider::Garage, Provider::Azure] {
+        for (content_type, bytes, outputs, field, value, expected) in [
+            ("image/png", PICTURE, 0, "recipe", json!(null), Ok(())),
+            ("image/png", PICTURE, 0, "recipe", json!("none"), Ok(())),
+            (
+                "image/png",
+                PICTURE,
+                0,
+                "content_type",
+                json!("image/webp"),
+                Err((422, "content_type_mismatch")),
+            ),
+            (
+                "image/png",
+                b"%PDF-1.7",
+                0,
+                "content_type",
+                json!("image/png"),
+                Err((422, "content_mismatch")),
+            ),
+            (
+                "text/plain",
+                PICTURE,
+                0,
+                "owner",
+                json!("ann"),
+                Err((422, "content_mismatch")),
+            ),
+            (
+                "text/plain",
+                b"hello",
+                0,
+                "owner",
+                json!("ann"),
+                Err((422, "content_type_not_allowed")),
+            ),
+            (
+                "image/png",
+                &[b'a'; 1001],
+                0,
+                "owner",
+                json!("ann"),
+                Err((422, "file_too_large")),
+            ),
+            (
+                "image/png",
+                PICTURE,
+                0,
+                "recipe",
+                json!("unknown"),
+                Err((422, "unknown_recipe")),
+            ),
+            (
+                "image/svg+xml",
+                b"<svg/>",
+                0,
+                "recipe",
+                json!("photo"),
+                Err((422, "recipe_not_applicable")),
+            ),
+            (
+                "image/png",
+                PICTURE,
+                1,
+                "owner",
+                json!("ann"),
+                Err((409, "outputs_exist")),
+            ),
+        ] {
+            let (bucket, requests) = bucket_with_file(provider, content_type, bytes, outputs).await;
+            let recipes = vec![recipe("photo", &["image/png"], &["web"])];
+            let node = Node::with_recipes(bucket, vec![api_key("web")], 10, recipes).await;
+            let mut request = import_request();
+            request[field] = value;
+            let answer = node.import("first", &request).await;
+            match expected {
+                Ok(()) => assert_eq!(answer.status, 201, "{}", answer.body),
+                Err((status, code)) => answer.assert_error(status, code),
+            }
+            let operations = requests.take_operations();
+            assert!(!operations.is_empty());
+            for operation in operations {
+                let is_read = operation == "HEAD" || operation.starts_with("GET");
+                assert!(is_read, "{provider:?}: {operation}");
+            }
+            let checks = node
+                .store
+                .take_checks("photos", 10, 10, LEASE)
+                .await
+                .unwrap();
+            assert!(checks.signalled.is_empty() && checks.scheduled.is_empty());
+            if expected.is_err() {
+                assert!(node.store.unfinished_uploads().await.unwrap().is_empty());
+                // The key is still free, and so is the idempotency key.
+                request = import_request();
+                request["external_id"] = json!("other");
+                request["recipe"] = json!("none");
+                let again = node.import("first", &request).await;
+                assert_ne!(again.body["error"]["code"], "idempotency_conflict");
+            }
+        }
+    }
+}
+
+/// The outputs of the upload are not somebody else's files that the caller could move away.
+#[tokio::test]
+async fn an_import_learns_nothing_about_the_file_of_an_upload() {
+    let (bucket, requests) = bucket_with_file(Provider::Garage, "text/plain", PICTURE, 1).await;
+    let node = Node::with_bucket(bucket, vec![api_key("web"), api_key("other")], 10).await;
+    node.record_completed(vec![]).await;
+    for api_key in ["web", "other"] {
+        let path = "/v1/uploads/import";
+        let answer = node.post(api_key, path, "first", &import_request()).await;
+        answer.assert_error(409, "key_taken");
+    }
+    assert!(requests.take_operations().is_empty());
+}
+
+/// The jobs of the first import store outputs before the second one looks for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_import_notices_one_that_was_faster() {
+    for (idempotency_key, expected) in [("first", None), ("second", Some("key_taken"))] {
+        let router = Arc::new(OnceLock::<Router>::new());
+        let lists = Arc::new(AtomicUsize::new(0));
+        let faster = Arc::clone(&router);
+        let outputs = move || {
+            if lists.fetch_add(1, Ordering::Relaxed) > 0 {
+                return 0;
+            }
+            let router = faster.get().unwrap().clone();
+            let body = import_request().to_string();
+            let request = post_request("web", "/v1/uploads/import", "first", body);
+            let answer = block_in_place(|| Handle::current().block_on(router.oneshot(request)));
+            assert_eq!(answer.unwrap().status(), 201);
+            1
+        };
+        let (bucket, _) = bucket_that_lists(Provider::Garage, "image/png", PICTURE, outputs).await;
+        let node = Node::with_bucket(bucket, vec![api_key("web")], 10).await;
+        router.set(node.router.clone()).unwrap();
+        let answer = node.import(idempotency_key, &import_request()).await;
+        match expected {
+            None => assert_eq!(answer.status, 200, "{}", answer.body),
+            Some(code) => answer.assert_error(409, code),
+        }
+    }
+}
+
+#[tokio::test]
+async fn names_what_an_import_lacks() {
+    for (status, answer_status, code) in [(404, 422, "file_not_found"), (503, 503, "unavailable")] {
+        let missing = "<Code>NoSuchKey</Code>";
+        let script = move |_: &str| (status, missing);
+        let (bucket, _) = scripted_bucket(Provider::Garage, script).await;
+        let node = Node::with_bucket(bucket, vec![api_key("web")], 10).await;
+        let answer = node.import("first", &import_request()).await;
+        answer.assert_error(answer_status, code);
+    }
+
+    let (bucket, _) = bucket_with_file(Provider::Garage, "png", PICTURE, 0).await;
+    let node = Node::with_bucket(bucket, vec![api_key("web")], 10).await;
+    let answer = node.import("first", &import_request()).await;
+    answer.assert_error(422, "invalid_request");
+    for (field, value) in [
+        ("size", json!(42)),
+        ("key", json!("cat.png.outputs/web/file.webp")),
+        ("content_type", json!("png")),
+        ("owner", json!("")),
+        ("external_id", json!("")),
+        ("metadata", json!({ "note": "n".repeat(8192) })),
+    ] {
+        let mut request = import_request();
+        request[field] = value;
+        let answer = node.import("first", &request).await;
+        answer.assert_error(422, "invalid_request");
+        let message = answer.body["error"]["message"].as_str().unwrap();
+        assert!(message.contains(field), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn imports_only_what_the_api_key_may_use() {
+    let node = Node::start().await;
+    let path = "/v1/uploads/import";
+    let mut request = import_request();
+    request["key"] = json!("eve/cat.png");
+    let answer = node.post("limited", path, "first", &request).await;
+    answer.assert_error(403, "forbidden");
+    request["bucket"] = json!("videos");
+    let answer = node.import("first", &request).await;
+    answer.assert_error(403, "forbidden");
+}
+
+#[tokio::test]
+async fn imports_a_file_once() {
+    let memory = MemoryBucket::default();
+    memory.put("ann/cat.png", "image/png", PICTURE);
+    let recipes = vec![recipe("photo", &["image/*"], &["web", "small"])];
+    let node = Node::with_recipes(memory.start().await, vec![api_key("web")], 10, recipes).await;
+    let imported = node.import("first", &import_request()).await;
+    assert_eq!(imported.status, 201, "{}", imported.body);
+    let body = &imported.body;
+    assert_eq!(body["status"], "completed");
+    assert_eq!(body["recipe"], "photo");
+    assert_eq!(body["expires_at"], body["created_at"]);
+    assert_eq!(
+        (&body["size"], &body["file"]["size"]),
+        (&json!(8), &json!(8))
+    );
+    assert_eq!(body["file"]["version"]["etag"], "\"1\"");
+    assert_eq!(body["jobs"][0]["name"], "web");
+    assert_eq!(body["jobs"][1]["name"], "small");
+    let events = body["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "the last job reports file.ready");
+    assert_eq!(events[0]["type"], "upload.completed");
+
+    let repeated = node.import("first", &import_request()).await;
+    assert_eq!(repeated.status, 200);
+    assert_eq!(repeated.body, imported.body);
+    let second = node.import("second", &import_request()).await;
+    second.assert_error(409, "key_taken");
+    // The answer does not depend on the bucket, where the job has stored something and somebody has
+    // removed the file.
+    memory.put("ann/cat.png.outputs/web/file.webp", "image/webp", PICTURE);
+    memory.start().await.delete("ann/cat.png").await.unwrap();
+    let repeated = node.import("first", &import_request()).await;
+    assert_eq!(repeated.status, 200);
+    assert_eq!(repeated.body, imported.body);
+    let mut other = import_request();
+    other["owner"] = json!("bob");
+    let conflict = node.import("first", &other).await;
+    conflict.assert_error(409, "idempotency_conflict");
+    let created = node
+        .post("web", "/v1/uploads", "first", &upload_request())
+        .await;
+    created.assert_error(409, "idempotency_conflict");
+
+    // It is gone for good at once, because no URL can store it again.
+    let path = format!("/v1/uploads/{}", imported.body["id"].as_str().unwrap());
+    let deleted = node.call("DELETE", &path).await;
+    assert_eq!(deleted.status, 202);
+    let deletions = node.store.take_deletions("photos", 1, LEASE).await.unwrap();
+    let upload = &deletions[0].item.upload;
+    assert_eq!(next_deletion_at(upload, Timestamp::now()), None);
+}
+
+#[tokio::test]
+async fn processes_a_completed_upload_again() {
+    let recipes = vec![
+        recipe("photo", &["image/*"], &["web"]),
+        recipe("video", &[], &["web"]),
+    ];
+    let node = Node::with_recipes(bucket(), vec![api_key("web")], 10, recipes).await;
+    node.record_completed(vec![]).await;
+    let before = node.call("GET", "/v1/uploads/upl_1").await.body;
+    for recipe in ["unknown", "none", ""] {
+        let answer = node.process("first", recipe).await;
+        answer.assert_error(422, "unknown_recipe");
+    }
+    let after = node.call("GET", "/v1/uploads/upl_1").await.body;
+    assert_eq!(after, before, "a refused request changes nothing");
+    let started = node.process("first", "photo").await;
+    assert_eq!(started.status, 202, "{}", started.body);
+    assert_eq!(started.body["recipe"], "photo");
+    assert_eq!(started.body["jobs"][0]["name"], "web");
+    assert_eq!(started.body["jobs"][0]["status"], "pending");
+
+    // It has started, whatever the configuration of the node that is asked.
+    let database = Arc::clone(&node.database);
+    let other_node = Node::on(database, bucket(), vec![api_key("web")], 10, vec![]).await;
+    let repeated = other_node.process("first", "photo").await;
+    assert_eq!(repeated.status, 200);
+    assert_eq!(repeated.body, started.body);
+    let conflict = node.process("first", "video").await;
+    conflict.assert_error(409, "idempotency_conflict");
+    let pending = node.process("second", "video").await;
+    pending.assert_error(409, "job_pending");
+
+    node.call("DELETE", "/v1/uploads/upl_1").await;
+    let deleted = node.process("second", "photo").await;
+    deleted.assert_error(409, "upload_deleted");
+    assert_eq!(node.process("first", "photo").await.status, 200);
+}
+
+/// Nothing but the API key that is stored with each job and event tells the lists whose they are.
+#[tokio::test]
+async fn lists_imports_and_later_runs_only_for_their_api_key() {
+    let memory = MemoryBucket::default();
+    memory.put("ann/cat.png", "image/png", PICTURE);
+    let recipes = vec![
+        recipe("photo", &["image/*"], &["web", "small"]),
+        recipe("again", &[], &["web"]),
+    ];
+    let api_keys = vec![api_key("web"), api_key("other")];
+    let node = Node::with_recipes(memory.start().await, api_keys, 10, recipes).await;
+    // They add the API key to what an older version records, and would hide that it is missing.
+    let mut connection = node.database.connect().await;
+    let drop_triggers = match connection.backend_name() {
+        "PostgreSQL" => {
+            "DROP FUNCTION set_job_api_key CASCADE; DROP FUNCTION set_event_api_key CASCADE"
+        }
+        _ => {
+            "DROP TRIGGER job_is_created; DROP TRIGGER event_is_recorded; \
+             DROP TRIGGER event_is_due"
+        }
+    };
+    connection.execute(drop_triggers).await.unwrap();
+    let finish_jobs = async || {
+        let jobs = node.store.take_jobs("photos", JobClass::Image, 10, LEASE);
+        for job in jobs.await.unwrap() {
+            let finished = node
+                .store
+                .finish_job(&job.lease, Ok(vec![]), None, job_events);
+            assert!(finished.await.unwrap());
+        }
+    };
+    let list = async |api_key, name: &str, field: &str| -> Vec<Value> {
+        let answer = node.call_as(api_key, "GET", &format!("/v1/{name}")).await;
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        let items = answer.body[name].as_array().unwrap().iter();
+        items.map(|item| item[field].clone()).collect()
+    };
+
+    let imported = node.import("import", &import_request()).await.body;
+    assert_eq!(list("web", "uploads", "id").await, [imported["id"].clone()]);
+    let [web, small] = [0, 1].map(|number| imported["jobs"][number]["id"].clone());
+    assert_eq!(list("web", "jobs", "id").await, [small.clone(), web]);
+    assert_eq!(list("web", "events", "type").await, ["upload.completed"]);
+    finish_jobs().await;
+
+    let path = format!("/v1/uploads/{}/process", imported["id"].as_str().unwrap());
+    let body = json!({ "recipe": "again" });
+    let started = node.post("web", &path, "again", &body).await;
+    assert_eq!(started.status, 202, "{}", started.body);
+    let jobs = started.body["jobs"].as_array().unwrap();
+    let new = jobs.iter().find(|job| job["name"] == "web").unwrap();
+    let expected = [new["id"].clone(), small];
+    assert_eq!(list("web", "jobs", "id").await, expected);
+    finish_jobs().await;
+    let mut events = list("web", "events", "type").await;
+    events.reverse();
+    let run = ["job.completed", "file.ready"];
+    let import = ["upload.completed", "job.completed"];
+    assert_eq!(events, [import, run, run].concat());
+
+    for name in ["uploads", "jobs", "events"] {
+        assert!(list("other", name, "id").await.is_empty(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn names_the_problem_of_a_request_to_process() {
+    let node = Node::start().await;
+    node.record(Duration::ZERO).await;
+    let answer = node.process("first", "photo").await;
+    answer.assert_error(409, "upload_not_completed");
+    let path = "/v1/uploads/upl_1/process";
+    for body in [json!({}), json!({ "recipe": 1 }), json!({ "recipes": [] })] {
+        let answer = node.post("web", path, "first", &body).await;
+        answer.assert_error(422, "invalid_request");
+    }
+    let answer = node.process("", "photo").await;
+    answer.assert_error(422, "invalid_request");
+    let (path, body) = ("/v1/uploads/upl_2/process", json!({ "recipe": "photo" }));
+    let answer = node.post("web", path, "first", &body).await;
+    answer.assert_error(404, "not_found");
+}
+
+#[tokio::test]
+async fn processes_only_what_the_api_key_may_use_now() {
+    let moved = ApiKey {
+        key_prefixes: vec!["bob/".to_owned()],
+        ..api_key("web")
+    };
+    let node = Node::with(vec![moved], 10).await;
+    node.record_completed(vec![]).await;
+    let answer = node.process("first", "photo").await;
+    answer.assert_error(403, "forbidden");
 }

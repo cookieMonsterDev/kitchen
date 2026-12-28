@@ -23,6 +23,16 @@ pub enum Finding {
     Rejected(Rejection),
 }
 
+/// What the bucket has at a key for which no upload has promised a file.
+#[derive(Debug)]
+pub enum ImportFinding {
+    Absent,
+    /// Neither the caller nor the bucket knows the content type.
+    Untyped,
+    Verified(File),
+    Rejected(Rejection),
+}
+
 /// Reads a large file to its end only with a permit of `large_file_reads`.
 pub async fn inspect(
     bucket: &Bucket,
@@ -30,13 +40,72 @@ pub async fn inspect(
     large_file_reads: &Semaphore,
 ) -> Result<Finding, StorageError> {
     match compare(bucket, upload, large_file_reads).await {
-        // The app could not read the file either.
-        Err(error @ StorageError::Unreadable) => {
-            let rejection = rejection("unreadable", error.to_string());
-            Ok(Finding::Rejected(rejection))
+        // A rejection deletes the file. Only at Azure can the client be the one who made it
+        // unreadable. Elsewhere it is the owner of the bucket, who can also undo it.
+        Err(StorageError::Unreadable) if bucket.config.provider == Provider::Azure => {
+            Ok(Finding::Rejected(unreadable()))
         }
         result => result,
     }
+}
+
+/// Checks a file like [`inspect`], but takes its size as it is, and its content type too when the
+/// caller names none. It only reads.
+pub async fn inspect_for_import(
+    bucket: &Bucket,
+    key: &str,
+    content_type: Option<&str>,
+) -> Result<ImportFinding, StorageError> {
+    match compare_for_import(bucket, key, content_type).await {
+        Err(StorageError::Unreadable) => Ok(ImportFinding::Rejected(unreadable())),
+        result => result,
+    }
+}
+
+async fn compare_for_import(
+    bucket: &Bucket,
+    key: &str,
+    content_type: Option<&str>,
+) -> Result<ImportFinding, StorageError> {
+    let Some(mut stored) = bucket.stat(key).await? else {
+        return Ok(ImportFinding::Absent);
+    };
+    // Something like `png` tells a browser nothing either.
+    stored.content_type = stored.content_type.filter(|stored| stored.contains('/'));
+    let Some(content_type) = content_type
+        .or(stored.content_type.as_deref())
+        .map(str::to_owned)
+    else {
+        return Ok(ImportFinding::Untyped);
+    };
+    if essence(&content_type).is_none() {
+        let message = format!("the file is stored as {content_type:?}, which is no content type");
+        return Ok(ImportFinding::Rejected(rejection(
+            "content_type_mismatch",
+            message,
+        )));
+    }
+    if stored.content_type.as_deref().is_some_and(is_unknown_type)
+        || !is_type_reliable(bucket.config.provider, &content_type)
+    {
+        stored.content_type = None;
+    }
+    if let Err(rejection) = verify_type(&content_type, &stored) {
+        return Ok(ImportFinding::Rejected(rejection));
+    }
+    if can_conflict(&content_type) {
+        let start = read_head(bucket, key, &stored).await?;
+        if let Err(rejection) = verify_contents(&content_type, &start) {
+            return Ok(ImportFinding::Rejected(rejection));
+        }
+    }
+    Ok(ImportFinding::Verified(File {
+        size: stored.size,
+        content_type,
+        checksum_sha256: stored.checksum_sha256,
+        version: stored.version,
+        media: None,
+    }))
 }
 
 async fn compare(
@@ -62,11 +131,11 @@ async fn compare(
         stored.checksum_sha256 = Some(checksum);
         start
     } else if can_conflict(&upload.content_type) {
-        read_head(bucket, upload, &stored).await?
+        read_head(bucket, &upload.key, &stored).await?
     } else {
         Vec::new()
     };
-    if let Err(rejection) = verify_contents(upload, &start) {
+    if let Err(rejection) = verify_contents(&upload.content_type, &start) {
         return Ok(Finding::Rejected(rejection));
     }
 
@@ -100,6 +169,14 @@ fn is_type_reliable(provider: Provider, promised_type: &str) -> bool {
         || essence(promised_type).as_deref() != Some("application/octet-stream")
 }
 
+/// Whether the type says nothing. Tools that copy files often store them like this.
+fn is_unknown_type(stored_type: &str) -> bool {
+    matches!(
+        essence(stored_type).as_deref(),
+        Some("application/octet-stream" | "binary/octet-stream")
+    )
+}
+
 /// Compares what the provider reports about the file. A type that it does not report is not
 /// compared, and a checksum only after the contents: those of another type are the better reason.
 fn verify_properties(upload: &Upload, stored: &StoredFile) -> Result<(), Rejection> {
@@ -112,7 +189,10 @@ fn verify_properties(upload: &Upload, stored: &StoredFile) -> Result<(), Rejecti
             ),
         ));
     }
-    let promised_type = &upload.content_type;
+    verify_type(&upload.content_type, stored)
+}
+
+fn verify_type(promised_type: &str, stored: &StoredFile) -> Result<(), Rejection> {
     if let Some(stored_type) = &stored.content_type
         && essence(stored_type) != essence(promised_type)
     {
@@ -124,8 +204,7 @@ fn verify_properties(upload: &Upload, stored: &StoredFile) -> Result<(), Rejecti
     Ok(())
 }
 
-fn verify_contents(upload: &Upload, start: &[u8]) -> Result<(), Rejection> {
-    let promised_type = &upload.content_type;
+fn verify_contents(promised_type: &str, start: &[u8]) -> Result<(), Rejection> {
     if conflicts(promised_type, start) {
         return Err(rejection(
             "content_mismatch",
@@ -147,6 +226,11 @@ fn verify_checksum(upload: &Upload, stored: &StoredFile) -> Result<(), Rejection
     Ok(())
 }
 
+/// The app could not read the file either.
+fn unreadable() -> Rejection {
+    rejection("unreadable", StorageError::Unreadable.to_string())
+}
+
 fn rejection(code: &str, message: String) -> Rejection {
     Rejection {
         code: code.to_owned(),
@@ -156,7 +240,7 @@ fn rejection(code: &str, message: String) -> Rejection {
 
 async fn read_head(
     bucket: &Bucket,
-    upload: &Upload,
+    key: &str,
     stored: &StoredFile,
 ) -> Result<Vec<u8>, StorageError> {
     // Providers refuse to read a range of an empty file.
@@ -164,7 +248,7 @@ async fn read_head(
         return Ok(Vec::new());
     }
     bucket
-        .read(&upload.key, &stored.version, Some(HEAD_BYTES as u64))
+        .read(key, &stored.version, Some(HEAD_BYTES as u64))
         .await?
         .try_fold(Vec::new(), async |mut head, chunk| {
             head.extend_from_slice(&chunk);
@@ -438,6 +522,56 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn takes_an_existing_file_as_it_is() {
+        const PNG: &str = "image/png";
+        const PICTURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+        const PAGE: &str = "image/png,text/html";
+        const UNTYPED: &str = "untyped";
+        for (stored_type, asked_type, bytes, expected) in [
+            (Some(PNG), None, PICTURE, Ok(PNG)),
+            (Some(PNG), Some("Image/PNG"), PICTURE, Ok("Image/PNG")),
+            (Some(UNKNOWN), None, PICTURE, Ok(UNKNOWN)),
+            (Some(UNKNOWN), Some(PNG), PICTURE, Ok(PNG)),
+            (Some("binary/octet-stream"), Some(PNG), PICTURE, Ok(PNG)),
+            (Some(""), Some(PNG), PICTURE, Ok(PNG)),
+            (Some("png"), Some(PNG), PICTURE, Ok(PNG)),
+            (None, Some(PNG), PICTURE, Ok(PNG)),
+            (Some(PNG), None, b"", Ok(PNG)),
+            (None, None, PICTURE, Err(UNTYPED)),
+            (Some("png"), None, PICTURE, Err(UNTYPED)),
+            // A browser would run it as a page.
+            (Some(PAGE), Some(PNG), PICTURE, Err("content_type_mismatch")),
+            (Some(PAGE), None, PICTURE, Err("content_type_mismatch")),
+            (Some(PNG), Some(PDF), PICTURE, Err("content_type_mismatch")),
+            (Some("png"), Some(PDF), PICTURE, Err("content_mismatch")),
+            (Some(PNG), None, b"%PDF-1.7", Err("content_mismatch")),
+            (Some(UNKNOWN), Some(PDF), PICTURE, Err("content_mismatch")),
+        ] {
+            let stored = Stored {
+                content_type: stored_type,
+                ..Stored::new(PNG, bytes)
+            };
+            let (bucket, requests) = stored.start().await;
+            let finding = inspect_for_import(&bucket, "a.png", asked_type).await;
+            let found = match finding.unwrap() {
+                ImportFinding::Verified(found) => {
+                    assert_eq!(found.size, bytes.len() as u64);
+                    assert_eq!(found.version, file().version);
+                    Ok(found.content_type)
+                }
+                ImportFinding::Untyped => Err(UNTYPED.to_owned()),
+                ImportFinding::Rejected(rejection) => Err(rejection.code),
+                ImportFinding::Absent => panic!("{stored_type:?} is there"),
+            };
+            let expected = expected.map(str::to_owned).map_err(str::to_owned);
+            assert_eq!(found, expected, "{stored_type:?} as {asked_type:?}");
+            for request in requests.take() {
+                assert!(["HEAD", "GET"].contains(&&*request.operation));
+            }
+        }
+    }
+
     /// Such as the page of a proxy. A rejection would delete the file.
     #[tokio::test]
     async fn repeats_a_check_that_got_another_number_of_bytes() {
@@ -463,21 +597,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_a_file_that_turns_out_unreadable_when_it_is_read() {
-        let script = |operation: &str| match operation {
-            "HEAD" => (200, "hello"),
-            _ => (409, "<Code>BlobArchived</Code>"),
-        };
-        let (mut bucket, _) = scripted_bucket(Provider::Azure, script).await;
-        // Azure's are in base64.
-        bucket.config.secret_access_key = Secret::new("a2V5");
-        let uploads = [
-            promise("text/plain", b"hello"),
-            promise_with_checksum("text/plain", b"hello"),
-        ];
-        for upload in uploads {
-            let code = inspect_file(&bucket, &upload).await;
-            assert_eq!(code.as_deref(), Some("unreadable"));
+    async fn rejects_an_unreadable_upload_only_at_azure_but_every_such_import() {
+        for (provider, refusal, is_rejected) in [
+            (Provider::Azure, (409, "<Code>BlobArchived</Code>"), true),
+            (
+                Provider::Aws,
+                (403, "<Code>InvalidObjectState</Code>"),
+                false,
+            ),
+        ] {
+            let script = move |operation: &str| match operation {
+                "HEAD" => (200, "hello"),
+                _ => refusal,
+            };
+            let (mut bucket, _) = scripted_bucket(provider, script).await;
+            // Azure's are in base64.
+            bucket.config.secret_access_key = Secret::new("a2V5");
+            let uploads = [
+                promise("text/plain", b"hello"),
+                promise_with_checksum("text/plain", b"hello"),
+            ];
+            for upload in uploads {
+                match inspect(&bucket, &upload, &Semaphore::new(1)).await {
+                    Ok(Finding::Rejected(rejection)) if is_rejected => {
+                        assert_eq!(rejection.code, "unreadable");
+                    }
+                    Err(StorageError::Unreadable) if !is_rejected => {}
+                    result => panic!("{provider:?}: {result:?}"),
+                }
+            }
+            let finding = inspect_for_import(&bucket, "a.txt", Some("text/plain")).await;
+            let ImportFinding::Rejected(rejection) = finding.unwrap() else {
+                panic!("{provider:?} does not give out the file");
+            };
+            assert_eq!(rejection.code, "unreadable");
         }
     }
 

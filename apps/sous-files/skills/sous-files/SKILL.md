@@ -40,9 +40,11 @@ It has no client library: every call is plain HTTP with JSON.
 | ------------------------------------------------------------------------- | -------------------- |
 | Request an upload, send the file, receive and verify webhooks             | `sous-files-uploads` |
 | Let a user download or open a file or an output                           | `sous-files-uploads` |
+| Import files that were in the bucket before sous-files                    | `sous-files-uploads` |
 | Find uploads, failed jobs or failed events, and repeat them               | `sous-files-uploads` |
 | Make thumbnails, convert images, video or audio, stream video with HLS    | `sous-files-recipes` |
 | Find out the dimensions, duration and codecs of files                     | `sous-files-recipes` |
+| Run a new or changed recipe on files that were processed before           | `sous-files-recipes` |
 | Run the Docker image, set up buckets, events, CORS, several nodes         | `sous-files-hosting` |
 
 ## Rules for every task
@@ -53,8 +55,8 @@ It has no client library: every call is plain HTTP with JSON.
   it with a download URL. Keep it out of logs, analytics and error reports.
 - **Create your own record first** and send its ID as `external_id`. Every answer and webhook
   returns it.
-- **Every create needs an `Idempotency-Key`.** Repeat a request that timed out with the same key
-  and the same body, and you get the same upload.
+- **Every request to create, import or process needs an `Idempotency-Key`.** Repeat a
+  request that timed out with the same key and the same body, and you get the same upload.
 - **Decide by `status` and `code`.** The texts in `message` are for people and may change. Ignore
   fields and event types you do not know.
 - **`upload.completed` is final until you delete the upload, `upload.expired` is not.** An expired

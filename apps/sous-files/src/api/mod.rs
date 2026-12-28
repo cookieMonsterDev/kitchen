@@ -71,12 +71,14 @@ pub fn router(store: Store, buckets: Arc<Buckets>, config: ApiConfig) -> Router 
         .route_layer(from_fn_with_state(Arc::clone(&api), admit_sender));
     let routes = Router::new()
         .route("/v1/uploads", get(uploads::list).post(uploads::create))
+        .route("/v1/uploads/import", post(uploads::import))
         .route(
             "/v1/uploads/{id}",
             get(uploads::read).delete(uploads::delete),
         )
         .route("/v1/uploads/{id}/check", post(uploads::check))
         .route("/v1/uploads/{id}/download", post(uploads::download))
+        .route("/v1/uploads/{id}/process", post(uploads::process))
         .route("/v1/jobs", get(jobs::list))
         .route("/v1/jobs/{id}/retry", post(jobs::retry))
         .route("/v1/events", get(events::list))

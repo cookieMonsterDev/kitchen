@@ -5,7 +5,7 @@ The domain language of this app. Use these words in code, docs, and reviews.
 ## Uploads
 
 **Upload**:
-One promise by a client to place one file at one key of a bucket. It is `pending` until it becomes `completed`, `rejected` or `expired`.
+One promise by a client to place one file at one key of a bucket. It is `pending` until it becomes `completed`, `rejected` or `expired`. An import creates one that is `completed` from the start.
 _Avoid_: transfer, asset
 
 **Cancelled upload**:
@@ -20,6 +20,10 @@ _Avoid_: removed upload
 Removing the file of a completed upload and all its outputs from the bucket. It is repeated until nothing is left. Only completed uploads have one: deleting the file of a rejected or cancelled upload is part of its checks.
 _Avoid_: cleanup, purge
 
+**Import**:
+Creating an upload for a file that is in the bucket already. The file is verified first, and an import that fails leaves neither an upload nor a change in the bucket.
+_Avoid_: registration, adoption
+
 **Waiting upload**:
 An upload that is `pending`. Limits count these.
 _Avoid_: open upload, active upload
@@ -33,7 +37,7 @@ One piece of the file of a multipart upload, sent with its own presigned URL. Al
 _Avoid_: chunk, segment, block (except for Azure's own API)
 
 **File**:
-The bytes a client stored for an upload, together with what verification learned about them.
+The bytes a client stored for an upload, or that were there before an import, together with what verification learned about them.
 _Avoid_: object, blob (except for the provider's own API)
 
 **Download URL**:
@@ -57,7 +61,7 @@ The ID of the caller's own record of the file. sous-files stores and returns it,
 _Avoid_: reference, foreign ID
 
 **Idempotency key**:
-A value chosen by the caller that identifies one request to create an upload, so repeating the request returns the same upload.
+A value chosen by the caller that identifies one request to create or import an upload, or to process one again. Repeating the request returns the same upload and starts nothing.
 _Avoid_: request ID
 
 **Signal**:
@@ -77,7 +81,7 @@ One look at the bucket for the file of an upload, followed by verification when 
 _Avoid_: poll, scan
 
 **Verification**:
-Comparing a stored file with what the upload promised: size, checksum and content type.
+Comparing a stored file with what the upload promised: size, checksum and content type. An import has promised no size and no checksum.
 _Avoid_: validation (used for requests and configuration)
 
 **Grace period**:
@@ -91,12 +95,20 @@ _Avoid_: revision
 ## Processing
 
 **Recipe**:
-A named list of jobs to run on a completed upload. The content type or the request chooses it when the upload is created; the name `none` means no processing.
+A named list of jobs to run on a completed upload. The content type or the request chooses it when the upload is created; the name `none` means no processing. A later request can run another one, or the same again.
 _Avoid_: pipeline, preset, profile
 
 **Job**:
 One entry of a recipe applied to one upload, such as its thumbnails or a conversion. It is `pending` until it becomes `completed` or `failed`.
 _Avoid_: task, step
+
+**Run**:
+One pass of a recipe over the file of an upload. A later run replaces the jobs that have the same names, with their outputs.
+_Avoid_: reprocessing, version (which a file has)
+
+**Stale output**:
+A file that an earlier run stored and the later one did not replace. It stays in the bucket until the upload is deleted, but no job names it.
+_Avoid_: orphan
 
 **Class**:
 The jobs that share one limit for running ffmpeg: those that make images or only examine a file, or those that make video or audio.
@@ -104,7 +116,7 @@ _Avoid_: queue, type
 
 **Attempt**:
 One try at running a job, counted before the work starts. It is given back when the bucket or the node could not do its part.
-_Avoid_: run, execution
+_Avoid_: run (which is of a whole recipe), execution
 
 **Probe**:
 A job that makes no outputs, and only finds out the media of a file and whether other jobs could use it.

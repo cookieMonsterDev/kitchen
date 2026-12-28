@@ -19,7 +19,7 @@ The folder keeps other users out. The file itself stays readable, because the Do
 
 | Type | Sent when |
 | --- | --- |
-| `upload.completed` | The file is in the bucket and passed verification |
+| `upload.completed` | The file is in the bucket and passed verification, also after an [import](../../reference/api/#import-a-file) |
 | `upload.rejected` | A file arrived but differs from what the upload promised, or you [cancelled](../../reference/api/#delete-an-upload) the upload |
 | `upload.expired` | No file, or not every part of it, arrived before the end of the grace period |
 | `upload.deleted` | The file of a completed upload and all its outputs are gone, after you [deleted the upload](../../reference/api/#delete-an-upload) |
@@ -27,7 +27,7 @@ The folder keeps other users out. The file itself stays readable, because the Do
 | `job.failed` | A job failed and is not tried again by itself |
 | `file.ready` | All jobs of the file have ended, whether they completed or failed. Without jobs this comes right after `upload.completed` |
 
-An API that only needs the finished file can wait for `file.ready` and ignore the job events. After a [retried job](../../reference/api/#retry-a-job), its event and `file.ready` are sent again.
+An API that only needs the finished file can wait for `file.ready` and ignore the job events. After a [retried job](../../reference/api/#retry-a-job), its event and `file.ready` are sent again. The same happens when you [process the file again](../../reference/api/#process-a-file-again). `file.ready` then comes when no job of the upload is left to run, and has all of them, also those of earlier recipes. The IDs of its `jobs` tell whether it is about the new ones.
 
 An upload can still complete after it expired, when its file is found later. This needs a [request for a check](../../reference/api/#ask-for-a-check) or a [bucket event](../bucket-events/), because an expired upload is no longer checked by itself. Treat `upload.expired` as "no file so far", and `upload.completed` as final until you delete the upload.
 
@@ -68,7 +68,7 @@ Answer `2xx` to types you do not know and ignore fields you do not know. Both ma
 
 - `timestamp` is when the event happened. The number of digits after the second varies, so compare it as a time, not as text.
 - `external_id` is the ID of [your own record](../../reference/api/#link-it-to-your-own-record), or `null`. It, `metadata` and `owner` are what the upload was created with. An earlier try, and uploads of other API keys, can have the same `external_id`, so compare `upload.id` too.
-- `recipe` is the [recipe](../processing/#recipes) that runs on the file, or `null`.
+- `recipe` is the [recipe](../processing/#recipes) that runs on the file, or `null`. After a request to process the file again, it is the one of that request.
 - `checksum_sha256` is base64, or `null` when it is not known.
 - `version` identifies the exact bytes that were verified. `version_id` is `null` in a bucket without versioning.
 - `media` has the dimensions, duration and codecs of the file once a job has examined it, and is `null` before. If you need them but no other files, use a [`probe`](../processing/#only-examine-files).
@@ -140,7 +140,7 @@ A failed job has no outputs and gives the reason. [Processing](../processing/#fa
 }
 ```
 
-`file.ready` has all jobs of the upload instead, in the order of the recipe. The list is empty when there are none:
+`file.ready` has all jobs of the upload instead, in the order of the recipe. Jobs of a [later recipe](../../reference/api/#process-a-file-again) come after the others. The list is empty when there are none:
 
 ```json
 {

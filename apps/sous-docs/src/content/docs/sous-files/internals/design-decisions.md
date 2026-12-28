@@ -98,7 +98,25 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Clocks must be synchronized.** URLs, leases and schedules are times. The machine needs NTP, because the provider checks the times too; a few seconds of difference do no harm.
 
-**Records are kept forever.** Idempotency keys and events stay valid without a time limit. Deleting old rows is not implemented.
+**Records are kept forever.** Idempotency keys and events stay valid without a time limit. Deleting old rows is not implemented. Only a new run of a recipe [replaces rows](#files-that-are-processed-again), those of its jobs.
+
+### Imports
+
+**An import is recorded only when its file has been verified, as a completed upload.** Until then nothing exists that a node could act on. An upload that waits for its file would be rejected by the next check if the file did not fit, and then deleted, also by an older node that knows nothing about imports. A new status could not prevent that either, because older nodes fail on it. The request therefore does all the work while the client waits, and one transaction stores the upload, its jobs and its events. After a crash, or when the client loses the answer, there is either nothing or a completed upload, and the same request finds out which.
+
+**An import only reads the bucket.** It asks for the properties and the first 512 bytes of the file, and for a list of what is under `<key>.outputs/`. The tests check that a bucket sees nothing but reads, whatever fails.
+
+**Whether another upload has the key is decided first, without the bucket.** Otherwise the answer would tell an API key about the file of another one, or advise it to move away the outputs of an upload. The transaction decides it again. When an import is refused for another reason, the database is asked once more, because the same request may have succeeded in the meantime, and its jobs have stored outputs.
+
+**A file with something under its `<key>.outputs/` is refused.** Jobs would overwrite these files, and a deletion of the upload would remove them, although nobody has said that they belong to it. The price is one more request for each import.
+
+**The key passes to an import like to a new upload, except when the bucket kept a rejected file.** That file still belongs to its upload. An import by another API key would get download URLs for it, and the owner could no longer delete it. Only after the owner has deleted it can another file at the key be imported. In all other cases the import cancels the second deletion of a rejected upload, so no other upload can delete the file later. A file that is stored at the key of a rejected upload before its import can still be deleted by that second deletion. The imported file may therefore be one that the client of the rejected upload stored again, which is accepted, because after a refused import the second deletion would also delete a file that your backend itself put there.
+
+**A type that says nothing is not compared.** Many tools store files as `application/octet-stream`, and S3 itself uses `binary/octet-stream`. Others store something like `png`. A comparison would keep such files out for good, because sous-files does not change the type of a stored file. The caller has to name the type, and the first bytes must not contradict it. An invalid type with a `/` is still compared: a browser would run a file stored as `image/png,text/html` as a page.
+
+**An imported file is deleted a second time only if an earlier upload had its key.** The second deletion is for a presigned URL that still works, and an import has none. The end of its grace period is therefore recorded as long past, which an older node understands too. When the key comes from a rejected upload, its URL may still work, and the import has cancelled its second deletion. The import then takes over the end of that grace period. It is only looked at after a request to delete the import, because a completed upload is in no queue.
+
+**Imports have no limit of their own.** One is a few short requests to the bucket, like a new upload, and never reads a whole file. The [rate limit](../../reference/configuration/#api-keys) of the API key, its share of the places of a node and the limit of 30 seconds for each request hold for both. They do not count as waiting uploads, because nothing waits.
 
 ### Deletions
 
@@ -120,7 +138,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 ### Downloads
 
-**sous-files signs downloads only for its own uploads.** An endpoint for any bucket and key would also sign files that were never verified, that were rejected but kept, or that belong to another API key. Files that were stored without sous-files need a signer of their own.
+**sous-files signs downloads only for its own uploads.** An endpoint for any bucket and key would also sign files that were never verified, that were rejected but kept, or that belong to another API key. Files that were stored without sous-files must be [imported](#imports) first.
 
 **An output must be recorded.** Its key is compared with those in the database, and nothing is derived from its beginning. Under `<key>.outputs/` there can also be files of a failed attempt, and in a URL `cat.png.outputs/../dog.png` means `dog.png`. The segments of a stream are not recorded, so they get no URLs. A URL for each would be no help either, because a player finds them through the playlist.
 
@@ -191,6 +209,20 @@ Choices that are not obvious from the code, with the reason for each.
 **A probe is a job like the others.** Its attempts, events and retries are the same, and only the outputs are missing. It takes the slots of the jobs that make images, because it decodes as little as they do and should not wait for an encoder.
 
 **A probe refuses what other jobs would refuse.** An app can then use it to decide about a file. For a video or audio file it therefore has the limits of a conversion, although it does not need them. A GIF is the exception: it has the limits of an image, and is mostly shown as one, so its conversion to video can still fail. ffprobe reads little more than the headers of such files and of HEIC and AVIF images, so a probe also decodes one picture or, without a picture, a little sound. Decoding everything would take minutes for a long video, and keep the slot from other jobs. One readable picture or sound is enough, because a recording can start with something unreadable, such as pictures before the first key frame. The price is that a video without any key frame is decoded until its end or the time limit.
+
+### Files that are processed again
+
+**A new run replaces the job of the same name and uses its folder again.** The URLs of the outputs then stay the same, which is what an app with thousands of stored URLs needs. A folder for each run would need a rule for when the old one is deleted. The price is that a [CDN may serve old files](../../guides/processing/#process-files-again).
+
+**A job that has not ended is never replaced.** Two runs would write into one folder at the same time, and the files that remain could be a mix of both. Waiting in the database instead would need a second state for a job, which older nodes do not know. One gap remains, as for [deletions](#deletions): a node that has lost the database, but not the bucket, may still store files of a run that another node has ended since.
+
+**The new job is a new row with an ID of its own.** A node records a result by the ID of the job and its lease, so a result of the old run can never appear in the new one. A receiver of webhooks can tell the runs apart too. The old result is gone from the database, but the events about it remain.
+
+**Files that the new run does not make stay in the bucket.** Deleting them would break URLs that are still in use, and sous-files does not know them all: only the playlists of a stream are recorded. The deletion of the upload finds them [by listing the bucket](#deletions).
+
+**`file.ready` is about the upload, not about a run.** A receiver can therefore replace what it knows with the latest event, and needs no rule for runs.
+
+**The requests have a table of their own for their `Idempotency-Key`.** One upload can be processed many times, so the key cannot be in its row. An older node never reads the table. It does not know the endpoint and answers `404`, and runs the new jobs like all others, because their rows are no different.
 
 ## Images
 

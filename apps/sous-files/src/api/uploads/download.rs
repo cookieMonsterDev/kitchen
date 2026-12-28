@@ -11,7 +11,9 @@ use jiff::Timestamp;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
-use super::{current_second, no_such_upload, permitted_bucket, request::is_content_type};
+use super::{
+    current_second, no_such_upload, not_completed, permitted_bucket, request::is_content_type,
+};
 use crate::{
     api::{Api, error::ApiError, id::Id},
     config::ApiKey,
@@ -73,8 +75,7 @@ pub async fn download(
     // The configuration of the API key can have changed since it created the upload.
     let bucket = permitted_bucket(&api, &api_key, &upload.bucket, &upload.key)?;
     if upload.status != UploadStatus::Completed {
-        return Err(ApiError::conflict(
-            "upload_not_completed",
+        return Err(not_completed(
             "only the files of a completed upload can be downloaded",
         ));
     }

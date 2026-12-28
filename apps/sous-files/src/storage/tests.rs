@@ -44,7 +44,11 @@ fn tells_an_unreadable_file_from_a_failure() {
             code: Some(code.to_owned()),
         })
     };
-    for code in ["BlobArchived", "BlobUsesCustomerSpecifiedEncryption"] {
+    for code in [
+        "BlobArchived",
+        "BlobUsesCustomerSpecifiedEncryption",
+        "InvalidObjectState",
+    ] {
         assert!(matches!(error(code), StorageError::Unreadable), "{code}");
     }
     let unavailable = error("AccountBeingCreated");
