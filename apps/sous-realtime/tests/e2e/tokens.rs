@@ -1,11 +1,11 @@
 //! Clients that connect and subscribe with tokens.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::time::sleep;
 
-use crate::support::{Client, Server, ServerConfig, seconds_from_now, token};
+use crate::support::{Client, Server, ServerConfig, seconds_from_now, start_what_ends_soon, token};
 
 /// Only tokens open anything there.
 async fn closed_server() -> Server {
@@ -204,26 +204,35 @@ async fn a_token_for_something_else_ends_the_connection() {
 async fn what_is_not_refreshed_ends() {
     let config = ServerConfig::new().set("PING_INTERVAL_SECONDS", 60);
     let server = config.set("NAMESPACES", "[default]\n[chat]").start().await;
-    let soon = json!({ "exp": seconds_from_now(2) });
-    let claims = json!({ "sub": "42", "exp": seconds_from_now(2) });
-    let connect = json!({ "token": token(&claims) });
-    let (mut expiring, _) = Client::connect_with(server.address(), connect).await;
     let mut client = Client::connect_as(server.address(), "42").await;
-    client
-        .result("subscribe", channel_token("news", soon))
-        .await;
     let forever = channel_token("chat:1", json!({}));
     client.result("subscribe", forever).await;
+    let (mut expiring, end) = start_what_ends_soon(async |exp| {
+        let mut expiring = Client::open(server.address()).await;
+        let claims = json!({ "sub": "42", "exp": exp });
+        let connect = json!({ "token": token(&claims) });
+        expiring.try_result("connect", connect).await?;
+        let request = channel_token("news", json!({ "exp": exp }));
+        client.try_result("subscribe", request).await?;
+        Ok((expiring, exp))
+    })
+    .await;
 
     // Clients get 25 seconds to refresh what has expired.
-    let start = Instant::now();
+    let is_in_time = || (end + 25..end + 30).contains(&seconds_from_now(0));
     sleep(Duration::from_secs(20)).await;
-    let push = client.push().await;
-    let reason = json!({ "code": 2501, "reason": "subscription expired" });
-    assert_eq!(push, json!({ "channel": "news", "unsubscribe": reason }));
-    let expected = (3005, "connection expired".to_owned());
-    assert_eq!(expiring.closed().await, expected);
-    assert!((23..30).contains(&start.elapsed().as_secs()));
+    let subscription = async {
+        let push = client.push().await;
+        assert!(is_in_time());
+        let reason = json!({ "code": 2501, "reason": "subscription expired" });
+        assert_eq!(push, json!({ "channel": "news", "unsubscribe": reason }));
+    };
+    let connection = async {
+        let expected = (3005, "connection expired".to_owned());
+        assert_eq!(expiring.closed().await, expected);
+        assert!(is_in_time());
+    };
+    tokio::join!(subscription, connection);
     server.publish("chat:1", 1).await;
     assert_eq!(client.publication().await.0, "chat:1");
 }

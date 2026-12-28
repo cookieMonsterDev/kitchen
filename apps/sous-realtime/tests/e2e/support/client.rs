@@ -87,6 +87,15 @@ impl Client {
         reply[method].take()
     }
 
+    /// Sends a command, and returns its result or the code of the error.
+    pub async fn try_result(&mut self, method: &str, request: Value) -> Result<Value, u64> {
+        let mut reply = self.call(method, request).await;
+        match reply["error"]["code"].as_u64() {
+            Some(code) => Err(code),
+            None => Ok(reply[method].take()),
+        }
+    }
+
     /// Sends a command that must fail, and returns the code of the error.
     pub async fn error(&mut self, method: &str, request: Value) -> u64 {
         let reply = self.call(method, request).await;
@@ -97,11 +106,8 @@ impl Client {
     /// Calls an RPC method. Returns its data, or the code of the error.
     pub async fn rpc(&mut self, method: &str, data: Value) -> Result<Value, u64> {
         let request = json!({ "method": method, "data": data });
-        let mut reply = self.call("rpc", request).await;
-        match reply["error"]["code"].as_u64() {
-            Some(code) => Err(code),
-            None => Ok(reply["rpc"]["data"].take()),
-        }
+        let mut result = self.try_result("rpc", request).await?;
+        Ok(result["data"].take())
     }
 
     pub async fn send(&mut self, command: Value) {

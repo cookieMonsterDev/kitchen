@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::support::{
-    Client, Server, ServerConfig, StreamClient, seconds_from_now, serve, token, wait_until,
+    Client, Server, ServerConfig, StreamClient, seconds_from_now, serve, start_what_ends_soon,
+    token, wait_until,
 };
 
 const NAMESPACES: &str = "[default]
@@ -390,18 +391,22 @@ async fn an_order_to_unsubscribe_counts_while_the_subscription_ends() {
     );
     let server = config.start().await;
     for is_server_side in [false, true] {
-        let expire_at = seconds_from_now(1);
-        let mut claims = json!({ "sub": "42" });
-        if is_server_side {
-            claims["subs"] = json!({ "news": { "expire_at": expire_at } });
-        }
-        let connect = json!({ "token": token(&claims) });
-        let (mut client, _) = Client::connect_with(server.address(), connect).await;
-        if !is_server_side {
-            let claims = json!({ "sub": "42", "channel": "news", "expire_at": expire_at });
-            let request = json!({ "channel": "news", "token": token(&claims) });
-            client.result("subscribe", request).await;
-        }
+        let mut client = start_what_ends_soon(async |expire_at| {
+            let mut claims = json!({ "sub": "42" });
+            if is_server_side {
+                claims["subs"] = json!({ "news": { "expire_at": expire_at } });
+            }
+            let mut client = Client::open(server.address()).await;
+            let connect = json!({ "token": token(&claims) });
+            client.try_result("connect", connect).await?;
+            if !is_server_side {
+                let claims = json!({ "sub": "42", "channel": "news", "expire_at": expire_at });
+                let request = json!({ "channel": "news", "token": token(&claims) });
+                client.try_result("subscribe", request).await?;
+            }
+            Ok(client)
+        })
+        .await;
         question.notified().await;
         let request = json!({ "user": "42", "channel": "news" });
         server.result("unsubscribe", request).await;
