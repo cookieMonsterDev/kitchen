@@ -3,9 +3,12 @@ use std::{
     fmt::Display,
     fs::{self, File},
     io::Write,
-    net::TcpListener,
+    net::{TcpListener, UdpSocket},
     process::{Child, Command, ExitStatus, Output, Stdio},
-    sync::atomic::{AtomicU16, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicU16, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -413,8 +416,9 @@ fn server_command(
     command
 }
 
+/// Has the process ID, because an interrupted run can leave a container that holds no port.
 fn container_name(port: u16) -> String {
-    format!("sous-files-e2e-{port}")
+    format!("sous-files-e2e-{}-{port}", std::process::id())
 }
 
 fn api_key_secret(name: &str) -> String {
@@ -428,17 +432,22 @@ fn toml(tables: &BTreeMap<String, String>) -> String {
     tables.collect()
 }
 
-/// A port that no other test of this process gets. Ports that the system assigns to
-/// receivers and outgoing connections start above this range.
+/// A port that no other test of sous-files gets, also when several runs share the machine. Ports
+/// that the system assigns to receivers and outgoing connections start above all of these.
 fn free_port() -> u16 {
-    const FIRST: u16 = 10_000;
-    const COUNT: u16 = 20_000;
+    const COUNT: u16 = 1_000;
+    /// Claims a range for this process until it ends, by its first port. The claim is for UDP, so
+    /// that a server can still use the port.
+    static RANGE: LazyLock<UdpSocket> = LazyLock::new(|| {
+        (10_000..30_000)
+            .step_by(COUNT.into())
+            .find_map(|first| UdpSocket::bind(("127.0.0.1", first)).ok())
+            .expect("other test runs have all the ports")
+    });
     static USED: AtomicU16 = AtomicU16::new(0);
-    // Test runs at the same time start at different ports.
-    let offset = (std::process::id() % 200) as u16 * 100;
+    let first = RANGE.local_addr().unwrap().port();
     loop {
-        let number = USED.fetch_add(1, Ordering::Relaxed);
-        let port = FIRST + (offset + number) % COUNT;
+        let port = first + USED.fetch_add(1, Ordering::Relaxed) % COUNT;
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
             return port;
         }

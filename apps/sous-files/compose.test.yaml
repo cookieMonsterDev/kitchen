@@ -1,4 +1,7 @@
 # Services for the ignored tests. scripts/test-e2e.sh starts and stops them.
+#
+# Their ports on the host are below 32768, because Linux gives higher ones to outgoing connections,
+# and above 29999, because the servers under test use lower ones.
 name: sous-files-test
 
 services:
@@ -11,7 +14,7 @@ services:
       AWS_SECRET_ACCESS_KEY: test-secret
       S3_BUCKET: files
     ports:
-      - "127.0.0.1:58333:8333"
+      - "127.0.0.1:31833:8333"
     tmpfs:
       - /data
     healthcheck:
@@ -32,7 +35,7 @@ services:
       - source: garage
         target: /etc/garage.toml
     ports:
-      - "127.0.0.1:53900:3900"
+      - "127.0.0.1:31839:3900"
 
   # Azure Blob Storage. The account and its key are the ones that Azurite documents.
   azurite:
@@ -54,7 +57,7 @@ services:
       start_period: 30s
       start_interval: 500ms
     ports:
-      - "127.0.0.1:50000:10000"
+      - "127.0.0.1:31810:10000"
     tmpfs:
       - /data
 
@@ -66,7 +69,7 @@ services:
     environment:
       POSTGRES_PASSWORD: test-database-password
     ports:
-      - "127.0.0.1:55432:5432"
+      - "127.0.0.1:31854:5432"
     tmpfs:
       - /var/lib/postgresql
     healthcheck:

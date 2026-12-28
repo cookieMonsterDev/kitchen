@@ -248,11 +248,11 @@ pub mod live {
     use super::*;
 
     pub fn seaweedfs() -> Bucket {
-        bucket(Provider::Seaweedfs, "http://127.0.0.1:58333")
+        bucket(Provider::Seaweedfs, "http://127.0.0.1:31833")
     }
 
     pub fn garage() -> Bucket {
-        let mut bucket = bucket(Provider::Garage, "http://127.0.0.1:53900");
+        let mut bucket = bucket(Provider::Garage, "http://127.0.0.1:31839");
         bucket.config.region = "garage".to_owned();
         bucket.config.access_key_id = "GK000000000000000000000000".to_owned();
         bucket.config.secret_access_key = Secret::new("1".repeat(64));
@@ -262,7 +262,7 @@ pub mod live {
     pub fn azurite() -> Bucket {
         const ACCOUNT_KEY: &str = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/\
                                    K1SZFPTOtr/KBHBeksoGMGw==";
-        let endpoint = "http://127.0.0.1:50000/devstoreaccount1";
+        let endpoint = "http://127.0.0.1:31810/devstoreaccount1";
         let mut bucket = bucket(Provider::Azure, endpoint);
         bucket.config.access_key_id = "devstoreaccount1".to_owned();
         bucket.config.secret_access_key = Secret::new(ACCOUNT_KEY);

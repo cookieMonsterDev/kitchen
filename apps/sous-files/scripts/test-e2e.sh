@@ -24,7 +24,7 @@ while [ $# -gt 0 ]; do
         ;;
     --postgres)
         export COMPOSE_PROFILES=postgres
-        export TEST_DATABASE_URL=postgres://postgres:test-database-password@127.0.0.1:55432
+        export TEST_DATABASE_URL=postgres://postgres:test-database-password@127.0.0.1:31854
         ;;
     *) break ;;
     esac
