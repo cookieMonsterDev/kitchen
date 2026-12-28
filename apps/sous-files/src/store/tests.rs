@@ -255,6 +255,27 @@ async fn opens_a_new_database_from_several_nodes_at_once() {
     }
 }
 
+/// Each migration is committed on its own, so the next start goes on where this one failed.
+#[tokio::test]
+async fn keeps_the_migrations_before_one_that_fails() {
+    let database = TestDatabase::new();
+    database.migrate_to(1).await;
+    let mut connection = database.connect().await;
+    // The third migration creates it.
+    let index = "CREATE INDEX events_api_key_queue ON events (id)";
+    connection.execute(index).await.unwrap();
+    let failed = database.try_open().await.err().unwrap();
+    assert!(matches!(failed, StoreError::Migration(_)), "{failed}");
+    let applied = "SELECT version FROM _sqlx_migrations ORDER BY version";
+    let applied = sqlx::query_scalar::<_, i64>(applied);
+    assert_eq!(applied.fetch_all(&mut connection).await.unwrap(), [1, 2]);
+
+    let index = "DROP INDEX events_api_key_queue";
+    connection.execute(index).await.unwrap();
+    let store = database.open().await;
+    create(&store, &new_upload("a.png")).await;
+}
+
 #[tokio::test]
 async fn opens_after_a_newer_version_migrated() {
     let database = TestDatabase::new();

@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use kitchen_config::Secret;
-use sqlx::{AnyConnection, Connection, Postgres, migrate::MigrateDatabase};
+use sqlx::{
+    AnyConnection, Connection, Postgres, any::install_default_drivers, migrate::MigrateDatabase,
+};
 use tempfile::TempDir;
 use tokio::sync::OnceCell;
 use url::Url;
@@ -48,8 +50,22 @@ impl TestDatabase {
 
     /// Every call gives another node.
     pub async fn open(&self) -> Store {
+        self.try_open().await.unwrap()
+    }
+
+    pub async fn try_open(&self) -> Result<Store, StoreError> {
         self.is_created.get_or_init(|| self.create()).await;
-        Store::open(&self.config).await.unwrap()
+        Store::open(&self.config).await
+    }
+
+    /// Prepares the database like a version whose last migration is this one.
+    pub async fn migrate_to(&self, version: i64) {
+        // Otherwise done by the first store.
+        install_default_drivers();
+        self.is_created.get_or_init(|| self.create()).await;
+        let (engine, _) = Engine::of(&self.config).unwrap();
+        let (migrator, mut connection) = (engine.migrator(), self.connect().await);
+        migrator.run_to(version, &mut connection).await.unwrap();
     }
 
     /// A connection next to those of the nodes.
