@@ -1,6 +1,6 @@
 -- The presence of a channel has a field for each client. Its value is 1 or 0 for whether others learn
--- when the client leaves, the length of the ID of the user, a colon, that ID, and what others see of
--- the client.
+-- when the client leaves, the length of the ID of the user in bytes, a colon, that ID, and what others
+-- see of the client. `info` in `presence.rs` reads it too.
 local function users_of(channel)
   return prefix .. ':users:' .. channel
 end

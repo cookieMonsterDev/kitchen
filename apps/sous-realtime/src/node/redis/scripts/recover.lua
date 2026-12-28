@@ -13,9 +13,9 @@ end
 if since == offset then
   return { epoch, offset, 1, {} }
 end
-trim(history, offset, tonumber(history_ttl))
+local size = trim(history, offset, tonumber(history_ttl))
 max_bytes = tonumber(max_bytes)
-local missed, bytes = read(history, 'XRANGE', id(since + 1), '+', offset - since, max_bytes)
+local missed, bytes = read(history, 'XRANGE', id(since + 1), '+', offset - since, max_bytes, size)
 if #missed ~= 2 * (offset - since) or bytes > max_bytes then
   return { epoch, offset, 0, {} }
 end

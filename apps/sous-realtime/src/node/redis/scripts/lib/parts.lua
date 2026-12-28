@@ -21,9 +21,9 @@ local function nodes_of(thing)
   return redis.call('SMEMBERS', prefix .. ':parts:' .. thing)
 end
 
--- Whether another node has this field for the thing.
-local function is_elsewhere(thing, node, field)
-  for _, other in ipairs(nodes_of(thing)) do
+-- Whether another one of these nodes has this field for the thing.
+local function is_elsewhere(nodes_there, thing, node, field)
+  for _, other in ipairs(nodes_there) do
     if other ~= node and redis.call('HEXISTS', part_of(thing, other), field) == 1 then
       return true
     end

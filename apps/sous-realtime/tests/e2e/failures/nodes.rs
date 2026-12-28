@@ -10,7 +10,7 @@ use futures_util::future::join_all;
 use serde_json::json;
 use tokio::{join, task::spawn_blocking, time::sleep};
 
-use super::{GIVE_UP_TIME, Seen, config, present, two_nodes, visit, wait_until_ready};
+use super::{GIVE_UP_TIME, Seen, config, present, text, two_nodes, visit, wait_until_ready};
 use crate::support::{
     Client, Event, Reader, Redis, WebhookBackend, publish_numbers, seconds_from_now, serve,
     wait_until,
@@ -58,6 +58,48 @@ async fn nobody_stays_when_their_node_was_killed() {
     let info = first.result("info", json!({})).await;
     assert_eq!(info["nodes"].as_array().unwrap().len(), 1);
     first.result("channels", json!({})).await;
+}
+
+/// There can be more of them than another node clears up at once. They also come together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
+async fn all_who_went_with_their_node_leave_their_channel() {
+    const CLIENTS: usize = 250;
+    const USERS: usize = 50;
+    let redis = Redis::start().await;
+    let (first, second) = two_nodes(&redis.url()).await;
+    let stats = async || {
+        let request = json!({ "channel": "room:1" });
+        first.result("presence_stats", request).await
+    };
+    let clients = (0..CLIENTS).map(async |number| {
+        let user = format!("robot{}", number % USERS);
+        let mut client = Client::connect_as(second.address(), &user).await;
+        client.subscribe("room:1").await;
+        client
+    });
+    let _clients = join_all(clients).await;
+    let of_all = json!({ "num_clients": CLIENTS, "num_users": USERS });
+    assert_eq!(stats().await, of_all);
+    let mut expected = present(&first).await;
+    assert_eq!(expected.len(), CLIENTS);
+
+    let mut observer = Client::connect_as(first.address(), "ann").await;
+    observer.patience = GIVE_UP_TIME;
+    observer.subscribe("room:1").await;
+    assert!(observer.push().await["join"].is_object(), "its own join");
+    second.kill();
+    let mut left = Vec::new();
+    while left.len() < CLIENTS {
+        let push = observer.push().await;
+        left.push(text(&push["leave"]["info"]["client"]));
+    }
+    expected.sort();
+    left.sort();
+    assert_eq!(left, expected);
+    let of_observer = json!({ "num_clients": 1, "num_users": 1 });
+    assert_eq!(stats().await, of_observer);
+    assert_eq!(present(&first).await.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

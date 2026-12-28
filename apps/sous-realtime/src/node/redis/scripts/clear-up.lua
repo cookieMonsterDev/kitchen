@@ -18,9 +18,10 @@ while left > 0 do
   if #fields == 0 then
     redis.call('SREM', prefix .. ':holds:' .. node, thing)
   elseif kind == 'p' then
+    local nodes_there = nodes_of(thing)
     for _, client in ipairs(fields) do
       local announces, info = exit(name, node, client)
-      if announces and not is_elsewhere(thing, node, client) then
+      if announces and not is_elsewhere(nodes_there, thing, node, client) then
         send('c:' .. name, 'l 0  ', info)
       end
     end
@@ -30,7 +31,7 @@ while left > 0 do
       changes[#changes + 1] = field
       changes[#changes + 1] = ''
     end
-    act(name, node, changes)
+    act(name, node, cjson.encode(changes))
   elseif kind == 's' then
     set_status(name, node, names, ARGV[3], '', '', math.floor(last_sign / 1000))
   elseif kind == 'o' then

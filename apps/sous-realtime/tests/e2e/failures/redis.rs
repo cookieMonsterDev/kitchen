@@ -812,6 +812,106 @@ async fn who_is_hidden_stays_so_when_redis_needs_memory() {
     assert_eq!(is_hidden, [true, false]);
 }
 
+/// Otherwise a backend that asks again and again would keep users for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
+async fn to_ask_for_a_status_does_not_prolong_it() {
+    const TIME_LEFT: i64 = 1000;
+    let redis = Redis::start().await;
+    let config = config().on_one_node().with_redis(&redis.url());
+    let server = config.start().await;
+    let update = json!({ "id": "ann", "hidden": false });
+    server.result("status_update", update).await;
+    let keys: Vec<String> = redis.command("KEYS *:status:ann").await;
+    let [key] = &*keys else { panic!("{keys:?}") };
+    let has_changed: bool = redis.command(&format!("EXPIRE {key} {TIME_LEFT}")).await;
+    assert!(has_changed);
+    assert_eq!(status(&server).await, "offline");
+    let time_left: i64 = redis.command(&format!("TTL {key}")).await;
+    assert!((1..=TIME_LEFT).contains(&time_left), "{time_left}");
+}
+
+/// During an update of the nodes, some can have another list, in which another status comes first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
+async fn watchers_learn_the_status_that_the_backend_gets_from_their_node() {
+    let redis = Redis::start().await;
+    let old = config().on_one_node().with_redis(&redis.url());
+    let new = old.clone().set("STATUSES", "away,online");
+    let (old, new) = join!(old.start(), new.start());
+    let mut watcher = Client::connect(new.address()).await;
+    let request = json!({ "channel": "status", "data": { "ids": ["ann"] } });
+    watcher.result("subscribe", request).await;
+    let mut news = async || watcher.publication().await.1["ann"]["status"].take();
+
+    let _away = Client::connect_as(new.address(), "ann").await;
+    assert_eq!(news().await, "away");
+    let mut online = Client::connect_as(old.address(), "ann").await;
+    let request = json!({ "status": "online" });
+    online.rpc("status:set", request).await.unwrap();
+    assert_eq!(news().await, "online");
+
+    assert_eq!(status(&new).await, "away");
+    assert_eq!(news().await, "away");
+}
+
+/// So many that a node writes them in several parts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs TEST_REDIS_IMAGE"]
+async fn many_clients_can_leave_while_others_enter() {
+    const LEAVING: usize = 400;
+    const ENTERING: usize = 400;
+    const USERS: usize = 50;
+    let redis = Redis::start().await;
+    let config = config().on_one_node().with_redis(&redis.url());
+    let namespaces = "[room]
+        subscribe = \"everyone\"
+        presence = true";
+    let server = config.set("NAMESPACES", namespaces).start().await;
+    let connect = async |number: usize| {
+        let claims = json!({ "sub": format!("robot{}", number % USERS) });
+        let connect = json!({ "token": token(&claims) });
+        let (client, result) = Client::connect_with(server.address(), connect).await;
+        (client, result["client"].as_str().unwrap().to_owned())
+    };
+    // The node goes on to listen to the channel for this one.
+    let (mut staying, id) = connect(0).await;
+    staying.subscribe("room:1").await;
+    let mut leaving = join_all((0..LEAVING).map(connect)).await;
+    join_all(
+        leaving
+            .iter_mut()
+            .map(|(client, _)| client.subscribe("room:1")),
+    )
+    .await;
+    let mut entering = join_all((0..ENTERING).map(connect)).await;
+
+    // Meanwhile the node collects what has changed.
+    redis.command::<()>("CLIENT PAUSE 1500").await;
+    let leave = leaving.iter_mut().map(async |(client, _)| {
+        let request = json!({ "channel": "room:1" });
+        client.result("unsubscribe", request).await;
+    });
+    let enter = entering
+        .iter_mut()
+        .map(|(client, _)| client.subscribe("room:1"));
+    join!(join_all(leave), join_all(enter));
+
+    let ids = entering.iter().map(|(_, id)| id.clone());
+    let mut expected: Vec<_> = ids.chain([id]).collect();
+    expected.sort();
+    wait_until("only those who have not left are there", async || {
+        let mut present = present(&server).await;
+        present.sort();
+        present == expected
+    })
+    .await;
+    let request = json!({ "channel": "room:1" });
+    let stats = server.result("presence_stats", request).await;
+    let expected = json!({ "num_clients": ENTERING + 1, "num_users": USERS });
+    assert_eq!(stats, expected);
+}
+
 /// Joins are not in the history, so nobody else could tell that some are missing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs TEST_REDIS_IMAGE"]
