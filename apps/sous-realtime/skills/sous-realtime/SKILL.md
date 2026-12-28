@@ -14,7 +14,7 @@ metadata:
     clients, activity and hosting skills.
   type: core
   library: 'sous-realtime'
-  library_version: '0.1.0'
+  library_version: '1.0.0'
 sources:
   - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-realtime/start/introduction.md'
   - 'cookieMonsterDev/kitchen:apps/sous-realtime/GLOSSARY.md'
