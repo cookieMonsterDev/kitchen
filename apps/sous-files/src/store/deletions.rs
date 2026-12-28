@@ -78,7 +78,7 @@ impl Store {
         event: UploadEvent,
     ) -> Result<Option<DeletedUpload>, StoreError> {
         let ids = (api_key_id.to_owned(), id.to_owned());
-        let (deleted, wanted) = self
+        let (deleted, wanted, has_event) = self
             .writer
             .run(ids, move |(api_key_id, id), connection| {
                 Box::pin(delete_upload(
@@ -90,8 +90,11 @@ impl Store {
                 ))
             })
             .await?;
-        for worker in wanted {
+        if let Some(worker) = wanted {
             self.wake(&worker);
+        }
+        if has_event {
+            self.wake_deliveries(api_key_id);
         }
         Ok(deleted)
     }
@@ -161,9 +164,8 @@ impl Store {
         next_deletion_at: Option<Timestamp>,
         lease_duration: Duration,
     ) -> Result<DeletionEnd, StoreError> {
-        let has_event = event.is_some();
         let input = (lease.clone(), event);
-        let end = self
+        let (end, api_key_id) = self
             .writer
             .run(input, move |(lease, event), connection| {
                 Box::pin(end_deletion(
@@ -175,41 +177,41 @@ impl Store {
                 ))
             })
             .await?;
-        if has_event && end == DeletionEnd::Recorded {
-            self.wake(&Worker::Deliveries);
+        if let Some(api_key_id) = api_key_id {
+            self.wake_deliveries(&api_key_id);
         }
         Ok(end)
     }
 }
 
-/// Also returns the workers that have something to do.
+/// Also returns the worker for the file, if it has something to do, and whether there is an event.
 async fn delete_upload(
     connection: &mut AnyConnection,
     api_key_id: &str,
     id: &str,
     lease_duration: Duration,
     event: UploadEvent,
-) -> sqlx::Result<(Option<DeletedUpload>, Vec<Worker>)> {
+) -> sqlx::Result<(Option<DeletedUpload>, Option<Worker>, bool)> {
     let Some(upload) = find_upload(connection, api_key_id, id).await? else {
-        return Ok((None, vec![]));
+        return Ok((None, None, false));
     };
     if upload.deleted_at.is_some() {
         let is_done = has_no_deletion(connection, &upload).await?;
-        return Ok((Some(DeletedUpload { upload, is_done }), vec![]));
+        return Ok((Some(DeletedUpload { upload, is_done }), None, false));
     }
 
     let now = Timestamp::now();
     let bucket = upload.bucket;
+    let has_event = matches!(upload.status, UploadStatus::Pending | UploadStatus::Expired);
     let (upload, is_done, wanted) = match upload.status {
         UploadStatus::Pending => {
             let upload = cancel(connection, id, DELETE_FILE, now, event).await?;
-            let wanted = vec![Worker::Checks { bucket }, Worker::Deliveries];
-            (upload, false, wanted)
+            (upload, false, Some(Worker::Checks { bucket }))
         }
         UploadStatus::Expired => {
             let changes = "check_requested = 0, due_at = NULL";
             let upload = cancel(connection, id, changes, now, event).await?;
-            (upload, true, vec![Worker::Deliveries])
+            (upload, true, None)
         }
         UploadStatus::Rejected => {
             let query = format!("{DELETE_KEPT_FILE} RETURNING {COLUMNS}");
@@ -222,12 +224,12 @@ async fn delete_upload(
                 (
                     upload_from_row(&row)?,
                     false,
-                    vec![Worker::Checks { bucket }],
+                    Some(Worker::Checks { bucket }),
                 )
             } else {
                 let upload = record_request(connection, id, now).await?;
                 let is_done = has_no_deletion(connection, &upload).await?;
-                (upload, is_done, vec![])
+                (upload, is_done, None)
             }
         }
         UploadStatus::Completed => {
@@ -242,10 +244,11 @@ async fn delete_upload(
             .bind(jobs_end_at.unwrap_or(now).as_millisecond())
             .execute(connection)
             .await?;
-            (upload, false, vec![Worker::Deletions { bucket }])
+            (upload, false, Some(Worker::Deletions { bucket }))
         }
     };
-    Ok((Some(DeletedUpload { upload, is_done }), wanted))
+    let deleted = DeletedUpload { upload, is_done };
+    Ok((Some(deleted), wanted, has_event))
 }
 
 async fn cancel(
@@ -333,21 +336,23 @@ async fn cancel_jobs(
     }))
 }
 
+/// Also returns what [`insert_events`] returns.
 async fn end_deletion(
     connection: &mut AnyConnection,
     lease: &Lease,
     event: Option<&NewEvent>,
     next_deletion_at: Option<Timestamp>,
     lease_duration: Duration,
-) -> sqlx::Result<DeletionEnd> {
+) -> sqlx::Result<(DeletionEnd, Option<String>)> {
     let held = sqlx::query("SELECT id FROM deletions WHERE id = $1 AND lease_token = $2")
         .bind(&lease.id)
         .bind(&lease.token)
         .fetch_optional(&mut *connection)
         .await?;
     if held.is_none() {
-        return Ok(DeletionEnd::LeaseLost);
+        return Ok((DeletionEnd::LeaseLost, None));
     }
+    let mut api_key_id = None;
     if let Some(event) = event {
         // This version starts no job of a deleted upload, but an older node does.
         let now = Timestamp::now();
@@ -359,9 +364,9 @@ async fn end_deletion(
             .bind(&lease.id)
             .execute(connection)
             .await?;
-            return Ok(DeletionEnd::Repeated);
+            return Ok((DeletionEnd::Repeated, None));
         }
-        insert_events(connection, &lease.id, std::slice::from_ref(event)).await?;
+        api_key_id = insert_events(connection, &lease.id, std::slice::from_ref(event)).await?;
     }
     let query = match next_deletion_at {
         Some(at) => sqlx::query(
@@ -373,5 +378,5 @@ async fn end_deletion(
         None => sqlx::query("DELETE FROM deletions WHERE id = $1").bind(&lease.id),
     };
     query.execute(connection).await?;
-    Ok(DeletionEnd::Recorded)
+    Ok((DeletionEnd::Recorded, api_key_id))
 }

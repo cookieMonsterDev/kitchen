@@ -28,6 +28,7 @@ use crate::{
     api::{self, ApiConfig},
     checks,
     config::{BucketConfig, Provider, WebhookConfig},
+    model::DeliveryScope,
     storage::{Bucket, Buckets},
     store::testing::TestDatabase,
     testing::{api_key, bucket_config, lease_keeper, serve, upload_settings},
@@ -253,6 +254,8 @@ impl Journey {
         let shutdown = Shutdown::default();
         let keeper = lease_keeper(&store, &shutdown);
         let webhook = WebhookConfig {
+            name: None,
+            scope: DeliveryScope::All,
             url: format!("{outside_url}/hooks").parse().unwrap(),
             keys: SigningKeys::parse("whsec_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=").unwrap(),
             max_concurrent_deliveries: 1,
@@ -265,7 +268,7 @@ impl Journey {
             telemetry.clone(),
             shutdown.clone(),
         );
-        let deliveries = webhooks::run(keeper, webhook, http, telemetry, shutdown.clone());
+        let deliveries = webhooks::run(keeper, vec![webhook], http, telemetry, shutdown.clone());
         let stop = async {
             while outside.webhooks.lock().unwrap().len() < 2 {
                 tokio::time::sleep(Duration::from_millis(10)).await;

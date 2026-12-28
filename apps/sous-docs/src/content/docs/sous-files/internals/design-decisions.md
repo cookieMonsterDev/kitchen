@@ -10,7 +10,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **SQLite is the default, and PostgreSQL the choice for several machines.** With SQLite the service runs without a database server, but all nodes must be on one machine.
 
-**Each query exists once.** It uses only what both databases understand, and the driver is chosen at startup. What differs is in [`engine.rs`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-files/src/store/engine.rs): how to connect and how to start a transaction. Only the migrations exist twice. The tests run against both.
+**Each query exists once.** It uses only what both databases understand, and the driver is chosen at startup. What differs is in [`engine.rs`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-files/src/store/engine.rs): how to connect and how to start a transaction. Only the migrations and the query for the events of several API keys exist twice. The tests run against both.
 
 **MySQL is not supported.** It has no `RETURNING`, no partial indexes and no `ON CONFLICT`, on which the queues, the held keys and the creation of uploads rely, so it would need its own queries.
 
@@ -39,6 +39,14 @@ Choices that are not obvious from the code, with the reason for each.
 **SQLite keeps its small cache and does not map the file into memory.** The system already caches the file, so neither made requests faster, also with 500,000 uploads. A larger cache exists once for each of the 17 connections, and with a mapped file, a read error of the disk would end the process.
 
 **Older versions accept newer migrations.** During a rolling update an old node may restart after a new one has migrated. Startup therefore ignores migrations it does not know, and each migration must keep the previous version working.
+
+**Events have the API key of their upload, for the queue of each webhook.** A node looks for the events of each API key by an index that begins with it. With 100,000 due events for a webhook that hangs, the worker of another one took its events in 0.02 ms with SQLite and 0.1 ms with PostgreSQL if it had 2 API keys, and in 2 and 7 ms if it had 1200. Looking the API key up in the upload instead reads all that wait for others, which took 60 ms with PostgreSQL. An older node does not know the column, so triggers fill it in for its events.
+
+**The query for the events of several API keys differs between the databases.** It takes the oldest events of all of them together. PostgreSQL would read and sort everything that is due for these API keys, so it gets a limit for each one with `LATERAL`, which SQLite does not have. SQLite stops by itself when an API key has no older event left. One query of plain `UNION`s worked for both, but took 17 and 46 ms with 1200 API keys.
+
+**The index of an API key contains `due_at + 0` instead of `due_at`.** With the plain column, PostgreSQL chose the index of all due events when its statistics were old or most events had the same API key, and read 100,000 events of others in 45 ms. An expression that only one index has leaves it no such choice.
+
+**The migration fills in the API key only of events that are not delivered yet.** Nothing can be written while it runs, and other nodes wait at most 5 seconds for a write. With a million finished and 100,000 waiting events, it took 0.9 seconds with SQLite and a second with PostgreSQL. All events would have taken 3.8 and 7.5 seconds. The finished ones get their API key when they are redelivered.
 
 ## Docker image
 
@@ -275,7 +283,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Nodes ask for due work every 500 ms.** Work that a node creates itself wakes it at once. The interval matters only for work from other nodes and from the schedule.
 
-**Only the worker with new work wakes up.** Each bucket has a worker for its checks, one for its deletions and one for each class of jobs. If all of them woke up whenever any work became due, each would write to the database to look for work, and a node with many buckets would mostly find none. A worker that is already as busy as it may be does not wake up, or ask every 500 ms, until some of its work ends.
+**Only the worker with new work wakes up.** Each bucket has a worker for its checks, one for its deletions and one for each class of jobs, and each webhook has one for its deliveries. If all of them woke up whenever any work became due, each would write to the database to look for work, and a node with many buckets would mostly find none. A worker that is already as busy as it may be does not wake up, or ask every 500 ms, until some of its work ends.
 
 **An outage of the database is one event for the whole node.** Every worker asks for work every 500 ms and fails, so a line for each failure would hide everything else in the log. All workers report to one place instead, which [logs](../../guides/telemetry/#when-the-database-fails) the beginning, a reminder every 5 minutes and the end.
 
@@ -321,13 +329,21 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Deliveries have no order.** Keeping the order would let one failing event block all later ones.
 
+**Each webhook has a worker of its own.** It has its own places for open requests, and looks only for the events of its API keys. With one worker for all, a receiver that hangs would soon take every place, and the events for others would wait behind its own. The price is that each webhook can add as many open requests as the setting allows, and asks the database for work every 500 ms.
+
+**An API key names a webhook, instead of having a URL and secrets.** Several API keys can then share one, as they do while the secret of an API key is replaced, and its signing secrets are rotated in one place.
+
+**The database does not store where an event goes.** The API key of the upload and the configuration decide it for every try. A stored URL would send waiting events to an endpoint that was replaced. A stored name would do the same after an API key has moved to another webhook.
+
+**Events of a removed API key wait once a webhook is named.** Their data belongs to one service, and nothing in the configuration says any more to which. The default webhook could be that of another one. Without named webhooks, there is only one receiver, so it still gets them.
+
 ## Telemetry
 
 **Spans use the OpenTelemetry API directly.** Spans of the `tracing` library would also appear in the JSON logs. Only log messages of sous-files itself are exported, because those of libraries may contain anything. The code that it shares with the other apps of the repository logs nothing, and hands what went wrong to sous-files.
 
 **The waiting work is read every 30 seconds.** OpenTelemetry asks for the value of a gauge in a function that cannot wait for the database, so a node keeps the last numbers for it. Finished work costs nothing, because it is not in the indexes that are read: with a million finished uploads, jobs and events each, a reading for two buckets took 0.1 ms with SQLite and 2 ms with PostgreSQL. With another million of each waiting, it took 83 ms with SQLite, and 0.2 to 0.4 seconds with PostgreSQL. At every 30 seconds, that is little even then, and new enough for the default of one export a minute.
 
-**Work that failed is not in the queue.** Its `due_at` is the time of its next try, so it is not late. A queue then shows one thing, whether the nodes keep up, and its numbers come from the index in which workers look for work. The price is that a bucket that refuses everything leaves its queue empty. The outcomes of checks and jobs show that. Only events have a number for everything that is not done: their tries go on for three days, up to 6 hours apart.
+**Work that failed is not in the queue.** Its `due_at` is the time of its next try, so it is not late. A queue then shows one thing, whether the nodes keep up, and its numbers come from the index in which workers look for work. For the same reason, events that wait for an API key that is not configured are not in it: no worker takes them. The price is that a bucket that refuses everything leaves its queue empty. The outcomes of checks and jobs show that. Only events have a number for everything that is not done: their tries go on for three days, up to 6 hours apart.
 
 **Every node measures every queue, whatever its role.** If only the nodes that do the work reported it, the queue of jobs would disappear together with the last node that runs them. The metrics are gauges, although a size is mostly an up-down counter in OpenTelemetry, because the sum of nodes that share a database means nothing.
 
@@ -337,4 +353,4 @@ Choices that are not obvious from the code, with the reason for each.
 
 ## Configuration
 
-**Problems of the configuration never quote a value**, because it can be a misplaced secret. They name the setting, the line or the entry, and what was expected there. The only names from the setting that they contain are those of buckets, keys, recipes and jobs.
+**Problems of the configuration never quote a value**, because it can be a misplaced secret. They name the setting, the line or the entry, and what was expected there. The only names from the setting that they contain are those of buckets, keys, webhooks, recipes and jobs.

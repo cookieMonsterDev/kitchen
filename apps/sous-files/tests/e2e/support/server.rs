@@ -17,7 +17,7 @@ use tokio::time::sleep;
 
 use super::{
     AZURITE, Bucket, Client, Database, GARAGE, Gate, METADATA_MARKER, PATIENCE, SEAWEEDFS,
-    WEBHOOK_SECRET, WebhookReceiver,
+    WebhookReceiver, webhook_secret_marker,
 };
 
 /// The network that `compose.test.yaml` creates. Its services are reachable there by name.
@@ -65,6 +65,7 @@ pub struct ServerConfig {
     /// TOML tables by name, like `api_keys`.
     buckets: BTreeMap<String, String>,
     api_keys: BTreeMap<String, String>,
+    webhooks: BTreeMap<String, String>,
 }
 
 impl ServerConfig {
@@ -74,6 +75,7 @@ impl ServerConfig {
             variables: BTreeMap::new(),
             buckets: BTreeMap::new(),
             api_keys: BTreeMap::new(),
+            webhooks: BTreeMap::new(),
         };
         let (variable, value) = database.variable();
         config
@@ -81,7 +83,7 @@ impl ServerConfig {
             // The most detailed level, because the output is searched for secrets.
             .set("LOG", "trace")
             .set("WEBHOOK_URL", &receiver.url)
-            .set("WEBHOOK_SECRETS", WEBHOOK_SECRET)
+            .set("WEBHOOK_SECRETS", &receiver.secret)
             .bucket(SEAWEEDFS.alias, &SEAWEEDFS, "")
             .bucket(GARAGE.alias, &GARAGE, "")
             .bucket(AZURITE.alias, &AZURITE, "")
@@ -126,6 +128,14 @@ impl ServerConfig {
         self
     }
 
+    /// Adds a webhook with this name, for the option `webhook` of an API key.
+    pub fn webhook(mut self, name: &str, receiver: &WebhookReceiver) -> Self {
+        let WebhookReceiver { url, secret, .. } = receiver;
+        let entry = format!("url = \"{url}\"\nsecrets = [\"{secret}\"]\n");
+        self.webhooks.insert(name.to_owned(), entry);
+        self
+    }
+
     /// Runs the server until it exits, which it is expected to do soon.
     pub fn run_to_exit(self) -> Output {
         self.spawn().expect_exit(start_patience())
@@ -134,7 +144,11 @@ impl ServerConfig {
     /// Runs the server without waiting until it is ready.
     pub fn spawn(self) -> Server {
         let (buckets, api_keys) = (toml(&self.buckets), toml(&self.api_keys));
-        let config = self.set("BUCKETS", buckets).set("API_KEYS", api_keys);
+        let webhooks = toml(&self.webhooks);
+        let config = self
+            .set("BUCKETS", buckets)
+            .set("API_KEYS", api_keys)
+            .set("WEBHOOKS", webhooks);
         Server::spawn(config.volume.as_deref(), &config.variables)
     }
 
@@ -313,7 +327,6 @@ impl Server {
             assert!(entry.is_ok(), "not a JSON log line: {line}");
         }
 
-        let webhook_secret = WEBHOOK_SECRET.trim_start_matches("whsec_");
         let forbidden = [
             API_KEY_SECRET_PREFIX,
             EVENT_TOKEN,
@@ -321,7 +334,7 @@ impl Server {
             SEAWEEDFS.secret_access_key,
             GARAGE.secret_access_key,
             AZURITE.secret_access_key,
-            webhook_secret,
+            &webhook_secret_marker(),
             DATABASE_PASSWORD,
             "X-Amz-Signature",
             "&sig=",

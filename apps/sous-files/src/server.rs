@@ -14,10 +14,11 @@ use tracing::{info, warn};
 use crate::{
     api::{self, ApiConfig},
     checks,
-    config::{Config, Role},
+    config::{ApiKey, Config, Role, WebhookConfig},
     deletions, http, http_client,
     jobs::{self, Workspace},
     media,
+    model::DeliveryScope,
     storage::{Bucket, Buckets},
     store::Store,
     telemetry::Telemetry,
@@ -64,6 +65,8 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
             .collect(),
     );
     report_missing_buckets(&store, &buckets).await;
+    let deliveries = all_deliveries(&config.webhooks);
+    report_missing_api_keys(&store, &config.api_keys, &deliveries).await;
     let recipes = Arc::new(config.recipes);
     let shutdown = Shutdown::default();
     let keeper = LeaseKeeper {
@@ -84,7 +87,7 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
 
     let mut parts = JoinSet::new();
     // Whatever the role. See "Telemetry" in the design decisions.
-    if let Some(metrics) = telemetry.queue_metrics(&store, buckets.keys()) {
+    if let Some(metrics) = telemetry.queue_metrics(&store, buckets.keys(), deliveries) {
         parts.spawn(metrics.run(shutdown.stop.clone()));
     }
     if config.role != Role::Api {
@@ -120,7 +123,7 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
         ));
         parts.spawn(webhooks::run(
             keeper.clone(),
-            config.webhook,
+            config.webhooks,
             client,
             telemetry.clone(),
             shutdown.clone(),
@@ -169,19 +172,61 @@ async fn report_missing_buckets(store: &Store, buckets: &Buckets) {
     }
 }
 
+/// The events that any webhook gets.
+fn all_deliveries(webhooks: &[WebhookConfig]) -> DeliveryScope {
+    let mut scopes = webhooks.iter().map(|webhook| &webhook.scope);
+    if scopes.any(|scope| *scope == DeliveryScope::All) {
+        return DeliveryScope::All;
+    }
+    let api_keys = webhooks.iter().flat_map(|webhook| webhook.scope.api_keys());
+    DeliveryScope::ApiKeys(api_keys.cloned().collect())
+}
+
+/// Events of an API key that is not configured, such as a removed one, wait once webhooks are named.
+/// Without named webhooks they go to the default one, which may not be where they belong.
+async fn report_missing_api_keys(store: &Store, api_keys: &[ApiKey], deliveries: &DeliveryScope) {
+    let pending = match store.pending_events_of_api_keys().await {
+        Ok(pending) => pending,
+        Err(error) => {
+            warn!(%error, "cannot look for events of missing API keys");
+            return;
+        }
+    };
+    for (api_key, events) in pending {
+        if api_keys.iter().any(|configured| configured.id == api_key) {
+            continue;
+        }
+        if deliveries.includes(&api_key) {
+            warn!(
+                api_key,
+                events, "events of an API key that is not configured go to the default webhook"
+            );
+        } else {
+            warn!(
+                api_key,
+                events, "events wait for an API key that is not configured"
+            );
+        }
+    }
+}
+
 /// Files the node may have open at the same time, when all clients are connected and all buckets
-/// and the webhook endpoint hang.
+/// and webhooks hang.
 fn open_files(config: &Config) -> u64 {
     let to_buckets =
         config.max_concurrent_requests as usize + config.buckets.len() * checks::CONCURRENCY;
     let jobs = jobs::open_files(&config.processing, config.buckets.len());
     let deletions = deletions::open_files(config.buckets.len());
-    let deliveries = config.webhook.max_concurrent_deliveries as usize;
+    let deliveries: usize = config
+        .webhooks
+        .iter()
+        .map(|webhook| webhook.max_concurrent_deliveries as usize)
+        .sum();
     (http::MAX_CONNECTIONS + to_buckets + jobs + deletions + deliveries + OTHER_FILES) as u64
 }
 
 /// Raises the limit of the process, which on many systems is 1024. Clients could then take
-/// all files, and leave none for the connections to buckets and the webhook endpoint.
+/// all files, and leave none for the connections to buckets and webhooks.
 fn allow_open_files(needed: u64) {
     let limit = getrlimit(Resource::Nofile);
     let is_enough = |current: Option<u64>| current.is_none_or(|current| current >= needed);
@@ -206,8 +251,14 @@ async fn finish(parts: &mut JoinSet<()>) {
 
 #[cfg(test)]
 mod tests {
+    use kitchen_telemetry::testing::Logs;
+
     use super::*;
-    use crate::config::tests::{BUCKETS, load};
+    use crate::{
+        config::tests::{BUCKETS, WEBHOOKS, api_keys, load},
+        store::testing::TestDatabase,
+        testing::{NO_LIMITS, api_key, new_upload},
+    };
 
     #[test]
     fn counts_the_files_of_jobs_that_store_products() {
@@ -226,6 +277,54 @@ mod tests {
         let checks = checks::CONCURRENCY as u64;
         let deletions = 16 * 8;
         assert_eq!(two_buckets - one_each, checks + deletions + 2 * 2 * 8 * 2);
+    }
+
+    #[test]
+    fn counts_the_deliveries_and_files_of_all_webhooks() {
+        let config = load(&[]).unwrap();
+        assert_eq!(all_deliveries(&config.webhooks), DeliveryScope::All);
+        let files_of_one = open_files(&config);
+
+        let api_keys = api_keys(&[("a", Some("users")), ("b", None)]);
+        let config = load(&[("API_KEYS", &api_keys), ("WEBHOOKS", WEBHOOKS)]).unwrap();
+        let both = ["a", "b"].map(str::to_owned).into();
+        assert_eq!(
+            all_deliveries(&config.webhooks),
+            DeliveryScope::ApiKeys(both)
+        );
+        assert_eq!(open_files(&config) - files_of_one, 128);
+    }
+
+    #[tokio::test]
+    async fn warns_about_events_of_a_missing_api_key() {
+        let database = TestDatabase::new();
+        let store = database.open().await;
+        let upload = new_upload("a.png");
+        let upload_id = upload.id.clone();
+        store.create_upload(upload, NO_LIMITS).await.unwrap();
+        store.delete(&upload_id).await;
+
+        let others = DeliveryScope::ApiKeys(["other".to_owned()].into());
+        let web = DeliveryScope::ApiKeys(["web".to_owned()].into());
+        for (configured, deliveries, expected) in [
+            ("other", others, Some("events wait for an API key")),
+            (
+                "other",
+                DeliveryScope::All,
+                Some("go to the default webhook"),
+            ),
+            ("web", web, None),
+            ("web", DeliveryScope::All, None),
+        ] {
+            let (logs, _guards) = Logs::collect();
+            report_missing_api_keys(&store, &[api_key(configured)], &deliveries).await;
+            let lines = logs.lines();
+            assert_eq!(lines.len(), usize::from(expected.is_some()), "{lines:?}");
+            if let Some(expected) = expected {
+                assert!(lines[0].contains(expected), "{lines:?}");
+                assert!(lines[0].contains("web"), "{lines:?}");
+            }
+        }
     }
 
     #[test]

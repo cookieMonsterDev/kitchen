@@ -5,38 +5,39 @@ use sqlx::{AnyConnection, AssertSqlSafe, Row, any::AnyRow};
 use uuid::Uuid;
 
 use super::{
-    Lease, Leased, Queue, Store, StoreError, Worker,
+    Lease, Leased, Queue, Store, StoreError,
+    engine::Engine,
+    placeholders,
     row::{decode, number, timestamp},
     value_rows,
 };
-use crate::model::{Delivery, Event, EventStatus, NewEvent};
+use crate::model::{Delivery, DeliveryScope, Event, EventStatus, NewEvent};
 
 const COLUMNS: &str = "id, type, status, tries, last_error, created_at";
 
 impl Store {
-    /// Leases due deliveries and counts a try for each.
+    /// Leases due deliveries to a webhook, the longest waiting first, and counts a try for each.
     pub async fn take_deliveries(
         &self,
+        scope: &DeliveryScope,
         limit: u32,
         lease_duration: Duration,
     ) -> Result<Vec<Leased<Delivery>>, StoreError> {
+        let engine = self.engine;
         self.writer
-            .run((), move |(), connection| {
+            .run(scope.clone(), move |scope, connection| {
                 Box::pin(async move {
                     let now = Timestamp::now();
                     let token = Uuid::now_v7().simple().to_string();
-                    let rows = sqlx::query(
-                        "UPDATE events SET lease_token = $3, due_at = $4, tries = tries + 1 \
-                         WHERE id IN (SELECT id FROM events WHERE due_at <= $1 \
-                             ORDER BY due_at LIMIT $2) \
-                         RETURNING id, payload, traceparent, tries",
-                    )
-                    .bind(now.as_millisecond())
-                    .bind(i64::from(limit))
-                    .bind(&token)
-                    .bind((now + lease_duration).as_millisecond())
-                    .fetch_all(connection)
-                    .await?;
+                    let mut query = sqlx::query(AssertSqlSafe(take_deliveries(engine, scope)))
+                        .bind(now.as_millisecond())
+                        .bind(i64::from(limit))
+                        .bind(&token)
+                        .bind((now + lease_duration).as_millisecond());
+                    for api_key_id in scope.api_keys() {
+                        query = query.bind(api_key_id);
+                    }
+                    let rows = query.fetch_all(connection).await?;
                     rows.iter()
                         .map(|row| {
                             let item = delivery_from_row(row)?;
@@ -87,17 +88,17 @@ impl Store {
             None => EventStatus::Failed,
         };
         let input = (lease.clone(), error);
-        let tries: Option<i64> = self
+        let undelivered: Option<(i64, String)> = self
             .writer
             .run(input, move |(lease, error), connection| {
                 Box::pin(async move {
                     // `tries` is 0 when a redelivery was requested during this try. Its new
                     // series then starts at once.
-                    sqlx::query_scalar(
+                    sqlx::query_as(
                         "UPDATE events SET last_error = $1, lease_token = NULL, \
                          status = CASE WHEN tries = 0 THEN 'pending' ELSE $2 END, \
                          due_at = CASE WHEN tries = 0 THEN $3 ELSE $4 END \
-                         WHERE id = $5 AND lease_token = $6 RETURNING tries",
+                         WHERE id = $5 AND lease_token = $6 RETURNING tries, api_key_id",
                     )
                     .bind(error)
                     .bind(status.as_str())
@@ -110,10 +111,10 @@ impl Store {
                 })
             })
             .await?;
-        if tries == Some(0) {
-            self.wake(&Worker::Deliveries);
+        if let Some((0, api_key_id)) = &undelivered {
+            self.wake_deliveries(api_key_id);
         }
-        Ok(tries.is_some())
+        Ok(undelivered.is_some())
     }
 
     /// Starts a new series of tries for an event of this API key.
@@ -146,30 +147,60 @@ impl Store {
             })
             .await?;
         if event.is_some() {
-            self.wake(&Worker::Deliveries);
+            self.wake_deliveries(api_key_id);
         }
         Ok(event)
     }
 }
 
-/// The events inherit the trace of their upload.
+/// Takes the time as `$1`, the limit as `$2`, the token and the end of the lease as `$3` and `$4`,
+/// and the API keys from `$5` on.
+pub(super) fn take_deliveries(engine: Engine, scope: &DeliveryScope) -> String {
+    let due_events = match (scope, engine) {
+        (DeliveryScope::All, _) => {
+            "SELECT id FROM events WHERE due_at <= $1 ORDER BY due_at LIMIT $2".to_owned()
+        }
+        // "Database" in the design decisions explains `due_at + 0`.
+        (DeliveryScope::ApiKeys(ids), Engine::Sqlite) => format!(
+            "SELECT id FROM events WHERE api_key_id IN ({}) AND due_at + 0 <= $1 \
+             ORDER BY due_at + 0 LIMIT $2",
+            placeholders(5, ids.len())
+        ),
+        // It would sort all due events of these API keys, unless each is limited on its own.
+        (DeliveryScope::ApiKeys(ids), Engine::Postgres) => format!(
+            "SELECT due.id FROM (VALUES {}) AS api_key CROSS JOIN LATERAL ( \
+                 SELECT id, due_at FROM events \
+                 WHERE api_key_id = api_key.column1 AND due_at + 0 <= $1 \
+                 ORDER BY due_at + 0 LIMIT $2 \
+             ) AS due ORDER BY due.due_at LIMIT $2",
+            value_rows(5, ids.len(), 1)
+        ),
+    };
+    format!(
+        "UPDATE events SET lease_token = $3, due_at = $4, tries = tries + 1 \
+         WHERE id IN ({due_events}) RETURNING id, payload, traceparent, tries"
+    )
+}
+
+/// The events inherit the trace and the API key of their upload. Returns the API key, for
+/// [`Store::wake_deliveries`], if there are any.
 pub async fn insert_events(
     connection: &mut AnyConnection,
     upload_id: &str,
     events: &[NewEvent],
-) -> sqlx::Result<()> {
+) -> sqlx::Result<Option<String>> {
     if events.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let query = format!(
         "INSERT INTO events (id, upload_id, type, payload, traceparent, status, tries, \
-         due_at, created_at) \
+         due_at, created_at, api_key_id) \
          SELECT event.column1, uploads.id, event.column2, event.column3, uploads.traceparent, \
-             'pending', 0, $1, $1 \
-         FROM uploads, (VALUES {}) AS event WHERE uploads.id = $2",
+             'pending', 0, $1, $1, uploads.api_key_id \
+         FROM uploads, (VALUES {}) AS event WHERE uploads.id = $2 RETURNING api_key_id",
         value_rows(3, events.len(), 3)
     );
-    let mut query = sqlx::query(AssertSqlSafe(query))
+    let mut query = sqlx::query_scalar(AssertSqlSafe(query))
         .bind(Timestamp::now().as_millisecond())
         .bind(upload_id);
     for event in events {
@@ -178,8 +209,7 @@ pub async fn insert_events(
             .bind(event.kind.as_str())
             .bind(&event.payload);
     }
-    query.execute(connection).await?;
-    Ok(())
+    Ok(query.fetch_all(connection).await?.pop())
 }
 
 pub async fn events_of(

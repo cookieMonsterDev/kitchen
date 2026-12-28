@@ -4,8 +4,9 @@ description: >
   Use when running sous-files: the Docker image, environment variables and secret files, connecting
   buckets at AWS S3, Cloudflare R2, Backblaze B2, DigitalOcean Spaces, Wasabi, Google Cloud Storage,
   Azure Blob Storage, SeaweedFS, Garage or Ceph, CORS, permissions, lifecycle rules, bucket events,
-  API keys, several nodes on one machine or on several, the SQLite or PostgreSQL database and its
-  backup, telemetry with OpenTelemetry or Sentry, upgrades, or a node that does not start.
+  API keys, webhooks for several services, several nodes on one machine or on several, the SQLite or
+  PostgreSQL database and its backup, telemetry with OpenTelemetry or Sentry, upgrades, or a node
+  that does not start.
 metadata:
   purpose: >-
     Takes a project from nothing to a running, secured sous-files with a connected bucket, and
@@ -20,6 +21,7 @@ sources:
   - 'cookieMonsterDev/kitchen:apps/sous-files/Dockerfile'
   - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/guides/hosting.md'
   - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/reference/configuration.md'
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/guides/webhooks.md'
   - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/guides/storage.md'
   - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/providers/amazon-s3.md'
   - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-files/providers/azure-blob-storage.md'
@@ -70,6 +72,21 @@ The [page of each provider](https://cookiemonsterdev.github.io/kitchen/docs/sous
 this, and says what was never tested with a real account. When clients reach the bucket under
 another address than sous-files, set `public_endpoint`.
 
+### Share it between services
+
+Give each service its own API key, and its own webhook in `SOUS_FILES_WEBHOOKS`, which the `webhook`
+of the API key names. It then gets only the events of its own uploads, signed with its own secrets.
+An API key without `webhook` uses `SOUS_FILES_WEBHOOK_URL` and `SOUS_FILES_WEBHOOK_SECRETS`. The
+[guide](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/webhooks/#several-services) has examples for
+separate buckets and for one bucket with `key_prefixes`.
+
+- Update all nodes before you add `SOUS_FILES_WEBHOOKS`: an older node sends every event to the
+  default webhook.
+- Remove an API key only when none of its events is `pending`. With named webhooks, they otherwise
+  wait until the API key is back.
+- Keep the last table in `SOUS_FILES_WEBHOOKS` until then, even if no API key names it. Without it,
+  the default webhook gets the waiting events of the removed service.
+
 ### Run several nodes
 
 Nodes that share a database share the work and take over from each other after a crash. With SQLite
@@ -94,7 +111,7 @@ Without a node of the role `processing` or `all`, jobs wait forever.
   also go to a service that accepts OTLP over HTTP. [Telemetry](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/telemetry/) has the
   settings for a collector and for Sentry.
 - When events show `timeout` although your backend has handled them, it gets too many at once. Lower
-  `SOUS_FILES_MAX_CONCURRENT_DELIVERIES`.
+  `SOUS_FILES_MAX_CONCURRENT_DELIVERIES`, which is the limit of a node for each webhook.
 - Alert on webhooks that fail for hours, on jobs that end with `unavailable`, and on a full disk.
 - With metrics, alert when `sous_files.queue.oldest.age` stays above a few minutes: the nodes do not
   keep up. Also alert when `sous_files.event.pending` keeps growing, on deliveries, checks and
@@ -154,7 +171,7 @@ The guide has the steps to [back up](https://cookiemonsterdev.github.io/kitchen/
 
 ## References
 
-- [Configuration](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/configuration/): every variable, bucket field and API key field.
+- [Configuration](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/configuration/): every variable, and the fields of buckets, API keys and webhooks.
 - [Storage](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/), [bucket events](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/bucket-events/) and
   [telemetry](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/telemetry/).
 - [README](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-files/README.md#licenses): the licenses, and what the GPL asks for.

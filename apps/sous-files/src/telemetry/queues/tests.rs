@@ -37,10 +37,10 @@ impl Node {
         let collector = Collector::start().await;
         let telemetry = Telemetry::new(collector.telemetry(&APP));
         let buckets: Vec<_> = buckets.iter().map(|&bucket| bucket.to_owned()).collect();
-        let metrics = telemetry.queue_metrics(&store, buckets.iter()).unwrap();
+        let metrics = telemetry.queue_metrics(&store, buckets.iter(), DeliveryScope::All);
         Self {
             store,
-            metrics,
+            metrics: metrics.unwrap(),
             collector,
             telemetry,
             shutdown: Shutdown::default(),
@@ -136,14 +136,16 @@ async fn events_pile_up_until_the_endpoint_works_again() {
         }
     };
     let endpoint = serve(Router::new().fallback(respond)).await;
-    let config = WebhookConfig {
+    let webhook = WebhookConfig {
+        name: None,
+        scope: DeliveryScope::All,
         url: endpoint.parse().unwrap(),
         keys: SigningKeys::parse("whsec_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=").unwrap(),
         max_concurrent_deliveries: 1,
     };
     tokio::spawn(webhooks::run(
         lease_keeper(&node.store, &node.shutdown),
-        config,
+        vec![webhook],
         reqwest::Client::new(),
         Telemetry::default(),
         node.shutdown.clone(),
@@ -242,7 +244,8 @@ async fn measures_nothing_when_metrics_are_not_exported() {
     let without_metrics = Telemetry::new(collector.telemetry_without_metrics(&APP));
     for telemetry in [Telemetry::default(), without_metrics] {
         let buckets = ["photos".to_owned()];
-        assert!(telemetry.queue_metrics(&store, buckets.iter()).is_none());
+        let metrics = telemetry.queue_metrics(&store, buckets.iter(), DeliveryScope::All);
+        assert!(metrics.is_none());
     }
 }
 

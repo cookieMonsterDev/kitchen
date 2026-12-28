@@ -8,15 +8,23 @@ use std::{
 use tokio::sync::Notify;
 
 use super::Store;
-use crate::model::JobClass;
+use crate::model::{DeliveryScope, JobClass};
 
 /// A worker of a node, named by the work that it takes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Worker {
-    Checks { bucket: String },
-    Jobs { bucket: String, class: JobClass },
-    Deliveries,
-    Deletions { bucket: String },
+    Checks {
+        bucket: String,
+    },
+    Jobs {
+        bucket: String,
+        class: JobClass,
+    },
+    /// The deliveries to one webhook.
+    Deliveries(DeliveryScope),
+    Deletions {
+        bucket: String,
+    },
 }
 
 pub type Wakers = Arc<Mutex<HashMap<Worker, Arc<Notify>>>>;
@@ -34,6 +42,18 @@ impl Store {
         let wakers = self.wakers.lock().expect("no panic while locked");
         if let Some(wanted) = wakers.get(worker) {
             wanted.notify_waiters();
+        }
+    }
+
+    /// Wakes the worker for the webhook of this API key.
+    pub(super) fn wake_deliveries(&self, api_key_id: &str) {
+        let wakers = self.wakers.lock().expect("no panic while locked");
+        for (worker, wanted) in wakers.iter() {
+            if let Worker::Deliveries(scope) = worker
+                && scope.includes(api_key_id)
+            {
+                wanted.notify_waiters();
+            }
         }
     }
 }

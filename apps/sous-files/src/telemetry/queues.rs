@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::{
-    model::JobClass,
+    model::{DeliveryScope, JobClass},
     store::{QueueState, Store, StoreError, Worker},
 };
 
@@ -46,7 +46,12 @@ impl LastReading {
 }
 
 impl QueueMetrics {
-    pub fn new<'a>(meter: &Meter, store: Store, buckets: impl Iterator<Item = &'a String>) -> Self {
+    pub fn new<'a>(
+        meter: &Meter,
+        store: Store,
+        buckets: impl Iterator<Item = &'a String>,
+        deliveries: DeliveryScope,
+    ) -> Self {
         let last = LastReading::default();
         let queue_gauge = |name, unit, description, value: fn(&QueueState) -> u64| {
             let last = last.clone();
@@ -86,7 +91,7 @@ impl QueueMetrics {
             .build();
         Self {
             store,
-            workers: workers_of(buckets),
+            workers: workers_of(buckets, deliveries),
             last,
             is_failure_logged: false,
         }
@@ -133,8 +138,12 @@ impl QueueMetrics {
     }
 }
 
-/// The workers of all nodes with these buckets, whatever their roles.
-fn workers_of<'a>(buckets: impl Iterator<Item = &'a String>) -> Vec<Worker> {
+/// The workers of all nodes with these buckets, whatever their roles. The deliveries of all webhooks
+/// are one queue.
+fn workers_of<'a>(
+    buckets: impl Iterator<Item = &'a String>,
+    deliveries: DeliveryScope,
+) -> Vec<Worker> {
     let of_bucket = |bucket: &String| {
         let jobs = |class| Worker::Jobs {
             bucket: bucket.clone(),
@@ -152,7 +161,7 @@ fn workers_of<'a>(buckets: impl Iterator<Item = &'a String>) -> Vec<Worker> {
         ]
     };
     let mut workers: Vec<_> = buckets.flat_map(of_bucket).collect();
-    workers.push(Worker::Deliveries);
+    workers.push(Worker::Deliveries(deliveries));
     workers
 }
 

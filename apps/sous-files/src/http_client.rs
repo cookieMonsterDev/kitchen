@@ -1,4 +1,4 @@
-//! Requests to buckets, the webhook endpoint and SNS.
+//! Requests to buckets, webhooks and SNS.
 
 use std::time::Duration;
 

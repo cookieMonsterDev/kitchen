@@ -55,7 +55,7 @@ max_file_bytes = 20_000_000
 content_types = ["image/jpeg", "image/png", "image/webp"]
 ```
 
-The page of your [storage provider](../storage/#providers) has its settings, and the permissions, CORS and lifecycle rules that the bucket needs. [Configuration](../../reference/configuration/) has every field.
+The page of your [storage provider](../storage/#providers) has its settings, and the permissions, CORS and lifecycle rules that the bucket needs. [Configuration](../../reference/configuration/) has every field. If [several services](../webhooks/#several-services) share sous-files, each can have its own API key and webhook.
 
 ## Start it
 
@@ -232,7 +232,7 @@ Then put a load balancer in front of the nodes that answer the API, with `/healt
 - **Keep the clocks in sync,** for example with NTP. A lease ends by the clock of the node that looks at it, so nodes repeat each other's work when their clocks differ by many seconds.
 - **Keep the database close.** Each write needs several round trips, and only one node writes at a time. See [Performance](../../reference/performance/#postgresql).
 - **Allow 17 connections for each node.** A pooler such as PgBouncer has to run in session mode.
-- **Limits per node add up.** Those for [requests of an API key](../../reference/configuration/#api-keys) and for webhooks apply to each node.
+- **Limits per node add up.** Those for [requests of an API key](../../reference/configuration/#api-keys) and for deliveries to a webhook apply to each node.
 
 A node does not move data from a SQLite file to PostgreSQL. To switch, stop creating uploads, wait until all of them are finished and their webhooks delivered, and start the nodes with the new database. Your files and the records in your backend are not affected, but sous-files no longer knows the old uploads.
 
@@ -252,7 +252,7 @@ A plain copy of the file can be incomplete. The image has no `sqlite3`, so anoth
 
 ## Upgrade
 
-Change the version in the Compose file, or build your image again, and run `docker compose up --detach`. Without Docker, install the new program and restart the service. With several nodes, replace one after the other, with `docker compose up --detach --no-deps <service>` for each: a new version works with the database next to the previous one. A variable that an older version does not know is only logged, so a rollback starts too. A recipe that it does not know stops it: give the nodes recipes with something new, such as a [`probe`](../processing/#only-examine-files) or a [`quality`](../processing/#jobs), only after all of them have the new version, and take it out before a rollback. Give each node [45 seconds to stop](../../reference/configuration/#stopping-a-node).
+Change the version in the Compose file, or build your image again, and run `docker compose up --detach`. Without Docker, install the new program and restart the service. With several nodes, replace one after the other, with `docker compose up --detach --no-deps <service>` for each: a new version works with the database next to the previous one. A variable that an older version does not know is only logged, so a rollback starts too. A recipe that it does not know stops it: give the nodes recipes with something new, such as a [`probe`](../processing/#only-examine-files) or a [`quality`](../processing/#jobs), only after all of them have the new version, and take it out before a rollback. The same goes for the [`webhook` of an API key](../webhooks/#add-the-first-named-webhook). Give each node [45 seconds to stop](../../reference/configuration/#stopping-a-node).
 
 ## Rotate secrets
 
