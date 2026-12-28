@@ -15,6 +15,7 @@ use super::{
     RetryOutcome, Store, StoreError, WaitingLimits, Worker,
     deletions::TAKE_DELETIONS,
     engine::UNTESTED_IDLE_TIME,
+    events::take_deliveries,
     jobs::TAKE_JOBS,
     queues::PENDING_EVENTS,
     run_on,
@@ -23,8 +24,9 @@ use super::{
 };
 use crate::{
     model::{
-        Delivery, Event, EventStatus, EventType, Job, JobClass, JobError, JobStatus, Media,
-        Metadata, Multipart, NewEvent, NewUpload, Output, Rejection, Upload, UploadStatus, new_id,
+        Delivery, DeliveryScope, Event, EventStatus, EventType, Job, JobClass, JobError, JobStatus,
+        Media, Metadata, Multipart, NewEvent, NewUpload, Output, Rejection, Upload, UploadStatus,
+        new_id,
     },
     testing::{self, LEASE, NO_LIMITS, file},
     webhooks::{job_events, upload_event},
@@ -69,7 +71,11 @@ async fn take_one(store: &Store, reason: CheckReason) -> Leased<Upload> {
 }
 
 async fn take_delivery(store: &Store) -> Option<Leased<Delivery>> {
-    store.take_deliveries(1, LEASE).await.unwrap().pop()
+    store
+        .take_deliveries(&DeliveryScope::All, 1, LEASE)
+        .await
+        .unwrap()
+        .pop()
 }
 
 fn event(kind: EventType) -> NewEvent {
@@ -749,14 +755,24 @@ fn jobs_of(bucket: &str, class: JobClass) -> Worker {
     }
 }
 
-fn workers() -> [Worker; 7] {
+fn all_deliveries() -> Worker {
+    Worker::Deliveries(DeliveryScope::All)
+}
+
+fn deliveries_of(api_keys: &[&str]) -> DeliveryScope {
+    DeliveryScope::ApiKeys(api_keys.iter().map(|&id| id.to_owned()).collect())
+}
+
+fn workers() -> [Worker; 8] {
     [
         checks_of("photos"),
         checks_of("videos"),
         jobs_of("photos", JobClass::Image),
         jobs_of("photos", JobClass::Video),
         jobs_of("videos", JobClass::Image),
-        Worker::Deliveries,
+        all_deliveries(),
+        // Most tests use another API key.
+        Worker::Deliveries(deliveries_of(&["posts"])),
         deletions_of("photos"),
     ]
 }
@@ -812,11 +828,11 @@ async fn wakes_the_checks_after_a_rejection_only_to_delete_the_file() {
         message: "too small".to_owned(),
     };
     for (key, deletes_file, expected) in [
-        ("kept.png", false, vec![Worker::Deliveries]),
+        ("kept.png", false, vec![all_deliveries()]),
         (
             "deleted.png",
             true,
-            vec![checks_of("photos"), Worker::Deliveries],
+            vec![checks_of("photos"), all_deliveries()],
         ),
     ] {
         create(&store, &new_upload(key)).await;
@@ -841,10 +857,10 @@ async fn wakes_only_the_workers_that_a_job_and_its_events_need() {
     let store = database.open().await;
     let image_jobs = || jobs_of("photos", JobClass::Image);
     let (_, woken) = woken_by(&store, upload_with_jobs(&store, "a.png", &["web", "a"])).await;
-    assert_eq!(woken, [image_jobs(), Worker::Deliveries]);
+    assert_eq!(woken, [image_jobs(), all_deliveries()]);
 
     let job = take_jobs(&store, LEASE).await.pop().unwrap();
-    for (is_recorded, expected) in [(true, vec![Worker::Deliveries]), (false, vec![])] {
+    for (is_recorded, expected) in [(true, vec![all_deliveries()]), (false, vec![])] {
         let finished = finish(&store, &job, Err(job_error()));
         assert_eq!(woken_by(&store, finished).await, (is_recorded, expected));
     }
@@ -856,10 +872,181 @@ async fn wakes_only_the_workers_that_a_job_and_its_events_need() {
     }
 
     let event_id = take_delivery(&store).await.unwrap().item.event_id;
-    for (api_key_id, expected) in [("web", vec![Worker::Deliveries]), ("other", vec![])] {
+    for (api_key_id, expected) in [("web", vec![all_deliveries()]), ("other", vec![])] {
         let redelivered = store.redeliver(api_key_id, &event_id);
         assert_eq!(woken_by(&store, redelivered).await.1, expected);
     }
+}
+
+#[tokio::test]
+async fn takes_and_measures_only_the_events_of_the_wanted_api_keys() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let posts = Worker::Deliveries(deliveries_of(&["posts"]));
+    for (api_key_id, key, expected) in [
+        ("web", "a.png", vec![all_deliveries()]),
+        ("posts", "b.png", vec![all_deliveries(), posts.clone()]),
+        ("web", "c.png", vec![all_deliveries()]),
+        ("removed", "d.png", vec![all_deliveries()]),
+    ] {
+        let recorded = event_of_api_key(&store, api_key_id, key);
+        assert_eq!(woken_by(&store, recorded).await.1, expected, "{key}");
+    }
+    let pending = store.pending_events_of_api_keys().await.unwrap();
+    let expected = [("posts", 1), ("removed", 1), ("web", 2)];
+    let expected = expected.map(|(id, count)| (id.to_owned(), count));
+    assert_eq!(pending, expected);
+    let size = async |scope| {
+        store
+            .queue_state(&Worker::Deliveries(scope))
+            .await
+            .unwrap()
+            .size
+    };
+    assert_eq!(size(deliveries_of(&["posts", "web"])).await, 3);
+    assert_eq!(size(DeliveryScope::All).await, 4);
+
+    // The third event is the oldest one.
+    let mut connection = database.connect().await;
+    let ages = "UPDATE events SET due_at = 7 - \
+        (SELECT COUNT(*) FROM events AS older WHERE older.id <= events.id)";
+    connection.execute(ages).await.unwrap();
+    let take = async |scope, limit| {
+        let taken = store.take_deliveries(&scope, limit, LEASE).await.unwrap();
+        let mut keys = Vec::new();
+        for delivery in taken {
+            let key = "SELECT key FROM uploads WHERE id = \
+                (SELECT upload_id FROM events WHERE id = $1)";
+            let key = sqlx::query_scalar::<_, String>(key).bind(delivery.item.event_id);
+            keys.push(key.fetch_one(&store.reader).await.unwrap());
+        }
+        keys.sort();
+        keys
+    };
+    let both = deliveries_of(&["posts", "web"]);
+    assert_eq!(take(both.clone(), 1).await, ["c.png"]);
+    assert_eq!(take(deliveries_of(&["posts"]), 10).await, ["b.png"]);
+    assert_eq!(take(both, 10).await, ["a.png"]);
+    assert_eq!(take(DeliveryScope::All, 10).await, ["d.png"]);
+}
+
+#[tokio::test]
+async fn wakes_the_webhook_of_the_api_key_for_every_event() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let deliveries = || {
+        let posts = Worker::Deliveries(deliveries_of(&["posts"]));
+        [all_deliveries(), posts]
+    };
+    let delete = async |id: &str| {
+        let deleted = store.delete_upload("posts", id, LEASE, upload_event).await;
+        assert!(deleted.unwrap().is_some());
+    };
+    let upload = |key| NewUpload {
+        api_key_id: "posts".to_owned(),
+        ..new_upload(key)
+    };
+    let completed = upload("a.png");
+    create(&store, &completed).await;
+    let lease = take_one(&store, CheckReason::Schedule).await.lease;
+    let (file, jobs) = (file(), vec![new_job("web")]);
+    let recorded = store.complete_upload(&lease, &file, jobs, vec![]);
+    assert!(recorded.await.unwrap());
+    let job = take_job(&store).await;
+    let (_, woken) = woken_by(&store, finish(&store, &job, Ok(vec![]))).await;
+    assert_eq!(woken, deliveries());
+
+    delete(&completed.id).await;
+    let lease = take_deletion(&store).await.unwrap().lease;
+    let event = Some(event(EventType::UploadDeleted));
+    let (_, woken) = woken_by(&store, store.end_deletion(&lease, event, None, LEASE)).await;
+    assert_eq!(woken, deliveries());
+
+    let last_try = take_delivery(&store).await.unwrap();
+    let redelivered = store.redeliver("posts", &last_try.item.event_id);
+    assert_eq!(woken_by(&store, redelivered).await.1, deliveries());
+    let undelivered = store.record_undelivered(&last_try.lease, "status 500".to_owned(), None);
+    assert_eq!(woken_by(&store, undelivered).await.1, deliveries());
+
+    let cancelled = upload("b.png");
+    create(&store, &cancelled).await;
+    let (_, woken) = woken_by(&store, delete(&cancelled.id)).await;
+    assert_eq!(woken[1..], deliveries());
+}
+
+/// Creates an upload of the API key that completes with an event.
+async fn event_of_api_key(store: &Store, api_key_id: &str, key: &str) -> String {
+    let upload = NewUpload {
+        api_key_id: api_key_id.to_owned(),
+        ..new_upload(key)
+    };
+    create(store, &upload).await;
+    let lease = take_one(store, CheckReason::Schedule).await.lease;
+    let events = vec![event(EventType::UploadCompleted)];
+    let file = file();
+    let completed = store.complete_upload(&lease, &file, vec![], events);
+    assert!(completed.await.unwrap());
+    upload.id
+}
+
+#[tokio::test]
+async fn finds_the_api_keys_of_events_from_an_older_version() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let delivered_id = event_of_api_key(&store, "web", "a.png").await;
+    let delivered = take_delivery(&store).await.unwrap();
+    assert!(store.record_delivered(&delivered.lease).await.unwrap());
+    event_of_api_key(&store, "web", "b.png").await;
+    let restore_schema = match store.engine {
+        Engine::Sqlite => {
+            "DROP TRIGGER event_is_recorded; DROP TRIGGER event_is_due; \
+             DROP INDEX events_api_key_queue"
+        }
+        Engine::Postgres => "DROP FUNCTION set_event_api_key CASCADE",
+    };
+    store.close().await;
+    let mut connection = database.connect().await;
+    for change in [
+        restore_schema,
+        "ALTER TABLE events DROP COLUMN api_key_id",
+        "DELETE FROM _sqlx_migrations WHERE version = 3",
+    ] {
+        connection.execute(change).await.unwrap();
+    }
+
+    let store = database.open().await;
+    let [web, other] = [deliveries_of(&["web"]), deliveries_of(&["other"])];
+    let take = async |scope| store.take_deliveries(scope, 10, LEASE).await.unwrap().len();
+    assert_eq!((take(&other).await, take(&web).await), (0, 1));
+    let redelivered = store.redeliver("web", &delivered.item.event_id).await;
+    assert!(redelivered.unwrap().is_some());
+    assert_eq!((take(&other).await, take(&web).await), (0, 1));
+
+    // As an older node records it.
+    let insert = "INSERT INTO events (id, upload_id, type, payload, status, tries, due_at, \
+        created_at) VALUES ('evt_old', $1, 'upload.deleted', '{}', 'pending', 0, 1, 1)";
+    let inserted = sqlx::query(insert).bind(delivered_id);
+    inserted.execute(&mut connection).await.unwrap();
+    assert_eq!((take(&other).await, take(&web).await), (0, 1));
+}
+
+/// However many events wait for other webhooks.
+#[tokio::test]
+async fn finds_the_events_of_an_api_key_through_the_index() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let take = take_deliveries(store.engine, &deliveries_of(&["web", "posts"]));
+    let plan = query_plan(&store, &take).await;
+    let expected: &[_] = match store.engine {
+        Engine::Sqlite => &["INDEX events_api_key_queue (api_key_id=? AND <expr><?)"],
+        Engine::Postgres => &[
+            "Index Scan using events_api_key_queue",
+            "((api_key_id = \"*VALUES*\".column1) AND ((due_at + 0) <= $1))",
+        ],
+    };
+    assert!(expected.iter().all(|part| plan.contains(part)), "{plan}");
+    let others = ["SCAN events", "events_queue", "Seq Scan", "Filter"];
+    assert!(!others.iter().any(|part| plan.contains(part)), "{plan}");
 }
 
 /// The steps in which the database runs a query, which needs no values for that.
@@ -1135,7 +1322,7 @@ async fn keeps_a_redelivery_requested_during_the_last_try() {
     let undelivered = store.record_undelivered(&last_try.lease, "status 500".to_owned(), None);
     let (is_recorded, woken) = woken_by(&store, undelivered).await;
     assert!(is_recorded.unwrap());
-    assert_eq!(woken, [Worker::Deliveries]);
+    assert_eq!(woken, [all_deliveries()]);
 
     let next_try = take_delivery(&store).await.unwrap();
     assert_eq!(next_try.item.tries, 1);
@@ -1588,7 +1775,7 @@ async fn cancels_a_waiting_upload_and_frees_its_place() {
     let upload = new_upload("a.png");
     create(&store, &upload).await;
     let (deleted, woken) = woken_by(&store, delete(&store, &upload.id)).await;
-    assert_eq!(woken, [checks_of("photos"), Worker::Deliveries]);
+    assert_eq!(woken, [checks_of("photos"), all_deliveries()]);
     assert!(!deleted.is_done);
     let cancelled = deleted.upload;
     assert_eq!(cancelled.status, UploadStatus::Rejected);
@@ -1668,7 +1855,7 @@ async fn cancels_an_expired_upload_without_deleting_a_file() {
     for id in [&id, &other_id] {
         let (deleted, woken) = woken_by(&store, delete(&store, id)).await;
         assert!(deleted.is_done);
-        assert_eq!(woken, [Worker::Deliveries]);
+        assert_eq!(woken, [all_deliveries()]);
         assert_eq!(deleted.upload.status, UploadStatus::Rejected);
         assert_eq!(deleted.upload.rejection.unwrap().code, "cancelled");
         assert_eq!(deleted.upload.finished_at, deleted.upload.deleted_at);
@@ -1857,7 +2044,7 @@ async fn reports_a_deletion_once_and_keeps_the_key() {
     let next = Some(Timestamp::now());
     let (ended, woken) = woken_by(&store, end(&deletion.lease, deleted(), next)).await;
     assert_eq!(ended, DeletionEnd::Recorded);
-    assert_eq!(woken, [Worker::Deliveries]);
+    assert_eq!(woken, [all_deliveries()]);
     let repeated = end(&deletion.lease, deleted(), next).await;
     assert_eq!(repeated, DeletionEnd::LeaseLost);
     assert!(delete(&store, &upload_id).await.is_done);
@@ -1978,7 +2165,7 @@ async fn measures_jobs_deletions_and_all_events_that_are_not_delivered() {
     let store = database.open().await;
     let upload_id = upload_with_jobs(&store, "a.png", &["web", "small"]).await;
     let image_jobs = jobs_of("photos", JobClass::Image);
-    let expected = [(image_jobs, 2), (Worker::Deliveries, 1)];
+    let expected = [(image_jobs, 2), (all_deliveries(), 1)];
     assert_eq!(queue_sizes(&store).await, expected);
     assert_eq!(store.pending_events().await.unwrap(), 1);
 
@@ -1988,11 +2175,12 @@ async fn measures_jobs_deletions_and_all_events_that_are_not_delivered() {
     delete(&store, &upload_id).await;
     let events = store.pending_events().await.unwrap();
     let deletion = [(deletions_of("photos"), 1)];
-    let expected = [(Worker::Deliveries, events), deletion[0].clone()];
+    let expected = [(all_deliveries(), events), deletion[0].clone()];
     assert_eq!(queue_sizes(&store).await, expected);
 
     // While they are sent, and between two tries, they are pending, but not due.
-    let taken = store.take_deliveries(100, LEASE).await.unwrap();
+    let taken = store.take_deliveries(&DeliveryScope::All, 100, LEASE);
+    let taken = taken.await.unwrap();
     assert_eq!(taken.len() as u64, events);
     assert_eq!(queue_sizes(&store).await, deletion);
     assert_eq!(store.pending_events().await.unwrap(), events);
@@ -2018,18 +2206,27 @@ async fn measures_the_waiting_work_through_the_indexes() {
             deletions_of("photos").queue().2,
             "deletions_queue (bucket=? AND due_at<?)",
         ),
-        (Worker::Deliveries.queue().2, "events_queue (due_at<?)"),
-        (PENDING_EVENTS, "events_queue (due_at>?)"),
+        (all_deliveries().queue().2, "events_queue (due_at<?)"),
+        (
+            Worker::Deliveries(deliveries_of(&["posts", "web"]))
+                .queue()
+                .2,
+            "events_api_key_queue (api_key_id=? AND <expr><?)",
+        ),
+        (PENDING_EVENTS.into(), "events_queue (due_at>?)"),
     ];
     for (query, search) in queries {
-        let plan = query_plan(&store, query).await;
+        let plan = query_plan(&store, &query).await;
         let is_expected = match store.engine {
             Engine::Sqlite => plan.contains(&format!("COVERING INDEX {search}")),
             // Without rows, it need not choose to read the index alone. A condition that the index
             // does not cover would be a filter.
             Engine::Postgres => {
                 let index = search.split(' ').next().unwrap();
-                plan.contains(index) && !plan.contains("Filter") && !plan.contains("Seq Scan")
+                // Both indexes of the queue have all pending events.
+                let is_indexed = plan.contains(index)
+                    || query == PENDING_EVENTS && plan.contains("events_api_key_queue");
+                is_indexed && !plan.contains("Filter") && !plan.contains("Seq Scan")
             }
         };
         assert!(is_expected, "{query}: {plan}");

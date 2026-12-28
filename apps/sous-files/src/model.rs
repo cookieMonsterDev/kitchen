@@ -1,5 +1,7 @@
 //! The records that the modules share. `GLOSSARY.md` defines the terms.
 
+use std::collections::BTreeSet;
+
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -288,7 +290,35 @@ pub struct Event {
     pub created_at: Timestamp,
 }
 
-/// An event on its way to the webhook endpoint.
+/// Whose events a webhook gets.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DeliveryScope {
+    /// Also those of API keys that are not configured any more.
+    All,
+    /// Those of these API keys, of which there is at least one.
+    ApiKeys(BTreeSet<String>),
+}
+
+impl DeliveryScope {
+    /// The API keys if it is limited to some.
+    pub fn api_keys(&self) -> impl Iterator<Item = &String> {
+        match self {
+            Self::All => None,
+            Self::ApiKeys(ids) => Some(ids),
+        }
+        .into_iter()
+        .flatten()
+    }
+
+    pub fn includes(&self, api_key_id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::ApiKeys(ids) => ids.contains(api_key_id),
+        }
+    }
+}
+
+/// An event on its way to a webhook.
 #[derive(Clone, Debug)]
 pub struct Delivery {
     pub event_id: String,

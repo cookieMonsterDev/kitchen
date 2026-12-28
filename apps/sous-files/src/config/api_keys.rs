@@ -6,6 +6,8 @@ use std::{
 use kitchen_config::{SecretHash, parse_hash};
 use serde::Deserialize;
 
+use super::{PREFIX, webhook::Webhook};
+
 #[derive(Clone, Debug)]
 pub struct ApiKey {
     /// The name of the key, stored with its uploads.
@@ -17,6 +19,8 @@ pub struct ApiKey {
     pub requests_per_second: NonZeroU32,
     pub max_waiting_uploads: u32,
     pub max_waiting_uploads_per_owner: u32,
+    /// The name of the webhook that gets its events. `None` stands for the default one.
+    pub webhook: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +36,7 @@ pub struct ApiKeyEntry {
     max_waiting_uploads: u32,
     #[serde(default = "default_max_waiting_uploads_per_owner")]
     max_waiting_uploads_per_owner: u32,
+    pub webhook: Option<String>,
 }
 
 fn default_requests_per_second() -> NonZeroU32 {
@@ -46,10 +51,11 @@ fn default_max_waiting_uploads_per_owner() -> u32 {
     100
 }
 
-/// Checks the keys against the configured bucket aliases.
+/// Checks the keys against the configured bucket aliases and the names of the webhooks.
 pub fn resolve<'a>(
     entries: BTreeMap<String, ApiKeyEntry>,
     bucket_aliases: impl Iterator<Item = &'a String> + Clone,
+    webhooks: &BTreeMap<String, Webhook>,
 ) -> Result<Vec<ApiKey>, String> {
     if entries.is_empty() {
         return Err("needs at least one API key".to_owned());
@@ -69,6 +75,17 @@ pub fn resolve<'a>(
                 let aliases = aliases.join(", ");
                 return Err(format!("key {id}: buckets may only contain {aliases}"));
             }
+            if let Some(webhook) = &entry.webhook
+                && !webhooks.contains_key(webhook)
+            {
+                let names: Vec<_> = webhooks.keys().map(String::as_str).collect();
+                let expected = if names.is_empty() {
+                    format!("needs a table in {PREFIX}WEBHOOKS")
+                } else {
+                    format!("may only be {}", names.join(", "))
+                };
+                return Err(format!("key {id}: webhook {expected}"));
+            }
             Ok(ApiKey {
                 id,
                 secret_sha256,
@@ -77,6 +94,7 @@ pub fn resolve<'a>(
                 requests_per_second: entry.requests_per_second,
                 max_waiting_uploads: entry.max_waiting_uploads,
                 max_waiting_uploads_per_owner: entry.max_waiting_uploads_per_owner,
+                webhook: entry.webhook,
             })
         })
         .collect()

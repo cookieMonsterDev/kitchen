@@ -28,19 +28,29 @@ use super::{PATIENCE, server::is_image_tested};
 /// Signs the webhooks of every server, unless a test sets others.
 pub const WEBHOOK_SECRET: &str = "whsec_ZTJlLXdlYmhvb2stc2VjcmV0LTAwMDEtb2xk";
 
+/// How the text of every webhook secret starts. Base64 encodes 3 bytes at a time and this has 18, so
+/// the secrets start alike too.
+const WEBHOOK_SECRET_TEXT: &str = "e2e-webhook-secret";
+
+/// What every webhook secret of the tests contains.
+pub fn webhook_secret_marker() -> String {
+    BASE64_STANDARD.encode(WEBHOOK_SECRET_TEXT)
+}
+
 /// Standard Webhooks tells receivers to reject older requests.
 const MAX_AGE_SECONDS: i64 = 5 * 60;
 
-/// Records what a server delivers. Each request must carry a signature by
-/// [`WEBHOOK_SECRET`].
+/// Records what a server delivers. Each request must carry a signature by its secret.
 pub struct WebhookReceiver {
     pub url: String,
+    pub secret: String,
     /// How long to wait for an event.
     pub patience: Duration,
     shared: Arc<Shared>,
 }
 
 struct Shared {
+    secret: String,
     tries: watch::Sender<Vec<Try>>,
     reply: Mutex<Reply>,
     /// Why requests could not be verified.
@@ -94,9 +104,20 @@ impl Reply {
 }
 
 impl WebhookReceiver {
-    /// Starts a receiver that accepts everything.
+    /// Starts a receiver that accepts everything, with the secret [`WEBHOOK_SECRET`].
     pub async fn start() -> Self {
+        Self::with_secret(WEBHOOK_SECRET.to_owned()).await
+    }
+
+    /// Like [`Self::start`], with a secret of this service.
+    pub async fn start_for(service: &str) -> Self {
+        let text = format!("{WEBHOOK_SECRET_TEXT}-of-{service}");
+        Self::with_secret(format!("whsec_{}", BASE64_STANDARD.encode(text))).await
+    }
+
+    async fn with_secret(secret: String) -> Self {
         let shared = Arc::new(Shared {
+            secret: secret.clone(),
             tries: watch::Sender::default(),
             reply: Mutex::new(Reply::accept()),
             problems: Mutex::default(),
@@ -107,6 +128,7 @@ impl WebhookReceiver {
         let url = format!("{}/webhooks", serve(router).await);
         Self {
             url,
+            secret,
             patience: PATIENCE,
             shared,
         }
@@ -178,7 +200,7 @@ impl Try {
         format!("v1,{signature}")
     }
 
-    fn verify(&self) -> Result<(), String> {
+    fn verify(&self, secret: &str) -> Result<(), String> {
         let sent_at: i64 = self
             .header("webhook-timestamp")
             .parse()
@@ -186,7 +208,7 @@ impl Try {
         if (Timestamp::now().as_second() - sent_at).abs() > MAX_AGE_SECONDS {
             return Err(format!("{} has the time {sent_at}", self.event_id));
         }
-        let expected = self.signature_by(WEBHOOK_SECRET);
+        let expected = self.signature_by(secret);
         let mut signatures = self.header("webhook-signature").split(' ');
         if !signatures.any(|signature| signature == expected) {
             return Err(format!("{} has no valid signature", self.event_id));
@@ -221,7 +243,7 @@ async fn receive(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let received = match read(&uri, headers, &body) {
+    let received = match read(&uri, headers, &body, &shared.secret) {
         Ok(received) => received,
         Err(problem) => {
             shared.problems.lock().unwrap().push(problem);
@@ -237,7 +259,7 @@ async fn receive(
     }
 }
 
-fn read(uri: &Uri, headers: HeaderMap, body: &[u8]) -> Result<Try, String> {
+fn read(uri: &Uri, headers: HeaderMap, body: &[u8], secret: &str) -> Result<Try, String> {
     for name in ["webhook-id", "webhook-timestamp", "webhook-signature"] {
         let is_text = headers
             .get(name)
@@ -254,6 +276,6 @@ fn read(uri: &Uri, headers: HeaderMap, body: &[u8]) -> Result<Try, String> {
         headers,
         body,
     };
-    received.verify()?;
+    received.verify(secret)?;
     Ok(received)
 }

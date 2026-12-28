@@ -17,6 +17,7 @@ use kitchen_telemetry::TelemetryConfig;
 use tracing_subscriber::EnvFilter;
 
 use crate::recipes::Recipes;
+use api_keys::ApiKeyEntry;
 
 pub use api_keys::ApiKey;
 pub use buckets::{BucketConfig, MAX_PARTS, Provider};
@@ -38,7 +39,8 @@ pub struct Config {
     /// Buckets by alias.
     pub buckets: BTreeMap<String, BucketConfig>,
     pub api_keys: Vec<ApiKey>,
-    pub webhook: WebhookConfig,
+    /// Those that API keys use.
+    pub webhooks: Vec<WebhookConfig>,
     pub uploads: UploadSettings,
     pub role: Role,
     pub recipes: Recipes,
@@ -82,13 +84,25 @@ impl Config {
         let buckets = env
             .toml("BUCKETS")
             .and_then(|entries| env.resolved("BUCKETS", buckets::resolve(entries)));
-        let api_keys = env.toml("API_KEYS").and_then(|entries| {
+        let named_webhooks = webhook::read_named(&mut env);
+        let entries: Option<BTreeMap<String, ApiKeyEntry>> = env.toml("API_KEYS");
+        let needs_default_webhook = match &entries {
+            Some(entries) => entries.values().any(|entry| entry.webhook.is_none()),
+            None => named_webhooks.as_ref().is_some_and(BTreeMap::is_empty),
+        };
+        let api_keys = entries.and_then(|entries| {
             let aliases = buckets.iter().flat_map(BTreeMap::keys);
-            // Without valid buckets every reference to one would be reported too.
+            // Without valid buckets and webhooks every reference to one would be reported too.
             buckets.as_ref()?;
-            env.resolved("API_KEYS", api_keys::resolve(entries, aliases))
+            let webhooks = named_webhooks.as_ref()?;
+            env.resolved("API_KEYS", api_keys::resolve(entries, aliases, webhooks))
         });
-        let webhook = webhook::read(&mut env);
+        let webhooks = webhook::read(
+            &mut env,
+            named_webhooks.unwrap_or_default(),
+            api_keys.as_deref().unwrap_or_default(),
+            needs_default_webhook,
+        );
         let uploads = upload_settings(&mut env);
         let role = env.parsed("ROLE", Role::All);
         let recipes = env
@@ -105,9 +119,7 @@ impl Config {
             Duration::from_secs(env.parsed("SHUTDOWN_TIMEOUT_SECONDS", 30_u32).into());
 
         let (problems, unknown_variables) = env.finish();
-        let (Some(buckets), Some(api_keys), Some(webhook), true) =
-            (buckets, api_keys, webhook, problems.is_empty())
-        else {
+        let (Some(buckets), Some(api_keys), true) = (buckets, api_keys, problems.is_empty()) else {
             return Err(ConfigError(problems));
         };
         Ok(Self {
@@ -115,7 +127,7 @@ impl Config {
             database,
             buckets,
             api_keys,
-            webhook,
+            webhooks,
             uploads,
             role,
             recipes,
@@ -162,6 +174,7 @@ pub mod tests {
     use super::*;
     use crate::{
         media::{Fit, ImageFormat, InputFormat, OutputFormat},
+        model::DeliveryScope,
         recipes::JobSpec,
     };
 
@@ -504,10 +517,16 @@ pub mod tests {
 
     /// The example in the processing guide of sous-docs.
     fn documented_recipes() -> &'static str {
-        include_str!("../../../sous-docs/src/content/docs/sous-files/guides/processing.md")
-            .split("```")
-            .find_map(|block| block.strip_prefix("toml\n"))
-            .unwrap()
+        toml_examples(include_str!(
+            "../../../sous-docs/src/content/docs/sous-files/guides/processing.md"
+        ))
+        .next()
+        .unwrap()
+    }
+
+    fn toml_examples(page: &str) -> impl Iterator<Item = &str> {
+        page.split("```")
+            .filter_map(|block| block.strip_prefix("toml\n"))
     }
 
     #[test]
@@ -699,5 +718,212 @@ pub mod tests {
     fn rejects_a_weak_webhook_secret() {
         problem(&[("WEBHOOK_SECRETS", "hunter2")]);
         problem(&[("WEBHOOK_SECRETS", "whsec_aHVudGVyMg==")]);
+    }
+
+    pub const WEBHOOKS: &str = r#"[users]
+        url = "https://hunter2.example.com/users"
+        secrets = ["whsec_AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="]
+        [posts]
+        url = "https://hunter2.example.com/posts"
+        secrets = [
+            "whsec_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            "whsec_AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+        ]
+    "#;
+
+    /// API keys with the webhooks that they name.
+    pub fn api_keys(webhooks: &[(&str, Option<&str>)]) -> String {
+        let table = |(id, webhook): &(&str, Option<&str>)| {
+            let webhook = webhook.map(|name| format!("webhook = \"{name}\"\n"));
+            // Every API key needs a secret of its own.
+            let hash = format!("{:0>64}", hex::encode(id));
+            format!(
+                "[{id}]\nsecret_sha256 = \"{hash}\"\nbuckets = [\"photos\"]\n{}",
+                webhook.unwrap_or_default()
+            )
+        };
+        webhooks.iter().map(table).collect()
+    }
+
+    /// The names of the webhooks with the API keys whose events they get.
+    fn scopes(config: &Config) -> Vec<(Option<&str>, Vec<&str>)> {
+        let webhooks = config.webhooks.iter();
+        webhooks
+            .map(|webhook| {
+                let api_keys = webhook.scope.api_keys().map(String::as_str);
+                (webhook.name.as_deref(), api_keys.collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sends_all_events_to_the_only_webhook() {
+        let config = load(&[]).unwrap();
+        assert_eq!(config.webhooks.len(), 1);
+        let webhook = &config.webhooks[0];
+        assert_eq!(
+            (&webhook.name, &webhook.scope),
+            (&None, &DeliveryScope::All)
+        );
+        assert_eq!(webhook.url.as_str(), "https://api.example.com/webhooks");
+        assert_eq!(webhook.max_concurrent_deliveries, 128);
+    }
+
+    #[test]
+    fn gives_each_webhook_the_events_of_the_api_keys_that_name_it() {
+        let shared = api_keys(&[
+            ("a", Some("users")),
+            ("b", None),
+            ("c", Some("users")),
+            ("d", Some("posts")),
+        ]);
+        let config = load(&[("WEBHOOKS", WEBHOOKS), ("API_KEYS", &shared)]).unwrap();
+        let expected = [
+            (None, vec!["b"]),
+            (Some("posts"), vec!["d"]),
+            (Some("users"), vec!["a", "c"]),
+        ];
+        assert_eq!(scopes(&config), expected);
+        let posts = &config.webhooks[1];
+        assert_eq!(posts.url.path(), "/posts");
+        let signatures = posts.keys.sign("evt_1", 1, b"{}");
+        assert_eq!(signatures.split(' ').count(), 2);
+
+        // The other one is not used, but the default one no longer gets the events of all API keys.
+        let config = load(&[("WEBHOOKS", WEBHOOKS)]).unwrap();
+        assert_eq!(scopes(&config), [(None, vec!["web"])]);
+    }
+
+    #[test]
+    fn needs_the_default_webhook_only_for_api_keys_that_name_none() {
+        let without_default = |api_keys: &str, url, secrets| {
+            load(&[
+                ("WEBHOOKS", WEBHOOKS),
+                ("API_KEYS", api_keys),
+                ("WEBHOOK_URL", url),
+                ("WEBHOOK_SECRETS", secrets),
+            ])
+        };
+        let all_named = api_keys(&[("a", Some("users")), ("b", Some("posts"))]);
+        let config = without_default(&all_named, "", "").unwrap();
+        let expected = [(Some("posts"), vec!["b"]), (Some("users"), vec!["a"])];
+        assert_eq!(scopes(&config), expected);
+
+        let one_unnamed = api_keys(&[("a", Some("users")), ("b", None)]);
+        let url = "https://hunter2.example.com";
+        let secret = "whsec_AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+        for (api_keys, url, secrets, expected) in [
+            (&one_unnamed, "", "", "SOUS_FILES_WEBHOOK_URL is required\n"),
+            (
+                &one_unnamed,
+                "",
+                "",
+                "SOUS_FILES_WEBHOOK_SECRETS is required",
+            ),
+            (
+                &all_named,
+                url,
+                "",
+                "SOUS_FILES_WEBHOOK_SECRETS is required with SOUS_FILES_WEBHOOK_URL",
+            ),
+            (
+                &all_named,
+                "",
+                secret,
+                "SOUS_FILES_WEBHOOK_URL is required with SOUS_FILES_WEBHOOK_SECRETS",
+            ),
+        ] {
+            let result = without_default(api_keys, url, secrets);
+            let message = result.err().unwrap().to_string();
+            assert!(message.contains(expected), "{message}");
+            let is_quoted = [url, secret].iter().any(|value| {
+                let is_set = !value.is_empty();
+                is_set && message.contains(value)
+            });
+            assert!(!is_quoted, "{message}");
+        }
+    }
+
+    #[test]
+    fn explains_problems_in_webhooks_without_their_values() {
+        let named = |webhook| api_keys(&[("web", Some(webhook))]);
+        let secret = "\"whsec_AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=\"";
+        for (original, replacement, expected) in [
+            (
+                "https://hunter2.example.com/users",
+                "ftp://hunter2",
+                "SOUS_FILES_WEBHOOKS webhook users: url must be an http or https URL",
+            ),
+            (secret, "", "webhook users: secrets must list at least one"),
+            (secret, "\"hunter2\"", "webhook users: secrets must list"),
+            (
+                secret,
+                "\"whsec_aHVudGVyMg==\"",
+                "webhook users: secrets must list",
+            ),
+        ] {
+            let webhooks = WEBHOOKS.replacen(original, replacement, 1);
+            assert_ne!(webhooks, WEBHOOKS);
+            let message = problem(&[("WEBHOOKS", &webhooks), ("API_KEYS", &named("users"))]);
+            assert!(message.contains(expected), "{message}");
+            assert_eq!(message.matches("SOUS_FILES_").count(), 1, "{message}");
+        }
+
+        let unknown_field = WEBHOOKS.replacen("[posts]", "secret = \"hunter2\"\n[posts]", 1);
+        let message = problem(&[("WEBHOOKS", &unknown_field), ("API_KEYS", &named("users"))]);
+        let expected = "SOUS_FILES_WEBHOOKS line 4: expected `url` or `secrets`";
+        assert!(message.contains(expected), "{message}");
+        assert_eq!(message.matches("SOUS_FILES_").count(), 1, "{message}");
+
+        for (webhooks, expected) in [
+            (WEBHOOKS, "key web: webhook may only be posts, users"),
+            ("", "key web: webhook needs a table in SOUS_FILES_WEBHOOKS"),
+        ] {
+            let message = problem(&[("WEBHOOKS", webhooks), ("API_KEYS", &named("other"))]);
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+
+    #[test]
+    fn reads_the_documented_webhooks() {
+        let guide =
+            include_str!("../../../sous-docs/src/content/docs/sous-files/guides/webhooks.md");
+        let reference = include_str!(
+            "../../../sous-docs/src/content/docs/sous-files/reference/configuration.md"
+        );
+        let fill_in = |example: &str| {
+            let secret = "whsec_AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+            let mut example = example.replace("whsec_...", secret);
+            for digit in ["a", "b"] {
+                let placeholder = "<64 hexadecimal digits>";
+                example = example.replacen(placeholder, &digit.repeat(64), 1);
+            }
+            example
+        };
+        let buckets = ["users", "posts", "media"].map(|alias| BUCKETS.replace("photos", alias));
+        let buckets = buckets.concat();
+        let examples: Vec<_> = toml_examples(guide).map(fill_in).collect();
+        let [webhooks, separate_buckets, one_bucket] = &examples[..] else {
+            panic!("the guide has {} examples", examples.len());
+        };
+        for api_keys in [separate_buckets, one_bucket] {
+            let config = load(&[
+                ("BUCKETS", &buckets),
+                ("WEBHOOKS", webhooks),
+                ("API_KEYS", api_keys),
+                ("WEBHOOK_URL", ""),
+                ("WEBHOOK_SECRETS", ""),
+            ]);
+            let expected = [
+                (Some("posts"), vec!["posts"]),
+                (Some("users"), vec!["users"]),
+            ];
+            assert_eq!(scopes(&config.unwrap()), expected);
+        }
+
+        let mut examples = toml_examples(reference).filter(|example| example.contains("url = "));
+        let webhooks = fill_in(examples.next().unwrap());
+        let named = api_keys(&[("web", Some("users"))]);
+        assert!(load(&[("WEBHOOKS", &webhooks), ("API_KEYS", &named)]).is_ok());
     }
 }

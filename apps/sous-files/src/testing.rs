@@ -117,6 +117,7 @@ pub fn api_key(id: &str) -> ApiKey {
         requests_per_second: 1000.try_into().unwrap(),
         max_waiting_uploads: 1000,
         max_waiting_uploads_per_owner: 1000,
+        webhook: None,
     }
 }
 

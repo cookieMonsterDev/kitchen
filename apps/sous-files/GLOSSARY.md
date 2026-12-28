@@ -45,7 +45,7 @@ A storage container at a provider, known to clients only by its configured alias
 _Avoid_: container (except for Azure's own API), store
 
 **API key**:
-A credential of the user's backend. It limits which buckets and key prefixes its uploads may use.
+A credential of the user's backend. It limits which buckets and key prefixes its uploads may use, and decides which webhook gets their events.
 _Avoid_: client, account, token
 
 **Owner**:
@@ -164,16 +164,20 @@ _Avoid_: metadata (which the caller sends)
 
 ## Webhooks
 
+**Webhook**:
+An endpoint of the user that gets events, with the secrets that sign them. The default webhook gets those of every API key that names no other one.
+_Avoid_: destination, subscription, target
+
 **Event**:
 A recorded fact about an upload or job that the user's API is told about.
 _Avoid_: message, notification
 
 **Delivery**:
-Sending one event to the webhook endpoint, repeated until the endpoint accepts it or the retries end.
+Sending one event to the webhook of its API key, repeated until the endpoint accepts it or the retries end.
 _Avoid_: dispatch, push
 
 **Try**:
-One request to the webhook endpoint for a delivery, or one check or deletion since the last one that did not fail. Counting tries spaces out the next ones.
+One request to the webhook for a delivery, or one check or deletion since the last one that did not fail. Counting tries spaces out the next ones.
 _Avoid_: attempt (used for jobs)
 
 **Redelivery**:
@@ -187,7 +191,7 @@ One running sous-files process. Nodes share the work through their database: a f
 _Avoid_: instance, server
 
 **Worker**:
-The part of a node that takes one kind of work: the checks of a bucket, its deletions, its jobs of one class, or the deliveries.
+The part of a node that takes one kind of work: the checks of a bucket, its deletions, its jobs of one class, or the deliveries to a webhook.
 _Avoid_: consumer, loop
 
 **Queue**:

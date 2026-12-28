@@ -31,7 +31,8 @@ This skill builds on `sous-files`. Read it first for the rules every task shares
 
 ## Setup
 
-The backend needs the address of sous-files, the secret of an API key and the webhook secret:
+The backend needs the address of sous-files, the secret of an API key and the secret of the webhook
+that gets the events of this API key:
 
 ```sh
 SOUS_FILES_URL=https://files.example.com

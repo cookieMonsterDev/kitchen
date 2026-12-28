@@ -409,7 +409,6 @@ impl Store {
             events,
         } = end;
         let job_classes: HashSet<_> = jobs.iter().map(|job| job.class).collect();
-        let has_events = !events.is_empty();
         let input = (lease.clone(), json, jobs, events);
         let ended = self
             .writer
@@ -442,23 +441,24 @@ impl Store {
                         query = query.bind(json);
                     }
                     let ended = query.fetch_optional(&mut *connection).await?;
-                    if ended.is_some() {
-                        insert_jobs(connection, &lease.id, jobs).await?;
-                        insert_events(connection, &lease.id, events).await?;
-                    }
-                    Ok(ended)
+                    let Some((bucket, check_requested)) = ended else {
+                        return Ok(None);
+                    };
+                    insert_jobs(connection, &lease.id, jobs).await?;
+                    let api_key_id = insert_events(connection, &lease.id, events).await?;
+                    Ok(Some((bucket, check_requested, api_key_id)))
                 })
             })
             .await?;
-        let Some((bucket, check_requested)) = ended else {
+        let Some((bucket, check_requested, api_key_id)) = ended else {
             return Ok(false);
         };
         for class in job_classes {
             let bucket = bucket.clone();
             self.wake(&Worker::Jobs { bucket, class });
         }
-        if has_events {
-            self.wake(&Worker::Deliveries);
+        if let Some(api_key_id) = api_key_id {
+            self.wake_deliveries(&api_key_id);
         }
         // It is due already then, for a deletion or because of a signal during the check.
         if check_requested == 1 {

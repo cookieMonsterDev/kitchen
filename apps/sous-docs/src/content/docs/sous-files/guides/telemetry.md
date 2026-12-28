@@ -131,7 +131,7 @@ These metrics show whether the nodes keep up with their work:
 | `checks` | `bucket` | Checks of uploads |
 | `jobs` | `bucket`, `class` | [Jobs](../processing/). The `class` is `image` for those that make images or only examine a file, and `video` for those that make video or audio |
 | `deletions` | `bucket` | Deletions of the files of completed uploads |
-| `deliveries` | | Events for your webhook endpoint |
+| `deliveries` | | Events for all your webhooks together |
 
 `bucket` is the alias from the configuration. Every configured bucket has its series from the start, with `0` for an empty queue.
 
@@ -141,20 +141,20 @@ These metrics show whether the nodes keep up with their work:
 max by (queue, bucket, class) (sous_files_queue_oldest_age_seconds)
 ```
 
-Work that a node has taken is not in the queue. Neither is work that has failed, until its next try is due. So a queue grows when something is slow, but not when it fails at once:
+Work that a node has taken is not in the queue. Neither is work that has failed, until its next try is due. Events that wait for an [API key that you removed](../webhooks/#change-the-configuration) are only in `event.pending`. So a queue grows when something is slow, but not when it fails at once:
 
 | What happens | `queue.size` and `queue.oldest.age` | `event.pending` |
 | --- | --- | --- |
 | There is more work than the nodes can do, or no node takes it | Grow | Grows, if the work is deliveries |
 | A bucket hangs | Grow when more work arrives than a node does [at the same time](../../internals/design-decisions/#uploads) | Does not change |
 | A bucket refuses requests | Stay near `0` | Does not change |
-| Your webhook endpoint hangs | Grow when there are more events than `SOUS_FILES_MAX_CONCURRENT_DELIVERIES` | Grows |
-| Your webhook endpoint refuses requests | Stay near `0` | Grows |
+| A webhook endpoint hangs | Grow when there are more events for it than `SOUS_FILES_MAX_CONCURRENT_DELIVERIES` | Grows |
+| A webhook endpoint refuses requests | Stay near `0` | Grows |
 
 Alert on these:
 
 - **`queue.oldest.age` stays above a few minutes:** the nodes do not keep up. It says more than the size, because many files that arrive together are normal. If it is the queue of `jobs`, add nodes, or let one [run more jobs](../processing/#limits). The queue of `checks` can also age while the nodes are idle, because each starts only [`SOUS_FILES_SCHEDULED_CHECKS_PER_SECOND`](../../reference/configuration/) for a bucket.
-- **`event.pending` keeps growing:** your webhook endpoint is down or too slow. In an outage of days the number falls again, although nothing was delivered, because events are given up. `sous_files.delivery.try.duration` then has the outcome `failed`.
+- **`event.pending` keeps growing:** a webhook endpoint is down or too slow, or events wait for an [API key that you removed](../webhooks/#change-the-configuration). In the log, `could not deliver an event` has the name of the webhook in the field `webhook`. The default webhook has no name, so the field is missing. In an outage of days the number falls again, although nothing was delivered, because events are given up. `sous_files.delivery.try.duration` then has the outcome `failed`.
 - **`sous_files.check.duration` or `sous_files.deletion.duration` with the outcome `failed`, or `sous_files.job.duration` with `postponed`, is recorded again and again:** mostly a bucket fails. It can also be a recipe that is no longer configured, for checks, or the node itself, such as its full disk, for jobs. The `error` of these warnings in the log has the reason: `cannot finish a check`, `cannot delete the files of an upload` and `cannot run a job now`.
 - **The three metrics are missing:** no node runs, or none can read the database.
 

@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: Every environment variable, and the fields of buckets and API keys.
+description: Every environment variable, and the fields of buckets, API keys and webhooks.
 order: 2
 ---
 
@@ -14,8 +14,9 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | `SOUS_FILES_DATABASE_URL` | none | URL of a [PostgreSQL](#postgresql) database, such as `postgres://user:password@host/database`. The path is then ignored |
 | `SOUS_FILES_BUCKETS` | required | [Buckets](#buckets), in TOML |
 | `SOUS_FILES_API_KEYS` | required | [API keys](#api-keys), in TOML |
-| `SOUS_FILES_WEBHOOK_URL` | required | Where [events](../../guides/webhooks/) are sent |
-| `SOUS_FILES_WEBHOOK_SECRETS` | required | Signing secrets such as `whsec_…`, separated by spaces, the current one first |
+| `SOUS_FILES_WEBHOOK_URL` | [usually required](#webhooks) | Where [events](../../guides/webhooks/) are sent, unless the API key names another webhook |
+| `SOUS_FILES_WEBHOOK_SECRETS` | [usually required](#webhooks) | Signing secrets such as `whsec_…`, separated by spaces, the current one first |
+| `SOUS_FILES_WEBHOOKS` | none | More [webhooks](#webhooks), which API keys can name, in TOML |
 | `SOUS_FILES_RECIPES` | none | [Recipes](../../guides/processing/#recipes), in TOML. Without them nothing is processed |
 | `SOUS_FILES_ROLE` | `all` | What the node does: `all`, `api` or `processing`. See [Roles](#roles) |
 | `SOUS_FILES_LISTEN_ADDR` | `0.0.0.0:8080` | Address of the HTTP server |
@@ -25,7 +26,7 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | `SOUS_FILES_FIRST_CHECK_SECONDS` | `30` | Delay of the first scheduled check. Later delays double, up to 15 minutes |
 | `SOUS_FILES_SCHEDULED_CHECKS_PER_SECOND` | `50` | Scheduled checks a node starts per second for each bucket. Requested checks, and the first deletion of a rejected or cancelled file, are not limited |
 | `SOUS_FILES_MAX_CONCURRENT_REQUESTS` | `1024` | Open API requests per node. More are answered with `503`. One API key can have half of them, and so can the senders of [bucket events](../../guides/bucket-events/) together. They get `429` beyond that |
-| `SOUS_FILES_MAX_CONCURRENT_DELIVERIES` | `128` | Open requests per node to the [webhook endpoint](../../guides/webhooks/#answer) |
+| `SOUS_FILES_MAX_CONCURRENT_DELIVERIES` | `128` | Open requests per node to [each webhook](../../guides/webhooks/#answer) |
 | `SOUS_FILES_IMAGE_JOBS` | `2` | [Jobs](../../guides/processing/#limits) that make images, or only examine a file, for which a node runs ffmpeg at the same time |
 | `SOUS_FILES_IMAGE_TIMEOUT_SECONDS` | `120` | Time for each of these runs of ffmpeg |
 | `SOUS_FILES_IMAGE_MEMORY_BYTES` | `4294967296` | Memory for each of them, at least 256 MiB |
@@ -47,7 +48,7 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 
 A node speaks plain HTTP/1.1. API keys and presigned URLs cross that connection, so put a reverse proxy with TLS in front of it unless the network is private. A proxy that buffers requests also protects a node from clients that hold connections open: it accepts 4096 of them, and closes one that sends no complete request for 75 seconds or reads nothing for 30 seconds. While all 4096 are taken, health probes get no answer either, so let the proxy limit the connections of each client. Keep idle connections of the proxy open for less than 75 seconds. The hosting guide has an [example for nginx](../../guides/hosting/#put-a-reverse-proxy-in-front-of-it).
 
-The servers that a node talks to must accept HTTP/1.1 too: the buckets, the webhook endpoint and the receiver of telemetry. Nearly all do, also next to HTTP/2.
+The servers that a node talks to must accept HTTP/1.1 too: the buckets, the webhook endpoints and the receiver of telemetry. Nearly all do, also next to HTTP/2.
 
 ## Database
 
@@ -139,10 +140,30 @@ key_prefixes = ["users/"]
 | `requests_per_second` | `100` | Request rate at each node, so several nodes allow the sum. A burst of one second is accepted |
 | `max_waiting_uploads` | `10000` | Uploads that may be `pending` at the same time, across all nodes |
 | `max_waiting_uploads_per_owner` | `100` | The same for each `owner` |
+| `webhook` | the default webhook | Name of the [webhook](#webhooks) that gets the events of its uploads |
 
 Only the hash is configured, so a leaked configuration does not reveal the secret. The hash is fast to compute, so the secret must be random rather than chosen. The hosting guide has the [commands](../../guides/hosting/#create-the-secrets) for both.
 
-To replace a secret without an interruption, add a second API key, with its secret in another file, and move your backend to it. Uploads belong to the API key that created them, so keep the old one until its uploads have ended. If the secret leaked, replace the hash of the same API key instead, and restart all nodes. An API key that loses a bucket or a prefix can create no more uploads there, but can still read, check, retry, redeliver and delete its old ones. It gets no more [download URLs](../api/#download-a-file) for them.
+To replace a secret without an interruption, add a second API key, with its secret in another file and the same `webhook`, and move your backend to it. Uploads belong to the API key that created them, so keep the old one until its uploads have ended and [their events are delivered](../../guides/webhooks/#change-the-configuration). If the secret leaked, replace the hash of the same API key instead, and restart all nodes. An API key that loses a bucket or a prefix can create no more uploads there, but can still read, check, retry, redeliver and delete its old ones. It gets no more [download URLs](../api/#download-a-file) for them.
+
+## Webhooks
+
+`SOUS_FILES_WEBHOOK_URL` and `SOUS_FILES_WEBHOOK_SECRETS` are the default webhook. It gets the events of every API key without a `webhook`. Set both, or neither if every API key names a webhook.
+
+`SOUS_FILES_WEBHOOKS` has one table for each further webhook. Its name is what the `webhook` of an [API key](#api-keys) refers to. The table contains secrets, so use the `_FILE` form.
+
+```toml
+[users]
+url = "https://users.internal/webhooks/sous-files"
+secrets = ["whsec_..."]
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `url` | required | Where the events are sent |
+| `secrets` | required | List of signing secrets, the current one first |
+
+A webhook that no API key names is allowed. The guide shows how [several services](../../guides/webhooks/#several-services) share one deployment, and what to do before you add the first table.
 
 ## Stopping a node
 

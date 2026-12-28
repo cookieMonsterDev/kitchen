@@ -320,7 +320,7 @@ mod tests {
     use super::*;
     use crate::{
         config::{BucketConfig, Provider},
-        model::{EventStatus, Multipart, NewUpload},
+        model::{DeliveryScope, EventStatus, Multipart, NewUpload},
         storage::testing::{MemoryBucket, scripted_bucket},
         store::{
             UploadDetails,
@@ -526,7 +526,8 @@ mod tests {
                 EventType::FileReady.as_str()
             ]
         );
-        let delivery = checker.store.take_deliveries(1, LEASE).await.unwrap();
+        let delivery = checker.store.take_deliveries(&DeliveryScope::All, 1, LEASE);
+        let delivery = delivery.await.unwrap();
         let payload = &delivery[0].item.payload;
         assert!(payload.contains("\"status\":\"completed\""), "{payload}");
 

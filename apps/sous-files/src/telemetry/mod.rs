@@ -21,7 +21,7 @@ use tracing_subscriber::EnvFilter;
 
 pub use kitchen_telemetry::current_traceparent;
 
-use crate::store::Store;
+use crate::{model::DeliveryScope, store::Store};
 use export::APP;
 use queues::QueueMetrics;
 
@@ -97,15 +97,17 @@ impl Telemetry {
         self.shared.record_requests(routes)
     }
 
-    /// Measures the work that waits for these buckets. `None` when metrics are not exported.
+    /// Measures the work that waits for these buckets, and the deliveries that wait for a webhook.
+    /// `None` when metrics are not exported.
     pub fn queue_metrics<'a>(
         &self,
         store: &Store,
         buckets: impl Iterator<Item = &'a String>,
+        deliveries: DeliveryScope,
     ) -> Option<QueueMetrics> {
         let meter = self.shared.meter()?;
         let is_exported = self.shared.exports_metrics();
-        is_exported.then(|| QueueMetrics::new(meter, store.clone(), buckets))
+        is_exported.then(|| QueueMetrics::new(meter, store.clone(), buckets, deliveries))
     }
 
     /// Runs `work` in a span that continues the trace of the stored `traceparent`, and

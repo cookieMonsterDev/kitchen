@@ -24,7 +24,7 @@ pub use bucket::{AZURITE, Bucket, GARAGE, SEAWEEDFS};
 pub use database::Database;
 pub use gate::Gate;
 pub use server::{EVENT_TOKEN, Server, ServerConfig, is_image_tested, run_to_exit};
-pub use webhook_receiver::{Reply, WEBHOOK_SECRET, WebhookReceiver, serve};
+pub use webhook_receiver::{Reply, WEBHOOK_SECRET, WebhookReceiver, serve, webhook_secret_marker};
 
 /// How long a test waits for something that should happen.
 pub const PATIENCE: Duration = Duration::from_secs(20);

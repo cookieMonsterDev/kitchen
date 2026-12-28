@@ -52,7 +52,8 @@ pub enum RetryOutcome {
     NotFound,
 }
 
-/// Builds the events of a job that ended from the upload and all its jobs as they are then.
+/// Builds the events of a job that ended from the upload and all its jobs as they are then. There is
+/// at least one.
 pub type JobEvents = fn(upload: &Upload, jobs: &[Job], ended: &Job) -> Vec<NewEvent>;
 
 impl Store {
@@ -111,7 +112,7 @@ impl Store {
         events: JobEvents,
     ) -> Result<bool, StoreError> {
         let input = (lease.clone(), result, media);
-        let is_finished = self
+        let finished = self
             .writer
             .run(input, move |(lease, result, media), connection| {
                 Box::pin(finish_job(
@@ -123,10 +124,10 @@ impl Store {
                 ))
             })
             .await?;
-        if is_finished {
-            self.wake(&Worker::Deliveries);
+        if let Some(api_key_id) = &finished {
+            self.wake_deliveries(api_key_id);
         }
-        Ok(is_finished)
+        Ok(finished.is_some())
     }
 
     /// Plans another attempt. With `counts_attempt` unset, this one is given back, and the job
@@ -179,13 +180,14 @@ impl Store {
     }
 }
 
+/// Returns the API key of the events, or `None` when the lease was lost.
 async fn finish_job(
     connection: &mut AnyConnection,
     lease: &Lease,
     result: &Result<Vec<Output>, JobError>,
     media: Option<&Media>,
     events: JobEvents,
-) -> sqlx::Result<bool> {
+) -> sqlx::Result<Option<String>> {
     let status = match result {
         Ok(_) => JobStatus::Completed,
         Err(_) => JobStatus::Failed,
@@ -206,7 +208,7 @@ async fn finish_job(
     .fetch_optional(&mut *connection)
     .await?;
     let Some(upload_id) = upload_id else {
-        return Ok(false);
+        return Ok(None);
     };
     let upload = match media {
         Some(media) => record_media(connection, &upload_id, media).await?,
@@ -215,8 +217,8 @@ async fn finish_job(
     let jobs = jobs_of(connection, &upload_id).await?;
     let ended = jobs.iter().find(|job| job.id == lease.id);
     let ended = ended.ok_or(sqlx::Error::RowNotFound)?;
-    insert_events(connection, &upload_id, &events(&upload, &jobs, ended)).await?;
-    Ok(true)
+    let events = events(&upload, &jobs, ended);
+    insert_events(connection, &upload_id, &events).await
 }
 
 /// Also returns the worker for the job, if it is due again.
