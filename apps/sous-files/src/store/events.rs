@@ -13,7 +13,7 @@ use super::{
 };
 use crate::model::{Delivery, DeliveryScope, Event, EventStatus, NewEvent};
 
-const COLUMNS: &str = "id, type, status, tries, last_error, created_at";
+pub(super) const COLUMNS: &str = "id, upload_id, type, status, tries, last_error, created_at";
 
 impl Store {
     /// Leases due deliveries to a webhook, the longest waiting first, and counts a try for each.
@@ -227,7 +227,7 @@ pub async fn events_of(
     .collect()
 }
 
-fn event_from_row(row: &AnyRow) -> sqlx::Result<Event> {
+pub(super) fn event_from_row(row: &AnyRow) -> sqlx::Result<Event> {
     Ok(Event {
         id: row.try_get("id")?,
         kind: row.try_get("type")?,

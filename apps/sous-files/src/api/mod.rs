@@ -7,6 +7,7 @@ mod events;
 mod health;
 mod id;
 mod jobs;
+mod lists;
 #[cfg(test)]
 mod tests;
 mod uploads;
@@ -69,14 +70,16 @@ pub fn router(store: Store, buckets: Arc<Buckets>, config: ApiConfig) -> Router 
         .route_layer(DefaultBodyLimit::max(bucket_events::MAX_BODY_BYTES))
         .route_layer(from_fn_with_state(Arc::clone(&api), admit_sender));
     let routes = Router::new()
-        .route("/v1/uploads", post(uploads::create))
+        .route("/v1/uploads", get(uploads::list).post(uploads::create))
         .route(
             "/v1/uploads/{id}",
             get(uploads::read).delete(uploads::delete),
         )
         .route("/v1/uploads/{id}/check", post(uploads::check))
         .route("/v1/uploads/{id}/download", post(uploads::download))
+        .route("/v1/jobs", get(jobs::list))
         .route("/v1/jobs/{id}/retry", post(jobs::retry))
+        .route("/v1/events", get(events::list))
         .route("/v1/events/{id}/redeliver", post(events::redeliver))
         .route_layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Covers only the routes above: probes must work without a key and under load.

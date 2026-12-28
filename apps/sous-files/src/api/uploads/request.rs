@@ -72,16 +72,8 @@ impl CreateRequest {
                 "checksum_sha256 must be the 32 bytes of a SHA-256 in base64",
             ));
         }
-        if !is_name(&self.owner) {
-            return Err(ApiError::invalid_request(
-                "owner must have 1 to 255 bytes and no control characters",
-            ));
-        }
-        if !self.external_id.as_deref().is_none_or(is_name) {
-            return Err(ApiError::invalid_request(
-                "external_id must have 1 to 255 bytes and no control characters",
-            ));
-        }
+        check_name("owner", Some(&self.owner))?;
+        check_name("external_id", self.external_id.as_deref())?;
         if to_json(&self.metadata).len() > MAX_METADATA_BYTES {
             return Err(ApiError::invalid_request(
                 "metadata must have at most 8192 bytes as JSON",
@@ -160,8 +152,16 @@ pub fn is_content_type(text: &str) -> bool {
     text.trim() == text && content_type::essence(text).is_some()
 }
 
-fn is_name(text: &str) -> bool {
-    (1..=MAX_NAME_BYTES).contains(&text.len()) && !text.contains(char::is_control)
+/// Checks the text of a field or parameter with this name, if there is one.
+pub fn check_name(name: &str, text: Option<&str>) -> Result<(), ApiError> {
+    let is_valid =
+        |text: &str| (1..=MAX_NAME_BYTES).contains(&text.len()) && !text.contains(char::is_control);
+    if !text.is_none_or(is_valid) {
+        return Err(ApiError::invalid_request(format!(
+            "{name} must have 1 to {MAX_NAME_BYTES} bytes and no control characters"
+        )));
+    }
+    Ok(())
 }
 
 fn is_false(value: &bool) -> bool {

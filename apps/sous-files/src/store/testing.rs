@@ -1,8 +1,10 @@
 use std::time::Duration;
 
+use futures_util::future::try_join_all;
 use kitchen_config::Secret;
 use sqlx::{
-    AnyConnection, Connection, Postgres, any::install_default_drivers, migrate::MigrateDatabase,
+    Any, AnyConnection, AssertSqlSafe, Connection, Executor, Postgres, Row,
+    any::install_default_drivers, migrate::MigrateDatabase, pool::PoolConnection,
 };
 use tempfile::TempDir;
 use tokio::sync::OnceCell;
@@ -82,6 +84,24 @@ impl TestDatabase {
     }
 }
 
+/// The steps in which the database runs a query, which needs no values for that.
+pub async fn query_plan(store: &Store, query: &str) -> String {
+    let mut connection = store.reader.acquire().await.unwrap();
+    let explain = match store.engine {
+        Engine::Sqlite => "EXPLAIN QUERY PLAN",
+        Engine::Postgres => {
+            // An empty table needs no index.
+            let changed = connection.execute("SET enable_seqscan = off");
+            changed.await.unwrap();
+            "EXPLAIN (GENERIC_PLAN)"
+        }
+    };
+    let query = AssertSqlSafe(format!("{explain} {query}"));
+    let steps = connection.fetch_all(query).await.unwrap();
+    let steps = steps.iter().map(|step| step.get(step.len() - 1));
+    steps.collect::<Vec<&str>>().join("\n")
+}
+
 /// What asked for a check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckReason {
@@ -90,6 +110,13 @@ pub enum CheckReason {
 }
 
 impl Store {
+    /// Takes every connection for reads, so that no read gets an answer until they are dropped.
+    pub async fn take_readers(&self) -> Vec<PoolConnection<Any>> {
+        let count = self.reader.options().get_max_connections();
+        let connections = (0..count).map(|_| self.reader.acquire());
+        try_join_all(connections).await.unwrap()
+    }
+
     /// As an older node does it, also for a deleted upload.
     pub async fn restart_jobs(&self) {
         let restart = "UPDATE jobs SET status = 'pending', due_at = 1, error = NULL";

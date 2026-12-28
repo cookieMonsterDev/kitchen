@@ -10,10 +10,13 @@ Requests and answers are JSON. Times are RFC 3339 in UTC, sizes are bytes and ch
 | --- | --- |
 | [`POST /v1/uploads`](#create-an-upload) | Create an upload and get its presigned URLs |
 | [`GET /v1/uploads/{id}`](#read-an-upload) | Read an upload, its jobs and its events |
+| [`GET /v1/uploads`](#list-uploads-jobs-and-events) | List uploads, for example those of an owner |
 | [`POST /v1/uploads/{id}/check`](#ask-for-a-check) | Report that the file was sent |
 | [`POST /v1/uploads/{id}/download`](#download-a-file) | Get a presigned URL to download the file or an output |
 | [`DELETE /v1/uploads/{id}`](#delete-an-upload) | Cancel an upload, or delete its file and outputs |
+| [`GET /v1/jobs`](#list-uploads-jobs-and-events) | List jobs, for example those that failed |
 | [`POST /v1/jobs/{id}/retry`](#retry-a-job) | Run a failed job again |
+| [`GET /v1/events`](#list-uploads-jobs-and-events) | List webhook events, for example those that failed |
 | [`POST /v1/events/{id}/redeliver`](#redeliver-an-event) | Send a webhook event again |
 | [`POST /v1/bucket-events/{alias}`](#receive-a-bucket-event) | Receive a report of the bucket that it stored files |
 | `GET /health/live` | `200` while the process runs |
@@ -260,6 +263,57 @@ A rejection has one of these codes:
 
 An event is `pending` until your endpoint accepts it (`delivered`) or the retries end (`failed`).
 
+## List uploads, jobs and events
+
+```sh
+curl "https://files.example.com/v1/jobs?status=failed&limit=1" \
+  -H "Authorization: Bearer $API_KEY"
+```
+
+`GET /v1/uploads`, `GET /v1/jobs` and `GET /v1/events` list what belongs to your API key, the newest first. The answer is `200` with one page:
+
+```json
+{
+  "jobs": [
+    {
+      "id": "job_01a2a3e91b0c7a30b5d1c2f4e6a71234",
+      "name": "web",
+      "kind": "convert",
+      "status": "failed",
+      "attempts": 3,
+      "outputs": [],
+      "error": { "code": "conversion_failed", "message": "…" },
+      "finished_at": "2026-01-15T10:01:24Z",
+      "upload_id": "upl_01a2a3e8f640704cb667567975fb636f"
+    }
+  ],
+  "next_cursor": "am9iXzAxYTJhM2U5MWIwYzdhMzBiNWQxYzJmNGU2YTcxMjM0"
+}
+```
+
+The items are in `uploads`, `jobs` or `events`, with the fields that they have when you [read an upload](#read-an-upload). An upload comes without its `jobs` and `events`, and each job and event also has the `upload_id`.
+
+All parameters are optional. An item must match every filter:
+
+| Parameter | Lists | Rule |
+| --- | --- | --- |
+| `status` | All | One of the statuses under [Read an upload](#read-an-upload), such as `failed` |
+| `bucket` | Uploads, jobs | Alias of the bucket |
+| `owner` | Uploads | The `owner` of the upload |
+| `external_id` | Uploads | The [ID of your own record](#link-it-to-your-own-record). Several uploads can have the same |
+| `upload_id` | Jobs, events | The `id` of the upload |
+| `type` | Events | The [type of the event](../../guides/webhooks/#events), such as `job.failed` |
+| `limit` | All | Most items on a page: 1 to 100, by default 50 |
+| `cursor` | All | The `next_cursor` of the page before |
+
+Unknown and repeated parameters are refused.
+
+To get the next page, repeat the request with the same filters and with `next_cursor` as `cursor`. **Go on until `next_cursor` is `null`**, also after a page with few items or none: a request looks at no more than the newest 2,000 items that are left. The filters `bucket`, `owner` and `type` can make a page short for this reason, and so can `status` together with `external_id` or `upload_id`. To find few items among very many, add a `status`, an `external_id` or an `upload_id`, which are looked up directly.
+
+- What is created while you go through the pages does not move them. It is on the first page of the next request without a `cursor`.
+- An item counts with the status it has when its page is read. You can therefore retry the jobs or redeliver the events of a page before you ask for the next one.
+- Do not build a `cursor` yourself. Its content can change.
+
 ## Ask for a check
 
 ```sh
@@ -368,6 +422,7 @@ Decide by `code`; the text of `message` may change.
 | Status | `code` | Meaning | Send again? |
 | --- | --- | --- | --- |
 | `400` | `malformed_json` | The body is not JSON | No |
+| `400` | `invalid_cursor` | The `cursor` is not the `next_cursor` of this [list](#list-uploads-jobs-and-events) | Without `cursor` |
 | `400` | `unknown_event` | The body is not a [bucket event](#receive-a-bucket-event) of a supported sender | No |
 | `401` | `unauthorized` | The API key is missing or unknown, or a bucket event has no token | No |
 | `403` | `forbidden` | The API key may not use this bucket and key, or no longer, or the bucket is not configured | No |
@@ -380,14 +435,14 @@ Decide by `code`; the text of `message` may change.
 | `409` | `upload_deleted` | The upload, or that of this job, was [deleted](#delete-an-upload) | No |
 | `413` | `body_too_large` | The request body exceeds 64 KiB, or a bucket event exceeds 256 KiB or 1000 files | No |
 | `415` | `unsupported_media_type` | `Content-Type` is not `application/json` | No |
-| `422` | `invalid_request` | A field or the `Idempotency-Key` is invalid; `message` names it | No |
+| `422` | `invalid_request` | A field, a parameter or the `Idempotency-Key` is invalid; `message` names it | No |
 | `422` | `file_too_large` | `size` exceeds the limit of the bucket | No |
 | `422` | `multipart_required` | `size` exceeds 5 GiB, or 4000 MiB at Azure, the limit of a single `PUT` | With `"multipart": true` |
 | `422` | `content_type_not_allowed` | The bucket does not accept the `content_type` | No |
 | `422` | `unknown_recipe` | No recipe has the name in `recipe` | No |
 | `422` | `recipe_not_applicable` | The `recipe` has a job that does not support the `content_type` | No |
 | `422` | `unknown_output` | No `completed` job of the upload has an output with this `output_key` | No |
-| `429` | `rate_limited` | The API key sends too many requests, or has too many open at once. For [bucket events](../../guides/bucket-events/): all senders together have too many open | After `Retry-After` |
+| `429` | `rate_limited` | The API key sends too many requests, has too many open at once, or reads more than 4 [lists](#list-uploads-jobs-and-events) at once. For [bucket events](../../guides/bucket-events/): all senders together have too many open | After `Retry-After` |
 | `429` | `too_many_waiting_uploads` | The API key or the owner has too many `pending` uploads | After `Retry-After` |
 | `503` | `unavailable` | The node is at capacity, a request took over 30 seconds, or the database or bucket is unavailable | After `Retry-After` |
 
@@ -395,4 +450,4 @@ Decide by `code`; the text of `message` may change.
 
 ## Limits
 
-Each API key has [limits](../configuration/#api-keys) for its request rate and its waiting uploads. It can also have at most half of `SOUS_FILES_MAX_CONCURRENT_REQUESTS` open at a node, so that it cannot block the others.
+Each API key has [limits](../configuration/#api-keys) for its request rate and its waiting uploads. It can also have at most half of `SOUS_FILES_MAX_CONCURRENT_REQUESTS` open at a node, and read at most 4 [lists](#list-uploads-jobs-and-events) at the same time there, so that it cannot block the others.

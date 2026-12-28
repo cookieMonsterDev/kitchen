@@ -21,7 +21,7 @@ use hyper::body::{Frame, SizeHint};
 use kitchen_config::SecretHash;
 use sha2::{Digest, Sha256};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit},
     time::timeout,
 };
 use tracing::warn;
@@ -35,6 +35,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 const OPEN_REQUESTS_RETRY_AFTER: Duration = Duration::from_secs(1);
 
+/// Lists that one API key can read at a time. They read many more rows than other requests, and
+/// must leave most connections of the database to those.
+pub const OPEN_LISTS: usize = 4;
+
 pub struct Admission {
     request_slots: Arc<Semaphore>,
     /// Half of them, so that the senders of bucket events leave the others to the API.
@@ -47,6 +51,7 @@ struct Credential {
     limiter: RateLimiter,
     /// Half of the node's slots, so that no API key can take them all from the others.
     request_slots: Arc<Semaphore>,
+    list_slots: Semaphore,
 }
 
 impl Admission {
@@ -56,6 +61,7 @@ impl Admission {
             let credential = Credential {
                 limiter: RateLimiter::new(api_key.requests_per_second),
                 request_slots: Arc::new(Semaphore::new(slots.div_ceil(2))),
+                list_slots: Semaphore::new(OPEN_LISTS),
                 api_key: Arc::new(api_key),
             };
             (credential.api_key.secret_sha256, credential)
@@ -71,6 +77,18 @@ impl Admission {
         Arc::clone(&self.request_slots)
             .try_acquire_owned()
             .map_err(|_| ApiError::unavailable("too many requests are running"))
+    }
+
+    /// To keep while a list is read from the database.
+    pub fn take_list_slot(&self, api_key: &ApiKey) -> Result<SemaphorePermit<'_>, ApiError> {
+        let credential = &self.credentials[&api_key.secret_sha256];
+        credential.list_slots.try_acquire().map_err(|_| {
+            ApiError::too_many(
+                "rate_limited",
+                "this API key reads too many lists at a time",
+                OPEN_REQUESTS_RETRY_AFTER,
+            )
+        })
     }
 
     /// The time of the lookup depends only on the hash of what was sent. An attacker cannot

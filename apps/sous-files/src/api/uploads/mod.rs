@@ -5,26 +5,34 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json,
-    extract::{State, rejection::JsonRejection},
+    extract::{
+        Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode},
 };
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::{Api, error::ApiError, id::Id};
+use super::{
+    Api,
+    error::ApiError,
+    id::Id,
+    lists::{cursor, page_request},
+};
 use crate::{
     config::{ApiKey, BucketConfig},
     model::{Event, File, Job, Metadata, NewUpload, Rejection, Upload, UploadStatus, new_id},
     storage::{Bucket, PresignedRequest, PutConditions},
-    store::{CreateOutcome, DeletedUpload, UploadDetails, WaitingLimits},
+    store::{CreateOutcome, DeletedUpload, UploadDetails, UploadFilter, WaitingLimits},
     telemetry::current_traceparent,
     webhooks::upload_event,
 };
 use request::{idempotency_key, traceparent};
 
 pub use download::download;
-pub use request::CreateRequest;
+pub use request::{CreateRequest, check_name};
 
 /// Waiting uploads end when their files arrive or the grace period ends, which takes a while.
 const WAITING_RETRY_AFTER: Duration = Duration::from_secs(30);
@@ -188,6 +196,47 @@ fn answer(
             WAITING_RETRY_AFTER,
         )),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListRequest {
+    status: Option<UploadStatus>,
+    bucket: Option<String>,
+    owner: Option<String>,
+    external_id: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct UploadList {
+    uploads: Vec<UploadBody>,
+    next_cursor: Option<String>,
+}
+
+pub async fn list(
+    State(api): State<Arc<Api>>,
+    Extension(api_key): Extension<Arc<ApiKey>>,
+    request: Result<Query<ListRequest>, QueryRejection>,
+) -> Result<Json<UploadList>, ApiError> {
+    let Query(request) = request?;
+    let page = page_request("upl", request.limit, request.cursor.as_deref())?;
+    check_name("bucket", request.bucket.as_deref())?;
+    check_name("owner", request.owner.as_deref())?;
+    check_name("external_id", request.external_id.as_deref())?;
+    let filter = UploadFilter {
+        status: request.status,
+        bucket: request.bucket,
+        owner: request.owner,
+        external_id: request.external_id,
+    };
+    let _slot = api.admission.take_list_slot(&api_key)?;
+    let page = api.store.list_uploads(&api_key.id, filter, page).await?;
+    Ok(Json(UploadList {
+        uploads: page.items.into_iter().map(UploadBody::from).collect(),
+        next_cursor: page.next.as_deref().map(cursor),
+    }))
 }
 
 pub async fn read(

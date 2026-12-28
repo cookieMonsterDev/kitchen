@@ -8,13 +8,13 @@ use axum::{
     http::{HeaderMap, Request, StatusCode},
 };
 use base64::{Engine, prelude::BASE64_STANDARD};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::join_all};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
-use super::*;
+use super::{admission::OPEN_LISTS, *};
 use crate::{
     config::{BucketConfig, Provider},
     model::{
@@ -241,6 +241,9 @@ async fn requires_a_known_api_key() {
     let answer = node.send(request.unwrap()).await;
     answer.assert_error(401, "unauthorized");
     for (method, path) in [
+        ("GET", "/v1/uploads"),
+        ("GET", "/v1/jobs"),
+        ("GET", "/v1/events"),
         ("POST", "/v1/uploads"),
         ("POST", "/v1/uploads/upl_1/check"),
         ("POST", "/v1/uploads/upl_1/download"),
@@ -300,6 +303,35 @@ async fn one_api_key_leaves_slots_for_others() {
 }
 
 #[tokio::test]
+async fn limits_the_lists_that_one_api_key_reads_at_a_time() {
+    let node = Node::with(vec![api_key("web"), api_key("other")], 100).await;
+    let paths = ["/v1/uploads", "/v1/jobs", "/v1/events"];
+    let request = |api_key, path| Box::pin(node.call_as(api_key, "GET", path));
+    // The second round needs every slot that the first one took.
+    for _ in 0..2 {
+        let connections = node.store.take_readers().await;
+        let lists = paths.iter().cycle().take(OPEN_LISTS);
+        let mut lists: Vec<_> = lists.map(|path| request("web", path)).collect();
+        lists.extend(paths.map(|path| request("other", path)));
+        let mut upload = request("web", "/v1/uploads/upl_1");
+        for request in lists.iter_mut().chain([&mut upload]) {
+            assert!(futures_util::poll!(request).is_pending());
+        }
+        for path in paths {
+            let refused = node.call("GET", path).await;
+            refused.assert_error(429, "rate_limited");
+            assert_eq!(refused.retry_after(), 1);
+        }
+
+        drop(connections);
+        for list in join_all(lists).await {
+            assert_eq!(list.status, 200, "{}", list.body);
+        }
+        upload.await.assert_error(404, "not_found");
+    }
+}
+
+#[tokio::test]
 async fn frees_the_slot_of_a_request_when_its_answer_is_sent() {
     let node = Node::with(vec![api_key("web")], 1).await;
     for _ in 0..3 {
@@ -349,7 +381,7 @@ async fn answers_every_failure_as_json() {
         .assert_error(404, "not_found");
     let answer = node.call("DELETE", "/v1/uploads").await;
     answer.assert_error(405, "method_not_allowed");
-    assert_eq!(answer.headers["allow"], "POST");
+    assert_eq!(answer.headers["allow"], "GET,HEAD,POST");
     node.call("POST", "/health/live")
         .await
         .assert_error(405, "method_not_allowed");
@@ -677,6 +709,133 @@ async fn retries_only_a_failed_job_of_the_api_key() {
     assert_eq!(answer.body["id"], "job_1");
     assert_eq!(answer.body["status"], "pending");
     assert_eq!(answer.body["attempts"], 0);
+}
+
+#[tokio::test]
+async fn lists_items_as_the_other_answers_show_them() {
+    let node = Node::start().await;
+    let job = NewJob {
+        id: "job_1".to_owned(),
+        ..new_job("web")
+    };
+    node.record_completed(vec![job]).await;
+    let mut read = node.call("GET", "/v1/uploads/upl_1").await.body;
+    let mut take = |name| {
+        let mut items = read.as_object_mut().unwrap().remove(name).unwrap();
+        items[0]["upload_id"] = json!("upl_1");
+        items
+    };
+    let (jobs, events) = (take("jobs"), take("events"));
+    for (path, name, items) in [
+        ("/v1/uploads", "uploads", json!([read])),
+        ("/v1/jobs", "jobs", jobs),
+        ("/v1/events", "events", events),
+    ] {
+        let answer = node.call("GET", path).await;
+        assert_eq!(answer.status, 200);
+        assert_eq!(answer.body, json!({ name: items, "next_cursor": null }));
+        let answer = node.call_as("limited", "GET", path).await;
+        assert_eq!(answer.body, json!({ name: [], "next_cursor": null }));
+    }
+}
+
+#[tokio::test]
+async fn passes_each_filter_on() {
+    let node = Node::start().await;
+    node.record_completed(vec![new_job("web")]).await;
+    for (path, name) in [
+        ("/v1/uploads?status=completed", "uploads"),
+        ("/v1/uploads?bucket=photos&owner=ann", "uploads"),
+        ("/v1/jobs?status=pending", "jobs"),
+        ("/v1/jobs?bucket=photos&upload_id=upl_1", "jobs"),
+        ("/v1/events?status=pending", "events"),
+        ("/v1/events?type=upload.completed&upload_id=upl_1", "events"),
+    ] {
+        let answer = node.call("GET", path).await;
+        assert_eq!(answer.body[name].as_array().unwrap().len(), 1, "{path}");
+    }
+    for (path, name) in [
+        ("/v1/uploads?status=pending", "uploads"),
+        ("/v1/uploads?bucket=videos", "uploads"),
+        ("/v1/uploads?owner=bob", "uploads"),
+        ("/v1/uploads?external_id=7", "uploads"),
+        ("/v1/jobs?status=failed", "jobs"),
+        ("/v1/jobs?bucket=videos", "jobs"),
+        ("/v1/jobs?upload_id=upl_2", "jobs"),
+        ("/v1/events?status=failed", "events"),
+        ("/v1/events?type=file.ready", "events"),
+        ("/v1/events?upload_id=upl_2", "events"),
+    ] {
+        let answer = node.call("GET", path).await;
+        let expected = json!({ name: [], "next_cursor": null });
+        assert_eq!(answer.body, expected, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn follows_the_cursor_to_the_next_page() {
+    let node = Node::start().await;
+    let mut ids = Vec::new();
+    for number in 0..51 {
+        let upload = new_upload(&number.to_string());
+        ids.push(json!(upload.id));
+        node.store.create_upload(upload, NO_LIMITS).await.unwrap();
+    }
+    ids.reverse();
+    let ids_of = |answer: &Answer| -> Vec<Value> {
+        let uploads = answer.body["uploads"].as_array().unwrap();
+        uploads.iter().map(|upload| upload["id"].clone()).collect()
+    };
+    let first = node.call("GET", "/v1/uploads").await;
+    assert_eq!(ids_of(&first), ids[..50], "the default limit");
+    let cursor = first.body["next_cursor"].as_str().unwrap();
+    let path = format!("/v1/uploads?limit=100&cursor={cursor}");
+    let second = node.call("GET", &path).await;
+    assert_eq!(ids_of(&second), ids[50..]);
+    assert_eq!(second.body["next_cursor"], Value::Null);
+
+    // It names a row of another API key, but shows nothing of it.
+    let answer = node.call_as("limited", "GET", &path).await;
+    assert_eq!(answer.body, json!({ "uploads": [], "next_cursor": null }));
+    let path = format!("/v1/jobs?cursor={cursor}");
+    let answer = node.call("GET", &path).await;
+    answer.assert_error(400, "invalid_cursor");
+}
+
+#[tokio::test]
+async fn names_the_problem_of_a_request_for_a_list() {
+    let node = Node::start().await;
+    for (path, name) in [
+        ("/v1/uploads?colour=red", "colour"),
+        ("/v1/uploads?upload_id=upl_1", "upload_id"),
+        ("/v1/uploads?owner=ann&owner=bob", "owner"),
+        ("/v1/uploads?status=failed", "status"),
+        ("/v1/uploads?status=", "status"),
+        ("/v1/uploads?owner=", "owner"),
+        ("/v1/uploads?external_id=a%00b", "external_id"),
+        ("/v1/uploads?limit=0", "limit"),
+        ("/v1/uploads?limit=101", "limit"),
+        ("/v1/uploads?limit=-1", "limit"),
+        ("/v1/uploads?limit=ten", "limit"),
+        ("/v1/jobs?status=rejected", "status"),
+        ("/v1/jobs?bucket=a%0Ab", "bucket"),
+        ("/v1/jobs?upload_id=%00", "upload_id"),
+        ("/v1/jobs?owner=ann", "owner"),
+        ("/v1/events?type=upload.lost", "type"),
+        ("/v1/events?upload_id=", "upload_id"),
+        ("/v1/events?bucket=photos", "bucket"),
+    ] {
+        let answer = node.call("GET", path).await;
+        answer.assert_error(422, "invalid_request");
+        let message = answer.body["error"]["message"].as_str().unwrap();
+        assert!(message.contains(name), "{message}");
+    }
+    for path in ["/v1/uploads", "/v1/jobs", "/v1/events"] {
+        for cursor in ["", "1", "upl_1", "%00"] {
+            let answer = node.call("GET", &format!("{path}?cursor={cursor}")).await;
+            answer.assert_error(400, "invalid_cursor");
+        }
+    }
 }
 
 #[tokio::test]

@@ -179,7 +179,7 @@ server {
 - **`keepalive_timeout`** must stay below the 75 seconds after which a node closes idle connections itself.
 - **`limit_conn`** allows each address 100 open requests. More get `429` with a web page instead of the usual [JSON](../../reference/api/#errors). Your backend is one address too, so raise the number if it needs more. Behind another proxy, all clients share its address. nginx can [take theirs from a header](https://nginx.org/en/docs/http/ngx_http_realip_module.html), but let it accept that only from the addresses of this proxy.
 - **`proxy_request_buffering`** keeps slow clients from holding connections to the node.
-- **The access log** has the URL of every request, also with a [token of bucket events](../bucket-events/) in the query. If your provider can send it only there, add a `location` for `/v1/bucket-events/` with the same `proxy_` lines and `access_log off`. The error log still has the URL of requests that fail.
+- **The access log** has the URL of every request, also with the `owner` and `external_id` by which your backend [lists uploads](../../reference/api/#list-uploads-jobs-and-events), and with a [token of bucket events](../bucket-events/) in the query. If your provider can send it only there, add a `location` for `/v1/bucket-events/` with the same `proxy_` lines and `access_log off`. The error log still has the URL of requests that fail.
 
 ## Run several nodes
 
@@ -253,6 +253,8 @@ A plain copy of the file can be incomplete. The image has no `sqlite3`, so anoth
 ## Upgrade
 
 Change the version in the Compose file, or build your image again, and run `docker compose up --detach`. Without Docker, install the new program and restart the service. With several nodes, replace one after the other, with `docker compose up --detach --no-deps <service>` for each: a new version works with the database next to the previous one. A variable that an older version does not know is only logged, so a rollback starts too. A recipe that it does not know stops it: give the nodes recipes with something new, such as a [`probe`](../processing/#only-examine-files) or a [`quality`](../processing/#jobs), only after all of them have the new version, and take it out before a rollback. The same goes for the [`webhook` of an API key](../webhooks/#add-the-first-named-webhook). Give each node [45 seconds to stop](../../reference/configuration/#stopping-a-node).
+
+With many uploads, update one node first, and continue with the others when its `/health/ready` answers `200`. Before that, a new version can change the database: with 1.5 million uploads, this took up to two minutes, in which the other nodes answered new uploads with `503`. With PostgreSQL, requests that read an upload also waited or failed for about 15 seconds. Do not update while `pg_dump` or another long query runs in PostgreSQL: it keeps the new version from changing a table, so the node stops after 5 seconds of waiting, and each restart repeats the whole change while nothing can be written.
 
 ## Rotate secrets
 

@@ -6,6 +6,7 @@ mod engine;
 mod events;
 mod jobs;
 mod lease;
+mod lists;
 mod queues;
 mod row;
 #[cfg(test)]
@@ -29,6 +30,7 @@ use writer::Writer;
 pub use deletions::{DeletedUpload, Deletion, DeletionEnd};
 pub use jobs::{JobWork, RetryOutcome};
 pub use lease::{Lease, Leased, Queue};
+pub use lists::{EventFilter, JobFilter, PageRequest, UploadFilter};
 pub use queues::QueueState;
 pub use uploads::{CreateOutcome, MAX_KEYS_OF_FILE, TakenChecks, UploadDetails, WaitingLimits};
 pub use wake::Worker;

@@ -8,7 +8,7 @@ use std::{
 
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use jiff::Timestamp;
-use sqlx::{Executor, Row};
+use sqlx::{Connection, Executor};
 
 use super::{
     ANSWER_TIMEOUT, CreateOutcome, DeletedUpload, Deletion, DeletionEnd, Engine, JobWork, Leased,
@@ -19,7 +19,7 @@ use super::{
     jobs::TAKE_JOBS,
     queues::PENDING_EVENTS,
     run_on,
-    testing::{CheckReason, TestDatabase, new_job},
+    testing::{CheckReason, TestDatabase, new_job, query_plan},
     uploads::{DUE_CHECKS, MAX_KEYS_OF_FILE, REQUEST_CHECK, of_keys},
 };
 use crate::{
@@ -274,6 +274,36 @@ async fn keeps_the_migrations_before_one_that_fails() {
     connection.execute(index).await.unwrap();
     let store = database.open().await;
     create(&store, &new_upload("a.png")).await;
+}
+
+/// It holds `jobs`, which 0004 changes, and then needs `events`, which 0003 changes. In a common
+/// transaction, that is a deadlock.
+#[tokio::test]
+async fn migrates_next_to_a_request_that_reads_an_upload() {
+    let database = TestDatabase::new();
+    database.migrate_to(2).await;
+    let mut reader = database.connect().await;
+    if reader.backend_name() != "PostgreSQL" {
+        return;
+    }
+    let begin = Engine::Postgres.begin_read();
+    let mut snapshot = reader.begin_with(begin).await.unwrap();
+    snapshot.execute("SELECT id FROM jobs").await.unwrap();
+    let mut observer = database.connect().await;
+    let read = async {
+        let waits = "SELECT COUNT(*) FROM pg_locks \
+            WHERE relation = 'jobs'::regclass AND NOT granted";
+        let waits = || sqlx::query_scalar::<_, i64>(waits);
+        while waits().fetch_one(&mut observer).await.unwrap() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let events = snapshot.execute("SELECT id FROM events").await;
+        snapshot.rollback().await.unwrap();
+        events
+    };
+    let (events, store) = tokio::join!(read, database.try_open());
+    events.unwrap();
+    store.unwrap();
 }
 
 #[tokio::test]
@@ -1021,7 +1051,7 @@ async fn finds_the_api_keys_of_events_from_an_older_version() {
     let restore_schema = match store.engine {
         Engine::Sqlite => {
             "DROP TRIGGER event_is_recorded; DROP TRIGGER event_is_due; \
-             DROP INDEX events_api_key_queue"
+             DROP INDEX events_api_key_queue; DROP INDEX events_list"
         }
         Engine::Postgres => "DROP FUNCTION set_event_api_key CASCADE",
     };
@@ -1068,24 +1098,6 @@ async fn finds_the_events_of_an_api_key_through_the_index() {
     assert!(expected.iter().all(|part| plan.contains(part)), "{plan}");
     let others = ["SCAN events", "events_queue", "Seq Scan", "Filter"];
     assert!(!others.iter().any(|part| plan.contains(part)), "{plan}");
-}
-
-/// The steps in which the database runs a query, which needs no values for that.
-async fn query_plan(store: &Store, query: &str) -> String {
-    let mut connection = store.reader.acquire().await.unwrap();
-    let explain = match store.engine {
-        Engine::Sqlite => "EXPLAIN QUERY PLAN",
-        Engine::Postgres => {
-            // An empty table needs no index.
-            let changed = connection.execute("SET enable_seqscan = off");
-            changed.await.unwrap();
-            "EXPLAIN (GENERIC_PLAN)"
-        }
-    };
-    let query = sqlx::AssertSqlSafe(format!("{explain} {query}"));
-    let steps = connection.fetch_all(query).await.unwrap();
-    let steps = steps.iter().map(|step| step.get(step.len() - 1));
-    steps.collect::<Vec<&str>>().join("\n")
 }
 
 #[tokio::test]
