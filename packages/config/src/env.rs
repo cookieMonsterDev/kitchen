@@ -110,6 +110,15 @@ impl EnvReader {
         self.parse_toml(name, &text)
     }
 
+    /// Like [`Self::toml`], with the default when it is not set. `None` always means a problem.
+    pub fn toml_or_default<T: DeserializeOwned + Default>(&mut self, name: &str) -> Option<T> {
+        let problems_before = self.problems.len();
+        match self.optional_toml(name) {
+            None if self.problems.len() == problems_before => Some(T::default()),
+            document => document,
+        }
+    }
+
     fn parse_toml<T: DeserializeOwned>(&mut self, name: &str, text: &str) -> Option<T> {
         toml::from_str(text)
             .map_err(|error| {
@@ -204,6 +213,10 @@ mod tests {
         env.required("KEY");
         env.required("MISSING");
         assert_eq!(env.optional("UNSET"), None);
+        assert_eq!(
+            env.toml_or_default("UNSET"),
+            Some(BTreeMap::<String, u32>::new())
+        );
 
         let (problems, _) = env.finish();
         assert_eq!(problems.len(), 4, "{problems:?}");
@@ -235,7 +248,11 @@ mod tests {
             ("a = hunter2", "line 1: "),
             ("[a]\ndigest = 'hunter2", "line 2: "),
         ] {
-            for read in [EnvReader::optional_toml, EnvReader::toml] {
+            for read in [
+                EnvReader::optional_toml,
+                EnvReader::toml,
+                EnvReader::toml_or_default,
+            ] {
                 let mut env = reader(&[("ENTRIES", toml)]);
                 let entries: Option<BTreeMap<String, Entry>> = read(&mut env, "ENTRIES");
                 assert!(entries.is_none(), "{toml}");
