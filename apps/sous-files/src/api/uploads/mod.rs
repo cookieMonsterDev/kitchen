@@ -117,11 +117,11 @@ pub async fn create(
     let bucket = permitted_bucket(&api, &api_key, &request.bucket, &request.key)?;
 
     let request_hash = request.hash();
-    let repeated = api
-        .store
-        .find_repeated_request(&api_key.id, &idempotency_key, &request_hash)
-        .await?;
-    if let Some(outcome) = repeated {
+    let find_repeated_request = || {
+        let store = &api.store;
+        store.find_repeated_request(&api_key.id, &idempotency_key, &request_hash)
+    };
+    if let Some(outcome) = find_repeated_request().await? {
         return answer(outcome, bucket);
     }
     // Only now, so that a repeated request succeeds even if a limit or recipe has changed.
@@ -135,7 +135,9 @@ pub async fn create(
     }
     let recipe = request.resolve_recipe(&api.recipes)?;
     if bucket.is_taken(&request.key).await? {
-        return Err(key_taken());
+        // The same request can have succeeded since, and its client has sent this file.
+        let repeated = find_repeated_request().await?;
+        return answer(repeated.unwrap_or(CreateOutcome::KeyTaken), bucket);
     }
     let multipart = if request.multipart {
         let start = bucket.start_multipart(&request.key, &request.content_type, request.size);

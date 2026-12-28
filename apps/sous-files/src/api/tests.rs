@@ -31,6 +31,7 @@ use crate::{
     config::{BucketConfig, Provider},
     model::{
         EventType, JobClass, JobError, Multipart, NewJob, NewUpload, Output, Rejection, Upload,
+        UploadStatus,
     },
     recipes::Recipe,
     storage::{
@@ -633,6 +634,59 @@ async fn refuses_an_idempotency_key_with_a_different_body() {
     request["size"] = 43.into();
     let answer = node.create(&request).await;
     answer.assert_error(409, "idempotency_conflict");
+}
+
+/// Another node records the first request, and its file is stored, after the second one has looked
+/// for its idempotency key and before the bucket answers it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_upload_notices_one_that_was_faster() {
+    let plain = upload_request();
+    let mut in_parts = upload_request();
+    in_parts["multipart"] = true.into();
+    let mut different = upload_request();
+    different["owner"] = "bob".into();
+    let (pending, completed) = (UploadStatus::Pending, UploadStatus::Completed);
+    let (same_key, other_key) = (("web", "request-1"), ("web", "request-2"));
+    let same_key_of_another = ("other", "request-1");
+    let (conflict, taken) = (Some("idempotency_conflict"), Some("key_taken"));
+    for (first, status, (caller, idempotency_key), second, error) in [
+        (&plain, pending, same_key, &plain, None),
+        (&plain, completed, same_key, &plain, None),
+        (&in_parts, pending, same_key, &in_parts, None),
+        (&plain, pending, same_key, &different, conflict),
+        (&plain, pending, other_key, &plain, taken),
+        (&plain, completed, same_key_of_another, &plain, taken),
+    ] {
+        let (faster, first) = (Arc::new(Node::start().await), first.clone());
+        let database = Arc::clone(&faster.database);
+        let (bucket, requests) = answering_bucket(Provider::Garage, move |_| {
+            block_in_place(|| {
+                Handle::current().block_on(async {
+                    if status == UploadStatus::Completed {
+                        faster.record_completed(vec![]).await;
+                    } else {
+                        faster.record_request(first.clone(), Duration::ZERO).await;
+                    }
+                });
+            });
+            StatusCode::OK.into_response()
+        })
+        .await;
+        let api_keys = vec![api_key("web"), api_key("other")];
+        let node = Node::on(database, bucket, api_keys, 10, vec![]).await;
+        let path = "/v1/uploads";
+        let answer = node.post(caller, path, idempotency_key, second).await;
+        // Nothing was started that would have to be aborted.
+        assert_eq!(requests.take_operations(), ["HEAD"]);
+        if let Some(code) = error {
+            answer.assert_error(409, code);
+            continue;
+        }
+        assert_eq!(answer.status, 200, "{}", answer.body);
+        assert_eq!(answer.body["id"], "upl_1");
+        assert_eq!(answer.body["status"], json!(status));
+        assert_eq!(answer.body, node.create(second).await.body);
+    }
 }
 
 #[tokio::test]
