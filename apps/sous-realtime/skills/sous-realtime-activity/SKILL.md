@@ -12,7 +12,7 @@ metadata:
     online forever, and nobody sees a status that they may not see.
   type: sub-skill
   library: 'sous-realtime'
-  library_version: '0.1.0'
+  library_version: '1.0.0'
 requires:
   - sous-realtime
 sources:

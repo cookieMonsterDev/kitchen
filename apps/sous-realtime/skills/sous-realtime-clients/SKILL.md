@@ -12,7 +12,7 @@ metadata:
     and handles lost connections without silent gaps.
   type: sub-skill
   library: 'sous-realtime'
-  library_version: '0.1.0'
+  library_version: '1.0.0'
 requires:
   - sous-realtime
 sources:
