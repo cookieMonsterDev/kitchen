@@ -24,7 +24,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **New uploads take one statement.** It checks the limits for waiting uploads and whether the key and the idempotency key are free, and creates the upload. Only if it creates nothing do further statements find out why, or take the key over from an upload that expired.
 
-**Work queues are time columns.** Uploads (for checks), jobs, deletions and events (for deliveries) each have `due_at`. A row may be taken once that time has passed. Taking a row sets a lease token and moves the time to the end of the lease; renewing moves it again. When a node crashes, the row becomes due by itself.
+**Work queues are time columns.** Uploads (for checks), jobs, deletions and events (for deliveries) each have `due_at`, and so has the search for [old records](#retention). A row may be taken once that time has passed. Taking a row sets a lease token and moves the time to the end of the lease; renewing moves it again. When a node crashes, the row becomes due by itself.
 
 **A node writes through one connection.** Only one can write at a time. Queueing in the process is fair and cheap, while competing connections would wait and fail with `SQLITE_BUSY`.
 
@@ -90,15 +90,15 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A URL can outlive its upload.** After a rejection, a new upload can take the key while the old URL still works, and the file sent to that URL is then verified as the new one. Waiting for the URL to expire would block a retry for an hour. Both clients were allowed to write this key, and a promised checksum rules it out.
 
-**A completed upload keeps its key for good**, even after its file is deleted. One key then never stands for two files, so a late check of one upload cannot delete the file of another. Use a new key for each upload.
+**A completed upload keeps its key for good**, even after its file or its [record](#retention) is deleted. One key then never stands for two files, so a late check of one upload cannot delete the file of another. Use a new key for each upload.
 
 **One bucket has one alias.** Taken keys are recorded by alias. With two aliases for a bucket, a rejected upload could delete the verified file of another.
 
 **An unknown type is not compared.** `application/octet-stream` means "unknown", and SeaweedFS replaces it with a type guessed from the key. Comparing the two would delete good files. Only at Azure are they compared, because its URLs do not enforce the type: a client could otherwise store HTML under this promise.
 
-**Clocks must be synchronized.** URLs, leases and schedules are times. The machine needs NTP, because the provider checks the times too; a few seconds of difference do no harm.
+**Clocks must be synchronized.** URLs, leases, schedules and the periods of [retention](#retention) are times. The machine needs NTP, because the provider checks the times too; a few seconds of difference do no harm.
 
-**Records are kept forever.** Idempotency keys and events stay valid without a time limit. Deleting old rows is not implemented. Only a new run of a recipe [replaces rows](#files-that-are-processed-again), those of its jobs.
+**Records are kept forever by default.** Idempotency keys and events then stay valid without a time limit. Only a new run of a recipe [replaces rows](#files-that-are-processed-again), those of its jobs. [Retention](#retention) is a choice, because each record that goes takes something away.
 
 ### Imports
 
@@ -135,6 +135,35 @@ Choices that are not obvious from the code, with the reason for each.
 **A deletion is repeated until it succeeds.** Giving up would leave files that somebody wanted to be gone, and nobody would look for them. It costs one request to the bucket every 15 minutes, and a warning in the log. An answer to a listing that sous-files does not fully understand counts as a failure, never as an empty folder.
 
 **Keys with `.` or `..` between slashes are skipped, not deleted.** In a URL, `cat.png.outputs/../dog.png` means `dog.png`, a file of somebody else. sous-files never stores such keys, so these are not outputs, and an error would repeat forever. The log only counts them.
+
+### Retention
+
+**Each kind of record has its own setting, and all are off.** Without its event, a delivery cannot be repeated. Without a failed upload, a request that a client repeats very late creates another upload. Without a completed one, sous-files can no longer sign downloads of the file, process it or delete it. Who accepts the first may not accept the last.
+
+**Nothing goes before it is over.** A row stays while it is due or leased, while a file has to be deleted or was kept by the bucket, and while an upload has a job, an event or a deletion that has not ended. A status that this version does not know counts as not ended. The transaction that deletes a row tests all of this again, because an event can be redelivered or a file processed after the row was found. All writes take turns, so nothing can happen in between.
+
+**A period counts from the last thing that happened.** An upload stays while it has a young event, and takes its events along when it goes. An event can therefore be redelivered for the shorter of the two periods. There is no column for the end of a delivery, so an event counts from its creation, and the shortest period is longer than the tries of a delivery. As long as a presigned URL works, a client can store a file with it, so an upload also counts from the end of the grace period after that.
+
+**The key of a completed upload stays behind.** Its file is usually still in the bucket, and that alone would refuse a new upload. But when somebody removes only the original, its outputs remain. A new upload at the key would overwrite them, and its deletion would delete them. Another API key could also import the file and then delete it. Pruning therefore moves the bucket and the key to a small table. A trigger leaves out a new upload with such a key, so an older node obeys too: for it, the key is simply taken. The price is one search in this table for each new upload. On the machine named below, with two million used keys, recording an upload took 25.6 µs instead of 25.3 with SQLite, and 36 µs instead of 30 with PostgreSQL.
+
+**A request can meet a record that goes at that moment.** Reads that need several queries see one moment, and what is written later finds the row or not. The answer is then the same as a moment later, such as `404`. Only a repeated import needs a rule of its own: it finds the earlier upload, and then reads it with its jobs. If the upload is gone by then, the key is taken.
+
+**One node looks for old records, once a day.** A row in the database says when the next round is due, and it has a lease like all other work. Several nodes and restarts therefore do not repeat a round. A time further ahead than a round can set it comes from a wrong clock, and counts as due. Otherwise nothing would be deleted until then. If a node stops in the middle, another one goes on at once, or after a crash when the lease ends. Two nodes that did the same work would do no harm, because each row can only be deleted once.
+
+**A round goes in small steps.** It looks at 100 records at a time, deletes up to 200 rows in one transaction, and rests four times as long as each step took. The API gets the database in between, and the busier it is, the longer the rests are. When the records of one API key cannot be deleted, the round goes on with those of the next, and starts again after 5 minutes.
+
+**An upload with many rows is taken away from its API key first.** An upload that was processed thousands of times has thousands of events and requests, too many for one transaction. If these went in steps, and a client repeated a request to process the upload whose idempotency key was already gone, the recipe would run again. So the first step puts the ID of the upload in the place of its API key. No node, old or new, finds the upload for a client then, its key in the bucket stays taken, and a later round finds what an interrupted one left. Its jobs and events have an API key of their own, so they stay in the lists until they are deleted, but a retry or redelivery of them answers `404`. The first step still has to look at all events of the upload. With a million of them, all writes waited 0.2 to 0.3 seconds for it. If a round stops after this step, and the setting is then turned off or gets a longer period, the upload stays as it is: its owner gets `404`, and its key is taken. It only goes once it is older than a period that is set again.
+
+**The first round slows down the slowest requests a little.** We measured it with a million old uploads, each with a job and two events. That is a database of about 3 GB, which fitted into the memory. The machine was a MacBook Pro with an Apple M5, on which the node, the load generator and PostgreSQL 18 in Docker ran together.
+
+| | Requests per second | Half of the new uploads created within | 99% within | The same without a round |
+| --- | --- | --- | --- | --- |
+| SQLite | 5,000 | 25 ms | 48 ms | 25 ms and 30 ms |
+| PostgreSQL | 1,000 | 25 ms | 41 ms | 25 ms and 34 ms |
+
+No request was refused. Larger steps would be faster, but the API would wait longer for each, above all when the rows have to come from the disk: for 50 uploads SQLite then read about 120 pages in the transaction, and for 100 about 420.
+
+**Old rows are found without a new index.** An index on the end of each upload or event would make every write slower, for a search that runs once a day. IDs start with the time, and the indexes for [lists](#lists) are sorted by them. A round walks through these from the oldest row to the first that is too young. The price is that it looks again at rows that stay, such as rejected uploads whose file the bucket kept. On the same machine, a round took less than a minute for a million of those.
 
 ### Downloads
 

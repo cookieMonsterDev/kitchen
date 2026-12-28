@@ -105,6 +105,16 @@ impl From<Upload> for UploadBody {
     }
 }
 
+impl From<UploadDetails> for UploadBody {
+    fn from(details: UploadDetails) -> Self {
+        Self {
+            jobs: Some(details.jobs),
+            events: Some(details.events),
+            ..details.upload.into()
+        }
+    }
+}
+
 pub async fn create(
     State(api): State<Arc<Api>>,
     Extension(api_key): Extension<Arc<ApiKey>>,
@@ -266,20 +276,8 @@ pub async fn read(
 
 /// An upload with its jobs and events.
 async fn describe(api: &Api, api_key: &ApiKey, id: &str) -> Result<Json<UploadBody>, ApiError> {
-    let UploadDetails {
-        upload,
-        jobs,
-        events,
-    } = api
-        .store
-        .upload(&api_key.id, id)
-        .await?
-        .ok_or_else(no_such_upload)?;
-    Ok(Json(UploadBody {
-        jobs: Some(jobs),
-        events: Some(events),
-        ..upload.into()
-    }))
+    let details = api.store.upload(&api_key.id, id).await?;
+    Ok(Json(details.ok_or_else(no_such_upload)?.into()))
 }
 
 pub async fn check(

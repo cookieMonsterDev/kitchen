@@ -225,6 +225,8 @@ With a `429` or `503` answer you can send `Retry-After`, in seconds or as a date
 
 After your endpoint was down for longer than the retries last, list the events with `status=failed` and ask for a redelivery of each. They disappear from the list as you do so.
 
+Events can be redelivered forever, unless [`SOUS_FILES_EVENT_RETENTION_DAYS`](../../reference/configuration/#retention) is set. A failed event then goes after the same period as a delivered one, counted from its creation, which a redelivery does not change. The shortest period, 7 days, leaves about 4 days after the last try. An event also goes with its upload, so if uploads have a shorter period, that one counts.
+
 ## Several services
 
 Services that share one deployment can each have their own [API key](../../reference/configuration/#api-keys) and their own webhook. Each then gets only the events of its own uploads, signed only with its own secrets. Name the webhooks in `SOUS_FILES_WEBHOOKS`:

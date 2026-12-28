@@ -15,6 +15,7 @@ mod nodes;
 mod outages;
 mod probing;
 mod processing;
+mod retention;
 mod sandbox;
 mod shutdown;
 mod support;

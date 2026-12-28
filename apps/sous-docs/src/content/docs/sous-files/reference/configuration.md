@@ -25,6 +25,9 @@ An invalid configuration stops startup with a list of the problems. Unknown `SOU
 | `SOUS_FILES_UPLOAD_GRACE_SECONDS` | `3600` | How long to look for a file after its URL has expired. The file of a rejected or deleted upload is deleted once more after that |
 | `SOUS_FILES_FIRST_CHECK_SECONDS` | `30` | Delay of the first scheduled check. Later delays double, up to 15 minutes |
 | `SOUS_FILES_SCHEDULED_CHECKS_PER_SECOND` | `50` | Scheduled checks a node starts per second for each bucket. Requested checks, and the first deletion of a rejected or cancelled file, are not limited |
+| `SOUS_FILES_EVENT_RETENTION_DAYS` | none | Days after which delivered and failed events are deleted, 7 to 36500. See [Retention](#retention) |
+| `SOUS_FILES_FAILED_UPLOAD_RETENTION_DAYS` | none | The same for the records of `expired` and `rejected` uploads |
+| `SOUS_FILES_COMPLETED_UPLOAD_RETENTION_DAYS` | none | The same for the records of `completed` uploads, whose files stay in the bucket. You can then no longer download, process or delete them through sous-files |
 | `SOUS_FILES_MAX_CONCURRENT_REQUESTS` | `1024` | Open API requests per node. More are answered with `503`. One API key can have half of them, and so can the senders of [bucket events](../../guides/bucket-events/) together. They get `429` beyond that |
 | `SOUS_FILES_MAX_CONCURRENT_DELIVERIES` | `128` | Open requests per node to [each webhook](../../guides/webhooks/#answer) |
 | `SOUS_FILES_IMAGE_JOBS` | `2` | [Jobs](../../guides/processing/#limits) that make images, or only examine a file, for which a node runs ffmpeg at the same time |
@@ -78,7 +81,7 @@ While the server does not answer, a running node answers `503` and is not ready.
 
 ## Roles
 
-| `SOUS_FILES_ROLE` | API | Checks, deletions and webhooks | Jobs |
+| `SOUS_FILES_ROLE` | API | Checks, deletions, webhooks and [retention](#retention) | Jobs |
 | --- | --- | --- | --- |
 | `all` | yes | yes | yes |
 | `api` | yes | yes | no |
@@ -87,6 +90,28 @@ While the server does not answer, a running node answers `503` and is not ready.
 Separate roles let you limit the processor and memory of the container that runs jobs, so that conversions do not slow down the API. The nodes still share one [database](#database). Without a node that runs jobs, all jobs wait.
 
 Give every node the same variables except this one. All required variables are required for every role.
+
+## Retention
+
+By default, sous-files keeps every record forever. Each of the three `RETENTION_DAYS` variables deletes one kind of old record. They delete rows of the database, never files in a bucket.
+
+| Variable | What goes | What clients notice |
+| --- | --- | --- |
+| `SOUS_FILES_EVENT_RETENTION_DAYS` | Events that are `delivered` or `failed` | The events are missing from the lists and from their upload, and cannot be [redelivered](../api/#redeliver-an-event) |
+| `SOUS_FILES_FAILED_UPLOAD_RETENTION_DAYS` | Uploads that are `expired` or `rejected`, with their events | The uploads answer `404`. Their `Idempotency-Key` is free, so the same request creates a new upload, or answers `409 key_taken` if a later upload has the key in the bucket |
+| `SOUS_FILES_COMPLETED_UPLOAD_RETENTION_DAYS` | `completed` uploads with their jobs, events and requests to process them, also after their files were [deleted](../api/#delete-an-upload) | The uploads answer `404`, so nobody can get a download URL, process the file or delete it through sous-files. Their `Idempotency-Key` is free, but their key in the bucket stays taken: the same request answers `409 key_taken` |
+
+The days count from the last thing that happened: for an event from its creation, also when it was redelivered later, and for an upload from the latest of its end, the end of its grace period, the request to delete it, the end of its last job and its last event. An upload takes its events with it, even if events have a longer period or none.
+
+These records stay, whatever the settings:
+
+- Uploads that are `pending`, or that have a check, a job, a deletion or an event which is not finished. Events that are not delivered yet.
+- `rejected` uploads whose file the bucket kept because of [`keep_rejected`](#buckets), until you [delete them](../api/#delete-an-upload). Only their record says whose file that is. Uploads that were rejected by a version without that endpoint are an exception: their record [does not know about the file](../api/#delete-an-upload), so it is deleted.
+- The bucket and key of each `completed` upload, without anything else about it.
+
+The shortest period is 7 days, because an event is sent for [about 3 days](../../guides/webhooks/#retries). Give all nodes the same values. A node of the role `processing` deletes nothing. The search for old records runs once a day, so one can stay a day longer than its period, and a change of a value can take a day to have an effect. The hosting guide explains [how much space this frees](../../guides/hosting/#limit-the-size-of-the-database).
+
+**A wrong clock deletes records too early.** If the clock of a node is a month ahead, all records seem to be a month older to it, and what is deleted cannot be brought back. Uploads and events that have not ended stay all the same. Keep the clocks synchronized with NTP before you set a period.
 
 ## Buckets
 

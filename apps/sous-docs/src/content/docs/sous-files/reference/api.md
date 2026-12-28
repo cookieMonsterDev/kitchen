@@ -108,6 +108,7 @@ The same ID also makes a good `Idempotency-Key`: if your API stops before it has
 
 - The same body returns the same upload with `200`. `request` or `multipart` has the same URLs, and is missing once the upload is no longer `pending` or the URLs have expired.
 - A different body returns `409 idempotency_conflict`. The order and spacing of the JSON do not matter.
+- This holds without a time limit, unless [retention](../configuration/#retention) is configured. Once the record of the upload is deleted, the same request counts as a new one: it creates another upload, or answers `409 key_taken` if the old one was `completed` or a later upload has the key.
 
 ### Send the file
 
@@ -127,7 +128,7 @@ await fetch(request.url, {
 
 Any `2xx` answer of the provider means that the file is stored. Then [ask for a check](#ask-for-a-check). `403` usually means that the URL has expired or the request differs from what was signed. `412`, or `409` at some providers, means that the key already has a file. Azure answers `403` for that too. After a repeated `PUT` that can be your own, so ask for a check as well.
 
-An upload keeps its key until it is `expired`, or `rejected` and its file is deleted. A `completed` one keeps it for good, also after you [delete its files](#delete-an-upload). To try again, create a new upload with a new `Idempotency-Key`.
+An upload keeps its key until it is `expired`, or `rejected` and its file is deleted. A `completed` one keeps it for good, also after you [delete its files](#delete-an-upload) and after its record is [deleted](../configuration/#retention). To try again, create a new upload with a new `Idempotency-Key`.
 
 ### Send a large file in parts
 
@@ -348,6 +349,7 @@ To get the next page, repeat the request with the same filters and with `next_cu
 
 - What is created while you go through the pages does not move them. It is on the first page of the next request without a `cursor`.
 - An item counts with the status it has when its page is read. You can therefore retry the jobs or redeliver the events of a page before you ask for the next one.
+- Records that [retention](../configuration/#retention) deleted are missing. A `cursor` still works when the item that it stands for is gone.
 - Do not build a `cursor` yourself. Its content can change.
 
 ## Ask for a check
@@ -417,7 +419,7 @@ The answer is `202` with the upload in the form of [`GET`](#read-an-upload). Its
 - When all jobs of the upload have ended, [`file.ready`](../../guides/webhooks/#events) is sent again.
 - The API key must still be allowed to use the bucket and the key of the upload. Otherwise the answer is `403`.
 
-`Idempotency-Key` is required, with the [same rules](#repeat-a-request-safely) as for a new upload: the same upload and recipe answer `200` with the upload as it is now and start nothing, others answer `409 idempotency_conflict`. To run the same recipe once more, use a new key. A request that was refused does not use up its key. These keys are separate from those of uploads and imports.
+`Idempotency-Key` is required, with the [same rules](#repeat-a-request-safely) as for a new upload: the same upload and recipe answer `200` with the upload as it is now and start nothing, others answer `409 idempotency_conflict`. To run the same recipe once more, use a new key. A request that was refused does not use up its key. Once [retention](../configuration/#retention) has deleted the upload, the answer is `404`, also for a repeated request. These keys are separate from those of uploads and imports.
 
 ## Delete an upload
 
@@ -435,8 +437,8 @@ What this does depends on the `status` of the upload:
 
 The answer has the upload as it is now, with the time of the request in `deleted_at`. It is `202` while files are being deleted and `200` once they are gone, so you can repeat the call to follow the deletion, or after a timeout. When the bucket fails, sous-files tries again until it succeeds, at least every 15 minutes.
 
-- The upload, its `file`, `jobs` and `events` can still be read. The `outputs` of its jobs are those that were deleted.
-- Every upload keeps its `Idempotency-Key`, also a cancelled one. A completed upload keeps its bucket key too, while that of a cancelled one is free when its file is deleted.
+- The upload, its `file`, `jobs` and `events` can still be read, until [retention](../configuration/#retention) deletes them if it is configured. The `outputs` of its jobs are those that were deleted.
+- Every upload keeps its `Idempotency-Key` as long as its record, also a cancelled one. A completed upload keeps its bucket key too, while that of a cancelled one is free when its file is deleted.
 - [Download URLs](#download-a-file) stop working when the files are deleted, except in some [versioned buckets](../../guides/storage/#versioned-buckets).
 - If something else has replaced a rejected file that the bucket kept, the file that is at the key now is deleted. A file that was kept by a version of sous-files without this endpoint is not known, so delete it yourself.
 - Whoever has the presigned URL can store a file at the key again until the URL expires, and a slow request ends even later. sous-files therefore deletes the file once more, a minute after the [grace period](../configuration/) that follows `expires_at`. An import has no such URL, so its file is deleted once, unless the key belonged to an earlier upload whose URL may still work. After the cancellation of a multipart upload this can take until 11 minutes after your request.
@@ -458,7 +460,7 @@ curl -X POST https://files.example.com/v1/events/evt_01a2a3e91b0c7a30b5d1c2f4e6a
   -H "Authorization: Bearer $API_KEY"
 ```
 
-Starts a new series of tries, also for an event that was already delivered. While a try is running, the new series starts only if that try fails. The answer is `202` with the event, in the form shown under `events`.
+Starts a new series of tries, also for an event that was already delivered. While a try is running, the new series starts only if that try fails. The answer is `202` with the event, in the form shown under `events`. It is `404` when [retention](../configuration/#retention) has deleted the event.
 
 ## Receive a bucket event
 
@@ -485,10 +487,10 @@ Decide by `code`; the text of `message` may change.
 | `400` | `unknown_event` | The body is not a [bucket event](#receive-a-bucket-event) of a supported sender | No |
 | `401` | `unauthorized` | The API key is missing or unknown, or a bucket event has no token | No |
 | `403` | `forbidden` | The API key may not use this bucket and key, or no longer, or the bucket is not configured | No |
-| `404` | `not_found` | No such path, upload, job or event for this API key, or no bucket with this alias accepts this event token | No |
+| `404` | `not_found` | No such path, upload, job or event for this API key, or its record was [deleted](../configuration/#retention), or no bucket with this alias accepts this event token | No |
 | `405` | `method_not_allowed` | The path does not support the method | No |
 | `409` | `idempotency_conflict` | The `Idempotency-Key` belongs to a different request | With a new `Idempotency-Key` |
-| `409` | `key_taken` | Another file or upload has the key | With another `key` |
+| `409` | `key_taken` | Another file or upload has the key, or a completed upload had it | With another `key` |
 | `409` | `outputs_exist` | The bucket has files under `<key>.outputs/` of the file to [import](#import-a-file) | After you moved them |
 | `409` | `job_not_failed` | Only a failed job can be retried | No |
 | `409` | `job_pending` | A job that the request to [process](#process-a-file-again) would replace has not ended | After `file.ready` |

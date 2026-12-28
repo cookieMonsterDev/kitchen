@@ -14,11 +14,12 @@ use tracing::{info, warn};
 use crate::{
     api::{self, ApiConfig},
     checks,
-    config::{ApiKey, Config, Role, WebhookConfig},
+    config::{ApiKey, Config, Retention, Role, WebhookConfig},
     deletions, http, http_client,
     jobs::{self, Workspace},
     media,
     model::DeliveryScope,
+    pruning,
     storage::{Bucket, Buckets},
     store::Store,
     telemetry::Telemetry,
@@ -128,6 +129,13 @@ pub async fn run(config: Config, telemetry: Telemetry) -> anyhow::Result<()> {
             telemetry.clone(),
             shutdown.clone(),
         ));
+        if config.retention != Retention::default() {
+            parts.spawn(pruning::run(
+                keeper.clone(),
+                config.retention,
+                shutdown.clone(),
+            ));
+        }
         api::router(store.clone(), Arc::clone(&buckets), api)
     };
     parts.spawn(http::serve(listener, router, shutdown.clone()));

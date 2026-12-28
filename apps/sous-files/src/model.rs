@@ -356,3 +356,24 @@ pub struct Delivery {
 pub fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::now_v7().simple())
 }
+
+/// An ID that sorts before all those that [`new_id`] makes from this time on.
+pub fn first_id_at(prefix: &str, time: Timestamp) -> String {
+    let milliseconds = time.as_millisecond().max(0);
+    format!("{prefix}_{milliseconds:012x}{:020x}", 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_id_of_a_time_separates_older_from_newer_ones() {
+        let before = Timestamp::now();
+        let id = new_id("upl");
+        let after = Timestamp::now() + std::time::Duration::from_millis(1);
+        let (first, next) = (first_id_at("upl", before), first_id_at("upl", after));
+        assert!(first < id && id < next, "{first} {id} {next}");
+        assert_eq!(first.len(), id.len());
+    }
+}

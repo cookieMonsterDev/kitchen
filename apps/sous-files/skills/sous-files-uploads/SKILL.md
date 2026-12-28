@@ -260,6 +260,7 @@ async function callSousFiles(method: string, path: string) {
   while (true) {
     const response = await fetch(process.env.SOUS_FILES_URL + path, { method, headers });
     if (response.ok) return response.json();
+    if (response.status === 404) return null; // retention deleted it after it was listed
     if (response.status !== 429) throw new Error(`sous-files: ${response.status}`);
     // Thousands of events reach the limit. A proxy may answer without the header.
     const seconds = Number(response.headers.get('retry-after')) || 1;
@@ -281,7 +282,7 @@ export async function redeliverFailedEvents() {
 | Answer                         | Meaning                                                | Send again?                   |
 | ------------------------------ | ------------------------------------------------------ | ----------------------------- |
 | `409 idempotency_conflict`     | The key belongs to a request with another body         | With a new `Idempotency-Key`  |
-| `409 key_taken`                | The bucket key has a file or belongs to another upload | With another `key`            |
+| `409 key_taken`                | The bucket key has a file, or an upload has or had it  | With another `key`            |
 | `409 outputs_exist`            | Files are where the outputs of an import would go      | After you moved them          |
 | `409 upload_not_completed`     | Only completed uploads can be downloaded or processed  | After `upload.completed`      |
 | `409 upload_deleted`           | The upload, or that of the job to retry, was deleted   | No                            |

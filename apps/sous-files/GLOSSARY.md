@@ -13,8 +13,28 @@ An upload that the user's backend deleted before it completed. It is `rejected` 
 _Avoid_: aborted upload (which is said of multipart uploads)
 
 **Deleted upload**:
-An upload that the user's backend deleted after it completed. It stays `completed`, and its record stays too. The time of the request is in `deleted_at`, which cancelled and rejected uploads can also have.
+An upload that the user's backend deleted after it completed. It stays `completed`, and its record stays too, unless retention deletes it. The time of the request is in `deleted_at`, which cancelled and rejected uploads can also have.
 _Avoid_: removed upload
+
+**Failed upload**:
+An upload that is `expired` or `rejected`, so it has no verified file. Only the setting for its retention has this name.
+_Avoid_: the status `failed` (which jobs and events have)
+
+**Retention**:
+How long the records of ended events and uploads are kept. An event counts from its creation, and an upload from the last thing that happened to it. Without a setting, both stay forever.
+_Avoid_: expiry (which an upload has), lifetime (which a URL has)
+
+**Pruning**:
+Deleting old records from the database, one round a day. It never deletes a file.
+_Avoid_: deletion (which is of files), cleanup, garbage collection
+
+**Used key**:
+The bucket and key of a completed upload whose record was pruned. No other upload can have them.
+_Avoid_: tombstone, reserved key
+
+**Detached upload**:
+An upload that pruning took away from its API key, because it has too many rows for one transaction. Requests for it answer `404`, and its rows go in several steps. Until then its jobs and events are still in the lists, but cannot be retried or redelivered.
+_Avoid_: hidden upload, orphan
 
 **Deletion**:
 Removing the file of a completed upload and all its outputs from the bucket. It is repeated until nothing is left. Only completed uploads have one: deleting the file of a rejected or cancelled upload is part of its checks.
@@ -213,7 +233,7 @@ One running sous-files process. Nodes share the work through their database: a f
 _Avoid_: instance, server
 
 **Worker**:
-The part of a node that takes one kind of work: the checks of a bucket, its deletions, its jobs of one class, or the deliveries to a webhook.
+The part of a node that takes one kind of work: the checks of a bucket, its deletions, its jobs of one class, the deliveries to a webhook, or pruning.
 _Avoid_: consumer, loop
 
 **Queue**:
@@ -225,9 +245,9 @@ A time in which a node cannot take work, because its database fails. All its wor
 _Avoid_: downtime, incident
 
 **Role**:
-What a node does: answer the API, with checks, deletions and deliveries, run jobs, or both.
+What a node does: answer the API, with checks, deletions, deliveries and pruning, run jobs, or both.
 _Avoid_: mode
 
 **Lease**:
-A node's time-limited, renewable right to work on one check, job, deletion or delivery. When it ends, another node may take the work.
+A node's time-limited, renewable right to work on one check, job, deletion or delivery, or on a round of pruning. When it ends, another node may take the work.
 _Avoid_: lock, claim
