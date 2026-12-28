@@ -30,7 +30,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      # A release brings the commits of `develop`, which cannot be reworded anymore. The condition is
+      # not on the job, because the verification gate needs its success.
       - name: Check commit messages
+        if: github.base_ref != 'master'
         env:
           COMMITS: ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
         run: |
