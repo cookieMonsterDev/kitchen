@@ -2,10 +2,11 @@
 name: sous-realtime
 description: >
   Use when an app sends messages to its clients in real time through sous-realtime, a self-hosted
-  server that speaks the client protocol of Centrifugo: publishing from a backend, connecting
-  clients with the official Centrifugo SDKs, channels and namespaces, history and recovery,
-  presence, activity such as typing, online status, webhooks, hosting it, or choosing between the
-  task skills listed in this file. Read first, before any other sous-realtime skill.
+  server with channels, history, recovery of missed messages, presence, activity such as typing, and
+  online status: publishing from a backend, connecting clients, namespaces and permissions,
+  webhooks, hosting it, using it with the official Centrifugo SDKs such as centrifuge-js, moving
+  from Centrifugo, or choosing between the task skills listed in this file. Read first, before any
+  other sous-realtime skill.
 metadata:
   purpose: >-
     Entry point for sous-realtime. States the rules every task shares (who decides what, what is
@@ -28,14 +29,15 @@ sources:
 sous-realtime is one server that keeps connections to the clients of an app and delivers messages
 to them. One node keeps everything in memory. Several share it through Redis or Valkey.
 
-1. A client connects with an official [Centrifugo SDK](https://centrifugal.dev/docs/transports/client_sdk)
+1. A client connects with a [client SDK](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/compatibility/#sdks)
    and subscribes to channels, such as `chat:room-1`.
 2. The backend stores what has happened in its own database, then publishes a message to the channel
    with an HTTP request.
 3. sous-realtime sends it to every subscriber.
 
-It has no SDK of its own: clients use those of Centrifugo, and the backend uses plain HTTP or a
-Centrifugo server SDK. Settings, defaults and features are **not** those of Centrifugo.
+It has no SDK of its own: clients use the official ones of Centrifugo, and the backend uses
+plain HTTP or a Centrifugo server SDK. Settings, defaults and features are **not** those of
+Centrifugo.
 
 ## Task skills
 
@@ -43,7 +45,7 @@ Centrifugo server SDK. Settings, defaults and features are **not** those of Cent
 | ------------------------------------------------------------------------------ | ------------------------ |
 | Connect clients, sign tokens, choose who may do what, publish, recover messages | `sous-realtime-clients`  |
 | Show typing, cursors or other activity, and who is online or away              | `sous-realtime-activity` |
-| Run the Docker image, a proxy, several nodes with Redis, webhooks, telemetry   | `sous-realtime-hosting`  |
+| Run the Docker image, a proxy, several nodes with Redis, webhooks, telemetry, or move from Centrifugo | `sous-realtime-hosting`  |
 
 ## Rules for every task
 
@@ -84,4 +86,4 @@ Centrifugo server SDK. Settings, defaults and features are **not** those of Cent
 - [Getting started](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/start/getting-started/): how to try it locally.
 - [Glossary](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-realtime/GLOSSARY.md): what channel, namespace, position, epoch, actor and feed mean.
 - [API](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/api/): every method, field and code.
-- [Compatibility](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/compatibility/): what works as in Centrifugo, what differs and what is missing.
+- [Compatibility](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/compatibility/): SDKs and transports, and what differs from Centrifugo or is missing.

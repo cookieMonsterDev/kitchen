@@ -1,10 +1,10 @@
 ---
 title: Compatibility
-description: What works as in Centrifugo, what differs, and what is missing.
+description: The SDKs and transports that work, and what differs from Centrifugo or is missing.
 order: 3
 ---
 
-sous-realtime implements the client protocol and the server API of Centrifugo from their public documentation, so that its official SDKs work without changes. This page compares it with version 6.10.6 of the free Centrifugo. It is an independent project and not affiliated with Centrifugal Labs. The settings are its own, and [Moving from Centrifugo](../../guides/moving-from-centrifugo/#write-the-configuration) has the old and the new names side by side.
+sous-realtime implements the client protocol and the server API of Centrifugo from their public documentation and the [schema of the protocol](https://github.com/centrifugal/protocol), so that its official SDKs work without changes. This page compares it with version 6.10.6 of the free Centrifugo. It is an independent implementation and not affiliated with Centrifugal Labs. The settings are its own, and [Moving from Centrifugo](../../guides/moving-from-centrifugo/#write-the-configuration) has the old and the new names side by side.
 
 ## SDKs
 
@@ -17,7 +17,7 @@ sous-realtime implements the client protocol and the server API of Centrifugo fr
 | [jscent](https://github.com/centrifugal/jscent) | The server API |
 | [cent](https://github.com/centrifugal/pycent) | The server API |
 
-Their versions are in [`package.json`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-realtime/tests/sdk/package.json) and [`requirements.in`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-realtime/tests/sdk/python/requirements.in). The other official SDKs speak the same protocol and should work, but are not tested.
+Their versions are in [`package.json`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-realtime/tests/sdk/package.json) and [`requirements.in`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-realtime/tests/sdk/python/requirements.in). The other official [client SDKs](https://centrifugal.dev/docs/transports/client_sdk) and [server SDKs](https://centrifugal.dev/docs/server/server_sdks) use the same protocol and API and should work, but are not tested.
 
 ## Clients
 
@@ -55,7 +55,7 @@ A channel in a [token](../../guides/authentication/#claims-of-a-connection) can 
 | Personal channels | Same, with a setting of its own. A user gets none when the name of the channel would not be possible, or would stand for several users because of a comma. `single_connection` is missing |
 | Tokens with HMAC, RSA, ECDSA and Ed25519, and JWKS | Same algorithms. A HMAC secret needs at least 32 bytes and an RSA key 2048 bits. Templates in the JWKS address and `user_id_claim` are missing |
 | Claims of tokens | Same, without `caps`. When a token has both `channels` and `subs`, both count |
-| Questions to the backend (proxy events) through HTTP | Same format. All RPC methods go to one endpoint, and all namespaces to the same one |
+| [Questions to the backend](../../guides/authentication/#ask-your-backend) through HTTP, which Centrifugo calls [proxy events](https://centrifugal.dev/docs/server/proxy) | Same format, so its examples for many languages apply. All RPC methods go to one endpoint, and all namespaces to the same one |
 | Backend that answers with a status | `401` and `403` refuse, and [sometimes others](../../guides/authentication/#when-the-backend-does-not-answer). Every other status except `200` is a failure |
 | The same through gRPC, and `subscribe_stream` | Missing |
 | `expire_at` in the answer about `connect` or `subscribe`, without the questions `refresh` or `sub_refresh` | The connection or the subscription ends at that time, and the SDK starts it again. In Centrifugo the client needs a token then |
@@ -67,7 +67,7 @@ A channel in a [token](../../guides/authentication/#claims-of-a-connection) can 
 
 | Feature | |
 | --- | --- |
-| `publish`, `broadcast`, `subscribe`, `unsubscribe`, `disconnect`, `refresh`, `presence`, `presence_stats`, `history`, `history_remove`, `channels`, `info`, `batch` | Same paths, fields and codes |
+| `publish`, `broadcast`, `subscribe`, `unsubscribe`, `disconnect`, `refresh`, `presence`, `presence_stats`, `history`, `history_remove`, `channels`, `info`, `batch` | Same paths, fields and codes as in [its API](https://centrifugal.dev/docs/server/server_api) |
 | `delta`, `label_filter`, `all_users` | `delta` is ignored. The other two get the error `108` |
 | `metrics` in `info` | Missing. [Telemetry](../../guides/telemetry/) has the numbers |
 | `channels` with several nodes | Fails with the error `100` when a node does not answer, instead of leaving it out |

@@ -1,4 +1,4 @@
-//! The messages of Centrifugo's bidirectional client protocol.
+//! The messages of the client protocol.
 //!
 //! The field names and numbers are those of `definitions/client.proto` in
 //! <https://github.com/centrifugal/protocol>. Names are the contract for JSON, numbers that for

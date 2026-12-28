@@ -54,11 +54,11 @@ Modern apps end up depending on a dozen small cloud services and serverless glue
 
 ### `sous-realtime` at a glance
 
-- **Official client SDKs** — Speaks the client protocol of [Centrifugo](https://centrifugal.dev) over WebSocket, HTTP streaming and SSE, so its [SDKs](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/compatibility/) work unchanged.
-- **No silent gaps** — [Channels](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/channels/) with a history let clients recover what they missed, or tell them clearly that they have to reload.
+- **No silent gaps** — [Channels](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/channels/) with recovery give clients what they missed, or tell them clearly that they have to reload.
 - **Activity & status** — Shows [what clients are doing](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/activity/) right now, such as typing or moving a cursor, and [who is online](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/status/), without requests to your backend.
 - **One node or many** — Starts as one process that keeps everything in memory, and shares its work through Redis or Valkey when you [add nodes](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/hosting/#run-several-nodes).
-- **Measured** — The [comparison with Centrifugo](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/performance/) shows every result, good and bad.
+- **Measured** — [Performance](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/performance/) has the throughput, the latency, and the memory per connection, and how they were measured.
+- **Client SDKs** — Clients connect over WebSocket, HTTP streaming or SSE with the official [SDKs](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/compatibility/#sdks) of [Centrifugo](https://centrifugal.dev), whose client protocol the server speaks.
 
 ### Planned services
 

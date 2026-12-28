@@ -31,7 +31,7 @@ Only programs on your computer reach this server, and all of them can subscribe 
 
 ## Connect a client
 
-Clients use one of the [official SDKs](https://centrifugal.dev/docs/transports/client_sdk) of Centrifugo, here the one for JavaScript. In a second terminal:
+The client uses `centrifuge`, the JavaScript [client SDK](../../reference/compatibility/#sdks) of Centrifugo, whose protocol the server speaks. In a second terminal:
 
 ```sh
 mkdir client && cd client

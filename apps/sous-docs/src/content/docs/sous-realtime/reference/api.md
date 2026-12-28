@@ -4,7 +4,7 @@ description: The server API for your backend, with every method, field, error co
 order: 1
 ---
 
-Your backend controls sous-realtime with HTTP requests. Paths, fields and codes are those of [Centrifugo](https://centrifugal.dev/docs/server/server_api), except for [`status`](#status) and [`status_update`](#status_update), so its [server SDKs](https://centrifugal.dev/docs/server/server_sdks) work too. [Compatibility](../compatibility/) lists the differences.
+Your backend controls sous-realtime with HTTP requests. The [server SDKs](../compatibility/#sdks) of Centrifugo work too, but have no functions for [`status`](#status) and [`status_update`](#status_update). [Compatibility](../compatibility/#server-api) lists what differs.
 
 ## Requests
 

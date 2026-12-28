@@ -1,11 +1,11 @@
 ---
 name: sous-realtime-clients
 description: >
-  Use when a browser, an app or a backend works with sous-realtime: connecting with centrifuge-js,
-  centrifuge-python or another official Centrifugo SDK, getToken and JWT claims, letting the backend
-  decide who connects or subscribes, namespaces and permissions, publishing with the server API,
-  idempotency keys, history, recovery after a lost connection, presence, or errors and disconnect
-  codes such as 100, 103, 109, 3008, 3500 and 3501.
+  Use when a browser, an app or a backend works with sous-realtime: connecting and subscribing
+  clients, getToken and JWT claims, letting the backend decide who connects or subscribes,
+  namespaces and permissions, publishing with the server API, idempotency keys, history, recovery
+  after a lost connection, presence, errors and disconnect codes such as 100, 103, 109, 3008, 3500
+  and 3501, or using centrifuge-js, centrifuge-python or another official Centrifugo SDK with it.
 metadata:
   purpose: >-
     Connects clients safely, lets each one see only what it may, delivers messages from the backend,
@@ -44,7 +44,8 @@ This skill builds on `sous-realtime`. Read it first for the rules every task sha
 
    `chat` has no `subscribe`, so a client needs a token for each of its channels.
 
-2. Install the SDK in the client, for example `npm install centrifuge`.
+2. Install the [SDK](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/compatibility/#sdks)
+   in the client. For JavaScript, that is `npm install centrifuge`.
 3. Give the backend the address of the server, an [API key](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/configuration/#api-keys),
    and the secret of tokens, which is `SOUS_REALTIME_TOKEN_HMAC_SECRET` on the server and has at least
    32 bytes.
