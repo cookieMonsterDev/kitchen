@@ -1,10 +1,10 @@
 ---
 title: Processing
-description: Recipes that make thumbnails, convert images, video and audio, and prepare video for streaming.
+description: Recipes that make thumbnails, convert images, video and audio, prepare video for streaming, and find out dimensions and duration.
 order: 3
 ---
 
-sous-files can run jobs on a verified file with ffmpeg, and stores what they make in the same bucket. It makes thumbnails, converts images, video and audio, and prepares video for streaming.
+sous-files can run jobs on a verified file with ffmpeg, and stores what they make in the same bucket. It makes thumbnails, converts images, video and audio, and prepares video for streaming. It can also only [find out](#only-examine-files) the dimensions, duration and codecs of a file.
 
 ## Turn it on
 
@@ -50,6 +50,7 @@ name = "square"
 kind = "thumbnail"
 format = "jpeg"
 sizes = [128]
+fit = "cover"
 ```
 
 The Docker image contains ffmpeg. Outside of it, `ffmpeg` and `ffprobe` must be in the `PATH`. The image has version 9.1, and 7.1 is too old. A node that has recipes and runs jobs does not start without them. [Configuration](../../reference/configuration/) lists the variables for limits, and the bucket credentials need [write access](../storage/#permissions).
@@ -70,7 +71,7 @@ An upload gets its recipe when it is created:
 
 A pattern stands only for the types in the [table below](#conversions). `image/*` therefore does not match SVG, and such an upload completes without processing.
 
-The jobs are created when the upload completes, from the recipe as it is configured then. Later changes do not affect them. While a recipe is missing from the configuration, the uploads that need it do not complete, so keep it until they have ended.
+The jobs are created when the upload completes, from the recipe as it is configured then. Later changes do not affect them, but you can [process the file again](#process-files-again). While a recipe is missing from the configuration, the uploads that need it do not complete, so keep it until they have ended.
 
 A node refuses to start when a recipe asks for something that cannot work, for example a `match` that fits no supported type, or a video made from a photo.
 
@@ -79,16 +80,45 @@ A node refuses to start when a recipe asks for something that cannot work, for e
 | Field | Meaning |
 | --- | --- |
 | `name` | Required and unique in the recipe, with the same characters as above. It is part of the [output names](#outputs) |
-| `kind` | `thumbnail`, `convert` or `hls` |
+| `kind` | `thumbnail`, `convert`, `hls` or `probe` |
 | `format` | For `thumbnail` and `convert`: the [format](#conversions) to make |
 | `sizes` | For `thumbnail`: 1 to 10 different numbers from 16 to 8192 |
+| `fit` | For `thumbnail`, optional: `contain` (default) or `cover` |
+| `quality` | For `thumbnail` and `convert` to `jpeg`, `webp` or `avif`, optional: a [quality](#images) from 1 to 100, by default 80 |
 | `resolutions` | For `hls`: 1 to 6 different numbers from 144 to 2160 |
 
-All fields of a kind are required, and it accepts no others.
+A kind needs all of its fields that are not optional, and accepts no others.
 
-- **`thumbnail`** makes one image for each size. The size limits the longer side in pixels, and the shorter one follows. An image is never enlarged.
+- **`thumbnail`** makes one image for each size, in pixels. `fit` says what the size means:
+  - `contain` shows the whole picture. The size limits the longer side, and the shorter one follows.
+  - `cover` makes a square, for example for an avatar. It shows the center of the picture, and what is beyond the square on the longer side is cut off.
+
+  An image is never enlarged. With `cover`, a photo of 300x200 therefore gives a square of 128x128 for the size 128, and one of 200x200 for the size 640.
 - **`convert`** makes one file with the resolution of the original.
 - **`hls`** makes a [stream](#streaming) in several resolutions, between which a player changes with the speed of the connection.
+- **`probe`** makes no file, and only [examines](#only-examine-files) the original. It has no other fields.
+
+With several nodes, [upgrade all of them](../hosting/#upgrade) before you use `fit` or `quality` for the first time.
+
+### Only examine files
+
+Every job that can read a file fills [`file.media`](../../reference/api/#read-an-upload) with its dimensions, duration and codecs. If you need nothing else, for example because your app shows the originals, use a `probe`:
+
+```toml
+[[recipe]]
+name = "inspect"
+match = ["image/*", "video/*", "audio/*"]
+
+[[recipe.job]]
+name = "media"
+kind = "probe"
+```
+
+It supports every type in the [table below](#conversions), stores nothing in the bucket, and its `outputs` are empty. In a recipe with other jobs it adds nothing to `file.media`.
+
+A probe also tells whether other jobs could use the file. It fails with `invalid_file` when the file is damaged or has a codec that is [not supported](#codecs), and with `limit_exceeded` when the file is beyond the [limits](#limits). A GIF has only the limits of an image, so its conversion to video can still fail with `limit_exceeded`. A probe decodes an image completely, but only the first frame of a GIF, the first readable picture of a video, and the first readable sound of an audio file. It does not notice damage after that, or in the sound of a video.
+
+With several nodes, [upgrade all of them](../hosting/#upgrade) before you add the first `probe` to the recipes.
 
 ## Conversions
 
@@ -143,13 +173,13 @@ A `thumbnail` has one of these formats, too.
 | `avif` | `.avif` | `image/avif` | Kept | 65,535 pixels |
 
 - **Animated GIFs** become a still image of their first frame, or a video. An animated WebP is refused as `invalid_file`.
-- **An image of a video** shows the frame at one tenth of the duration, because many videos begin with black. If that frame cannot be read, or takes too long to reach, it is the first one.
+- **An image of a video** shows the frame at one tenth of the duration, because many videos begin with black. If that frame cannot be read, it is the next one that can. If there is none, or the frame takes too long to reach, it is the first readable one of the video.
 - **Orientation** is applied, so an output needs no EXIF data to be shown upright.
 - **Metadata** such as EXIF, GPS position and camera is removed. The original keeps it.
 - **Colors** look as in the original, also for a photo in a wide color space. A photo in CMYK can come out too vivid. An HDR video gives images with normal colors (SDR).
 - **Transparency** of a video is kept only from ProRes, not from WebM.
 - **Pixels that are not square**, as on a DVD, become square by making one side longer: 720x576 in 16:9 gives 1024x576.
-- **Quality** is fixed: 80 of 100 for WebP and about the same for JPEG and AVIF. PNG has no loss, but 8 bits per color.
+- **Quality** is 80 of 100, unless the job has another `quality`. The same number looks about the same in JPEG, WebP and AVIF. 100 is the best that sous-files makes, but not without loss, and gives files 2 to 4 times as large as 80. An AVIF then also takes up to twice as long. JPEG has only about 30 steps, so neighboring numbers can give the same file. PNG has no loss, but 8 bits per color, and accepts no `quality`.
 
 ### Video
 
@@ -194,7 +224,7 @@ A resolution limits the shorter side of the picture, so `720` stands for 1280x72
 
 Picture and sound both last as long as the file says. If the picture ends first, its last frame stays, and silence is added where sound is missing. A stream has at least 10 frames per second, for the same reason: every segment needs both. Otherwise its [frame rate](#video) is that of a converted video.
 
-The player needs read access to all files of the job, and on another domain than that of your app also a CORS rule that allows `GET`.
+The player needs read access to all files of the job, and on another domain than that of your app also a CORS rule that allows `GET`. A [download URL](../../reference/api/#download-a-file) is not enough: it works for one file, and the playlists name the others without a signature. For a private stream, use a CDN with signed cookies, or a proxy in your backend that checks the user and passes on only the folder of the job.
 
 ## Outputs
 
@@ -214,8 +244,26 @@ Outputs are stored next to the original, under names that never change:
 Only the playlists of a stream are in `outputs`, because an hour in three resolutions has 1800 other files. Those are stored before the playlists, and `master.m3u8` comes last, so a stream that has it is complete. The playlists name their files without a folder, so you can serve them from anywhere.
 
 - A repeated attempt or a [retry](../../reference/api/#retry-a-job) replaces the outputs of the job.
-- sous-files never deletes outputs. When you delete the original, delete everything under `<key>.outputs/` as well.
+- [Deleting the upload](../../reference/api/#delete-an-upload) deletes the original and everything under `<key>.outputs/`. If you delete files in the bucket yourself, delete both. After a `probe` there is only the original.
 - After a failed job, some of its files may be in the bucket. Use only those listed in `outputs`.
+
+## Process files again
+
+After you have changed a recipe or added one, the files that you already have keep their old outputs until you ask for new ones:
+
+- **A completed upload:** [`POST /v1/uploads/{id}/process`](../../reference/api/#process-a-file-again) runs a recipe on its file, without a new upload. [List the uploads](../../reference/api/#list-uploads-jobs-and-events) of a bucket, or the jobs that failed, to find the IDs, and skip uploads with a `deleted_at` or with a `content_type` that the recipe does not support.
+- **A file that sous-files does not know:** [`POST /v1/uploads/import`](../../reference/api/#import-a-file) creates an upload for a file in one of your buckets and runs a recipe on it. The file itself is never changed.
+
+Change the recipes and restart every node before you send the first request. A node that still has the old recipe would create the jobs of that one.
+
+The new outputs replace the old ones under the same keys, so your URLs stay the same. This has consequences:
+
+- **A CDN or a browser may show the old file** for as long as it is cached. Clear the cache of the CDN when `file.ready` arrives, or add something that changes to the URLs in your app, such as `?v=2`. If you need the old and the new files side by side, give the job another name.
+- **While the job runs, old and new files can be mixed,** because each one is replaced when it is made. For a stream this can disturb a player that has already started.
+- **Stale outputs, which the job no longer makes, stay in the bucket,** for example those of a size that you removed or of another format. They are no longer in `outputs` and get no [download URL](../../reference/api/#download-a-file), but a URL of your own still finds them. [Deleting the upload](../../reference/api/#delete-an-upload) deletes them too.
+- **If the new job fails,** the upload has no `outputs` for this name, although old files may still be there. [Retry](../../reference/api/#retry-a-job) it, or process the file again.
+
+The jobs of many files wait in the same queue as those of new uploads, in the order in which you asked for them. To keep new uploads fast, process old files in small groups, and send the next one when `file.ready` has arrived for the last.
 
 ## Failures
 
@@ -224,28 +272,32 @@ A failed attempt is repeated after 10 seconds and then after a minute. After the
 | `error.code` | Meaning | What to do |
 | --- | --- | --- |
 | `invalid_file` | The file is damaged, is not what its content type says, or has a codec that is [not supported](#codecs) | Upload another file |
-| `limit_exceeded` | The file is beyond a [limit](#limits), or the picture is longer than the [format](#images) can be. `message` says which | For a limit, raise it and retry. For a side that is too long, change the recipe and upload the file under a new key |
-| `missing_track` | The job needs a picture or sound, and the file has none | Use another recipe for such files |
-| `file_changed` | The verified file was replaced, archived or deleted | Upload it again under a new key |
+| `limit_exceeded` | The file is beyond a [limit](#limits), or the picture is longer than the [format](#images) can be. `message` says which | For a limit, raise it and retry. For a side that is too long, change the recipe and [process the file again](#process-files-again) |
+| `missing_track` | The job needs a picture or sound, and the file has none | [Run another recipe](#process-files-again) on such files |
+| `file_changed` | The verified file was replaced, archived or deleted | Upload it again under a new key, or restore the archived file and [retry](../../reference/api/#retry-a-job) the job |
 | `conversion_failed` | ffmpeg failed, took too long or ran out of memory, three times | Retry. If it fails again, look at the [limits](#limits) |
 | `interrupted` | The node stopped during the last of the three attempts, for example because it ran out of memory | Look at the logs of the nodes before you retry |
 | `unavailable` | The bucket, the temporary disk or ffmpeg did not work for 24 hours | Solve the cause, then retry |
+| `upload_deleted` | The [upload was deleted](../../reference/api/#delete-an-upload) before the job ended | Nothing. The job cannot be retried |
 
 While the bucket or the disk does not work, the job stays `pending` and is tried again, at least every 15 minutes. This does not count as an attempt.
 
 A failed job does not affect the others or the upload, which stays `completed`. [Retry](../../reference/api/#retry-a-job) it through the API.
 
+When many jobs failed for one cause, such as a limit that was too low, solve it and get the jobs with [`GET /v1/jobs?status=failed`](../../reference/api/#list-uploads-jobs-and-events). Look at the `error.code` of each to decide which ones to retry.
+
 ## Limits
 
 [Configuration](../../reference/configuration/) has the variables and their defaults.
 
-- **Pixels** are checked before the image is decoded, because a small file can hold a huge image. Conversions need memory for every pixel, about 50 bytes in the worst case. Change `SOUS_FILES_IMAGE_MEMORY_BYTES` together with `SOUS_FILES_MAX_IMAGE_PIXELS`.
+- **Pixels** are checked before the image is converted, because a small file can hold a huge image. Conversions need memory for every pixel, about 80 bytes in the worst case, and 100 MiB more. Change `SOUS_FILES_IMAGE_MEMORY_BYTES` together with `SOUS_FILES_MAX_IMAGE_PIXELS`.
 - **Duration and frame rate** are checked before a video or its sound is converted. An image of a video has no such limit. The frame rate is the average, and half a frame per second more is accepted.
 - **Memory and time** are limited for each run of ffmpeg. The [table below](#what-a-video-needs) says what a video needs.
 - **Threads** are not. A large HEIC image needs about 200, so do not limit the container to fewer than 256 for each image job, for example with `--pids-limit`.
 - **Jobs at the same time** are limited for each node, separately for those that make images and those that make video or audio. A poster therefore never waits for an hour of encoding.
-- **Jobs of one owner** are not limited. Those of a bucket run in the order in which their files completed, and the [limits for waiting uploads](../../reference/configuration/#api-keys) do not count them. One owner with many long videos therefore delays the videos of all others. If you do not know your users, limit in your backend how much each of them may send.
-- **Memory of the machine:** ffmpeg can use up to `SOUS_FILES_IMAGE_JOBS` times `SOUS_FILES_IMAGE_MEMORY_BYTES` plus `SOUS_FILES_VIDEO_JOBS` times `SOUS_FILES_VIDEO_MEMORY_BYTES`, in addition to the memory of the node itself. With the defaults that is 9 GiB, but only while it converts two images of 50 megapixels and a 4K video at once. If your machine has less, lower one of the limits: a node that runs out of memory is stopped by the system.
+- **A `probe`** runs next to the jobs that make images, with their memory and time. For a video or audio file it has the limits of a conversion for pixels, duration and frame rate, such as `SOUS_FILES_MAX_VIDEO_PIXELS`.
+- **Jobs of one owner** are not limited. Those of a bucket run in the order in which they were created, and the [limits for waiting uploads](../../reference/configuration/#api-keys) do not count them. One owner with many long videos therefore delays the videos of all others. If you do not know your users, limit in your backend how much each of them may send.
+- **Memory of the machine:** ffmpeg can use up to `SOUS_FILES_IMAGE_JOBS` times `SOUS_FILES_IMAGE_MEMORY_BYTES` plus `SOUS_FILES_VIDEO_JOBS` times `SOUS_FILES_VIDEO_MEMORY_BYTES`, in addition to the memory of the node itself. With the defaults that is 12 GiB, but only while it converts two images of 50 megapixels and a 4K video at once. If your machine has less, lower one of the limits: a node that runs out of memory is stopped by the system.
 
 ### What a video needs
 

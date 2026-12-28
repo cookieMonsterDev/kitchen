@@ -9,6 +9,7 @@ mod hls;
 mod image;
 mod probe;
 mod process;
+mod quality;
 #[cfg(test)]
 mod testing;
 mod video;
@@ -17,12 +18,15 @@ use std::{fs::File, io, os::unix::fs::OpenOptionsExt, path::Path, time::Duration
 
 use rustix::fs::OFlags;
 
-pub use format::{AudioFormat, ImageFormat, InputFormat, InputKind, OutputFormat, VideoFormat};
+pub use format::{
+    AudioFormat, Fit, ImageFormat, InputFormat, InputKind, OutputFormat, VideoFormat,
+};
 pub use probe::Contents;
+pub use quality::Quality;
 
 use crate::{model::Media, recipes::JobSpec};
 
-/// What one class of jobs may use.
+/// What a job may use, and which files it accepts.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// For each start of ffmpeg.
@@ -32,11 +36,12 @@ pub struct Limits {
     pub max_pixels: u64,
     /// Of each file that ffmpeg writes.
     pub max_file_bytes: u64,
-    /// `None` when only one picture of a video is needed.
+    /// `None` for a job that accepts recordings of any length and frame rate, because it needs only
+    /// one picture.
     pub playback: Option<PlaybackLimits>,
 }
 
-/// Limits for what a job plays from start to end.
+/// Limits for the recordings that can be played from start to end.
 #[derive(Clone, Copy, Debug)]
 pub struct PlaybackLimits {
     pub max_duration: Duration,
@@ -83,7 +88,11 @@ pub enum MediaError {
     Environment(#[from] io::Error),
 }
 
-/// A file that a job made, in the order in which to store it.
+/// Products that can be stored in any order. A playlist must not appear before the files it
+/// names, so they are in an earlier stage.
+pub type Stage = Vec<Product>;
+
+/// A file that a job made.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Product {
     /// Relative to [`OUTPUT`], and the end of the bucket key.
@@ -113,21 +122,36 @@ pub async fn examine(source: Source<'_>) -> Result<Contents, MediaError> {
     probe::examine(source).await
 }
 
-/// Runs a job on a file in which [`examine`] found `contents`.
+/// Runs a job on a file in which [`examine`] found `contents`. Returns the stages in the order
+/// in which to store them.
 pub async fn produce(
     spec: &JobSpec,
     source: Source<'_>,
     contents: &Contents,
-) -> Result<Vec<Product>, MediaError> {
-    match spec {
-        JobSpec::Thumbnail { format, sizes } => {
-            image::thumbnails(source, contents, *format, sizes).await
+) -> Result<Vec<Stage>, MediaError> {
+    let products = match spec {
+        JobSpec::Thumbnail {
+            format,
+            sizes,
+            fit,
+            quality,
+        } => {
+            let quality = quality.unwrap_or_default();
+            image::thumbnails(source, contents, *format, quality, sizes, *fit).await
         }
-        JobSpec::Convert { format } => match *format {
-            OutputFormat::Image(format) => image::convert(source, contents, format).await,
+        JobSpec::Convert { format, quality } => match *format {
+            OutputFormat::Image(format) => {
+                let quality = quality.unwrap_or_default();
+                image::convert(source, contents, format, quality).await
+            }
             OutputFormat::Video(format) => video::convert(source, contents, format).await,
             OutputFormat::Audio(format) => audio::convert(source, contents, format).await,
         },
-        JobSpec::Hls { resolutions } => hls::convert(source, contents, resolutions).await,
-    }
+        JobSpec::Hls { resolutions } => return hls::convert(source, contents, resolutions).await,
+        JobSpec::Probe {} => {
+            probe::check(source, contents).await?;
+            return Ok(Vec::new());
+        }
+    };
+    Ok(vec![products?])
 }

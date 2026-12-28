@@ -29,6 +29,10 @@ Lossy formats change these values by up to 3, and by more next to the edges.
   white, the bottom right quarter is about `242, 227, 147`. Made with Python.
 - `transparency.webp`, 320x240: the same picture, made with ffmpeg and libwebp.
 - `opaque.avif`, 320x240: made with ffmpeg and libaom.
+- `changing-size.avif`, shown as 160x120: four pictures in the fragments of an MP4 file, whose
+  header does not say how many there are, stored as 120x160 and turned by a display matrix. The
+  second and the last are dark gray, `40, 40, 40`, and stored as 60x80. Made with ffmpeg and
+  SVT-AV1.
 - `tiles-orientation-6.heic`, shown as 900x1300: six tiles of 512x512, cropped to 1300x900
   and turned by a rotation property. It has a GPS position and `SecretCam` in its EXIF data,
   and an ICC profile for sRGB. Made with ImageIO of macOS.

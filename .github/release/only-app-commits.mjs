@@ -1,6 +1,6 @@
-// Filters semantic-release commits down to those that modified at least one file inside a given
-// app directory (e.g. `apps/sous-files`). Works for Rust crates and Node apps alike — no
-// per-app package.json required.
+// Filters semantic-release commits down to those that modified at least one file inside the
+// directory of a given app (e.g. `apps/sous-files`) or of a package that it uses (e.g.
+// `packages/config`). Works for Rust crates and Node apps alike — no per-app package.json required.
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 
@@ -18,11 +18,11 @@ export function gitCommitFiles(hash, cwd) {
 }
 
 /**
- * Returns only commits that touched at least one file inside `appDir` (repo-relative, e.g.
- * `apps/sous-files`). `getFiles` can be injected in tests.
+ * Returns only commits that touched at least one file inside `app.dir` or `app.packageDirs`
+ * (repo-relative, e.g. `apps/sous-files`). `getFiles` can be injected in tests.
  */
-export function filterCommitsForApp(commits, appDir, { cwd, getFiles = gitCommitFiles, cache = new Map() } = {}) {
-  const normalizedPrefix = appDir.replace(/\\/g, '/').replace(/\/+$/, '') + '/';
+export function filterCommitsForApp(commits, app, { cwd, getFiles = gitCommitFiles, cache = new Map() } = {}) {
+  const prefixes = [app.dir, ...app.packageDirs].map((dir) => dir.replace(/\\/g, '/').replace(/\/+$/, '') + '/');
 
   return commits.filter((commit) => {
     let files = cache.get(commit.hash);
@@ -30,6 +30,6 @@ export function filterCommitsForApp(commits, appDir, { cwd, getFiles = gitCommit
       files = getFiles(commit.hash, cwd).map((file) => path.posix.normalize(file.replace(/\\/g, '/')));
       cache.set(commit.hash, files);
     }
-    return files.some((file) => file.startsWith(normalizedPrefix));
+    return files.some((file) => prefixes.some((prefix) => file.startsWith(prefix)));
   });
 }

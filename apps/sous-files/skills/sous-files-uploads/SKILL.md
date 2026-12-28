@@ -3,13 +3,16 @@ name: sous-files-uploads
 description: >
   Use when an app's backend requests uploads from sous-files or receives its webhooks: POST
   /v1/uploads, Idempotency-Key, external_id, presigned PUT from a browser or app, large files in
-  parts, asking for a check, verifying Standard Webhooks signatures, handling upload.completed,
-  upload.rejected, upload.expired, job.completed, job.failed and file.ready, or debugging an upload
-  that stays pending or was rejected.
+  parts, importing files that are in the bucket already, asking for a check, presigned download
+  URLs with a file name for files and outputs, cancelling an upload or deleting its files,
+  verifying Standard Webhooks signatures, handling upload.completed, upload.rejected,
+  upload.expired, upload.deleted, job.completed, job.failed and file.ready, listing uploads, failed
+  jobs or failed events, or debugging an upload that stays pending or was rejected.
 metadata:
   purpose: >-
-    Writes the backend endpoint that creates uploads, the client code that sends the file, and the
-    webhook handler that updates the app's own record exactly once.
+    Writes the backend endpoint that creates uploads, the client code that sends the file, the
+    webhook handler that updates the app's own record exactly once, and the endpoint that lets a
+    user download the file.
   type: sub-skill
   library: 'sous-files'
   library_version: '0.1.0'
@@ -29,7 +32,8 @@ This skill builds on `sous-files`. Read it first for the rules every task shares
 
 ## Setup
 
-The backend needs the address of sous-files, the secret of an API key and the webhook secret:
+The backend needs the address of sous-files, the secret of an API key and the secret of the webhook
+that gets the events of this API key:
 
 ```sh
 SOUS_FILES_URL=https://files.example.com
@@ -128,6 +132,8 @@ export async function POST(request: Request): Promise<Response> {
         return tx.markRejected(record, rejection.code);
       case 'upload.expired':
         return tx.markMissingUnlessStored(record);
+      case 'upload.deleted':
+        return tx.markDeleted(record); // no other event may undo this
       case 'file.ready':
         return tx.markReady(record, file.media, jobs, event.timestamp);
     }
@@ -136,13 +142,17 @@ export async function POST(request: Request): Promise<Response> {
 }
 ```
 
-| Event                         | What to do                                                             |
-| ----------------------------- | ---------------------------------------------------------------------- |
-| `upload.completed`            | The file is stored and verified. Final                                 |
-| `upload.rejected`             | It differed from the promise and was deleted. Let the user try again   |
-| `upload.expired`              | No file so far. Must not undo `upload.completed`                       |
-| `job.completed`, `job.failed` | One job ended. Can be ignored when you wait for `file.ready`           |
-| `file.ready`                  | All jobs ended. Look at the `status` of each. Sent again after a retry |
+| Event                         | What to do                                                               |
+| ----------------------------- | ------------------------------------------------------------------------ |
+| `upload.completed`            | The file is stored and verified. Final until `upload.deleted`            |
+| `upload.rejected`             | By its `code`: `cancelled` is your own request, else let the user retry  |
+| `upload.expired`              | No file so far. Must not undo `upload.completed`                         |
+| `upload.deleted`              | Its file and outputs are gone. Final, though its `status` is `completed` |
+| `job.completed`, `job.failed` | One job ended. Can be ignored when you wait for `file.ready`             |
+| `file.ready`                  | All jobs ended. Look at the `status` of each. A retry or run repeats it  |
+
+`file.media` is `null` unless a job has examined the file. If the app needs only dimensions or duration,
+add a `probe` job (see `sous-files-recipes`).
 
 Answer `2xx` within 15 seconds, also to types you do not know, and do slow work afterwards. Of two
 `file.ready` events for one upload, the later `timestamp` counts. Compare it as a time, not as text.
@@ -152,16 +162,131 @@ Answer `2xx` within 15 seconds, also to types you do not know, and do slow work 
 Create a new upload with a new `Idempotency-Key`, such as `<record id>-2`. A key of the bucket is
 free again when its upload has expired, or was rejected and its file is deleted.
 
+### Let a user download a file
+
+Ask for a presigned URL each time a user wants the file, after you checked that they may see it:
+
+```ts
+export async function downloadUrl(record: FileRecord, outputKey?: string): Promise<string> {
+  const path = `/v1/uploads/${record.uploadId}/download`;
+  const response = await fetch(process.env.SOUS_FILES_URL + path, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${process.env.SOUS_FILES_API_KEY}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      output_key: outputKey, // from jobs[].outputs; without it, the file of the upload
+      filename: record.name, // the browser saves the file under this name
+    }),
+  });
+  if (!response.ok) throw new Error(`sous-files: ${response.status}`);
+  return (await response.json()).url; // redirect to it, or use it in an <img>
+}
+```
+
+- The URL works for 5 minutes. `lifetime_seconds` changes that, up to the maximum of the node. Do
+  not store or log it: ask again.
+- `filename` may have 1 to 255 bytes, and no `/`, `\` or control characters. Clean a name that a
+  user chose, or the answer is `422`.
+- With a `filename`, the browser saves the file. With `"disposition": "inline"`, or with neither
+  `disposition` nor `filename`, it may show it instead. Use that only for types you know, never for
+  HTML or SVG of users: their scripts would run on the domain of the bucket.
+- Not every provider documents that a URL can replace these headers. See
+  [Storage](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/#download-urls).
+- A URL works for one file, so not for an HLS stream. See `sous-files-recipes`.
+
+### Import a file that is in the bucket already
+
+For files from before sous-files. The key, the `Idempotency-Key` and your own record work as for a
+new upload, but there is no `size` and no presigned URL:
+
+```ts
+await fetch(`${process.env.SOUS_FILES_URL}/v1/uploads/import`, {
+  method: 'POST',
+  headers: {
+    authorization: `Bearer ${process.env.SOUS_FILES_API_KEY}`,
+    'content-type': 'application/json',
+    'idempotency-key': `import-${record.id}`,
+  },
+  body: JSON.stringify({
+    bucket: 'photos',
+    key: record.key, // as it is in the bucket
+    content_type: record.contentType, // optional if the file is stored with the right type
+    owner: record.userId,
+    external_id: record.id,
+  }),
+});
+```
+
+- The answer is `201` with a `completed` upload and its `jobs`. The webhooks are the usual ones.
+- An error stores nothing and never changes the file. `422` names what is wrong with it:
+  `file_not_found`, `content_type_mismatch`, `content_mismatch`, `unreadable` or a limit.
+- `DELETE /v1/uploads/{id}` deletes the file. Do not import files that must outlive their record.
+- `409 outputs_exist` means that files are under `<key>.outputs/`, where jobs would replace them.
+- For many files, send a few requests at a time: each one waits for the bucket.
+
+### Cancel an upload or delete its files
+
+`DELETE /v1/uploads/{id}` from the backend, for example when a user removes a picture or closes an
+account. Do not delete the files in the bucket yourself.
+
+- A waiting or expired upload is cancelled: it becomes `rejected` with the code `cancelled`,
+  and `upload.rejected` arrives. For an expired one, no file is deleted.
+- A completed upload loses its file and everything under `<key>.outputs/`. It stays `completed` and
+  gets a `deleted_at`. `upload.deleted` arrives when all of it is gone.
+- The answer is `202` while files are being deleted, and `200` once they are gone. Repeating the
+  call is safe.
+- For a rejected upload whose file was kept (`keep_rejected`), this deletes the file that is at the
+  key now, also one that your backend stored there itself.
+- The bucket key of a completed upload is never free again. Use a new `key` for a new file.
+
 ### Find out why an upload is stuck
 
 `GET /v1/uploads/{id}` lists the status, the jobs with their errors, and every event with its tries
 and last error. A failed job can run again with `POST /v1/jobs/{id}/retry`, an event can be sent
 again with `POST /v1/events/{id}/redeliver`.
 
+Without the ID of the upload, find it in a list:
+
+- `GET /v1/uploads?external_id=<record id>`, or `?status=pending&owner=<user id>` after a
+  `429 too_many_waiting_uploads`.
+- `GET /v1/jobs?status=failed` and `GET /v1/events?status=failed`, to repair many at once after a
+  wrong limit or when your endpoint was down for days.
+
+```ts
+async function callSousFiles(method: string, path: string) {
+  const headers = { authorization: `Bearer ${process.env.SOUS_FILES_API_KEY}` };
+  while (true) {
+    const response = await fetch(process.env.SOUS_FILES_URL + path, { method, headers });
+    if (response.ok) return response.json();
+    if (response.status === 404) return null; // retention deleted it after it was listed
+    if (response.status !== 429) throw new Error(`sous-files: ${response.status}`);
+    // Thousands of events reach the limit. A proxy may answer without the header.
+    const seconds = Number(response.headers.get('retry-after')) || 1;
+    await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+  }
+}
+
+export async function redeliverFailedEvents() {
+  let cursor: string | null = null;
+  do {
+    const query = new URLSearchParams({ status: 'failed', limit: '100', ...(cursor && { cursor }) });
+    const page = await callSousFiles('GET', `/v1/events?${query}`);
+    for (const { id } of page.events) await callSousFiles('POST', `/v1/events/${id}/redeliver`);
+    cursor = page.next_cursor; // a page can be empty and still have a next one
+  } while (cursor);
+}
+```
+
 | Answer                         | Meaning                                                | Send again?                   |
 | ------------------------------ | ------------------------------------------------------ | ----------------------------- |
 | `409 idempotency_conflict`     | The key belongs to a request with another body         | With a new `Idempotency-Key`  |
-| `409 key_taken`                | The bucket key has a file or a waiting upload          | With another `key`            |
+| `409 key_taken`                | The bucket key has a file, or an upload has or had it  | With another `key`            |
+| `409 outputs_exist`            | Files are where the outputs of an import would go      | After you moved them          |
+| `409 upload_not_completed`     | Only completed uploads can be downloaded or processed  | After `upload.completed`      |
+| `409 upload_deleted`           | The upload, or that of the job to retry, was deleted   | No                            |
+| `422 unknown_output`           | No completed job of the upload has this `output_key`   | No                            |
 | `422 multipart_required`       | The file is too large for a single `PUT`               | With `"multipart": true`      |
 | Another `422`                  | A field is wrong or over a limit; `message` names it   | No                            |
 | `429`                          | A limit of this API key or owner                       | After `Retry-After`           |
@@ -178,7 +303,7 @@ again with `POST /v1/events/{id}/redeliver`.
   event.
 - **HIGH — Letting `upload.expired` or a late `upload.completed` overwrite a newer state.** Events
   arrive in any order, and `file.ready` often comes before `upload.completed`. Never move a record
-  back to an earlier step.
+  back to an earlier step, and let nothing undo `upload.deleted`.
 - **HIGH — A new `Idempotency-Key` for each retry of a create.** After a timeout that creates a
   second upload, which gets `409 key_taken`. Derive the key from your record.
 - **MEDIUM — Sending the checksum in hexadecimal.** `checksum_sha256` is base64 of the 32 bytes.
@@ -192,6 +317,7 @@ again with `POST /v1/events/{id}/redeliver`.
   can try again. Most providers refuse a file of another size themselves, so that leads to no event
   before `upload.expired`.
 - A request with a wrong signature gets `400` and changes nothing.
+- A download saves the file under the name you asked for, and a deleted upload gives no URL.
 - No API key and no presigned URL appears in the client bundle or in logs.
 
 ## References

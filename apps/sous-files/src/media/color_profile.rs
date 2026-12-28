@@ -17,7 +17,8 @@ use super::{ImageFormat, InputFormat, MediaError, header, open_made_file};
 pub const MAX_BYTES: usize = 2 << 20;
 
 /// Returns a file with a profile, given both, or `None` when it does not understand the file.
-pub type AddProfile = fn(&[u8], &[u8]) -> Option<Vec<u8>>;
+/// Changes the file in place, because a second copy of a large one would double the memory.
+pub type AddProfile = fn(Vec<u8>, &[u8]) -> Option<Vec<u8>>;
 
 /// How to add a profile to a format, unless ffmpeg does it.
 pub fn adder(format: ImageFormat) -> Option<AddProfile> {
@@ -48,7 +49,7 @@ pub async fn copy(
         }
         for path in files {
             let file = read(&path, max_bytes)?.ok_or_else(failed)?;
-            std::fs::write(path, add_profile(&file, &profile).ok_or_else(failed)?)?;
+            std::fs::write(path, add_profile(file, &profile).ok_or_else(failed)?)?;
         }
         Ok(())
     })
@@ -85,53 +86,51 @@ fn jpeg_profile(file: &[u8]) -> Option<Vec<u8>> {
     (!profile.is_empty()).then_some(profile)
 }
 
-fn with_webp_profile(file: &[u8], profile: &[u8]) -> Option<Vec<u8>> {
+fn with_webp_profile(mut file: Vec<u8>, profile: &[u8]) -> Option<Vec<u8>> {
     const HAS_PROFILE: u8 = 0x20;
 
-    let mut chunks = file
+    let chunks = file
         .strip_prefix(b"RIFF")?
         .get(4..)?
         .strip_prefix(b"WEBP")?;
-    let mut extended = if let Some(extended) = chunks.first_chunk::<18>()
+    let (mut extended, replaced) = if let Some(extended) = chunks.first_chunk::<18>()
         && extended.starts_with(b"VP8X")
     {
-        chunks = &chunks[18..];
-        *extended
+        (*extended, 12..30)
     } else {
         // The short form of the format has no place for a profile.
         let (width, height) =
-            header::declared_size(&mut io::Cursor::new(file), InputFormat::Webp).ok()??;
+            header::declared_size(&mut io::Cursor::new(&file), InputFormat::Webp).ok()??;
         let mut extended = *b"VP8X\x0a\0\0\0\0\0\0\0\0\0\0\0\0\0";
         extended[12..15].copy_from_slice(&(width - 1).to_le_bytes()[..3]);
         extended[15..].copy_from_slice(&(height - 1).to_le_bytes()[..3]);
-        extended
+        (extended, 12..12)
     };
     extended[8] |= HAS_PROFILE;
 
-    let mut output = b"RIFF\0\0\0\0WEBP".to_vec();
-    output.extend(extended);
-    output.extend(b"ICCP");
-    output.extend(u32::try_from(profile.len()).ok()?.to_le_bytes());
-    output.extend(profile);
-    output.resize(output.len().next_multiple_of(2), 0);
-    output.extend(chunks);
-    let length = u32::try_from(output.len() - 8).ok()?;
-    output[4..8].copy_from_slice(&length.to_le_bytes());
-    Some(output)
+    let mut start = extended.to_vec();
+    start.extend(b"ICCP");
+    start.extend(u32::try_from(profile.len()).ok()?.to_le_bytes());
+    start.extend(profile);
+    start.resize(start.len().next_multiple_of(2), 0);
+    file.splice(replaced, start);
+    let length = u32::try_from(file.len() - 8).ok()?;
+    file[4..8].copy_from_slice(&length.to_le_bytes());
+    Some(file)
 }
 
 /// Replaces the color box, which moves the images behind it.
-fn with_avif_profile(file: &[u8], profile: &[u8]) -> Option<Vec<u8>> {
+fn with_avif_profile(mut file: Vec<u8>, profile: &[u8]) -> Option<Vec<u8>> {
     // The size and type of a box, and for some boxes a version and flags.
     const HEADER: usize = 8;
     const LONG_HEADER: usize = 12;
 
-    let metadata = find_box(file, 0..file.len(), b"meta")?;
+    let metadata = find_box(&file, 0..file.len(), b"meta")?;
     let inside = metadata.start + LONG_HEADER..metadata.end;
-    let locations = find_box(file, inside.clone(), b"iloc")?;
-    let properties = find_box(file, inside, b"iprp")?;
-    let list = find_box(file, properties.start + HEADER..properties.end, b"ipco")?;
-    let color = find_box(file, list.start + HEADER..list.end, b"colr")?;
+    let locations = find_box(&file, inside.clone(), b"iloc")?;
+    let properties = find_box(&file, inside, b"iprp")?;
+    let list = find_box(&file, properties.start + HEADER..properties.end, b"ipco")?;
+    let color = find_box(&file, list.start + HEADER..list.end, b"colr")?;
 
     let mut profile_box = u32::try_from(HEADER + 4 + profile.len())
         .ok()?
@@ -148,7 +147,6 @@ fn with_avif_profile(file: &[u8], profile: &[u8]) -> Option<Vec<u8>> {
     let first_offset = locations.start + LONG_HEADER + 4 + 6;
     let offsets = (0..count).map(|image| first_offset + image * 14);
 
-    let mut file = file.to_vec();
     for at in [metadata.start, properties.start, list.start]
         .into_iter()
         .chain(offsets)
@@ -240,7 +238,7 @@ mod tests {
 
     #[test]
     fn adds_a_profile_to_webp() {
-        let file = with_webp_profile(WEBP, b"abc").unwrap();
+        let file = with_webp_profile(WEBP.to_vec(), b"abc").unwrap();
         assert_eq!(
             u32::from_le_bytes(*file[4..].first_chunk().unwrap()),
             u32::try_from(file.len() - 8).unwrap()
@@ -265,7 +263,7 @@ mod tests {
     fn extends_the_short_form_of_webp() {
         let short = b"RIFF\x16\0\0\0WEBPVP8 \x0a\0\0\0\x30\x01\0\x9d\x01\x2a\x80\x02\xe0\x01";
         assert_eq!(
-            with_webp_profile(short, b"ab").unwrap(),
+            with_webp_profile(short.to_vec(), b"ab").unwrap(),
             [
                 b"RIFF\x32\0\0\0WEBP".as_slice(),
                 b"VP8X\x0a\0\0\0\x20\0\0\0\x7f\x02\0\xdf\x01\0",
@@ -274,13 +272,13 @@ mod tests {
             ]
             .concat()
         );
-        assert_eq!(with_webp_profile(b"RIFF\0\0\0\0WEBP", b"ab"), None);
+        assert_eq!(with_webp_profile(b"RIFF\0\0\0\0WEBP".to_vec(), b"ab"), None);
     }
 
     #[test]
     fn replaces_the_colors_of_avif_and_moves_the_image() {
         let profile = [7; 100];
-        let file = with_avif_profile(AVIF, &profile).unwrap();
+        let file = with_avif_profile(AVIF.to_vec(), &profile).unwrap();
         let growth = 12 + profile.len() - 19;
         assert_eq!(file.len(), AVIF.len() + growth);
 
@@ -307,12 +305,12 @@ mod tests {
     #[test]
     fn refuses_avif_files_it_does_not_understand() {
         for length in 0..AVIF.len() {
-            let _ = with_avif_profile(&AVIF[..length], &[7; 100]);
+            let _ = with_avif_profile(AVIF[..length].to_vec(), &[7; 100]);
         }
         assert_eq!(
-            with_avif_profile(b"\0\0\0\x10ftypavif\0\0\0\0", b"abc"),
+            with_avif_profile(b"\0\0\0\x10ftypavif\0\0\0\0".to_vec(), b"abc"),
             None
         );
-        assert_eq!(with_avif_profile(b"\0\0\0\0meta", b"abc"), None);
+        assert_eq!(with_avif_profile(b"\0\0\0\0meta".to_vec(), b"abc"), None);
     }
 }

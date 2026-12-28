@@ -126,6 +126,8 @@ pub struct Layer<'a> {
     pub left: u32,
     pub top: u32,
     pub is_cropped: bool,
+    /// On which ffmpeg joins the tiles, if there are any.
+    pub canvas: Option<(u32, u32)>,
     pub image: &'a Image,
     pub side_data: &'a [SideData],
     pub options: Vec<String>,
@@ -156,6 +158,7 @@ impl Answer {
             left,
             top,
             is_cropped: (width, height) != (image.width, image.height),
+            canvas: None,
             image,
             side_data: &image.side_data_list,
             options: Vec::new(),
@@ -177,6 +180,7 @@ impl Answer {
             left: grid.horizontal_offset,
             top: grid.vertical_offset,
             is_cropped: (grid.width, grid.height) != (grid.coded_width, grid.coded_height),
+            canvas: Some((grid.coded_width, grid.coded_height)),
             image: &tile.image,
             side_data: &group.side_data_list,
             options: vec![
@@ -195,6 +199,8 @@ impl Answer {
 }
 
 impl Layer<'_> {
+    /// Starts with `null`, for which [`Picture::first_picture_filters`] has another filter.
+    ///
     /// ffmpeg would crop to even sizes, and its own way to add transparency then fails.
     fn filters(&self) -> String {
         let Self {
@@ -206,7 +212,7 @@ impl Layer<'_> {
             ..
         } = self;
         if self.is_cropped {
-            format!("[{label}]crop={width}:{height}:{left}:{top}:exact=1")
+            format!("[{label}]null,crop={width}:{height}:{left}:{top}:exact=1")
         } else {
             format!("[{label}]null")
         }
@@ -347,11 +353,16 @@ pub fn picture(color: &Layer, alpha: Option<&Layer>) -> Picture {
     } else {
         (width, height)
     };
+    let layers = || [Some(color), alpha].into_iter().flatten();
     Picture {
         filters,
         options,
         width,
         height,
+        decoded_sizes: layers()
+            .map(|layer| (layer.image.width, layer.image.height))
+            .collect(),
+        canvas_sizes: layers().filter_map(|layer| layer.canvas).collect(),
         has_alpha: alpha.is_some(),
         colors: color.image.colors(color.side_data),
         motion: None,
@@ -362,7 +373,7 @@ pub fn picture(color: &Layer, alpha: Option<&Layer>) -> Picture {
 pub fn ratio(text: &str) -> Option<f64> {
     let (dividend, divisor) = text.split_once(['/', ':'])?;
     let (dividend, divisor): (f64, f64) = (dividend.parse().ok()?, divisor.parse().ok()?);
-    (divisor != 0.0).then(|| dividend / divisor)
+    (divisor != 0.0).then_some(dividend / divisor)
 }
 
 #[cfg(test)]

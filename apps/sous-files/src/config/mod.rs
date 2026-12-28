@@ -3,36 +3,34 @@
 mod api_keys;
 mod buckets;
 mod database;
-mod env;
 mod processing;
 mod recipes;
-mod secret;
-mod telemetry;
+mod retention;
 mod webhook;
 
 use std::{
-    collections::BTreeMap,
-    ffi::OsString,
-    net::{Ipv4Addr, SocketAddr},
-    num::NonZeroU32,
-    path::PathBuf,
+    collections::BTreeMap, ffi::OsString, net::SocketAddr, num::NonZeroU32, path::PathBuf,
     time::Duration,
 };
 
+use kitchen_config::{ConfigError, EnvReader, listen_addr};
+use kitchen_telemetry::TelemetryConfig;
 use tracing_subscriber::EnvFilter;
 
 use crate::recipes::Recipes;
-use env::EnvReader;
+use api_keys::ApiKeyEntry;
 
-pub use api_keys::{ApiKey, SecretHash};
+pub use api_keys::ApiKey;
 pub use buckets::{BucketConfig, MAX_PARTS, Provider};
 pub use database::DatabaseConfig;
 #[cfg(test)]
 pub use processing::ClassSettings;
 pub use processing::{ProcessingSettings, Role};
-pub use secret::Secret;
-pub use telemetry::TelemetryConfig;
+pub use retention::Retention;
 pub use webhook::WebhookConfig;
+
+/// What the names of all variables start with.
+pub const PREFIX: &str = "SOUS_FILES_";
 
 /// The longest expiry S3 accepts for a presigned URL.
 const MAX_URL_LIFETIME_SECONDS: u32 = 7 * 24 * 60 * 60;
@@ -43,8 +41,10 @@ pub struct Config {
     /// Buckets by alias.
     pub buckets: BTreeMap<String, BucketConfig>,
     pub api_keys: Vec<ApiKey>,
-    pub webhook: WebhookConfig,
+    /// Those that API keys use.
+    pub webhooks: Vec<WebhookConfig>,
     pub uploads: UploadSettings,
+    pub retention: Retention,
     pub role: Role,
     pub recipes: Recipes,
     pub processing: ProcessingSettings,
@@ -63,32 +63,13 @@ pub struct Config {
 #[derive(Clone, Copy)]
 pub struct UploadSettings {
     pub url_lifetime: Duration,
+    /// The longest lifetime that a request can choose for a download URL.
+    pub max_download_url_lifetime: Duration,
     pub grace_period: Duration,
     /// Delay of the first scheduled check. Later delays double.
     pub first_check_after: Duration,
     /// Limits the scheduled checks this node starts for each bucket.
     pub scheduled_checks_per_second: NonZeroU32,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("invalid configuration:\n  - {}", .0.join("\n  - "))]
-pub struct ConfigError(Vec<String>);
-
-/// Reads only the listen address, for the health probe of a running node.
-pub fn listen_addr_from_env() -> Result<SocketAddr, ConfigError> {
-    let mut env = EnvReader::new(std::env::vars_os());
-    let address = listen_addr(&mut env);
-    match env.finish() {
-        (problems, _) if problems.is_empty() => Ok(address),
-        (problems, _) => Err(ConfigError(problems)),
-    }
-}
-
-fn listen_addr(env: &mut EnvReader) -> SocketAddr {
-    env.parsed(
-        "LISTEN_ADDR",
-        SocketAddr::from((Ipv4Addr::UNSPECIFIED, 8080)),
-    )
 }
 
 impl Config {
@@ -99,39 +80,50 @@ impl Config {
     fn from_variables(
         variables: impl IntoIterator<Item = (OsString, OsString)>,
     ) -> Result<Self, ConfigError> {
-        let mut env = EnvReader::new(variables);
+        let mut env = EnvReader::new(PREFIX, variables);
 
         let listen_addr = listen_addr(&mut env);
         let database = database::read(&mut env);
         let buckets = env
             .toml("BUCKETS")
-            .and_then(|entries| resolved(&mut env, "BUCKETS", buckets::resolve(entries)));
-        let api_keys = env.toml("API_KEYS").and_then(|entries| {
+            .and_then(|entries| env.resolved("BUCKETS", buckets::resolve(entries)));
+        let named_webhooks = webhook::read_named(&mut env);
+        let entries: Option<BTreeMap<String, ApiKeyEntry>> = env.toml("API_KEYS");
+        let needs_default_webhook = match &entries {
+            Some(entries) => entries.values().any(|entry| entry.webhook.is_none()),
+            None => named_webhooks.as_ref().is_some_and(BTreeMap::is_empty),
+        };
+        let api_keys = entries.and_then(|entries| {
             let aliases = buckets.iter().flat_map(BTreeMap::keys);
-            // Without valid buckets every reference to one would be reported too.
+            // Without valid buckets and webhooks every reference to one would be reported too.
             buckets.as_ref()?;
-            resolved(&mut env, "API_KEYS", api_keys::resolve(entries, aliases))
+            let webhooks = named_webhooks.as_ref()?;
+            env.resolved("API_KEYS", api_keys::resolve(entries, aliases, webhooks))
         });
-        let webhook = webhook::read(&mut env);
+        let webhooks = webhook::read(
+            &mut env,
+            named_webhooks.unwrap_or_default(),
+            api_keys.as_deref().unwrap_or_default(),
+            needs_default_webhook,
+        );
         let uploads = upload_settings(&mut env);
+        let retention = retention::read(&mut env);
         let role = env.parsed("ROLE", Role::All);
         let recipes = env
             .optional_toml("RECIPES")
-            .and_then(|document| resolved(&mut env, "RECIPES", recipes::resolve(document)))
+            .and_then(|document| env.resolved("RECIPES", recipes::resolve(document)))
             .unwrap_or_default();
         let processing = processing::settings(&mut env);
         let temp_dir = processing::temp_dir(&mut env);
         let max_concurrent_requests = env.parsed("MAX_CONCURRENT_REQUESTS", non_zero(1024)).get();
         let lease_duration = seconds(env.parsed("LEASE_SECONDS", non_zero(30)));
-        let telemetry = telemetry::read(&mut env);
+        let telemetry = TelemetryConfig::read(&mut env);
         let log_filter = env.parsed("LOG", EnvFilter::new("info"));
         let shutdown_timeout =
             Duration::from_secs(env.parsed("SHUTDOWN_TIMEOUT_SECONDS", 30_u32).into());
 
         let (problems, unknown_variables) = env.finish();
-        let (Some(buckets), Some(api_keys), Some(webhook), true) =
-            (buckets, api_keys, webhook, problems.is_empty())
-        else {
+        let (Some(buckets), Some(api_keys), true) = (buckets, api_keys, problems.is_empty()) else {
             return Err(ConfigError(problems));
         };
         Ok(Self {
@@ -139,8 +131,9 @@ impl Config {
             database,
             buckets,
             api_keys,
-            webhook,
+            webhooks,
             uploads,
+            retention,
             role,
             recipes,
             processing,
@@ -155,10 +148,6 @@ impl Config {
     }
 }
 
-fn resolved<T>(env: &mut EnvReader, name: &str, result: Result<T, String>) -> Option<T> {
-    result.map_err(|problem| env.problem(name, problem)).ok()
-}
-
 fn non_zero(value: u32) -> NonZeroU32 {
     NonZeroU32::new(value).expect("the default is not zero")
 }
@@ -167,16 +156,18 @@ fn seconds(value: NonZeroU32) -> Duration {
     Duration::from_secs(value.get().into())
 }
 
-fn upload_settings(env: &mut EnvReader) -> UploadSettings {
-    let url_lifetime = env.parsed("UPLOAD_URL_LIFETIME_SECONDS", non_zero(3600));
-    if url_lifetime.get() > MAX_URL_LIFETIME_SECONDS {
-        env.problem(
-            "UPLOAD_URL_LIFETIME_SECONDS",
-            format!("must be at most {MAX_URL_LIFETIME_SECONDS}"),
-        );
+fn url_lifetime(env: &mut EnvReader, name: &'static str) -> Duration {
+    let lifetime = env.parsed(name, non_zero(3600));
+    if lifetime.get() > MAX_URL_LIFETIME_SECONDS {
+        env.problem(name, format!("must be at most {MAX_URL_LIFETIME_SECONDS}"));
     }
+    seconds(lifetime)
+}
+
+fn upload_settings(env: &mut EnvReader) -> UploadSettings {
     UploadSettings {
-        url_lifetime: seconds(url_lifetime),
+        url_lifetime: url_lifetime(env, "UPLOAD_URL_LIFETIME_SECONDS"),
+        max_download_url_lifetime: url_lifetime(env, "MAX_DOWNLOAD_URL_LIFETIME_SECONDS"),
         grace_period: Duration::from_secs(env.parsed("UPLOAD_GRACE_SECONDS", 3600_u32).into()),
         first_check_after: seconds(env.parsed("FIRST_CHECK_SECONDS", non_zero(30))),
         scheduled_checks_per_second: env.parsed("SCHEDULED_CHECKS_PER_SECOND", non_zero(50)),
@@ -184,14 +175,15 @@ fn upload_settings(env: &mut EnvReader) -> UploadSettings {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::{
-        media::{ImageFormat, OutputFormat},
+        media::{Fit, ImageFormat, InputFormat, OutputFormat},
+        model::DeliveryScope,
         recipes::JobSpec,
     };
 
-    const BUCKETS: &str = r#"[photos]
+    pub const BUCKETS: &str = r#"[photos]
         provider = "aws"
         bucket = "example-photos"
         region = "eu-central-1"
@@ -210,7 +202,7 @@ mod tests {
     "#;
 
     /// Loads a valid configuration with `changes` applied. An empty value unsets.
-    fn load(changes: &[(&str, &str)]) -> Result<Config, ConfigError> {
+    pub fn load(changes: &[(&str, &str)]) -> Result<Config, ConfigError> {
         let mut variables = BTreeMap::from([
             ("DATABASE_PATH", "/data/sous-files.db"),
             ("BUCKETS", BUCKETS),
@@ -239,6 +231,10 @@ mod tests {
         assert_eq!(config.shutdown_timeout, Duration::from_secs(30));
         assert_eq!(config.role, Role::All);
         assert!(config.recipes.0.is_empty());
+        assert!(config.telemetry.is_none());
+        assert_eq!(config.retention, Retention::default());
+        let with_telemetry = load(&[("OTEL_ENABLED", "true")]).unwrap();
+        assert!(with_telemetry.telemetry.is_some());
     }
 
     #[test]
@@ -260,6 +256,9 @@ mod tests {
             ("MAX_VIDEO_SECONDS", "0"),
             ("MAX_VIDEO_FRAME_RATE", "0"),
             ("TEMP_DIR", "hunter2"),
+            ("EVENT_RETENTION_DAYS", "hunter2"),
+            ("FAILED_UPLOAD_RETENTION_DAYS", "0"),
+            ("COMPLETED_UPLOAD_RETENTION_DAYS", "-1"),
         ];
         let message = problem(&changes);
         for (name, _) in changes {
@@ -267,6 +266,62 @@ mod tests {
                 message.contains(&format!("SOUS_FILES_{name} ")),
                 "{message}"
             );
+        }
+    }
+
+    #[test]
+    fn limits_the_lifetime_of_urls() {
+        let config = load(&[]).unwrap();
+        assert_eq!(config.uploads.url_lifetime, Duration::from_hours(1));
+        assert_eq!(
+            config.uploads.max_download_url_lifetime,
+            Duration::from_hours(1)
+        );
+        for name in [
+            "UPLOAD_URL_LIFETIME_SECONDS",
+            "MAX_DOWNLOAD_URL_LIFETIME_SECONDS",
+        ] {
+            assert!(load(&[(name, "604800")]).is_ok());
+            let message = problem(&[(name, "604801")]);
+            let expected = format!("SOUS_FILES_{name} must be at most 604800");
+            assert!(message.contains(&expected), "{message}");
+            problem(&[(name, "0")]);
+        }
+    }
+
+    #[test]
+    fn reads_each_retention_period_on_its_own() {
+        let days = |days: u64| Some(Duration::from_hours(24 * days));
+        for (name, expected) in [
+            (
+                "EVENT_RETENTION_DAYS",
+                Retention {
+                    events: days(7),
+                    ..Retention::default()
+                },
+            ),
+            (
+                "FAILED_UPLOAD_RETENTION_DAYS",
+                Retention {
+                    failed_uploads: days(7),
+                    ..Retention::default()
+                },
+            ),
+            (
+                "COMPLETED_UPLOAD_RETENTION_DAYS",
+                Retention {
+                    completed_uploads: days(7),
+                    ..Retention::default()
+                },
+            ),
+        ] {
+            assert_eq!(load(&[(name, "7")]).unwrap().retention, expected);
+            assert!(load(&[(name, "36500")]).is_ok());
+            for refused in ["0", "6", "36501"] {
+                let message = problem(&[(name, refused)]);
+                let expected = format!("SOUS_FILES_{name} must be between 7 and 36500");
+                assert!(message.contains(&expected), "{message}");
+            }
         }
     }
 
@@ -319,7 +374,6 @@ mod tests {
         assert_eq!(bucket.endpoint.as_str(), expected);
         assert_eq!(bucket.public_endpoint, bucket.endpoint);
         assert_eq!(config.api_keys[0].id, "web");
-        assert_eq!(config.webhook.keys[0].len(), 24);
     }
 
     #[test]
@@ -399,7 +453,11 @@ mod tests {
     fn explains_problems_in_toml_without_quoting_it() {
         for (original, replacement, expected) in [
             ("\"aws\"", "\"r2\"", "bucket photos: endpoint is required"),
-            ("region", "regoin", "line 4: unknown field `regoin`"),
+            (
+                "region",
+                "regoin",
+                "line 4: expected one of `provider`, `bucket`, `region`",
+            ),
             ("\"hunter2\"", "\"hunter2", "line 6"),
             ("\"AKIA\"", "7", "line 5"),
             (
@@ -417,20 +475,103 @@ mod tests {
             let message = problem(&[("BUCKETS", &buckets)]);
             assert!(message.contains(expected), "{message}");
         }
-        let keys = API_KEYS.replace("photos", "videos");
+        let keys = API_KEYS.replace("photos", "hunter2");
         let message = problem(&[("API_KEYS", &keys)]);
         assert!(
-            message.contains("bucket videos is not configured"),
+            message.contains("key web: buckets may only contain photos"),
             "{message}"
         );
     }
 
+    #[test]
+    fn explains_a_toml_error_without_the_value() {
+        for (name, toml, expected) in [
+            (
+                "API_KEYS",
+                "[web]\n'x, expected hunter2' = 1",
+                "line 2: expected one of `secret_sha256`, `buckets`",
+            ),
+            ("API_KEYS", "[web]", "line 1: missing field `secret_sha256`"),
+            (
+                "BUCKETS",
+                "photos.provider = 'hunter2'",
+                "line 1: expected one of `aws`, `r2`",
+            ),
+            (
+                "BUCKETS",
+                "photos.endpoint = 'hunter2'",
+                "line 1: expected a URL such as https://host",
+            ),
+            (
+                "BUCKETS",
+                "photos.public_endpoint = 'x, expected hunter2'",
+                "line 1: expected a URL such as https://host",
+            ),
+            (
+                "BUCKETS",
+                "photos.secret_access_key = ['hunter2']",
+                "line 1: expected a non-empty string",
+            ),
+            (
+                "BUCKETS",
+                "photos.content_types = ['x, expected hunter2']",
+                "line 1: expected a content type such as",
+            ),
+            ("RECIPES", "hunter2 = 1", "line 1: expected `recipe`"),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'a'\nhunter2 = 1",
+                "line 3: expected one of `name`, `match`, `job`",
+            ),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'x, expected hunter2'",
+                "line 2: expected a name of 1 to 32 characters from a-z, 0-9, - and _",
+            ),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'a'\nmatch = ['x, expected hunter2']",
+                "line 3: expected a content type such as",
+            ),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'x, expected hunter2'\nkind = 'hls'",
+                "line 4: expected a name of 1 to 32 characters from a-z, 0-9, - and _",
+            ),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'b'\nkind = 'hunter2'",
+                "line 3: expected one of `thumbnail`, `convert`, `hls`, `probe`",
+            ),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'b'\nkind = 'probe'\nhunter2 = 1",
+                "line 3: is not valid TOML for this setting",
+            ),
+            (
+                "RECIPES",
+                "[[recipe]]\nname = 'a'\n[[recipe.job]]\nname = 'b'\nkind = 'hls'\nhunter2 = 1",
+                "line 3: expected `resolutions`",
+            ),
+        ] {
+            let message = problem(&[(name, toml)]);
+            let expected = format!("SOUS_FILES_{name} {expected}");
+            assert!(message.contains(&expected), "{toml}: {message}");
+        }
+    }
+
     /// The example in the processing guide of sous-docs.
     fn documented_recipes() -> &'static str {
-        include_str!("../../../sous-docs/src/content/docs/sous-files/guides/processing.md")
-            .split("```")
-            .find_map(|block| block.strip_prefix("toml\n"))
-            .unwrap()
+        toml_examples(include_str!(
+            "../../../sous-docs/src/content/docs/sous-files/guides/processing.md"
+        ))
+        .next()
+        .unwrap()
+    }
+
+    fn toml_examples(page: &str) -> impl Iterator<Item = &str> {
+        page.split("```")
+            .filter_map(|block| block.strip_prefix("toml\n"))
     }
 
     #[test]
@@ -448,16 +589,64 @@ mod tests {
         let thumbnail = JobSpec::Thumbnail {
             format: ImageFormat::Webp,
             sizes: vec![320, 1280],
+            fit: Fit::Contain,
+            quality: None,
         };
         let web = JobSpec::Convert {
             format: OutputFormat::Image(ImageFormat::Avif),
+            quality: None,
         };
         assert_eq!(jobs, [("thumbnail", &thumbnail), ("web", &web)]);
         let stream = JobSpec::Hls {
             resolutions: vec![1080, 720, 360],
         };
         assert_eq!(recipes.matching("video/mp4").unwrap().jobs[1].spec, stream);
-        assert!(recipes.named("avatar").unwrap().patterns.is_empty());
+        let avatar = recipes.named("avatar").unwrap();
+        assert!(avatar.patterns.is_empty());
+        let square = JobSpec::Thumbnail {
+            format: ImageFormat::Jpeg,
+            sizes: vec![128],
+            fit: Fit::Cover,
+            quality: None,
+        };
+        assert_eq!(avatar.jobs[0].spec, square);
+    }
+
+    #[test]
+    fn a_probe_supports_every_type() {
+        let recipe = "[[recipe]]\nname = 'inspect'\nmatch = ['image/*', 'video/*', 'audio/*']\n\
+            [[recipe.job]]\nname = 'media'\nkind = 'probe'";
+        let recipes = load(&[("RECIPES", recipe)]).unwrap().recipes;
+        for content_type in ["image/heic", "video/mp4", "audio/flac"] {
+            let recipe = recipes.matching(content_type).unwrap();
+            assert_eq!(recipe.jobs[0].spec, JobSpec::Probe {});
+            assert!(recipe.supports(content_type));
+        }
+    }
+
+    #[test]
+    fn a_probe_accepts_the_files_that_other_jobs_accept() {
+        let settings = load(&[]).unwrap().processing;
+        let poster = JobSpec::Thumbnail {
+            format: ImageFormat::Webp,
+            sizes: vec![320],
+            fit: Fit::Contain,
+            quality: None,
+        };
+        let limits = |spec: &JobSpec, format| {
+            let limits = settings.limits(spec, format);
+            let playback = limits.playback.map(|playback| playback.max_frame_rate);
+            (limits.timeout.as_secs(), limits.max_pixels, playback)
+        };
+        for format in [InputFormat::Jpeg, InputFormat::Gif] {
+            assert_eq!(limits(&JobSpec::Probe {}, format), (120, 50_000_000, None));
+        }
+        for format in [InputFormat::Mp4, InputFormat::Mp3] {
+            let expected = (120, 8_912_896, Some(60));
+            assert_eq!(limits(&JobSpec::Probe {}, format), expected);
+        }
+        let video = InputFormat::Mp4;
+        assert_eq!(limits(&poster, video), (120, 50_000_000, None));
     }
 
     #[test]
@@ -468,32 +657,21 @@ mod tests {
                 "\"none\"",
                 "recipe none: this name means no processing",
             ),
-            ("\"photo\"", "\"Photo\"", "recipe Photo: a name must have"),
             ("\"photo\"", "\"avatar\"", "recipe avatar: another recipe"),
             (
                 "\"image/*\"",
-                "\"image\"",
-                "recipe photo: \"image\" is not a content type",
-            ),
-            (
-                "\"image/*\"",
-                "\"image/*\", \"text/*\"",
-                "recipe photo: match text/*: ",
+                "\"image/*\", \"hunter2/*\"",
+                "recipe photo: match at position 2: sous-files cannot process",
             ),
             (
                 "\"image/*\"",
                 "\"image/*\", \"audio/*\"",
-                "recipe photo: job thumbnail: does not support audio/mpeg",
+                "recipe photo: match at position 2: job thumbnail: does not support audio/mpeg",
             ),
             (
                 "\"image/*\"",
                 "\"image/svg+xml\"",
-                "recipe photo: match image/svg+xml: ",
-            ),
-            (
-                "\"web\"",
-                "\"a/b\"",
-                "recipe photo: job a/b: a name must have",
+                "recipe photo: match at position 1: sous-files cannot process",
             ),
             (
                 "\"web\"",
@@ -503,9 +681,9 @@ mod tests {
             (
                 "\"avif\"",
                 "\"mp4\"",
-                "recipe photo: job web: does not support image/jpeg",
+                "job web: does not support image/jpeg",
             ),
-            ("\"avif\"", "\"mpeg\"", "format must be jpeg, png"),
+            ("\"avif\"", "\"hunter2\"", "expected jpeg, png"),
             (
                 "[320, 1280]",
                 "[320, 320]",
@@ -527,10 +705,37 @@ mod tests {
                 "recipe photo: job web: resolutions must list",
             ),
             ("sizes = [320, 1280]", "", "missing field `sizes`"),
+            ("\"cover\"", "\"hunter2\"", "expected `contain` or `cover`"),
+            ("\"avif\"", "\"avif\"\nfit = \"cover\"", "expected `format`"),
             (
-                "kind = \"convert\"",
-                "kind = \"convert\"\nsizes = [320]",
-                "unknown field `sizes`",
+                "\"avif\"",
+                "\"avif\"\nquality = 101",
+                "expected a whole number from 1 to 100",
+            ),
+            (
+                "\"avif\"",
+                "\"avif\"\nquality = 'x, expected hunter2'",
+                "expected a whole number from 1 to 100",
+            ),
+            (
+                "\"avif\"",
+                "\"png\"\nquality = 50",
+                "recipe photo: job web: quality works only with jpeg, webp and avif",
+            ),
+            (
+                "\"webp\"",
+                "\"png\"\nquality = 50",
+                "recipe photo: job thumbnail: quality works only with",
+            ),
+            (
+                "kind = \"hls\"\nresolutions = [1080, 720, 360]",
+                "kind = \"convert\"\nformat = \"mp4\"\nquality = 50",
+                "recipe film: job stream: quality works only with",
+            ),
+            (
+                "kind = \"hls\"\nresolutions = [1080, 720, 360]",
+                "kind = \"convert\"\nformat = \"mp3\"\nquality = 50",
+                "recipe film: job stream: quality works only with",
             ),
         ] {
             let recipes = documented_recipes().replacen(original, replacement, 1);
@@ -542,49 +747,6 @@ mod tests {
             message.contains("recipe photo: needs at least one"),
             "{message}"
         );
-    }
-
-    #[test]
-    fn reads_telemetry_headers_only_for_enabled_telemetry() {
-        let headers = "Authorization=Basic%20aHVudGVyMg==, x-team = a%2Cb ,";
-        assert!(load(&[]).unwrap().telemetry.is_none());
-        let is_ignored = load(&[("OTEL_HEADERS", headers)])
-            .unwrap()
-            .telemetry
-            .is_none();
-        assert!(is_ignored);
-
-        let config = load(&[("OTEL_ENABLED", "true"), ("OTEL_HEADERS", headers)]).unwrap();
-        let headers: Vec<_> = config
-            .telemetry
-            .as_ref()
-            .unwrap()
-            .headers
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.expose()))
-            .collect();
-        let expected = [("authorization", "Basic aHVudGVyMg=="), ("x-team", "a,b")];
-        assert_eq!(headers, expected);
-    }
-
-    #[test]
-    fn rejects_invalid_telemetry_settings_without_quoting_them() {
-        for headers in [
-            "hunter2",
-            "=hunter2",
-            "x-token=",
-            "x token=hunter2",
-            "x-token=hunter2%0A",
-            "x-token=hunter2%FF",
-        ] {
-            let message = problem(&[("OTEL_ENABLED", "true"), ("OTEL_HEADERS", headers)]);
-            assert!(
-                message.contains("SOUS_FILES_OTEL_HEADERS must"),
-                "{message}"
-            );
-        }
-        let message = problem(&[("OTEL_ENABLED", "yes")]);
-        assert!(message.contains("SOUS_FILES_OTEL_ENABLED is"), "{message}");
     }
 
     #[test]
@@ -601,5 +763,212 @@ mod tests {
     fn rejects_a_weak_webhook_secret() {
         problem(&[("WEBHOOK_SECRETS", "hunter2")]);
         problem(&[("WEBHOOK_SECRETS", "whsec_aHVudGVyMg==")]);
+    }
+
+    pub const WEBHOOKS: &str = r#"[users]
+        url = "https://hunter2.example.com/users"
+        secrets = ["whsec_AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="]
+        [posts]
+        url = "https://hunter2.example.com/posts"
+        secrets = [
+            "whsec_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            "whsec_AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+        ]
+    "#;
+
+    /// API keys with the webhooks that they name.
+    pub fn api_keys(webhooks: &[(&str, Option<&str>)]) -> String {
+        let table = |(id, webhook): &(&str, Option<&str>)| {
+            let webhook = webhook.map(|name| format!("webhook = \"{name}\"\n"));
+            // Every API key needs a secret of its own.
+            let hash = format!("{:0>64}", hex::encode(id));
+            format!(
+                "[{id}]\nsecret_sha256 = \"{hash}\"\nbuckets = [\"photos\"]\n{}",
+                webhook.unwrap_or_default()
+            )
+        };
+        webhooks.iter().map(table).collect()
+    }
+
+    /// The names of the webhooks with the API keys whose events they get.
+    fn scopes(config: &Config) -> Vec<(Option<&str>, Vec<&str>)> {
+        let webhooks = config.webhooks.iter();
+        webhooks
+            .map(|webhook| {
+                let api_keys = webhook.scope.api_keys().map(String::as_str);
+                (webhook.name.as_deref(), api_keys.collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sends_all_events_to_the_only_webhook() {
+        let config = load(&[]).unwrap();
+        assert_eq!(config.webhooks.len(), 1);
+        let webhook = &config.webhooks[0];
+        assert_eq!(
+            (&webhook.name, &webhook.scope),
+            (&None, &DeliveryScope::All)
+        );
+        assert_eq!(webhook.url.as_str(), "https://api.example.com/webhooks");
+        assert_eq!(webhook.max_concurrent_deliveries, 128);
+    }
+
+    #[test]
+    fn gives_each_webhook_the_events_of_the_api_keys_that_name_it() {
+        let shared = api_keys(&[
+            ("a", Some("users")),
+            ("b", None),
+            ("c", Some("users")),
+            ("d", Some("posts")),
+        ]);
+        let config = load(&[("WEBHOOKS", WEBHOOKS), ("API_KEYS", &shared)]).unwrap();
+        let expected = [
+            (None, vec!["b"]),
+            (Some("posts"), vec!["d"]),
+            (Some("users"), vec!["a", "c"]),
+        ];
+        assert_eq!(scopes(&config), expected);
+        let posts = &config.webhooks[1];
+        assert_eq!(posts.url.path(), "/posts");
+        let signatures = posts.keys.sign("evt_1", 1, b"{}");
+        assert_eq!(signatures.split(' ').count(), 2);
+
+        // The other one is not used, but the default one no longer gets the events of all API keys.
+        let config = load(&[("WEBHOOKS", WEBHOOKS)]).unwrap();
+        assert_eq!(scopes(&config), [(None, vec!["web"])]);
+    }
+
+    #[test]
+    fn needs_the_default_webhook_only_for_api_keys_that_name_none() {
+        let without_default = |api_keys: &str, url, secrets| {
+            load(&[
+                ("WEBHOOKS", WEBHOOKS),
+                ("API_KEYS", api_keys),
+                ("WEBHOOK_URL", url),
+                ("WEBHOOK_SECRETS", secrets),
+            ])
+        };
+        let all_named = api_keys(&[("a", Some("users")), ("b", Some("posts"))]);
+        let config = without_default(&all_named, "", "").unwrap();
+        let expected = [(Some("posts"), vec!["b"]), (Some("users"), vec!["a"])];
+        assert_eq!(scopes(&config), expected);
+
+        let one_unnamed = api_keys(&[("a", Some("users")), ("b", None)]);
+        let url = "https://hunter2.example.com";
+        let secret = "whsec_AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+        for (api_keys, url, secrets, expected) in [
+            (&one_unnamed, "", "", "SOUS_FILES_WEBHOOK_URL is required\n"),
+            (
+                &one_unnamed,
+                "",
+                "",
+                "SOUS_FILES_WEBHOOK_SECRETS is required",
+            ),
+            (
+                &all_named,
+                url,
+                "",
+                "SOUS_FILES_WEBHOOK_SECRETS is required with SOUS_FILES_WEBHOOK_URL",
+            ),
+            (
+                &all_named,
+                "",
+                secret,
+                "SOUS_FILES_WEBHOOK_URL is required with SOUS_FILES_WEBHOOK_SECRETS",
+            ),
+        ] {
+            let result = without_default(api_keys, url, secrets);
+            let message = result.err().unwrap().to_string();
+            assert!(message.contains(expected), "{message}");
+            let is_quoted = [url, secret].iter().any(|value| {
+                let is_set = !value.is_empty();
+                is_set && message.contains(value)
+            });
+            assert!(!is_quoted, "{message}");
+        }
+    }
+
+    #[test]
+    fn explains_problems_in_webhooks_without_their_values() {
+        let named = |webhook| api_keys(&[("web", Some(webhook))]);
+        let secret = "\"whsec_AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=\"";
+        for (original, replacement, expected) in [
+            (
+                "https://hunter2.example.com/users",
+                "ftp://hunter2",
+                "SOUS_FILES_WEBHOOKS webhook users: url must be an http or https URL",
+            ),
+            (secret, "", "webhook users: secrets must list at least one"),
+            (secret, "\"hunter2\"", "webhook users: secrets must list"),
+            (
+                secret,
+                "\"whsec_aHVudGVyMg==\"",
+                "webhook users: secrets must list",
+            ),
+        ] {
+            let webhooks = WEBHOOKS.replacen(original, replacement, 1);
+            assert_ne!(webhooks, WEBHOOKS);
+            let message = problem(&[("WEBHOOKS", &webhooks), ("API_KEYS", &named("users"))]);
+            assert!(message.contains(expected), "{message}");
+            assert_eq!(message.matches("SOUS_FILES_").count(), 1, "{message}");
+        }
+
+        let unknown_field = WEBHOOKS.replacen("[posts]", "secret = \"hunter2\"\n[posts]", 1);
+        let message = problem(&[("WEBHOOKS", &unknown_field), ("API_KEYS", &named("users"))]);
+        let expected = "SOUS_FILES_WEBHOOKS line 4: expected `url` or `secrets`";
+        assert!(message.contains(expected), "{message}");
+        assert_eq!(message.matches("SOUS_FILES_").count(), 1, "{message}");
+
+        for (webhooks, expected) in [
+            (WEBHOOKS, "key web: webhook may only be posts, users"),
+            ("", "key web: webhook needs a table in SOUS_FILES_WEBHOOKS"),
+        ] {
+            let message = problem(&[("WEBHOOKS", webhooks), ("API_KEYS", &named("other"))]);
+            assert!(message.contains(expected), "{message}");
+        }
+    }
+
+    #[test]
+    fn reads_the_documented_webhooks() {
+        let guide =
+            include_str!("../../../sous-docs/src/content/docs/sous-files/guides/webhooks.md");
+        let reference = include_str!(
+            "../../../sous-docs/src/content/docs/sous-files/reference/configuration.md"
+        );
+        let fill_in = |example: &str| {
+            let secret = "whsec_AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+            let mut example = example.replace("whsec_...", secret);
+            for digit in ["a", "b"] {
+                let placeholder = "<64 hexadecimal digits>";
+                example = example.replacen(placeholder, &digit.repeat(64), 1);
+            }
+            example
+        };
+        let buckets = ["users", "posts", "media"].map(|alias| BUCKETS.replace("photos", alias));
+        let buckets = buckets.concat();
+        let examples: Vec<_> = toml_examples(guide).map(fill_in).collect();
+        let [webhooks, separate_buckets, one_bucket] = &examples[..] else {
+            panic!("the guide has {} examples", examples.len());
+        };
+        for api_keys in [separate_buckets, one_bucket] {
+            let config = load(&[
+                ("BUCKETS", &buckets),
+                ("WEBHOOKS", webhooks),
+                ("API_KEYS", api_keys),
+                ("WEBHOOK_URL", ""),
+                ("WEBHOOK_SECRETS", ""),
+            ]);
+            let expected = [
+                (Some("posts"), vec!["posts"]),
+                (Some("users"), vec!["users"]),
+            ];
+            assert_eq!(scopes(&config.unwrap()), expected);
+        }
+
+        let mut examples = toml_examples(reference).filter(|example| example.contains("url = "));
+        let webhooks = fill_in(examples.next().unwrap());
+        let named = api_keys(&[("web", Some("users"))]);
+        assert!(load(&[("WEBHOOKS", &webhooks), ("API_KEYS", &named)]).is_ok());
     }
 }

@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -6,10 +6,11 @@ use sqlx::{AnyConnection, AssertSqlSafe, Row, any::AnyRow};
 use uuid::Uuid;
 
 use super::{
-    Lease, Leased, Queue, Store, StoreError,
+    Lease, Leased, Queue, Store, StoreError, Worker,
     events::insert_events,
     row::{decode, json, number, optional_json, optional_timestamp, to_json},
-    uploads::{record_media, upload_of_job},
+    uploads::{record_media, upload_of_job, uploads_by_id},
+    value_rows,
 };
 use crate::{
     model::{
@@ -18,7 +19,8 @@ use crate::{
     recipes::JobSpec,
 };
 
-const COLUMNS: &str = "id, name, spec, status, attempts, outputs, error, finished_at";
+pub(super) const COLUMNS: &str =
+    "id, upload_id, name, spec, status, attempts, outputs, error, finished_at";
 
 pub const TAKE_JOBS: &str = "UPDATE jobs \
     SET lease_token = $1, due_at = $2, attempts = attempts + 1 \
@@ -47,10 +49,12 @@ pub enum RetryOutcome {
     Retried(Box<Job>),
     /// Only failed jobs can be retried.
     NotFailed,
+    UploadDeleted,
     NotFound,
 }
 
-/// Builds the events of a job that ended from the upload and all its jobs as they are then.
+/// Builds the events of a job that ended from the upload and all its jobs as they are then. There is
+/// at least one.
 pub type JobEvents = fn(upload: &Upload, jobs: &[Job], ended: &Job) -> Vec<NewEvent>;
 
 impl Store {
@@ -76,18 +80,24 @@ impl Store {
                         .bind(i64::from(limit))
                         .fetch_all(&mut *connection)
                         .await?;
-                    let mut taken = Vec::with_capacity(rows.len());
-                    for row in &rows {
-                        let upload = upload_of_job(connection, row.try_get("upload_id")?).await?;
-                        let item = work_from_row(row, upload)?;
-                        let lease = Lease {
-                            queue: Queue::Jobs,
-                            id: item.id.clone(),
-                            token: token.clone(),
-                        };
-                        taken.push(Leased { lease, item });
-                    }
-                    Ok(taken)
+                    let upload_ids: BTreeSet<&str> = rows
+                        .iter()
+                        .map(|row| row.try_get("upload_id"))
+                        .collect::<sqlx::Result<_>>()?;
+                    let uploads = uploads_by_id(connection, &upload_ids).await?;
+                    rows.iter()
+                        .map(|row| {
+                            let upload = uploads.get(row.try_get::<&str, _>("upload_id")?);
+                            let upload = upload.ok_or(sqlx::Error::RowNotFound)?;
+                            let item = work_from_row(row, upload.clone())?;
+                            let lease = Lease {
+                                queue: Queue::Jobs,
+                                id: item.id.clone(),
+                                token: token.clone(),
+                            };
+                            Ok(Leased { lease, item })
+                        })
+                        .collect()
                 })
             })
             .await
@@ -103,7 +113,7 @@ impl Store {
         events: JobEvents,
     ) -> Result<bool, StoreError> {
         let input = (lease.clone(), result, media);
-        let is_finished = self
+        let finished = self
             .writer
             .run(input, move |(lease, result, media), connection| {
                 Box::pin(finish_job(
@@ -115,8 +125,10 @@ impl Store {
                 ))
             })
             .await?;
-        self.deliveries_wanted.notify_waiters();
-        Ok(is_finished)
+        if let Some(api_key_id) = &finished {
+            self.wake_deliveries(api_key_id);
+        }
+        Ok(finished.is_some())
     }
 
     /// Plans another attempt. With `counts_attempt` unset, this one is given back, and the job
@@ -156,24 +168,27 @@ impl Store {
         job_id: &str,
     ) -> Result<RetryOutcome, StoreError> {
         let ids = (api_key_id.to_owned(), job_id.to_owned());
-        let outcome = self
+        let (outcome, wanted) = self
             .writer
             .run(ids, |(api_key_id, job_id), connection| {
                 Box::pin(retry_job(connection, api_key_id, job_id))
             })
             .await?;
-        self.jobs_wanted.notify_waiters();
+        if let Some(worker) = wanted {
+            self.wake(&worker);
+        }
         Ok(outcome)
     }
 }
 
+/// Returns the API key of the events, or `None` when the lease was lost.
 async fn finish_job(
     connection: &mut AnyConnection,
     lease: &Lease,
     result: &Result<Vec<Output>, JobError>,
     media: Option<&Media>,
     events: JobEvents,
-) -> sqlx::Result<bool> {
+) -> sqlx::Result<Option<String>> {
     let status = match result {
         Ok(_) => JobStatus::Completed,
         Err(_) => JobStatus::Failed,
@@ -194,7 +209,7 @@ async fn finish_job(
     .fetch_optional(&mut *connection)
     .await?;
     let Some(upload_id) = upload_id else {
-        return Ok(false);
+        return Ok(None);
     };
     let upload = match media {
         Some(media) => record_media(connection, &upload_id, media).await?,
@@ -203,20 +218,22 @@ async fn finish_job(
     let jobs = jobs_of(connection, &upload_id).await?;
     let ended = jobs.iter().find(|job| job.id == lease.id);
     let ended = ended.ok_or(sqlx::Error::RowNotFound)?;
-    insert_events(connection, &upload_id, &events(&upload, &jobs, ended)).await?;
-    Ok(true)
+    let events = events(&upload, &jobs, ended);
+    insert_events(connection, &upload_id, &events).await
 }
 
+/// Also returns the worker for the job, if it is due again.
 async fn retry_job(
     connection: &mut AnyConnection,
     api_key_id: &str,
     job_id: &str,
-) -> sqlx::Result<RetryOutcome> {
+) -> sqlx::Result<(RetryOutcome, Option<Worker>)> {
     let retried = sqlx::query(AssertSqlSafe(format!(
         "UPDATE jobs SET status = 'pending', attempts = 0, error = NULL, finished_at = NULL, \
          blocked_since = NULL, due_at = $1 \
          WHERE id = $2 AND status = 'failed' AND EXISTS (SELECT 1 FROM uploads \
-             WHERE id = jobs.upload_id AND api_key_id = $3) RETURNING {COLUMNS}"
+             WHERE id = jobs.upload_id AND api_key_id = $3 AND deleted_at IS NULL) \
+         RETURNING {COLUMNS}, bucket, class"
     )))
     .bind(Timestamp::now().as_millisecond())
     .bind(job_id)
@@ -224,21 +241,27 @@ async fn retry_job(
     .fetch_optional(&mut *connection)
     .await?;
     if let Some(row) = retried {
-        return Ok(RetryOutcome::Retried(Box::new(job_from_row(&row)?)));
+        let worker = Worker::Jobs {
+            bucket: row.try_get("bucket")?,
+            class: decode(&row, "class")?,
+        };
+        let job = Box::new(job_from_row(&row)?);
+        return Ok((RetryOutcome::Retried(job), Some(worker)));
     }
-    let found = sqlx::query(
-        "SELECT jobs.id FROM jobs JOIN uploads ON uploads.id = jobs.upload_id \
+    let deleted_at: Option<Option<i64>> = sqlx::query_scalar(
+        "SELECT uploads.deleted_at FROM jobs JOIN uploads ON uploads.id = jobs.upload_id \
          WHERE jobs.id = $1 AND uploads.api_key_id = $2",
     )
     .bind(job_id)
     .bind(api_key_id)
     .fetch_optional(connection)
     .await?;
-    Ok(if found.is_some() {
-        RetryOutcome::NotFailed
-    } else {
-        RetryOutcome::NotFound
-    })
+    let outcome = match deleted_at {
+        Some(None) => RetryOutcome::NotFailed,
+        Some(Some(_)) => RetryOutcome::UploadDeleted,
+        None => RetryOutcome::NotFound,
+    };
+    Ok((outcome, None))
 }
 
 pub async fn insert_jobs(
@@ -246,21 +269,28 @@ pub async fn insert_jobs(
     upload_id: &str,
     jobs: &[NewJob],
 ) -> sqlx::Result<()> {
-    let now = Timestamp::now().as_millisecond();
-    for job in jobs {
-        sqlx::query(
-            "INSERT INTO jobs (id, upload_id, bucket, name, spec, class, status, attempts, \
-             due_at) SELECT $1, id, bucket, $2, $3, $4, 'pending', 0, $5 FROM uploads WHERE id = $6",
-        )
-        .bind(&job.id)
-        .bind(&job.name)
-        .bind(to_json(&job.spec))
-        .bind(job.class.as_str())
-        .bind(now)
-        .bind(upload_id)
-        .execute(&mut *connection)
-        .await?;
+    if jobs.is_empty() {
+        return Ok(());
     }
+    let query = format!(
+        "INSERT INTO jobs (id, upload_id, api_key_id, bucket, name, spec, class, status, attempts, \
+             due_at) \
+         SELECT job.column1, uploads.id, uploads.api_key_id, uploads.bucket, job.column2, \
+             job.column3, job.column4, 'pending', 0, $1 \
+         FROM uploads, (VALUES {}) AS job WHERE uploads.id = $2",
+        value_rows(3, jobs.len(), 4)
+    );
+    let mut query = sqlx::query(AssertSqlSafe(query))
+        .bind(Timestamp::now().as_millisecond())
+        .bind(upload_id);
+    for job in jobs {
+        query = query
+            .bind(&job.id)
+            .bind(&job.name)
+            .bind(to_json(&job.spec))
+            .bind(job.class.as_str());
+    }
+    query.execute(connection).await?;
     Ok(())
 }
 
@@ -277,7 +307,7 @@ pub async fn jobs_of(connection: &mut AnyConnection, upload_id: &str) -> sqlx::R
     .collect()
 }
 
-fn job_from_row(row: &AnyRow) -> sqlx::Result<Job> {
+pub(super) fn job_from_row(row: &AnyRow) -> sqlx::Result<Job> {
     Ok(Job {
         id: row.try_get("id")?,
         name: row.try_get("name")?,

@@ -1,15 +1,16 @@
-//! Delivers recorded events to the configured endpoint. The webhooks guide in sous-docs
+//! Delivers recorded events to the configured webhooks. The webhooks guide in sous-docs
 //! describes the contract with the receiver.
 
 mod payload;
 mod retry;
-mod signature;
 #[cfg(test)]
 mod tests;
 
 use std::{sync::Arc, time::Duration};
 
+use futures_util::future::join_all;
 use jiff::Timestamp;
+use kitchen_webhooks::parse_retry_after;
 use reqwest::{
     Response, StatusCode,
     header::{CONTENT_TYPE, RETRY_AFTER, USER_AGENT},
@@ -19,12 +20,12 @@ use tracing::{error, info, warn};
 use crate::{
     config::WebhookConfig,
     model::Delivery,
-    store::Leased,
+    store::{Leased, Worker},
     telemetry::{Outcome, Telemetry, Work, current_traceparent},
     worker::{self, LeaseKeeper, Shutdown},
 };
 
-pub use payload::{file_ready, job_events, upload_event};
+pub use payload::{completion_events, job_events, upload_event};
 
 /// Covers a whole try, from connecting to the end of the answer.
 const TRY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -35,34 +36,43 @@ const SENDER: &str = concat!("sous-files/", env!("CARGO_PKG_VERSION"));
 /// new connection is cheaper.
 const MAX_DISCARDED_BYTES: usize = 64 * 1024;
 
-/// Delivers events until the shutdown. `http` must not follow redirects.
+/// Delivers events until the shutdown. Each webhook has a worker of its own, so that a slow receiver
+/// does not delay the events of others. `http` must not follow redirects.
 pub async fn run(
     keeper: LeaseKeeper,
-    config: WebhookConfig,
+    webhooks: Vec<WebhookConfig>,
     http: reqwest::Client,
     telemetry: Telemetry,
     shutdown: Shutdown,
 ) {
-    let store = keeper.store.clone();
-    let lease_duration = keeper.duration;
-    let concurrency = config.max_concurrent_deliveries as usize;
-    let endpoint = Arc::new(Endpoint { config, http });
-    worker::run(
-        "webhooks",
-        concurrency,
-        Arc::clone(&store.deliveries_wanted),
-        shutdown,
-        // Borrowing here would make the future of this function not `Send`.
-        async move |limit| store.take_deliveries(limit, lease_duration).await,
-        |delivery| {
-            let traceparent = delivery.item.traceparent.clone();
-            let delivery = deliver(keeper.clone(), Arc::clone(&endpoint), delivery);
-            telemetry
-                .clone()
-                .record_work(Work::Delivery, traceparent, delivery)
-        },
-    )
-    .await;
+    let workers = webhooks.into_iter().map(|config| {
+        let scope = config.scope.clone();
+        let concurrency = config.max_concurrent_deliveries as usize;
+        let http = http.clone();
+        let endpoint = Arc::new(Endpoint { config, http });
+        let telemetry = telemetry.clone();
+        let taker = keeper.clone();
+        let keeper = keeper.clone();
+        worker::run(
+            "webhooks",
+            concurrency,
+            keeper.store.wanted(Worker::Deliveries(scope.clone())),
+            Arc::clone(&keeper.outage_log),
+            shutdown.clone(),
+            async move |limit| {
+                let store = &taker.store;
+                store.take_deliveries(&scope, limit, taker.duration).await
+            },
+            move |delivery: Leased<Delivery>| {
+                let traceparent = delivery.item.traceparent.clone();
+                let delivery = deliver(keeper.clone(), Arc::clone(&endpoint), delivery);
+                telemetry
+                    .clone()
+                    .record_work(Work::Delivery, traceparent, delivery)
+            },
+        )
+    });
+    join_all(workers).await;
 }
 
 /// Makes one try and records its outcome.
@@ -73,6 +83,7 @@ async fn deliver(
 ) -> Outcome {
     let Leased { lease, item } = delivery;
     let tries = item.tries;
+    let webhook = endpoint.config.name.as_deref();
     let Some(answer) = keeper.hold(&lease, endpoint.send(item)).await else {
         return Err("interrupted");
     };
@@ -91,12 +102,15 @@ async fn deliver(
     match recorded {
         Ok(true) => {}
         Ok(false) => {
-            warn!(event_id = lease.id, "dropped the result of a lost delivery");
+            warn!(
+                event_id = lease.id,
+                webhook, "dropped the result of a lost delivery"
+            );
             return Err("unrecorded");
         }
         // The event becomes due again when the lease ends.
         Err(error) => {
-            warn!(event_id = lease.id, %error, "cannot record the result of a delivery");
+            warn!(event_id = lease.id, webhook, %error, "cannot record the result of a delivery");
             return Err("unrecorded");
         }
     }
@@ -104,6 +118,7 @@ async fn deliver(
         Ok(status) => {
             info!(
                 event_id = lease.id,
+                webhook,
                 tries,
                 status = status.as_u16(),
                 "delivered an event"
@@ -111,11 +126,14 @@ async fn deliver(
             Ok("delivered")
         }
         Err((reason, Some(next_try_at))) => {
-            warn!(event_id = lease.id, tries, reason, %next_try_at, "could not deliver an event");
+            warn!(event_id = lease.id, webhook, tries, reason, %next_try_at, "could not deliver an event");
             Err("undelivered")
         }
         Err((reason, None)) => {
-            error!(event_id = lease.id, tries, reason, "gave up on an event");
+            error!(
+                event_id = lease.id,
+                webhook, tries, reason, "gave up on an event"
+            );
             Err("failed")
         }
     }
@@ -136,12 +154,8 @@ struct Failure {
 impl Endpoint {
     async fn send(&self, delivery: Delivery) -> Result<StatusCode, Failure> {
         let timestamp = Timestamp::now().as_second();
-        let signature = signature::sign(
-            &self.config.keys,
-            &delivery.event_id,
-            timestamp,
-            &delivery.payload,
-        );
+        let body = delivery.payload.as_bytes();
+        let signature = self.config.keys.sign(&delivery.event_id, timestamp, body);
         let mut request = self
             .http
             .post(self.config.url.clone())
@@ -194,7 +208,7 @@ fn retry_after(response: &Response) -> Option<Duration> {
         return None;
     }
     let value = response.headers().get(RETRY_AFTER)?.to_str().ok()?;
-    retry::parse_retry_after(value, Timestamp::now())
+    parse_retry_after(value, Timestamp::now())
 }
 
 /// The status decides the outcome, so a failure to read the body does not matter.

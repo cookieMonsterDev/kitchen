@@ -2,8 +2,6 @@
 
 use std::{ops::RangeInclusive, time::Duration};
 
-use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
-
 const FIRST_DELAY: Duration = Duration::from_secs(5);
 const LARGEST_DELAY: Duration = Duration::from_secs(6 * 60 * 60);
 
@@ -28,15 +26,6 @@ fn backoff(tries: u32) -> Option<Duration> {
     }
     let doublings = tries.saturating_sub(1);
     Some((FIRST_DELAY * 2_u32.pow(doublings)).min(LARGEST_DELAY))
-}
-
-/// Reads a `Retry-After` header, which holds seconds or a date.
-pub fn parse_retry_after(value: &str, now: Timestamp) -> Option<Duration> {
-    if let Ok(seconds) = value.parse() {
-        return Some(Duration::from_secs(seconds));
-    }
-    let date = DateTimeParser::new().parse_timestamp(value).ok()?;
-    Duration::try_from(date.duration_since(now)).ok()
 }
 
 #[cfg(test)]
@@ -64,16 +53,5 @@ mod tests {
         assert_eq!(delay_after(1, Some(HOUR * 100)), Some(LARGEST_DELAY));
         assert!(delay_after(MAX_TRIES - 1, Some(Duration::ZERO)).unwrap() > HOUR * 5);
         assert_eq!(delay_after(MAX_TRIES, Some(HOUR)), None);
-    }
-
-    #[test]
-    fn reads_seconds_and_dates() {
-        let now = "2026-10-21T07:28:00Z".parse().unwrap();
-        let parse = |value| parse_retry_after(value, now);
-        assert_eq!(parse("120"), Some(Duration::from_secs(120)));
-        assert_eq!(parse("Wed, 21 Oct 2026 08:28:00 GMT"), Some(HOUR));
-        assert_eq!(parse("Wed, 21 Oct 2026 06:28:00 GMT"), None);
-        assert_eq!(parse("soon"), None);
-        assert_eq!(parse("-1"), None);
     }
 }

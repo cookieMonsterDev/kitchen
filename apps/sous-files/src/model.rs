@@ -1,5 +1,7 @@
 //! The records that the modules share. `GLOSSARY.md` defines the terms.
 
+use std::collections::BTreeSet;
+
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -10,10 +12,13 @@ use crate::recipes::JobSpec;
 /// An enum stored and sent as text.
 macro_rules! text_enum {
     ($name:ident { $($variant:ident => $text:literal),+ $(,)? }) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum $name { $($variant),+ }
 
         impl $name {
+            /// The texts of all variants.
+            pub const TEXTS: &[&str] = &[$($text),+];
+
             pub fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $text),+ }
             }
@@ -35,6 +40,14 @@ macro_rules! text_enum {
                 serializer.serialize_str(self.as_str())
             }
         }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let text = String::deserialize(deserializer)?;
+                let unknown = |_| serde::de::Error::unknown_variant(&text, Self::TEXTS);
+                text.parse().map_err(unknown)
+            }
+        }
     };
 }
 
@@ -49,6 +62,7 @@ text_enum!(EventType {
     UploadCompleted => "upload.completed",
     UploadRejected => "upload.rejected",
     UploadExpired => "upload.expired",
+    UploadDeleted => "upload.deleted",
     JobCompleted => "job.completed",
     JobFailed => "job.failed",
     FileReady => "file.ready",
@@ -125,6 +139,53 @@ pub struct Upload {
     pub file: Option<File>,
     pub rejection: Option<Rejection>,
     pub finished_at: Option<Timestamp>,
+    /// When the API was asked to cancel the upload or to delete its file.
+    pub deleted_at: Option<Timestamp>,
+}
+
+impl Upload {
+    /// How the keys of all files start that jobs store.
+    pub fn outputs_prefix(&self) -> String {
+        outputs_prefix(&self.key)
+    }
+
+    /// Whether it was deleted while it waited for its file.
+    pub fn is_cancelled(&self) -> bool {
+        self.rejection == Some(Rejection::cancelled())
+    }
+}
+
+impl From<NewUpload> for Upload {
+    fn from(new: NewUpload) -> Self {
+        Self {
+            id: new.id,
+            bucket: new.bucket,
+            key: new.key,
+            content_type: new.content_type,
+            size: new.size,
+            checksum_sha256: new.checksum_sha256,
+            owner: new.owner,
+            external_id: new.external_id,
+            recipe: new.recipe,
+            metadata: new.metadata,
+            multipart: new.multipart,
+            traceparent: new.traceparent,
+            status: UploadStatus::Pending,
+            created_at: new.created_at,
+            expires_at: new.expires_at,
+            checks_end_at: new.checks_end_at,
+            tries: 0,
+            file: None,
+            rejection: None,
+            finished_at: None,
+            deleted_at: None,
+        }
+    }
+}
+
+/// How the keys of all files start that jobs store for the file at `key`.
+pub fn outputs_prefix(key: &str) -> String {
+    format!("{key}.outputs/")
 }
 
 /// How the file of an upload is sent in parts.
@@ -170,6 +231,16 @@ pub struct FileVersion {
 pub struct Rejection {
     pub code: String,
     pub message: String,
+}
+
+impl Rejection {
+    /// Of an upload that was deleted while it waited for its file.
+    pub fn cancelled() -> Self {
+        Self {
+            code: "cancelled".to_owned(),
+            message: "the upload was deleted before it completed".to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -235,7 +306,43 @@ pub struct Event {
     pub created_at: Timestamp,
 }
 
-/// An event on its way to the webhook endpoint.
+/// A job or an event in a list, where it is not part of its upload.
+#[derive(Clone, Debug, Serialize)]
+pub struct Listed<T> {
+    #[serde(flatten)]
+    pub item: T,
+    pub upload_id: String,
+}
+
+/// Whose events a webhook gets.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DeliveryScope {
+    /// Also those of API keys that are not configured any more.
+    All,
+    /// Those of these API keys, of which there is at least one.
+    ApiKeys(BTreeSet<String>),
+}
+
+impl DeliveryScope {
+    /// The API keys if it is limited to some.
+    pub fn api_keys(&self) -> impl Iterator<Item = &String> {
+        match self {
+            Self::All => None,
+            Self::ApiKeys(ids) => Some(ids),
+        }
+        .into_iter()
+        .flatten()
+    }
+
+    pub fn includes(&self, api_key_id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::ApiKeys(ids) => ids.contains(api_key_id),
+        }
+    }
+}
+
+/// An event on its way to a webhook.
 #[derive(Clone, Debug)]
 pub struct Delivery {
     pub event_id: String,
@@ -248,4 +355,25 @@ pub struct Delivery {
 /// A sortable unique identifier such as `upl_0198c2…`.
 pub fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::now_v7().simple())
+}
+
+/// An ID that sorts before all those that [`new_id`] makes from this time on.
+pub fn first_id_at(prefix: &str, time: Timestamp) -> String {
+    let milliseconds = time.as_millisecond().max(0);
+    format!("{prefix}_{milliseconds:012x}{:020x}", 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_id_of_a_time_separates_older_from_newer_ones() {
+        let before = Timestamp::now();
+        let id = new_id("upl");
+        let after = Timestamp::now() + std::time::Duration::from_millis(1);
+        let (first, next) = (first_id_at("upl", before), first_id_at("upl", after));
+        assert!(first < id && id < next, "{first} {id} {next}");
+        assert_eq!(first.len(), id.len());
+    }
 }

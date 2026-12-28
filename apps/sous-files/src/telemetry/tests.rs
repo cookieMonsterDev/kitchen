@@ -1,49 +1,37 @@
 //! The way of one upload through the router, a check and the webhook, with a local collector.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{
     Router,
-    body::{Body, Bytes, to_bytes},
-    extract::{Path, State},
+    body::{Body, to_bytes},
+    extract::State,
     http::{HeaderMap, Request, StatusCode},
     response::{IntoResponse, Response},
     routing::{any, post},
 };
-use opentelemetry_otlp::{LogExporter, MetricExporter, SpanExporter, WithExportConfig};
-use opentelemetry_proto::tonic::{
-    collector::{
-        logs::v1::ExportLogsServiceRequest, metrics::v1::ExportMetricsServiceRequest,
-        trace::v1::ExportTraceServiceRequest,
-    },
-    common::v1::{KeyValue, any_value::Value},
-    metrics::v1::metric::Data,
-    trace::v1::Span,
-};
-use prost::Message;
+use kitchen_telemetry::testing::{Collector, export_logs, traceparent_of};
+use kitchen_webhooks::SigningKeys;
 use serde_json::{Value as Json, json};
-use tokio::{net::TcpListener, time::timeout};
+use tokio::time::timeout;
 use tower::ServiceExt;
-use tracing_subscriber::layer::SubscriberExt;
 
-use super::{
-    Telemetry, Work,
-    export::{Connection, Exporters},
-};
+use super::{APP, Telemetry, Work};
 use crate::{
     api::{self, ApiConfig},
     checks,
-    config::{BucketConfig, Provider, Secret, TelemetryConfig, WebhookConfig},
+    config::{BucketConfig, Provider, WebhookConfig},
+    model::DeliveryScope,
     storage::{Bucket, Buckets},
     store::testing::TestDatabase,
-    testing::{api_key, bucket_config, collect_logs, lease_keeper, serve, upload_settings, url_of},
+    testing::{api_key, bucket_config, lease_keeper, serve, upload_settings},
     webhooks,
     worker::Shutdown,
 };
@@ -56,8 +44,8 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 #[tokio::test]
 async fn continues_the_trace_of_the_caller() {
     let collector = Collector::start().await;
-    let telemetry = collector.telemetry();
-    let _logs = collect_logs(tracing_subscriber::registry().with(telemetry.log_layer()));
+    let telemetry = Telemetry::new(collector.telemetry(&APP));
+    let _logs = export_logs(&telemetry.shared);
     let upload = Journey::of_one_upload(telemetry.clone()).await;
     telemetry.shutdown().await;
 
@@ -78,16 +66,13 @@ async fn continues_the_trace_of_the_caller() {
     let expected = [
         "POST /v1/uploads",
         "POST /v1/uploads/{id}/check",
+        "POST /v1/uploads/{id}/download",
         "check",
         "delivery",
     ];
     assert_eq!(names, expected);
 
-    let logs = collector.logs();
-    let (_, check_log) = logs
-        .iter()
-        .find(|(message, _)| message == "checked")
-        .unwrap();
+    let check_log = &collector.logs()["checked"];
     assert!(spans["check"].iter().any(|span| span.span_id == *check_log));
 }
 
@@ -101,10 +86,7 @@ async fn passes_the_trace_of_the_caller_on_when_telemetry_is_off() {
 #[tokio::test]
 async fn passes_the_trace_of_the_caller_on_when_traces_are_not_exported() {
     let collector = Collector::start().await;
-    let telemetry = Telemetry::new(Exporters {
-        traces: None,
-        ..exporters_to(&collector.url)
-    });
+    let telemetry = Telemetry::new(collector.telemetry_without_traces(&APP));
     let upload = Journey::of_one_upload(telemetry.clone()).await;
     telemetry.shutdown().await;
     assert_eq!(upload.stored_traceparent, caller());
@@ -115,12 +97,12 @@ async fn passes_the_trace_of_the_caller_on_when_traces_are_not_exported() {
 #[tokio::test]
 async fn exports_few_metrics_with_few_attributes() {
     let collector = Collector::start().await;
-    let telemetry = collector.telemetry();
+    let telemetry = Telemetry::new(collector.telemetry(&APP));
     Journey::of_one_upload(telemetry.clone()).await;
     let job = Work::Job {
         kind: "thumbnail".to_owned(),
     };
-    for work in [Work::Check, job] {
+    for work in [Work::Check, Work::Deletion, job] {
         let failure = async { Err("failed") };
         telemetry.clone().record_work(work, None, failure).await;
     }
@@ -130,29 +112,36 @@ async fn exports_few_metrics_with_few_attributes() {
         (
             "http.server.request.duration",
             vec![
+                "http.request.method=POST http.response.status_code=200 \
+                 http.route=/v1/uploads/{id}/download url.scheme=http 1",
                 "http.request.method=POST http.response.status_code=201 http.route=/v1/uploads \
-                 url.scheme=http",
+                 url.scheme=http 1",
                 "http.request.method=POST http.response.status_code=202 \
-                 http.route=/v1/uploads/{id}/check url.scheme=http",
+                 http.route=/v1/uploads/{id}/check url.scheme=http 1",
             ],
         ),
         (
             "sous_files.check.duration",
-            vec!["outcome=completed", "outcome=failed"],
+            vec!["outcome=completed 1", "outcome=failed 1"],
         ),
+        ("sous_files.deletion.duration", vec!["outcome=failed 1"]),
         (
             "sous_files.delivery.try.duration",
-            vec!["outcome=delivered"],
+            vec!["outcome=delivered 2"],
         ),
         (
             "sous_files.job.duration",
-            vec!["kind=thumbnail outcome=failed"],
+            vec!["kind=thumbnail outcome=failed 1"],
         ),
     ];
     let metrics = collector.metrics();
     let metrics: Vec<_> = metrics
         .iter()
-        .map(|(name, series)| (name.as_str(), series.iter().map(String::as_str).collect()))
+        .map(|(name, metric)| {
+            assert_eq!((&*metric.unit, metric.kind), ("s", "histogram"), "{name}");
+            let series = metric.series.iter().map(String::as_str).collect();
+            (name.as_str(), series)
+        })
         .collect();
     assert_eq!(metrics, expected);
 }
@@ -160,203 +149,31 @@ async fn exports_few_metrics_with_few_attributes() {
 #[tokio::test]
 async fn exports_nothing_private() {
     let collector = Collector::start().await;
-    let telemetry = collector.telemetry();
-    // Lets everything through that libraries log, at every level.
-    let _logs = collect_logs(tracing_subscriber::registry().with(telemetry.log_layer()));
+    let telemetry = Telemetry::new(collector.telemetry(&APP));
+    let _logs = export_logs(&telemetry.shared);
     let upload = Journey::of_one_upload(telemetry.clone()).await;
     telemetry.shutdown().await;
 
-    let requests = collector.requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
-    for (path, headers, body) in &*requests {
-        assert_eq!(headers["x-token"], "collector-token");
-        assert!(contains(body, "service.name"), "{path}");
-        assert!(contains(body, "sous-files"), "{path}");
-        let signature = upload.url.split_once("X-Amz-Signature=").unwrap().1;
-        for private in [
-            signature,
-            "X-Amz-",
-            "collector-token",
-            "web-secret",
-            "private-key",
-            "private-owner",
-            "private-metadata",
-            "whsec",
-            "v1,",
-            "/hooks",
-            // The exporter uses it too.
-            "hyper",
-        ] {
-            assert!(!contains(body, private), "{path} contains {private}");
-        }
-    }
-}
-
-#[tokio::test]
-async fn stops_in_time_without_a_working_collector() {
-    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let silent_url = url_of(&silent);
-    let stop = async |url: &str| {
-        let telemetry = Telemetry::new(exporters_to(url));
-        let work = async { Ok("completed") };
-        telemetry.clone().record_work(Work::Check, None, work).await;
-        let started_at = Instant::now();
-        telemetry.shutdown().await;
-        started_at.elapsed()
-    };
-    let (refused, unanswered) = tokio::join!(stop("http://127.0.0.1:1"), stop(&silent_url));
-    assert!(refused < Duration::from_secs(4), "{refused:?}");
-    assert!(unanswered < Duration::from_secs(7), "{unanswered:?}");
+    let signature = upload.url.split_once("X-Amz-Signature=").unwrap().1;
+    let private = [
+        signature,
+        "X-Amz-",
+        "web-secret",
+        "private-key",
+        "private-owner",
+        "private-metadata",
+        "private-filename",
+        "whsec",
+        "v1,",
+        "/hooks",
+        // The exporter uses it too.
+        "hyper",
+    ];
+    collector.assert_nothing_private(&APP, &private);
 }
 
 fn caller() -> String {
     format!("00-{TRACE_ID}-{CALLER_SPAN_ID}-01")
-}
-
-fn traceparent_of(span: &Span) -> String {
-    let (trace_id, span_id) = (hex::encode(&span.trace_id), hex::encode(&span.span_id));
-    format!("00-{trace_id}-{span_id}-01")
-}
-
-fn contains(bytes: &[u8], text: &str) -> bool {
-    bytes
-        .windows(text.len())
-        .any(|window| window == text.as_bytes())
-}
-
-fn exporters_to(url: &str) -> Exporters {
-    let connection = Connection::new(&TelemetryConfig {
-        headers: vec![("x-token".to_owned(), Secret::new("collector-token"))],
-    })
-    .unwrap();
-    Exporters {
-        traces: connection
-            .apply("traces", SpanExporter::builder().with_http())
-            .with_endpoint(format!("{url}/v1/traces"))
-            .build()
-            .ok(),
-        metrics: connection
-            .apply("metrics", MetricExporter::builder().with_http())
-            .with_endpoint(format!("{url}/v1/metrics"))
-            .build()
-            .ok(),
-        logs: connection
-            .apply("logs", LogExporter::builder().with_http())
-            .with_endpoint(format!("{url}/v1/logs"))
-            .build()
-            .ok(),
-    }
-}
-
-type Requests = Arc<Mutex<Vec<(String, HeaderMap, Bytes)>>>;
-
-struct Collector {
-    url: String,
-    requests: Requests,
-}
-
-impl Collector {
-    async fn start() -> Self {
-        let requests = Requests::default();
-        let router = Router::new()
-            .route(
-                "/v1/{kind}",
-                post(
-                    async |State(requests): State<Requests>,
-                           Path(kind): Path<String>,
-                           headers: HeaderMap,
-                           body: Bytes| {
-                        requests.lock().unwrap().push((kind, headers, body));
-                    },
-                ),
-            )
-            .with_state(Arc::clone(&requests));
-        Self {
-            url: serve(router).await,
-            requests,
-        }
-    }
-
-    fn telemetry(&self) -> Telemetry {
-        Telemetry::new(exporters_to(&self.url))
-    }
-
-    fn exported<T: Message + Default>(&self, kind: &str) -> Vec<T> {
-        let requests = self.requests.lock().unwrap();
-        requests
-            .iter()
-            .filter(|(path, ..)| path == kind)
-            .map(|(_, _, body)| T::decode(body.clone()).unwrap())
-            .collect()
-    }
-
-    /// By name.
-    fn spans(&self) -> BTreeMap<String, Vec<Span>> {
-        let mut spans = BTreeMap::<_, Vec<_>>::new();
-        for request in self.exported::<ExportTraceServiceRequest>("traces") {
-            let scopes = request
-                .resource_spans
-                .into_iter()
-                .flat_map(|r| r.scope_spans);
-            for span in scopes.flat_map(|scope| scope.spans) {
-                spans.entry(span.name.clone()).or_default().push(span);
-            }
-        }
-        spans
-    }
-
-    /// Messages with the ID of the span they belong to.
-    fn logs(&self) -> Vec<(String, Vec<u8>)> {
-        self.exported::<ExportLogsServiceRequest>("logs")
-            .into_iter()
-            .flat_map(|request| request.resource_logs)
-            .flat_map(|resource| resource.scope_logs)
-            .flat_map(|scope| scope.log_records)
-            .map(|record| (text(record.body.unwrap().value), record.span_id))
-            .collect()
-    }
-
-    /// The attributes of every series by the name of its metric.
-    fn metrics(&self) -> BTreeMap<String, BTreeSet<String>> {
-        let mut metrics = BTreeMap::<_, BTreeSet<_>>::new();
-        for request in self.exported::<ExportMetricsServiceRequest>("metrics") {
-            let scopes = request
-                .resource_metrics
-                .into_iter()
-                .flat_map(|r| r.scope_metrics);
-            for metric in scopes.flat_map(|scope| scope.metrics) {
-                let Some(Data::Histogram(histogram)) = metric.data else {
-                    panic!("{} is not a histogram", metric.name);
-                };
-                let series = histogram
-                    .data_points
-                    .into_iter()
-                    .map(|p| labels(p.attributes));
-                metrics.entry(metric.name).or_default().extend(series);
-            }
-        }
-        metrics
-    }
-}
-
-fn labels(attributes: Vec<KeyValue>) -> String {
-    let mut labels: Vec<_> = attributes
-        .into_iter()
-        .map(|attribute| {
-            let value = text(attribute.value.unwrap().value);
-            format!("{}={value}", attribute.key)
-        })
-        .collect();
-    labels.sort();
-    labels.join(" ")
-}
-
-fn text(value: Option<Value>) -> String {
-    match value {
-        Some(Value::StringValue(text)) => text,
-        Some(Value::IntValue(number)) => number.to_string(),
-        other => panic!("unexpected value {other:?}"),
-    }
 }
 
 /// The bucket and the webhook endpoint of a [`Journey`].
@@ -395,7 +212,8 @@ struct Journey {
 }
 
 impl Journey {
-    /// Creates an upload, stores its file, and waits until both events are delivered.
+    /// Creates an upload, stores its file, waits until both events are delivered, and asks for a
+    /// download URL.
     async fn of_one_upload(telemetry: Telemetry) -> Self {
         let outside = Outside::default();
         let outside_url = outside.start().await;
@@ -417,6 +235,7 @@ impl Journey {
             max_concurrent_requests: 10,
             client: http.clone(),
             telemetry: telemetry.clone(),
+            lease_duration: crate::testing::LEASE,
         };
         let router = api::router(store.clone(), Arc::clone(&buckets), api);
 
@@ -435,8 +254,10 @@ impl Journey {
         let shutdown = Shutdown::default();
         let keeper = lease_keeper(&store, &shutdown);
         let webhook = WebhookConfig {
+            name: None,
+            scope: DeliveryScope::All,
             url: format!("{outside_url}/hooks").parse().unwrap(),
-            keys: vec![vec![1; 32]],
+            keys: SigningKeys::parse("whsec_AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=").unwrap(),
             max_concurrent_deliveries: 1,
         };
         let checks = checks::run(
@@ -447,7 +268,7 @@ impl Journey {
             telemetry.clone(),
             shutdown.clone(),
         );
-        let deliveries = webhooks::run(keeper, webhook, http, telemetry, shutdown.clone());
+        let deliveries = webhooks::run(keeper, vec![webhook], http, telemetry, shutdown.clone());
         let stop = async {
             while outside.webhooks.lock().unwrap().len() < 2 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -456,6 +277,14 @@ impl Journey {
         };
         let work = async { tokio::join!(checks, deliveries, stop) };
         timeout(PATIENCE, work).await.expect("both events arrive");
+
+        let download = Request::post(format!("/v1/uploads/{id}/download"))
+            .header("authorization", "Bearer web-secret")
+            .header("content-type", "application/json")
+            .body(r#"{"filename":"private-filename"}"#.into())
+            .unwrap();
+        let (status, download) = call(&router, download).await;
+        assert_eq!(status, StatusCode::OK, "{download}");
 
         let upload = store.upload("web", id).await.unwrap().unwrap().upload;
         let webhooks = outside.webhooks.lock().unwrap();

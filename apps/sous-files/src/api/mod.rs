@@ -7,11 +7,12 @@ mod events;
 mod health;
 mod id;
 mod jobs;
+mod lists;
 #[cfg(test)]
 mod tests;
 mod uploads;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -25,7 +26,7 @@ use crate::{
     recipes::Recipes,
     storage::Buckets,
     store::Store,
-    telemetry::{Telemetry, record_request},
+    telemetry::Telemetry,
 };
 use admission::{Admission, admit, admit_sender};
 use error::ApiError;
@@ -37,6 +38,8 @@ pub struct ApiConfig {
     pub uploads: UploadSettings,
     pub recipes: Arc<Recipes>,
     pub max_concurrent_requests: u32,
+    /// That of the jobs.
+    pub lease_duration: Duration,
     pub client: reqwest::Client,
     pub telemetry: Telemetry,
 }
@@ -47,6 +50,7 @@ struct Api {
     buckets: Arc<Buckets>,
     uploads: UploadSettings,
     recipes: Arc<Recipes>,
+    lease_duration: Duration,
     admission: Admission,
     client: reqwest::Client,
 }
@@ -55,6 +59,7 @@ pub fn router(store: Store, buckets: Arc<Buckets>, config: ApiConfig) -> Router 
     let api = Arc::new(Api {
         store: store.clone(),
         buckets,
+        lease_duration: config.lease_duration,
         uploads: config.uploads,
         recipes: config.recipes,
         admission: Admission::new(config.api_keys, config.max_concurrent_requests),
@@ -65,17 +70,24 @@ pub fn router(store: Store, buckets: Arc<Buckets>, config: ApiConfig) -> Router 
         .route_layer(DefaultBodyLimit::max(bucket_events::MAX_BODY_BYTES))
         .route_layer(from_fn_with_state(Arc::clone(&api), admit_sender));
     let routes = Router::new()
-        .route("/v1/uploads", post(uploads::create))
-        .route("/v1/uploads/{id}", get(uploads::read))
+        .route("/v1/uploads", get(uploads::list).post(uploads::create))
+        .route("/v1/uploads/import", post(uploads::import))
+        .route(
+            "/v1/uploads/{id}",
+            get(uploads::read).delete(uploads::delete),
+        )
         .route("/v1/uploads/{id}/check", post(uploads::check))
+        .route("/v1/uploads/{id}/download", post(uploads::download))
+        .route("/v1/uploads/{id}/process", post(uploads::process))
+        .route("/v1/jobs", get(jobs::list))
         .route("/v1/jobs/{id}/retry", post(jobs::retry))
+        .route("/v1/events", get(events::list))
         .route("/v1/events/{id}/redeliver", post(events::redeliver))
         .route_layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         // Covers only the routes above: probes must work without a key and under load.
         .route_layer(from_fn_with_state(Arc::clone(&api), admit))
-        .merge(bucket_events)
-        .route_layer(from_fn_with_state(config.telemetry, record_request))
-        .with_state(api);
+        .merge(bucket_events);
+    let routes = config.telemetry.record_requests(routes).with_state(api);
     add_health(routes, store)
 }
 

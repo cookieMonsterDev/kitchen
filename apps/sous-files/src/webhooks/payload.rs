@@ -4,7 +4,8 @@ use jiff::Timestamp;
 use serde::Serialize;
 
 use crate::model::{
-    EventType, File, Job, JobStatus, Metadata, NewEvent, Rejection, Upload, UploadStatus, new_id,
+    EventType, File, Job, JobStatus, Metadata, NewEvent, NewJob, Rejection, Upload, UploadStatus,
+    new_id,
 };
 
 #[derive(Serialize)]
@@ -68,12 +69,22 @@ pub fn upload_event(kind: EventType, upload: &Upload) -> NewEvent {
 }
 
 /// Reports that all jobs have ended, or that there were none.
-pub fn file_ready(upload: &Upload, jobs: &[Job]) -> NewEvent {
+fn file_ready(upload: &Upload, jobs: &[Job]) -> NewEvent {
     let data = Data {
         jobs: Some(jobs),
         ..upload.into()
     };
     new_event(EventType::FileReady, data)
+}
+
+/// The events of an upload that completed: its own, and `file.ready` when no job has to run first.
+pub fn completion_events(upload: &Upload, jobs: &[NewJob]) -> Vec<NewEvent> {
+    let mut events = vec![upload_event(EventType::UploadCompleted, upload)];
+    // Otherwise the last job reports it.
+    if jobs.is_empty() {
+        events.push(file_ready(upload, &[]));
+    }
+    events
 }
 
 /// The events of a job that ended: its own, and `file.ready` when no job is pending.

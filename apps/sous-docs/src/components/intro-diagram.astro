@@ -1,0 +1,657 @@
+---
+import type { App } from '@/lib/apps';
+
+interface Props {
+  appId: App['id'];
+}
+
+const { appId } = Astro.props;
+---
+
+{appId === 'sous-realtime' && (
+  <figure class="intro-diagram not-prose my-7 overflow-hidden rounded-xl border border-border bg-card">
+    <svg
+      viewBox="0 0 720 360"
+      width="720"
+      height="360"
+      fill="none"
+      role="img"
+      aria-labelledby="intro-diagram-sr-title intro-diagram-sr-desc"
+      class="block h-auto w-full"
+    >
+      <title id="intro-diagram-sr-title">sous-realtime data flow</title>
+      <desc id="intro-diagram-sr-desc">
+        Your backend publishes to a sous-realtime node through the server API. Multiple nodes share messages, history,
+        and presence through Redis or Valkey, and push updates to subscribed browser, mobile, and CLI clients over
+        WebSocket, HTTP streaming, or SSE.
+      </desc>
+      <defs>
+        <pattern id="sr-dots" width="20" height="20" patternUnits="userSpaceOnUse">
+          <circle cx="2" cy="2" r="0.9" fill="var(--foreground)" fill-opacity="0.09" />
+        </pattern>
+        <radialGradient id="sr-node-glow" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stop-color="var(--primary)" stop-opacity="0.28" />
+          <stop offset="68%" stop-color="var(--primary)" stop-opacity="0.06" />
+          <stop offset="100%" stop-color="var(--primary)" stop-opacity="0" />
+        </radialGradient>
+        <marker
+          id="sr-arrow-primary"
+          viewBox="0 0 10 10"
+          refX="8"
+          refY="5"
+          markerWidth="6"
+          markerHeight="6"
+          orient="auto"
+        >
+          <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--primary)" />
+        </marker>
+        <marker id="sr-arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--chart-2)" />
+        </marker>
+      </defs>
+
+      {/* Subtle dotted obsidian canvas */}
+      <rect width="720" height="360" fill="var(--background)" />
+      <rect width="720" height="360" fill="url(#sr-dots)" />
+
+      {/* 1. Backend -> Node 1 (Server API publish) */}
+      <path
+        d="M 280 78 L 222 134"
+        stroke="var(--primary)"
+        stroke-width="2"
+        stroke-dasharray="6 5"
+        marker-end="url(#sr-arrow-primary)"
+        class="diagram-flow"
+      />
+      <text x="278" y="106" fill="var(--primary)" font-family="var(--font-mono)" font-size="11" font-weight="600">
+        1. publish
+      </text>
+      <text x="278" y="121" fill="var(--muted-foreground)" font-family="var(--font-sans)" font-size="11">
+        Server API
+      </text>
+
+      {/* 2. Node 1 <-> Redis <-> Node 2 (Pub/Sub fan-out) */}
+      <path
+        d="M 222 204 L 272 252"
+        stroke="var(--chart-2)"
+        stroke-width="1.75"
+        stroke-dasharray="5 5"
+        marker-end="url(#sr-arrow-blue)"
+        class="diagram-flow diagram-flow-slow"
+      />
+      <path
+        d="M 448 252 L 498 204"
+        stroke="var(--chart-2)"
+        stroke-width="1.75"
+        stroke-dasharray="5 5"
+        marker-end="url(#sr-arrow-blue)"
+        class="diagram-flow diagram-flow-slow"
+      />
+      <text
+        x="360"
+        y="222"
+        text-anchor="middle"
+        fill="var(--chart-2)"
+        font-family="var(--font-mono)"
+        font-size="11"
+        font-weight="600"
+      >
+        2. fan-out
+      </text>
+
+      {/* 3. Nodes -> Clients (WebSocket / SSE push) */}
+      <g stroke="var(--primary)" stroke-opacity="0.55" stroke-width="1.5" stroke-dasharray="4 4" class="diagram-flow">
+        <line x1="150" y1="152" x2="88" y2="108" />
+        <line x1="144" y1="176" x2="86" y2="176" />
+        <line x1="150" y1="200" x2="88" y2="244" />
+        <line x1="570" y1="152" x2="632" y2="108" />
+        <line x1="576" y1="176" x2="634" y2="176" />
+        <line x1="570" y1="200" x2="632" y2="244" />
+      </g>
+
+      {/* Your backend card */}
+      <g>
+        <rect
+          x="248"
+          y="20"
+          width="224"
+          height="58"
+          rx="12"
+          fill="var(--card)"
+          stroke="var(--border-strong)"
+          stroke-width="1.25"
+        />
+        <text
+          x="360"
+          y="45"
+          text-anchor="middle"
+          fill="var(--foreground)"
+          font-family="var(--font-sans)"
+          font-size="14"
+          font-weight="600"
+        >
+          Your backend
+        </text>
+        <text
+          x="360"
+          y="64"
+          text-anchor="middle"
+          fill="var(--muted-foreground)"
+          font-family="var(--font-sans)"
+          font-size="11.5"
+        >
+          Any language · tokens &amp; webhooks
+        </text>
+      </g>
+
+      {/* Node 1 & Node 2 glowing ember nodes */}
+      {[
+        { cx: 188, label: 'Node 1' },
+        { cx: 532, label: 'Node 2' },
+      ].map(({ cx, label }) => (
+        <g>
+          <circle cx={cx} cy="176" r="56" fill="url(#sr-node-glow)" />
+          <circle
+            cx={cx}
+            cy="176"
+            r="42"
+            fill="var(--card)"
+            stroke="var(--primary)"
+            stroke-opacity="0.7"
+            stroke-width="1.5"
+          />
+          <circle cx={cx} cy="168" r="11" fill="none" stroke="var(--primary)" stroke-opacity="0.35" stroke-width="2" />
+          <circle cx={cx} cy="168" r="4.5" fill="var(--primary)" class="diagram-pulse" />
+          <circle cx={cx - 8} cy="173" r="2.2" fill="var(--foreground)" fill-opacity="0.85" />
+          <circle cx={cx + 8} cy="173" r="2.2" fill="var(--foreground)" fill-opacity="0.85" />
+          <circle cx={cx} cy="159" r="2.2" fill="var(--foreground)" fill-opacity="0.85" />
+          <text
+            x={cx}
+            y="198"
+            text-anchor="middle"
+            fill="var(--foreground)"
+            font-family="var(--font-mono)"
+            font-size="11.5"
+            font-weight="600"
+          >
+            {label}
+          </text>
+        </g>
+      ))}
+
+      {/* Redis / Valkey broker box */}
+      <g>
+        <rect
+          x="236"
+          y="246"
+          width="248"
+          height="84"
+          rx="12"
+          fill="var(--card)"
+          stroke="var(--chart-2)"
+          stroke-opacity="0.55"
+          stroke-width="1.25"
+          stroke-dasharray="5 4"
+        />
+        <text
+          x="360"
+          y="270"
+          text-anchor="middle"
+          fill="var(--chart-2)"
+          font-family="var(--font-mono)"
+          font-size="11.5"
+          font-weight="600"
+        >
+          REDIS / VALKEY
+        </text>
+        <text
+          x="360"
+          y="291"
+          text-anchor="middle"
+          fill="var(--foreground)"
+          font-family="var(--font-sans)"
+          font-size="12"
+        >
+          Pub/Sub · History · Presence
+        </text>
+        <text
+          x="360"
+          y="312"
+          text-anchor="middle"
+          fill="var(--muted-foreground)"
+          font-family="var(--font-sans)"
+          font-size="11"
+        >
+          Optional for a single node
+        </text>
+      </g>
+
+      {/* Left & right subscribed client devices */}
+      {[
+        { cx: 64, cy: 96, kind: 'browser', active: true },
+        { cx: 64, cy: 176, kind: 'mobile', active: true },
+        { cx: 64, cy: 256, kind: 'cli', active: false },
+        { cx: 656, cy: 96, kind: 'mobile', active: true },
+        { cx: 656, cy: 176, kind: 'browser', active: true },
+        { cx: 656, cy: 256, kind: 'cli', active: false },
+      ].map(({ cx, cy, kind, active }) => (
+        <g>
+          {active && (
+            <circle
+              cx={cx}
+              cy={cy}
+              r="23"
+              fill="none"
+              stroke="var(--primary)"
+              stroke-opacity="0.65"
+              stroke-width="1.25"
+              stroke-dasharray="3 3"
+            />
+          )}
+          <circle cx={cx} cy={cy} r="18" fill="var(--card)" stroke="var(--border-strong)" stroke-width="1.15" />
+          {kind === 'browser' && (
+            <g stroke="var(--foreground)" stroke-opacity="0.9" stroke-width="1.4" fill="none">
+              <rect x={cx - 8} y={cy - 6} width="16" height="12" rx="2" />
+              <line x1={cx - 8} y1={cy - 2} x2={cx + 8} y2={cy - 2} />
+            </g>
+          )}
+          {kind === 'mobile' && (
+            <g stroke="var(--foreground)" stroke-opacity="0.9" stroke-width="1.4" fill="none">
+              <rect x={cx - 5.5} y={cy - 8.5} width="11" height="17" rx="2" />
+              <line x1={cx - 2} y1={cy + 5.5} x2={cx + 2} y2={cy + 5.5} />
+            </g>
+          )}
+          {kind === 'cli' && (
+            <g stroke="var(--muted-foreground)" stroke-width="1.4" fill="none" stroke-linecap="round">
+              <rect x={cx - 8} y={cy - 6} width="16" height="12" rx="2" />
+              <path d={`M ${cx - 4.5} ${cy - 2} l 2.5 2 l -2.5 2`} />
+              <line x1={cx} y1={cy + 2} x2={cx + 4.5} y2={cy + 2} />
+            </g>
+          )}
+        </g>
+      ))}
+
+      {/* Client push captions */}
+      <text
+        x="64"
+        y="298"
+        text-anchor="middle"
+        fill="var(--primary)"
+        font-family="var(--font-mono)"
+        font-size="11"
+        font-weight="600"
+      >
+        3. push
+      </text>
+      <text
+        x="64"
+        y="313"
+        text-anchor="middle"
+        fill="var(--muted-foreground)"
+        font-family="var(--font-sans)"
+        font-size="10.5"
+      >
+        WS / SSE
+      </text>
+      <text
+        x="656"
+        y="298"
+        text-anchor="middle"
+        fill="var(--primary)"
+        font-family="var(--font-mono)"
+        font-size="11"
+        font-weight="600"
+      >
+        3. push
+      </text>
+      <text
+        x="656"
+        y="313"
+        text-anchor="middle"
+        fill="var(--muted-foreground)"
+        font-family="var(--font-sans)"
+        font-size="10.5"
+      >
+        WS / SSE
+      </text>
+    </svg>
+    <figcaption class="border-border bg-card text-muted-foreground border-t px-4 py-2.5 text-xs">
+      Your backend publishes through the server API; nodes fan out via Redis or Valkey and push to subscribed clients
+      over WebSocket, HTTP streaming, or SSE.
+    </figcaption>
+  </figure>
+)}
+
+{appId === 'sous-files' && (
+  <figure class="intro-diagram not-prose my-7 overflow-hidden rounded-xl border border-border bg-card">
+    <svg
+      viewBox="0 0 720 330"
+      width="720"
+      height="330"
+      fill="none"
+      role="img"
+      aria-labelledby="intro-diagram-sf-title intro-diagram-sf-desc"
+      class="block h-auto w-full"
+    >
+      <title id="intro-diagram-sf-title">sous-files upload and processing flow</title>
+      <desc id="intro-diagram-sf-desc">
+        Your backend asks sous-files to create an upload and returns the presigned URL to the client. The client uploads
+        the file directly to your object bucket. sous-files verifies and optionally processes the file with ffmpeg,
+        stores outputs in the bucket, and notifies your backend with a webhook.
+      </desc>
+      <defs>
+        <pattern id="sf-dots" width="20" height="20" patternUnits="userSpaceOnUse">
+          <circle cx="2" cy="2" r="0.9" fill="var(--foreground)" fill-opacity="0.09" />
+        </pattern>
+        <radialGradient id="sf-node-glow" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stop-color="var(--primary)" stop-opacity="0.28" />
+          <stop offset="68%" stop-color="var(--primary)" stop-opacity="0.06" />
+          <stop offset="100%" stop-color="var(--primary)" stop-opacity="0" />
+        </radialGradient>
+        <marker
+          id="sf-arrow-primary"
+          viewBox="0 0 10 10"
+          refX="8"
+          refY="5"
+          markerWidth="6"
+          markerHeight="6"
+          orient="auto"
+        >
+          <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--primary)" />
+        </marker>
+        <marker id="sf-arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--chart-2)" />
+        </marker>
+      </defs>
+
+      {/* Subtle dotted obsidian canvas */}
+      <rect width="720" height="330" fill="var(--background)" />
+      <rect width="720" height="330" fill="url(#sf-dots)" />
+
+      {/* Backend -> Client (returns presigned URL) */}
+      <path
+        d="M 244 52 Q 158 56 132 130"
+        stroke="var(--foreground)"
+        stroke-opacity="0.55"
+        stroke-width="1.6"
+        stroke-dasharray="5 4"
+        marker-end="url(#sf-arrow-primary)"
+        class="diagram-flow diagram-flow-slow"
+      />
+      <text x="86" y="58" fill="var(--muted-foreground)" font-family="var(--font-mono)" font-size="10.5">
+        presigned URL
+      </text>
+
+      {/* Backend -> sous-files (1. create upload) */}
+      <path
+        d="M 332 80 L 332 121"
+        stroke="var(--primary)"
+        stroke-width="2"
+        stroke-dasharray="6 5"
+        marker-end="url(#sf-arrow-primary)"
+        class="diagram-flow"
+      />
+      <text
+        x="320"
+        y="104"
+        text-anchor="end"
+        fill="var(--primary)"
+        font-family="var(--font-mono)"
+        font-size="11"
+        font-weight="600"
+      >
+        1. create upload
+      </text>
+
+      {/* sous-files -> Backend (4. webhook) */}
+      <path
+        d="M 388 123 L 388 82"
+        stroke="var(--chart-2)"
+        stroke-width="2"
+        stroke-dasharray="6 5"
+        marker-end="url(#sf-arrow-blue)"
+        class="diagram-flow diagram-flow-slow"
+      />
+      <text x="400" y="104" fill="var(--chart-2)" font-family="var(--font-mono)" font-size="11" font-weight="600">
+        4. webhook
+      </text>
+
+      {/* 3. sous-files <-> Bucket (verify & process) */}
+      <path
+        d="M 421 176 L 520 176"
+        stroke="var(--chart-2)"
+        stroke-width="1.85"
+        stroke-dasharray="5 5"
+        marker-end="url(#sf-arrow-blue)"
+        class="diagram-flow diagram-flow-slow"
+      />
+      <text
+        x="469"
+        y="164"
+        text-anchor="middle"
+        fill="var(--chart-2)"
+        font-family="var(--font-mono)"
+        font-size="11"
+        font-weight="600"
+      >
+        3. verify &amp;
+      </text>
+      <text
+        x="469"
+        y="194"
+        text-anchor="middle"
+        fill="var(--muted-foreground)"
+        font-family="var(--font-sans)"
+        font-size="11"
+      >
+        ffmpeg outputs
+      </text>
+
+      {/* 2. Client -> Bucket direct upload arc (bypasses backend) */}
+      <path
+        d="M 122 216 Q 360 318 594 222"
+        stroke="var(--primary)"
+        stroke-width="2.2"
+        stroke-dasharray="7 5"
+        marker-end="url(#sf-arrow-primary)"
+        class="diagram-flow"
+      />
+      <rect x="252" y="256" width="216" height="40" rx="8" fill="var(--background)" fill-opacity="0.92" />
+      <text
+        x="360"
+        y="273"
+        text-anchor="middle"
+        fill="var(--primary)"
+        font-family="var(--font-mono)"
+        font-size="11.5"
+        font-weight="600"
+      >
+        2. direct file upload
+      </text>
+      <text
+        x="360"
+        y="289"
+        text-anchor="middle"
+        fill="var(--muted-foreground)"
+        font-family="var(--font-sans)"
+        font-size="11"
+      >
+        straight to your bucket
+      </text>
+
+      {/* Your backend card */}
+      <g>
+        <rect
+          x="248"
+          y="20"
+          width="224"
+          height="58"
+          rx="12"
+          fill="var(--card)"
+          stroke="var(--border-strong)"
+          stroke-width="1.25"
+        />
+        <text
+          x="360"
+          y="45"
+          text-anchor="middle"
+          fill="var(--foreground)"
+          font-family="var(--font-sans)"
+          font-size="14"
+          font-weight="600"
+        >
+          Your backend
+        </text>
+        <text
+          x="360"
+          y="64"
+          text-anchor="middle"
+          fill="var(--muted-foreground)"
+          font-family="var(--font-sans)"
+          font-size="11.5"
+        >
+          Owns records &amp; handles webhooks
+        </text>
+      </g>
+
+      {/* Client card (left) */}
+      <g>
+        <rect
+          x="32"
+          y="136"
+          width="160"
+          height="78"
+          rx="12"
+          fill="var(--card)"
+          stroke="var(--border-strong)"
+          stroke-width="1.25"
+        />
+        <g stroke="var(--foreground)" stroke-opacity="0.9" stroke-width="1.4" fill="none">
+          <rect x="96" y="149" width="18" height="13" rx="2" />
+          <line x1="96" y1="153.5" x2="114" y2="153.5" />
+          <rect x="119" y="147.5" width="10" height="16" rx="2" />
+        </g>
+        <text
+          x="112"
+          y="183"
+          text-anchor="middle"
+          fill="var(--foreground)"
+          font-family="var(--font-sans)"
+          font-size="13.5"
+          font-weight="600"
+        >
+          Client
+        </text>
+        <text
+          x="112"
+          y="200"
+          text-anchor="middle"
+          fill="var(--muted-foreground)"
+          font-family="var(--font-sans)"
+          font-size="11"
+        >
+          Browser · Mobile · App
+        </text>
+      </g>
+
+      {/* sous-files glowing ember hub */}
+      <g>
+        <circle cx="360" cy="176" r="68" fill="url(#sf-node-glow)" />
+        <circle
+          cx="360"
+          cy="176"
+          r="53"
+          fill="var(--card)"
+          stroke="var(--primary)"
+          stroke-opacity="0.75"
+          stroke-width="1.5"
+        />
+        <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+          <path
+            d="M 349 164 v 5 a 2.5 2.5 0 0 0 2.5 2.5 h 17 a 2.5 2.5 0 0 0 2.5 -2.5 v -5"
+            stroke="var(--foreground)"
+            stroke-width="2"
+          />
+          <path
+            d="M 360 166 v -12 m -5 5 l 5 -5 l 5 5"
+            stroke="var(--primary)"
+            stroke-width="2"
+            class="diagram-pulse"
+          />
+        </g>
+        <text
+          x="360"
+          y="191"
+          text-anchor="middle"
+          fill="var(--foreground)"
+          font-family="var(--font-mono)"
+          font-size="11.5"
+          font-weight="600"
+        >
+          sous-files
+        </text>
+        <text
+          x="360"
+          y="206"
+          text-anchor="middle"
+          fill="var(--muted-foreground)"
+          font-family="var(--font-sans)"
+          font-size="10"
+        >
+          SQLite / Postgres
+        </text>
+      </g>
+
+      {/* Object bucket card (right) */}
+      <g>
+        <rect
+          x="528"
+          y="136"
+          width="160"
+          height="78"
+          rx="12"
+          fill="var(--card)"
+          stroke="var(--chart-2)"
+          stroke-opacity="0.6"
+          stroke-width="1.25"
+          stroke-dasharray="5 4"
+        />
+        <text
+          x="608"
+          y="163"
+          text-anchor="middle"
+          fill="var(--chart-2)"
+          font-family="var(--font-mono)"
+          font-size="11"
+          font-weight="600"
+        >
+          OBJECT BUCKET
+        </text>
+        <text
+          x="608"
+          y="183"
+          text-anchor="middle"
+          fill="var(--foreground)"
+          font-family="var(--font-sans)"
+          font-size="12"
+        >
+          Originals &amp; outputs
+        </text>
+        <text
+          x="608"
+          y="200"
+          text-anchor="middle"
+          fill="var(--muted-foreground)"
+          font-family="var(--font-sans)"
+          font-size="10.5"
+        >
+          S3 · R2 · GCS · Azure · Ceph
+        </text>
+      </g>
+    </svg>
+    <figcaption class="border-border bg-card text-muted-foreground border-t px-4 py-2.5 text-xs">
+      Your backend requests a presigned URL; the client uploads directly to the bucket while sous-files verifies,
+      processes with ffmpeg, and reports back via webhooks.
+    </figcaption>
+  </figure>
+)}

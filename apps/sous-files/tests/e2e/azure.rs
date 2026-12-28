@@ -115,20 +115,25 @@ async fn rejects_a_file_without_a_type() {
 async fn rejects_and_deletes_an_archived_file() {
     let (_database, _receiver, server) = start_server().await;
     let client = server.client();
-    let created = client.create_new(&azure_request(FILE.len())).await;
-    let mut request = created["request"].clone();
-    request["headers"]["x-ms-access-tier"] = json!("Archive");
-    assert_eq!(send_file(&request, FILE).await, 201);
-    let id = text(&created["id"]);
-    client.check(id).await.expect(202);
+    // A file of an unknown type is not read, so its properties must tell.
+    for promised_type in ["text/plain", "application/octet-stream"] {
+        let mut upload = azure_request(FILE.len());
+        upload["content_type"] = json!(promised_type);
+        let created = client.create_new(&upload).await;
+        let mut request = created["request"].clone();
+        request["headers"]["x-ms-access-tier"] = json!("Archive");
+        assert_eq!(send_file(&request, FILE).await, 201);
+        let id = text(&created["id"]);
+        client.check(id).await.expect(202);
 
-    let read = client.wait_until_delivered(id, &["upload.rejected"]).await;
-    assert_eq!(read["rejection"]["code"], "unreadable");
-    eventually("the deletion of the file", async || {
-        let file = AZURITE.head(text(&created["key"])).await;
-        file.is_none().then_some(())
-    })
-    .await;
+        let read = client.wait_until_delivered(id, &["upload.rejected"]).await;
+        assert_eq!(read["rejection"]["code"], "unreadable");
+        eventually("the deletion of the file", async || {
+            let file = AZURITE.head(text(&created["key"])).await;
+            file.is_none().then_some(())
+        })
+        .await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

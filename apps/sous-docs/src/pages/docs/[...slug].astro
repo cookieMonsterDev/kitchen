@@ -1,6 +1,7 @@
 ---
 import { getCollection, render } from 'astro:content';
 import type { GetStaticPaths } from 'astro';
+import IntroDiagram from '@/components/intro-diagram.astro';
 import DocsLayout from '@/layouts/docs-layout.astro';
 import { appOf, introductionHref, markdownHref } from '@/lib/docs';
 import { REPOSITORY_URL, versionOf } from '@/lib/site';
@@ -30,22 +31,34 @@ const editUrl = `${REPOSITORY_URL}/edit/master/apps/sous-docs/src/content/docs/$
       <li aria-current="page">{entry.data.title}</li>
     </ol>
   </nav>
-  <div class="text-muted-foreground mb-5 flex flex-wrap items-center gap-x-4 text-xs">
-    <span translate="no">
+  <div class="text-muted-foreground mb-5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+    <span class="inline-flex min-h-8 items-center font-mono pointer-coarse:min-h-11" translate="no">
       {app.id} v{versionOf(app)}
     </span>
-    <a href={markdownUrl} class="hover:text-foreground py-2">
+    <a
+      href={markdownUrl}
+      class="hover:text-foreground -mx-1.5 inline-flex min-h-8 items-center rounded-md px-1.5 transition-colors pointer-coarse:min-h-11"
+    >
       View Markdown
     </a>
-    <button type="button" data-requires-js data-copy-page={markdownUrl} class="hover:text-foreground min-h-9">
+    <button
+      type="button"
+      data-requires-js
+      data-copy-page={markdownUrl}
+      class="hover:text-foreground -mx-1.5 inline-flex min-h-8 cursor-pointer items-center rounded-md px-1.5 transition-colors pointer-coarse:min-h-11"
+    >
       Copy page
     </button>
-    <a href={editUrl} class="hover:text-foreground py-2">
+    <a
+      href={editUrl}
+      class="hover:text-foreground -mx-1.5 inline-flex min-h-8 items-center rounded-md px-1.5 transition-colors pointer-coarse:min-h-11"
+    >
       Edit this page
     </a>
   </div>
   <article class="prose prose-invert max-w-none min-w-0">
     <h1>{entry.data.title}</h1>
+    {entry.id === `${app.id}/start/introduction` && <IntroDiagram appId={app.id} />}
     <Content />
   </article>
 </DocsLayout>

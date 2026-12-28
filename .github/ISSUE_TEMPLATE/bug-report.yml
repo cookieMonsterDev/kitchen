@@ -8,6 +8,7 @@ body:
       label: App
       options:
         - sous-files
+        - sous-realtime
         - sous-docs
         - workspace / tooling
     validations:
@@ -23,14 +24,14 @@ body:
     id: reproduction
     attributes:
       label: Steps to reproduce
-      description: The requests and the configuration that show it, as few as possible. Remove secrets and presigned URLs.
+      description: The requests and the configuration that show it, as few as possible. Remove secrets, tokens and presigned URLs.
     validations:
       required: true
   - type: textarea
     id: environment
     attributes:
       label: Environment
-      description: The version or commit, how you run it (Docker image or `cargo run`), the operating system, and the storage provider.
+      description: The version or commit, how you run it (Docker image or `cargo run`), the operating system, and the storage provider or client SDK.
     validations:
       required: true
   - type: textarea

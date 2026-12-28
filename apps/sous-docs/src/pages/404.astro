@@ -16,15 +16,24 @@ const homeHref = withBase('/');
       <div class="px-1">
         <AppSwitcher app={app} />
       </div>
-      <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-1 [overflow-anchor:none]" data-app={app.id}>
+      <div
+        class="min-h-0 flex-1 overflow-y-auto overscroll-contain px-1 [overflow-anchor:none] [scrollbar-gutter:stable]"
+        data-app={app.id}
+      >
         <DocsSidebar app={app} />
       </div>
       <script is:inline>
         (() => {
           const list = document.currentScript.previousElementSibling;
           const key = `sidebar-scroll:${list.dataset.app}`;
-          list.scrollTop = Number(sessionStorage.getItem(key));
-          addEventListener('pagehide', () => sessionStorage.setItem(key, list.scrollTop));
+          try {
+            list.scrollTop = Number(sessionStorage.getItem(key));
+          } catch {}
+          addEventListener('pagehide', () => {
+            try {
+              sessionStorage.setItem(key, list.scrollTop);
+            } catch {}
+          });
         })();
       </script>
     </div>
@@ -93,7 +102,7 @@ const homeHref = withBase('/');
             fill="var(--primary)"
             font-size="14"
             font-weight="600"
-            font-family="ui-monospace, SFMono-Regular, Menlo, monospace"
+            font-family="var(--font-mono)"
           >
             404
           </text>

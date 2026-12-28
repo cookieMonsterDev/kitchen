@@ -1,59 +1,33 @@
 //! Valid records and settings for the unit tests. Tests change the fields they are about.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-use axum::Router;
 use jiff::Timestamp;
+use kitchen_config::Secret;
 use sha2::{Digest, Sha256};
-use tokio::net::TcpListener;
-use tracing::{
-    Dispatch,
-    subscriber::{DefaultGuard, NoSubscriber},
-};
-use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::{
-    config::{ApiKey, BucketConfig, Provider, Secret, UploadSettings},
+    config::{ApiKey, BucketConfig, Provider, UploadSettings},
     media::{ImageFormat, OutputFormat},
-    model::{File, FileVersion, Metadata, NewUpload, Upload, UploadStatus, new_id},
+    model::{File, FileVersion, Metadata, NewUpload, Upload, new_id},
     recipes::{JobSpec, Recipe, RecipeJob},
     store::{Store, WaitingLimits},
     worker::{LeaseKeeper, Shutdown},
 };
 
+pub use kitchen_telemetry::testing::{serve, url_of};
+
 pub const LEASE: Duration = Duration::from_secs(30);
-
-/// Hands `subscriber` what this thread logs, until the result is dropped.
-///
-/// The second subscriber wants nothing, but must exist. If there is only one, `tracing` asks the
-/// first thread that reaches a log statement whether somebody wants the message. In another test
-/// nobody does, and `tracing` then skips the statement everywhere.
-pub fn collect_logs(subscriber: impl SubscriberInitExt) -> (DefaultGuard, Dispatch) {
-    let second = Dispatch::new(NoSubscriber::default());
-    (subscriber.set_default(), second)
-}
-
-/// The URL of a server on this machine.
-pub fn url_of(listener: &TcpListener) -> String {
-    format!("http://{}", listener.local_addr().unwrap())
-}
-
-/// Serves `router` on this machine, and returns its URL.
-pub async fn serve(router: Router) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = url_of(&listener);
-    tokio::spawn(async move { axum::serve(listener, router).await });
-    url
-}
 
 pub const NO_LIMITS: WaitingLimits = WaitingLimits {
     per_api_key: 1000,
     per_owner: 1000,
 };
 
-/// An upload of the API key `web` whose first scheduled check is due.
+/// An upload of the API key `web` whose first scheduled check is due. Its times are in whole seconds,
+/// like those of the API.
 pub fn new_upload(key: &str) -> NewUpload {
-    let now = Timestamp::now();
+    let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
     NewUpload {
         id: new_id("upl"),
         api_key_id: "web".to_owned(),
@@ -79,28 +53,10 @@ pub fn new_upload(key: &str) -> NewUpload {
 
 /// Like [`new_upload`], when its first check is running.
 pub fn upload() -> Upload {
-    let new = new_upload("a.png");
     Upload {
-        id: new.id,
-        bucket: new.bucket,
-        key: new.key,
-        content_type: new.content_type,
-        size: new.size,
         checksum_sha256: Some("promised".to_owned()),
-        owner: new.owner,
-        external_id: new.external_id,
-        recipe: new.recipe,
-        metadata: new.metadata,
-        multipart: new.multipart,
-        traceparent: new.traceparent,
-        status: UploadStatus::Pending,
-        created_at: new.created_at,
-        expires_at: new.expires_at,
-        checks_end_at: new.checks_end_at,
         tries: 1,
-        file: None,
-        rejection: None,
-        finished_at: None,
+        ..new_upload("a.png").into()
     }
 }
 
@@ -111,6 +67,7 @@ pub fn recipe(name: &str, patterns: &[&str], jobs: &[&str]) -> Recipe {
         name: (*name).to_owned(),
         spec: JobSpec::Convert {
             format: OutputFormat::Image(ImageFormat::Webp),
+            quality: None,
         },
     };
     Recipe {
@@ -160,12 +117,14 @@ pub fn api_key(id: &str) -> ApiKey {
         requests_per_second: 1000.try_into().unwrap(),
         max_waiting_uploads: 1000,
         max_waiting_uploads_per_owner: 1000,
+        webhook: None,
     }
 }
 
 pub fn upload_settings() -> UploadSettings {
     UploadSettings {
         url_lifetime: Duration::from_secs(60),
+        max_download_url_lifetime: Duration::from_secs(600),
         grace_period: Duration::from_secs(60),
         first_check_after: Duration::from_secs(30),
         scheduled_checks_per_second: 10.try_into().unwrap(),
@@ -177,5 +136,6 @@ pub fn lease_keeper(store: &Store, shutdown: &Shutdown) -> LeaseKeeper {
         store: store.clone(),
         duration: LEASE,
         abort: shutdown.abort.clone(),
+        outage_log: Arc::default(),
     }
 }

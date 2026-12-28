@@ -1,41 +1,56 @@
 //! Signed URLs in the V4 scheme, which S3 and Google Cloud Storage share.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, time::Duration};
 
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use url::{Position, Url};
 
-use crate::storage::signing::{encode, encode_path, hmac_sha256};
+use crate::storage::signing::{encode, hmac_sha256};
 
 /// The names in which the two variants of the scheme differ.
-#[derive(Clone, Copy)]
 pub struct Dialect {
     algorithm: &'static str,
     secret_prefix: &'static str,
     service: &'static str,
     request_type: &'static str,
-    parameter_prefix: &'static str,
+    /// For the algorithm, the credential, the date, the lifetime and the signed headers.
+    parameters: [&'static str; 5],
+    signature_parameter: &'static str,
     date_header: &'static str,
     payload_header: &'static str,
 }
 
-pub const AWS4: Dialect = Dialect {
+pub static AWS4: Dialect = Dialect {
     algorithm: "AWS4-HMAC-SHA256",
     secret_prefix: "AWS4",
     service: "s3",
     request_type: "aws4_request",
-    parameter_prefix: "X-Amz-",
+    parameters: [
+        "X-Amz-Algorithm",
+        "X-Amz-Credential",
+        "X-Amz-Date",
+        "X-Amz-Expires",
+        "X-Amz-SignedHeaders",
+    ],
+    signature_parameter: "X-Amz-Signature",
     date_header: "x-amz-date",
     payload_header: "x-amz-content-sha256",
 };
 
-pub const GOOG4: Dialect = Dialect {
+pub static GOOG4: Dialect = Dialect {
     algorithm: "GOOG4-HMAC-SHA256",
     secret_prefix: "GOOG4",
     service: "storage",
     request_type: "goog4_request",
-    parameter_prefix: "X-Goog-",
+    parameters: [
+        "X-Goog-Algorithm",
+        "X-Goog-Credential",
+        "X-Goog-Date",
+        "X-Goog-Expires",
+        "X-Goog-SignedHeaders",
+    ],
+    signature_parameter: "X-Goog-Signature",
     date_header: "x-goog-date",
     payload_header: "x-goog-content-sha256",
 };
@@ -43,45 +58,74 @@ pub const GOOG4: Dialect = Dialect {
 /// Stands for the hash of the payload, which the signature then does not cover.
 const UNSIGNED_PAYLOAD: &str = "UNSIGNED-PAYLOAD";
 
-pub struct Signer<'a> {
-    pub dialect: Dialect,
+pub struct Credentials<'a> {
+    pub dialect: &'static Dialect,
     pub region: &'a str,
     pub access_key_id: &'a str,
     pub secret_access_key: &'a str,
+}
+
+/// Signs the requests of one moment.
+pub struct Signer {
+    dialect: &'static Dialect,
+    time: String,
+    /// What the signatures are limited to.
+    scope: String,
+    credential: String,
+    key: [u8; 32],
 }
 
 pub struct Request<'a> {
     pub method: &'a str,
     /// Scheme, host and port.
     pub endpoint: &'a Url,
-    /// Starts with `/`. Not encoded, like `query`.
-    pub path: &'a str,
+    /// Starts with `/`, and is encoded with [`encode_path`](crate::storage::signing::encode_path).
+    pub encoded_path: &'a str,
+    /// Not encoded.
     pub query: &'a [(&'a str, &'a str)],
     /// The headers to sign, with lower-case names. `host` is added.
     pub headers: &'a BTreeMap<&'static str, String>,
 }
 
-impl Signer<'_> {
-    pub fn presign(&self, request: &Request<'_>, time: Timestamp, lifetime: Duration) -> String {
-        let time = format_time(time);
-        let query = self.query(request, &time, lifetime);
-        let signature = self.signature(&time, &self.string_to_sign(request, &time, &query));
-        format!(
-            "{}&{}Signature={signature}",
-            url(request, &query),
-            self.dialect.parameter_prefix,
-        )
+impl Signer {
+    pub fn new(credentials: &Credentials<'_>, time: Timestamp) -> Self {
+        let &Credentials {
+            dialect,
+            region,
+            access_key_id,
+            secret_access_key,
+        } = credentials;
+        let time = time.strftime("%Y%m%dT%H%M%SZ").to_string();
+        let date = &time[.."yyyymmdd".len()];
+        let scope = [date, region, dialect.service, dialect.request_type];
+        let secret = format!("{}{secret_access_key}", dialect.secret_prefix);
+        let key = hmac_sha256(secret.as_bytes(), date);
+        let key = scope[1..]
+            .iter()
+            .fold(key, |key, part| hmac_sha256(&key, part));
+        let scope = scope.join("/");
+        Self {
+            dialect,
+            credential: format!("{access_key_id}/{scope}"),
+            scope,
+            time,
+            key,
+        }
+    }
+
+    pub fn presign(&self, request: &Request<'_>, lifetime: Duration) -> String {
+        let headers = SignedHeaders::of(request);
+        let query = self.query(request, &headers, lifetime);
+        let signature = self.signature(&self.string_to_sign(request, &headers, &query));
+        let parameter = self.dialect.signature_parameter;
+        let query = [&query, "&", parameter, "=", &signature].concat();
+        url(request, &query)
     }
 
     /// Signs a request by header, for what a presigned URL cannot do. Returns the URL and
     /// the headers to add.
-    pub fn sign(
-        &self,
-        request: &Request<'_>,
-        time: Timestamp,
-    ) -> (String, [(&'static str, String); 3]) {
-        let time = format_time(time);
-        let date = (self.dialect.date_header, time.clone());
+    pub fn sign(&self, request: &Request<'_>) -> (String, [(&'static str, String); 3]) {
+        let date = (self.dialect.date_header, self.time.clone());
         let payload = (self.dialect.payload_header, UNSIGNED_PAYLOAD.to_owned());
         let mut headers = request.headers.clone();
         headers.extend([date.clone(), payload.clone()]);
@@ -89,130 +133,117 @@ impl Signer<'_> {
             headers: &headers,
             ..*request
         };
+        let headers = SignedHeaders::of(&request);
         let query = encode_query(Vec::new(), request.query);
-        let signature = self.signature(&time, &self.string_to_sign(&request, &time, &query));
+        let signature = self.signature(&self.string_to_sign(&request, &headers, &query));
         let authorization = format!(
             "{} Credential={}, SignedHeaders={}, Signature={signature}",
-            self.dialect.algorithm,
-            self.credential(&time),
-            signed_header_names(&request),
+            self.dialect.algorithm, self.credential, headers.names,
         );
         let headers = [date, payload, ("authorization", authorization)];
         (url(&request, &query), headers)
     }
 
     /// The encoded query, complete except for the signature.
-    fn query(&self, request: &Request<'_>, time: &str, lifetime: Duration) -> String {
-        let credential = self.credential(time);
-        let prefix = self.dialect.parameter_prefix;
-        let parameters = vec![
-            (format!("{prefix}Algorithm"), encode(self.dialect.algorithm)),
-            (format!("{prefix}Credential"), encode(&credential)),
-            (format!("{prefix}Date"), time.to_owned()),
-            (format!("{prefix}Expires"), lifetime.as_secs().to_string()),
-            (
-                format!("{prefix}SignedHeaders"),
-                encode(&signed_header_names(request)),
-            ),
-        ];
-        encode_query(parameters, request.query)
-    }
-
-    fn credential(&self, time: &str) -> String {
-        format!("{}/{}", self.access_key_id, self.scope(time).join("/"))
-    }
-
-    fn string_to_sign(&self, request: &Request<'_>, time: &str, query: &str) -> String {
-        let headers: String = signed_headers(request)
-            .into_iter()
-            .map(|(name, value)| {
-                let words: Vec<_> = value.split_ascii_whitespace().collect();
-                format!("{name}:{}\n", words.join(" "))
-            })
-            .collect();
-        let canonical_request = format!(
-            "{}\n{}\n{query}\n{headers}\n{}\n{UNSIGNED_PAYLOAD}",
-            request.method,
-            encode_path(request.path),
-            signed_header_names(request),
-        );
-        format!(
-            "{}\n{time}\n{}\n{}",
+    fn query(&self, request: &Request<'_>, headers: &SignedHeaders, lifetime: Duration) -> String {
+        let lifetime = lifetime.as_secs().to_string();
+        let values = [
             self.dialect.algorithm,
-            self.scope(time).join("/"),
-            hex::encode(Sha256::digest(canonical_request)),
-        )
+            &self.credential,
+            &self.time,
+            &lifetime,
+            &headers.names,
+        ];
+        let names = self.dialect.parameters.map(Cow::Borrowed);
+        let parameters = names.into_iter().zip(values.map(encode));
+        encode_query(parameters.collect(), request.query)
     }
 
-    fn signature(&self, time: &str, string_to_sign: &str) -> String {
-        let secret = format!("{}{}", self.dialect.secret_prefix, self.secret_access_key);
-        let signing_key = self
-            .scope(time)
-            .into_iter()
-            .fold(secret.into_bytes(), |key, part| hmac_sha256(&key, part));
-        hex::encode(hmac_sha256(&signing_key, string_to_sign))
+    fn string_to_sign(
+        &self,
+        request: &Request<'_>,
+        headers: &SignedHeaders,
+        query: &str,
+    ) -> String {
+        let canonical_request = [
+            request.method,
+            request.encoded_path,
+            query,
+            &headers.lines,
+            &headers.names,
+            UNSIGNED_PAYLOAD,
+        ];
+        let hash = hex::encode(Sha256::digest(canonical_request.join("\n")));
+        [self.dialect.algorithm, &self.time, &self.scope, &hash].join("\n")
     }
 
-    /// What a signature is limited to.
-    fn scope<'a>(&'a self, time: &'a str) -> [&'a str; 4] {
-        let date = &time[.."yyyymmdd".len()];
-        let Dialect {
-            service,
-            request_type,
-            ..
-        } = self.dialect;
-        [date, self.region, service, request_type]
+    fn signature(&self, string_to_sign: &str) -> String {
+        hex::encode(hmac_sha256(&self.key, string_to_sign))
     }
 }
 
-fn format_time(time: Timestamp) -> String {
-    time.strftime("%Y%m%dT%H%M%SZ").to_string()
+/// The headers of a request as they are signed.
+struct SignedHeaders {
+    names: String,
+    /// One for each header, with its name and value.
+    lines: String,
+}
+
+impl SignedHeaders {
+    fn of(request: &Request<'_>) -> Self {
+        let host = &request.endpoint[Position::BeforeHost..Position::AfterPort];
+        let headers = request.headers.iter();
+        let mut headers: BTreeMap<_, _> = headers.map(|(name, value)| (*name, &**value)).collect();
+        headers.insert("host", host);
+
+        let names: Vec<_> = headers.keys().copied().collect();
+        let names = names.join(";");
+        let mut lines = String::new();
+        for (name, value) in headers {
+            lines.extend([name, ":"]);
+            for (index, word) in value.split_ascii_whitespace().enumerate() {
+                if index > 0 {
+                    lines.push(' ');
+                }
+                lines.push_str(word);
+            }
+            lines.push('\n');
+        }
+        Self { names, lines }
+    }
 }
 
 fn url(request: &Request<'_>, query: &str) -> String {
     let origin = &request.endpoint[..Position::AfterPort];
-    format!("{origin}{}?{query}", encode_path(request.path))
+    [origin, request.encoded_path, "?", query].concat()
 }
 
 /// Adds the parameters of the request to the `encoded` ones, in the order that is signed.
-fn encode_query(mut encoded: Vec<(String, String)>, query: &[(&str, &str)]) -> String {
+fn encode_query<'a>(
+    mut encoded: Vec<(Cow<'a, str>, Cow<'a, str>)>,
+    query: &[(&'a str, &'a str)],
+) -> String {
     for (name, value) in query {
         encoded.push((encode(name), encode(value)));
     }
     encoded.sort();
-    let parameters: Vec<_> = encoded
-        .into_iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect();
-    parameters.join("&")
-}
-
-fn signed_headers<'a>(request: &'a Request<'_>) -> BTreeMap<&'a str, &'a str> {
-    let mut headers: BTreeMap<_, _> = request
-        .headers
+    let parts: Vec<_> = encoded
         .iter()
-        .map(|(name, value)| (*name, value.as_str()))
+        .flat_map(|(name, value)| ["&", name, "=", value])
+        .skip(1)
         .collect();
-    let host = &request.endpoint[Position::BeforeHost..Position::AfterPort];
-    headers.insert("host", host);
-    headers
-}
-
-fn signed_header_names(request: &Request<'_>) -> String {
-    signed_headers(request)
-        .into_keys()
-        .collect::<Vec<_>>()
-        .join(";")
+    parts.concat()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::signing::encode_path;
 
     /// From https://docs.aws.amazon.com/AmazonS3/latest/developerguide/sigv4-query-string-auth.html
     /// and sig-v4-header-based-auth.html beside it.
-    const AWS_EXAMPLE: Signer<'_> = Signer {
-        dialect: AWS4,
+    const AWS_EXAMPLE: Credentials<'_> = Credentials {
+        dialect: &AWS4,
         region: "us-east-1",
         access_key_id: "AKIAIOSFODNN7EXAMPLE",
         secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
@@ -220,15 +251,15 @@ mod tests {
 
     #[test]
     fn matches_the_aws_example_of_a_presigned_url() {
-        let url = AWS_EXAMPLE.presign(
+        let signer = Signer::new(&AWS_EXAMPLE, "2013-05-24T00:00:00Z".parse().unwrap());
+        let url = signer.presign(
             &Request {
                 method: "GET",
                 endpoint: &"https://examplebucket.s3.amazonaws.com".parse().unwrap(),
-                path: "/test.txt",
+                encoded_path: "/test.txt",
                 query: &[],
                 headers: &BTreeMap::new(),
             },
-            "2013-05-24T00:00:00Z".parse().unwrap(),
             Duration::from_hours(24),
         );
         assert_eq!(
@@ -251,8 +282,9 @@ mod tests {
             20130524T000000Z\n\
             20130524/us-east-1/s3/aws4_request\n\
             9e0e90d9c76de8fa5b200d8c849cd5b8dc7a3be3951ddb7f6a76b4158342019d";
+        let signer = Signer::new(&AWS_EXAMPLE, "2013-05-24T00:00:00Z".parse().unwrap());
         assert_eq!(
-            AWS_EXAMPLE.signature("20130524T000000Z", string_to_sign),
+            signer.signature(string_to_sign),
             "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
         );
     }
@@ -261,15 +293,17 @@ mod tests {
     /// Google signs these with an RSA key, so only the signed text can be compared.
     #[test]
     fn matches_the_google_conformance_tests() {
-        let signer = Signer {
-            dialect: Dialect {
-                algorithm: "GOOG4-RSA-SHA256",
-                ..GOOG4
-            },
+        static DIALECT: Dialect = Dialect {
+            algorithm: "GOOG4-RSA-SHA256",
+            ..GOOG4
+        };
+        let credentials = Credentials {
+            dialect: &DIALECT,
             region: "auto",
             access_key_id: "test-iam-credentials@dummy-project-id.iam.gserviceaccount.com",
             secret_access_key: "",
         };
+        let signer = Signer::new(&credentials, "2019-02-01T09:00:00Z".parse().unwrap());
         let spaced_headers = BTreeMap::from([
             ("collapsed", "abc    def".to_owned()),
             ("leading", "    xyz".to_owned()),
@@ -299,32 +333,48 @@ mod tests {
             let request = Request {
                 method: "GET",
                 endpoint: &"https://storage.googleapis.com".parse().unwrap(),
-                path,
+                encoded_path: &encode_path(path),
                 query,
                 headers,
             };
-            let time = "20190201T090000Z";
-            let query = signer.query(&request, time, Duration::from_secs(10));
+            let headers = SignedHeaders::of(&request);
+            let query = signer.query(&request, &headers, Duration::from_secs(10));
             assert_eq!(
-                signer.string_to_sign(&request, time, &query),
+                signer.string_to_sign(&request, &headers, &query),
                 format!(
-                    "GOOG4-RSA-SHA256\n{time}\n20190201/auto/storage/goog4_request\n{expected_hash}"
+                    "GOOG4-RSA-SHA256\n20190201T090000Z\n20190201/auto/storage/goog4_request\n\
+                     {expected_hash}"
                 )
             );
         }
     }
 
     #[test]
+    fn signs_a_header_without_a_value() {
+        let request = Request {
+            method: "GET",
+            endpoint: &"https://files.example.com:9000".parse().unwrap(),
+            encoded_path: "/",
+            query: &[],
+            headers: &BTreeMap::from([("empty", " ".to_owned())]),
+        };
+        let headers = SignedHeaders::of(&request);
+        assert_eq!(headers.names, "empty;host");
+        assert_eq!(headers.lines, "empty:\nhost:files.example.com:9000\n");
+    }
+
+    #[test]
     fn keeps_the_signed_url_unchanged_when_it_is_parsed() {
-        let url = AWS_EXAMPLE.presign(
+        let url = Signer::new(&AWS_EXAMPLE, Timestamp::UNIX_EPOCH).presign(
             &Request {
                 method: "GET",
                 endpoint: &"http://[::1]:9000".parse().unwrap(),
-                path: "/files//a b+c%2F%/~é日本/?#[]@!$&'()*,;=:\"<>^`{|}\\/...",
+                encoded_path: &encode_path(
+                    "/files//a b+c%2F%/~é日本/?#[]@!$&'()*,;=:\"<>^`{|}\\/...",
+                ),
                 query: &[("versionId", "a b+/=&?~é")],
                 headers: &BTreeMap::new(),
             },
-            Timestamp::UNIX_EPOCH,
             Duration::from_secs(1),
         );
         assert_eq!(Url::parse(&url).unwrap().as_str(), url);

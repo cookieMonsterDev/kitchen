@@ -14,7 +14,7 @@ const groups = groupDocs(await getCollection('docs'), Astro.props.app);
 <nav class="docs-navigation min-w-0 text-sm" aria-label="Documentation">
   {groups.map((group) => (
     <details open class="mb-2 min-w-0">
-      <summary class="text-muted-foreground min-h-9 cursor-pointer px-3 py-2 text-xs font-medium tracking-wide uppercase">
+      <summary class="text-muted-foreground min-h-9 cursor-pointer px-3 py-2 text-xs font-medium tracking-wide uppercase pointer-coarse:min-h-11">
         {group.label}
         <ChevronDown className="chevron" aria-hidden="true" />
       </summary>
@@ -24,7 +24,7 @@ const groups = groupDocs(await getCollection('docs'), Astro.props.app);
             <a
               href={hrefFor(entry)}
               aria-current={hrefFor(entry) === Astro.url.pathname ? 'page' : undefined}
-              class="text-muted-foreground hover:bg-sidebar-accent hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-foreground block min-h-9 rounded-md px-3 py-1.5 wrap-break-word transition-colors aria-[current=page]:border-l-2 aria-[current=page]:font-medium"
+              class="text-muted-foreground hover:bg-sidebar-accent hover:text-foreground aria-[current=page]:border-primary aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-foreground flex min-h-9 items-center rounded-md px-3 py-1.5 wrap-break-word transition-colors aria-[current=page]:border-l-2 aria-[current=page]:font-medium pointer-coarse:min-h-11"
             >
               {entry.data.title}
             </a>

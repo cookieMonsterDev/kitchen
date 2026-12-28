@@ -1,0 +1,9 @@
+# Settings for pnpm, which reads them only from this file.
+
+# Enforce the `engines` field in package.json instead of only warning.
+engineStrict: true
+# Skip versions published less than a day ago (minutes).
+minimumReleaseAge: 1440
+# No package may run an install script. The one of protobufjs only prints a warning.
+allowBuilds:
+  protobufjs: false

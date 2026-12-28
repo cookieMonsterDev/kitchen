@@ -12,7 +12,8 @@ conflict. This file adds agent-specific constraints on top.
 A Cargo workspace of independent Rust apps, one binary crate per folder under
 `apps/`. The exception is `apps/sous-docs`, an Astro site with the documentation
 of all apps. Before working on an app, read its `AGENTS.md`, which adds
-app-specific instructions to this file.
+app-specific instructions to this file. `packages/` has library crates with code
+that apps share.
 
 ## Domain language
 
@@ -23,9 +24,13 @@ rename, or redefine a domain term. The entry format is under **Glossaries** in
 
 ## Constraints
 
-- Keep a change inside the app it concerns, and its documentation in
-  `apps/sous-docs`. Apps do not depend on each other. Only a test may read the
-  documentation of its app, to check the examples.
+- Keep a change inside the app or package it concerns, and the documentation of
+  an app in `apps/sous-docs`. A change to the API of a package includes the apps
+  that use it. Only a test may read the documentation of its app, to check the
+  examples.
+- Apps may depend on packages. Packages never depend on apps, and apps never on
+  each other. Before moving code to a package or changing one, read **Packages**
+  in [CONTRIBUTING.md](CONTRIBUTING.md).
 - Create new apps with `cargo new`, following **Adding an app** in
   [CONTRIBUTING.md](CONTRIBUTING.md), so they inherit the workspace settings.
 - Commit or push only when asked.

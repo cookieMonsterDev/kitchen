@@ -24,7 +24,7 @@ const FIRST_CHECK: Duration = Duration::from_secs(2);
 const UNTIL_DUE: Duration = Duration::from_secs(3);
 
 /// Takes a second or more for the image of [`noise`].
-const SLOW_THUMBNAIL: &str = r#"
+pub const SLOW_THUMBNAIL: &str = r#"
     [[recipe]]
     name = "photo"
     match = ["image/*"]
@@ -141,6 +141,32 @@ async fn goes_on_after_the_database_was_locked() {
     lock.close().await.unwrap();
     client.create("later", &later).await.expect(201);
     client.wait_until_delivered(id, &COMPLETION_EVENTS).await;
+    // All workers together, although each has failed.
+    assert_eq!(server.output().matches("cannot take work").count(), 1);
+}
+
+/// Otherwise nobody could see why it is not ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn says_once_that_its_start_waits_for_the_database() {
+    const WARNING: &str = "waiting to open the database, because another node is writing to it";
+    let database = Database::new();
+    if matches!(database, Database::Volume(_)) {
+        return; // Its files are out of reach, and the program is the same.
+    }
+    let receiver = WebhookReceiver::start().await;
+    // It creates the file that the test locks.
+    Server::start(&database, &receiver).await.stop();
+
+    let lock = database.lock().await;
+    let mut server = ServerConfig::new(&database, &receiver).spawn();
+    server.wait_until_logged(WARNING).await;
+    // Longer than the next attempt to get the lock.
+    sleep(Duration::from_secs(6)).await;
+    assert_ne!(server.status("/health/ready").await, Some(200));
+    lock.close().await.unwrap();
+    server.wait_until_ready().await;
+    assert_eq!(server.output().matches(WARNING).count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -284,12 +310,12 @@ async fn send_unchecked(client: &Client) -> String {
     client.upload_unreported(&upload_request(FILE), FILE).await
 }
 
-async fn seaweedfs_gate() -> Gate {
+pub async fn seaweedfs_gate() -> Gate {
     Gate::to(SEAWEEDFS.public_endpoint).await
 }
 
 /// Uploads a PNG file that is slow to convert.
-async fn upload_noise(client: &Client) -> String {
+pub async fn upload_noise(client: &Client) -> String {
     let file = noise(3000, 2000);
     let mut request = upload_request(&file);
     request["key"] = json!(unique_key("noise.png"));
@@ -311,12 +337,12 @@ fn noise(width: u32, height: u32) -> Vec<u8> {
     file.into_inner()
 }
 
-async fn wait_for_ffmpeg(server: &Server) {
+pub async fn wait_for_ffmpeg(server: &Server) {
     let is_running = async || runs_ffmpeg(server).then_some(());
     eventually("ffmpeg", is_running).await;
 }
 
-async fn wait_for_end_of_ffmpeg(server: &Server) {
+pub async fn wait_for_end_of_ffmpeg(server: &Server) {
     let has_ended = async || (!runs_ffmpeg(server)).then_some(());
     eventually("the end of ffmpeg", has_ended).await;
 }

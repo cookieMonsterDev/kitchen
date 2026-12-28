@@ -6,14 +6,15 @@ order: 1
 
 sous-files is a self-hosted server that replaces the cloud functions apps use to confirm bucket uploads. It issues presigned URLs, detects and verifies the uploaded files, processes them with ffmpeg, and reports to your API through webhooks.
 
-> **Status:** complete, but not yet used in production. Most [storage providers](../../guides/storage/#providers) are not tested with a real account.
-
 ## How it works
 
 1. Your backend [creates an upload](../../reference/api/#create-an-upload), with the ID of its own record of the file, and passes the presigned URL to the browser or app.
 2. The client sends the file directly to your bucket.
 3. sous-files finds the file, after your backend or the [bucket](../../guides/bucket-events/) reported it or by itself. It verifies the file, and tells your API with a [webhook](../../guides/webhooks/), which names your record.
-4. If you configured a [recipe](../../guides/processing/), sous-files makes thumbnails, converts the file or prepares it for streaming, stores these outputs next to the file in your bucket, and sends another webhook.
+4. If you configured a [recipe](../../guides/processing/), sous-files makes thumbnails, converts the file or prepares it for streaming, stores these outputs next to the file in your bucket, and sends another webhook. A recipe can also only find out the dimensions, duration and codecs of the file.
+5. When a user wants the file or an output, your backend asks for a short-lived [download URL](../../reference/api/#download-a-file).
+
+Files that were in the bucket before, and files whose recipe has changed, can be [processed](../../guides/processing/#process-files-again) without sending them again.
 
 ## What it needs
 

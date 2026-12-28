@@ -12,6 +12,8 @@ pub enum Queue {
     Checks,
     Jobs,
     Deliveries,
+    Deletions,
+    Pruning,
 }
 
 impl Queue {
@@ -20,6 +22,8 @@ impl Queue {
             Self::Checks => "uploads",
             Self::Jobs => "jobs",
             Self::Deliveries => "events",
+            Self::Deletions => "deletions",
+            Self::Pruning => "pruning",
         }
     }
 }
@@ -49,7 +53,9 @@ impl Store {
     pub async fn release_lease(&self, lease: &Lease) -> Result<bool, StoreError> {
         let changes = match lease.queue {
             Queue::Jobs => ", lease_token = NULL, attempts = attempts - 1",
-            Queue::Checks | Queue::Deliveries => ", lease_token = NULL",
+            Queue::Checks | Queue::Deliveries | Queue::Deletions | Queue::Pruning => {
+                ", lease_token = NULL"
+            }
         };
         self.set_due(lease, Timestamp::now(), changes).await
     }

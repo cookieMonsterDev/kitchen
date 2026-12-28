@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 
 use super::{
-    Contents, Motion, Picture, Sound,
+    ANY_SIZE, Contents, Motion, Picture, Sound,
     answer::{self, Answer, Stream, ratio},
     ask, damaged, input_arguments, invalid, is_too_fast,
 };
@@ -17,10 +17,6 @@ const ENTRIES: &str = "stream=index,codec_type,codec_name,width,height,sample_as
     stream_disposition=default,attached_pic:\
     stream_side_data=side_data_type,displaymatrix,crop_top,crop_bottom,crop_left,crop_right:\
     format=start_time,duration";
-
-/// The most pixels that ffprobe has a number for. With less, it cannot tell the size of a larger
-/// picture.
-const ANY_SIZE: &str = "2147483647";
 
 /// A higher `r_frame_rate` only says that the times are irregular.
 const MAX_GUESSED_FRAME_RATE: f64 = 210.0;
@@ -49,8 +45,8 @@ pub async fn examine(source: Source<'_>) -> Result<Contents, MediaError> {
     // ffprobe opens a decoder for every track, and gives up when it may not. One track that no
     // job uses, such as cover art, must not be the reason to refuse a file.
     let decoders = InputFormat::all_decoders();
-    let options = ["-codec_whitelist", &decoders, "-max_pixels", ANY_SIZE];
-    let answer = ask(source, ENTRIES, &options).await?;
+    let options = ["-codec_whitelist", &decoders];
+    let answer = ask(source, ANY_SIZE, ENTRIES, &options).await?;
     let tracks = Tracks::choose(&answer, source.format);
     tracks.check_codecs(source)?;
     let seconds = declared_seconds(&answer, source.format);
@@ -147,7 +143,7 @@ async fn measure(
     declared_seconds: Option<f64>,
 ) -> Result<Timing, MediaError> {
     let mut arguments: Vec<OsString> = vec!["-nostdin".into()];
-    arguments.extend(input_arguments(source, 1));
+    arguments.extend(input_arguments(source, ANY_SIZE, 1));
     for track in [tracks.video, tracks.audio].into_iter().flatten() {
         arguments.extend(["-map".into(), format!("0:{}", track.index).into()]);
     }
@@ -166,7 +162,7 @@ fn read_progress(reports: &str, declared_seconds: Option<f64>) -> Option<Timing>
         None => last_reported(reports, "out_time_us")? / 1_000_000.0,
     };
     let frames = last_reported(reports, "frame").unwrap_or_default();
-    (seconds > 0.0).then(|| Timing {
+    (seconds > 0.0).then_some(Timing {
         seconds,
         frame_rate: frames / seconds,
     })
@@ -202,7 +198,7 @@ async fn frame_times(
     video: &Stream,
     options: &[&str],
 ) -> Result<Vec<f64>, MediaError> {
-    let mut arguments = input_arguments(source, 1);
+    let mut arguments = input_arguments(source, ANY_SIZE, 1);
     arguments.extend(options.iter().map(OsString::from));
     arguments.extend(split(&format!(
         "-select_streams {} -read_intervals %+#{MAX_LISTED_FRAMES} \
@@ -532,7 +528,7 @@ mod tests {
         );
         assert_eq!(
             picture.filters,
-            "[0:0]crop=600:400:20:0:exact=1,scale=1200:400,setsar=1,transpose=cclock"
+            "[0:0]null,crop=600:400:20:0:exact=1,scale=1200:400,setsar=1,transpose=cclock"
         );
         assert_eq!((picture.width, picture.height), (400, 1200));
     }

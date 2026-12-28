@@ -1,27 +1,42 @@
+mod download;
+mod import;
+mod process;
 mod request;
 
 use std::{sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json,
-    extract::{State, rejection::JsonRejection},
+    extract::{
+        Query, State,
+        rejection::{JsonRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode},
 };
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::{Api, error::ApiError, id::Id};
+use super::{
+    Api,
+    error::ApiError,
+    id::Id,
+    lists::{cursor, page_request},
+};
 use crate::{
     config::{ApiKey, BucketConfig},
     model::{Event, File, Job, Metadata, NewUpload, Rejection, Upload, UploadStatus, new_id},
     storage::{Bucket, PresignedRequest, PutConditions},
-    store::{CreateOutcome, UploadDetails, WaitingLimits},
+    store::{CreateOutcome, DeletedUpload, StoreError, UploadDetails, UploadFilter, WaitingLimits},
     telemetry::current_traceparent,
+    webhooks::upload_event,
 };
 use request::{idempotency_key, traceparent};
 
-pub use request::CreateRequest;
+pub use download::download;
+pub use import::import;
+pub use process::process;
+pub use request::{CreateRequest, check_name};
 
 /// Waiting uploads end when their files arrive or the grace period ends, which takes a while.
 const WAITING_RETRY_AFTER: Duration = Duration::from_secs(30);
@@ -42,6 +57,7 @@ pub struct UploadBody {
     created_at: Timestamp,
     expires_at: Timestamp,
     finished_at: Option<Timestamp>,
+    deleted_at: Option<Timestamp>,
     file: Option<File>,
     rejection: Option<Rejection>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -78,12 +94,23 @@ impl From<Upload> for UploadBody {
             created_at: upload.created_at,
             expires_at: upload.expires_at,
             finished_at: upload.finished_at,
+            deleted_at: upload.deleted_at,
             file: upload.file,
             rejection: upload.rejection,
             request: None,
             multipart: None,
             jobs: None,
             events: None,
+        }
+    }
+}
+
+impl From<UploadDetails> for UploadBody {
+    fn from(details: UploadDetails) -> Self {
+        Self {
+            jobs: Some(details.jobs),
+            events: Some(details.events),
+            ..details.upload.into()
         }
     }
 }
@@ -97,24 +124,30 @@ pub async fn create(
     let idempotency_key = idempotency_key(&headers)?;
     let Json(request) = body?;
     request.validate()?;
-    let bucket = match api.buckets.get(&request.bucket) {
-        Some(bucket) if is_allowed(&api_key, &request) => bucket,
-        _ => return Err(ApiError::forbidden()),
-    };
+    let bucket = permitted_bucket(&api, &api_key, &request.bucket, &request.key)?;
 
     let request_hash = request.hash();
-    let repeated = api
-        .store
-        .find_repeated_request(&api_key.id, &idempotency_key, &request_hash)
-        .await?;
-    if let Some(outcome) = repeated {
+    let find_repeated_request = || {
+        let store = &api.store;
+        store.find_repeated_request(&api_key.id, &idempotency_key, &request_hash)
+    };
+    if let Some(outcome) = find_repeated_request().await? {
         return answer(outcome, bucket);
     }
     // Only now, so that a repeated request succeeds even if a limit or recipe has changed.
-    check_bucket_limits(&bucket.config, &request)?;
+    check_bucket_limits(&bucket.config, request.size, &request.content_type)?;
+    let max_put_bytes = bucket.config.provider.max_put_bytes();
+    if request.size > max_put_bytes && !request.multipart {
+        return Err(ApiError::unprocessable(
+            "multipart_required",
+            format!("a file of more than {max_put_bytes} bytes needs \"multipart\": true"),
+        ));
+    }
     let recipe = request.resolve_recipe(&api.recipes)?;
     if bucket.is_taken(&request.key).await? {
-        return Err(key_taken());
+        // The same request can have succeeded since, and its client has sent this file.
+        let repeated = find_repeated_request().await?;
+        return answer(repeated.unwrap_or(CreateOutcome::KeyTaken), bucket);
     }
     let multipart = if request.multipart {
         let start = bucket.start_multipart(&request.key, &request.content_type, request.size);
@@ -153,8 +186,13 @@ pub async fn create(
     let key = upload.key.clone();
     let multipart = upload.multipart.clone();
     let outcome = api.store.create_upload(upload, limits).await;
+    // A repeated request returns the URLs of the parts of an upload that is stored after all.
+    let may_be_stored = matches!(
+        outcome,
+        Ok(CreateOutcome::Created(_)) | Err(StoreError::Unconfirmed(_))
+    );
     if let Some(multipart) = multipart
-        && !matches!(outcome, Ok(CreateOutcome::Created(_)))
+        && !may_be_stored
     {
         let aborted = bucket.abort_multipart(&key, &multipart).await;
         if let Err(error) = aborted {
@@ -168,17 +206,16 @@ fn answer(
     outcome: CreateOutcome,
     bucket: &Bucket,
 ) -> Result<(StatusCode, Json<UploadBody>), ApiError> {
+    let (status, upload) = recorded(outcome)?;
+    Ok((status, Json(with_request(upload, bucket))))
+}
+
+/// The upload that a request created, now or before.
+fn recorded(outcome: CreateOutcome) -> Result<(StatusCode, Upload), ApiError> {
     match outcome {
-        CreateOutcome::Created(upload) => {
-            Ok((StatusCode::CREATED, Json(with_request(*upload, bucket))))
-        }
-        CreateOutcome::Repeated(upload) => {
-            Ok((StatusCode::OK, Json(with_request(*upload, bucket))))
-        }
-        CreateOutcome::IdempotencyConflict => Err(ApiError::conflict(
-            "idempotency_conflict",
-            "the Idempotency-Key was used for a different request",
-        )),
+        CreateOutcome::Created(upload) => Ok((StatusCode::CREATED, *upload)),
+        CreateOutcome::Repeated(upload) => Ok((StatusCode::OK, *upload)),
+        CreateOutcome::IdempotencyConflict => Err(idempotency_conflict()),
         CreateOutcome::KeyTaken => Err(key_taken()),
         CreateOutcome::TooManyWaiting => Err(ApiError::too_many(
             "too_many_waiting_uploads",
@@ -188,25 +225,59 @@ fn answer(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListRequest {
+    status: Option<UploadStatus>,
+    bucket: Option<String>,
+    owner: Option<String>,
+    external_id: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct UploadList {
+    uploads: Vec<UploadBody>,
+    next_cursor: Option<String>,
+}
+
+pub async fn list(
+    State(api): State<Arc<Api>>,
+    Extension(api_key): Extension<Arc<ApiKey>>,
+    request: Result<Query<ListRequest>, QueryRejection>,
+) -> Result<Json<UploadList>, ApiError> {
+    let Query(request) = request?;
+    let page = page_request("upl", request.limit, request.cursor.as_deref())?;
+    check_name("bucket", request.bucket.as_deref())?;
+    check_name("owner", request.owner.as_deref())?;
+    check_name("external_id", request.external_id.as_deref())?;
+    let filter = UploadFilter {
+        status: request.status,
+        bucket: request.bucket,
+        owner: request.owner,
+        external_id: request.external_id,
+    };
+    let _slot = api.admission.take_list_slot(&api_key)?;
+    let page = api.store.list_uploads(&api_key.id, filter, page).await?;
+    Ok(Json(UploadList {
+        uploads: page.items.into_iter().map(UploadBody::from).collect(),
+        next_cursor: page.next.as_deref().map(cursor),
+    }))
+}
+
 pub async fn read(
     State(api): State<Arc<Api>>,
     Extension(api_key): Extension<Arc<ApiKey>>,
     Id(id): Id,
 ) -> Result<Json<UploadBody>, ApiError> {
-    let UploadDetails {
-        upload,
-        jobs,
-        events,
-    } = api
-        .store
-        .upload(&api_key.id, &id)
-        .await?
-        .ok_or_else(no_such_upload)?;
-    Ok(Json(UploadBody {
-        jobs: Some(jobs),
-        events: Some(events),
-        ..upload.into()
-    }))
+    describe(&api, &api_key, &id).await
+}
+
+/// An upload with its jobs and events.
+async fn describe(api: &Api, api_key: &ApiKey, id: &str) -> Result<Json<UploadBody>, ApiError> {
+    let details = api.store.upload(&api_key.id, id).await?;
+    Ok(Json(details.ok_or_else(no_such_upload)?.into()))
 }
 
 pub async fn check(
@@ -222,35 +293,69 @@ pub async fn check(
     Ok((StatusCode::ACCEPTED, Json(upload.into())))
 }
 
-fn is_allowed(api_key: &ApiKey, request: &CreateRequest) -> bool {
-    let prefixes = &api_key.key_prefixes;
-    api_key.buckets.contains(&request.bucket)
-        && (prefixes.is_empty()
-            || prefixes
-                .iter()
-                .any(|prefix| request.key.starts_with(prefix)))
+pub async fn delete(
+    State(api): State<Arc<Api>>,
+    Extension(api_key): Extension<Arc<ApiKey>>,
+    Id(id): Id,
+) -> Result<(StatusCode, Json<UploadBody>), ApiError> {
+    let DeletedUpload { upload, is_done } = api
+        .store
+        .delete_upload(&api_key.id, &id, api.lease_duration, upload_event)
+        .await?
+        .ok_or_else(no_such_upload)?;
+    // For an expired upload, the check that found no file has done this, unless the bucket failed. No
+    // further check can do it, because an older node would delete the file at the key as well.
+    if let Some(multipart) = &upload.multipart
+        && is_done
+        && upload.is_cancelled()
+        && let Some(bucket) = api.buckets.get(&upload.bucket)
+    {
+        let aborted = bucket.abort_multipart(&upload.key, multipart).await;
+        if let Err(error) = aborted {
+            warn!(upload_id = upload.id, %error, "cannot abort a multipart upload");
+        }
+    }
+    let status = if is_done {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((status, Json(upload.into())))
 }
 
-fn check_bucket_limits(bucket: &BucketConfig, request: &CreateRequest) -> Result<(), ApiError> {
-    if request.size > bucket.max_file_bytes {
+/// The bucket with this alias, if the API key may use it and this key in it.
+fn permitted_bucket<'a>(
+    api: &'a Api,
+    api_key: &ApiKey,
+    alias: &str,
+    key: &str,
+) -> Result<&'a Bucket, ApiError> {
+    let prefixes = &api_key.key_prefixes;
+    let is_permitted = api_key.buckets.contains(alias)
+        && (prefixes.is_empty() || prefixes.iter().any(|prefix| key.starts_with(prefix)));
+    match api.buckets.get(alias) {
+        Some(bucket) if is_permitted => Ok(bucket),
+        _ => Err(ApiError::forbidden()),
+    }
+}
+
+fn check_bucket_limits(
+    bucket: &BucketConfig,
+    size: u64,
+    content_type: &str,
+) -> Result<(), ApiError> {
+    if size > bucket.max_file_bytes {
         let limit = bucket.max_file_bytes;
         return Err(ApiError::unprocessable(
             "file_too_large",
             format!("size must be at most {limit} for this bucket"),
         ));
     }
-    let max_put_bytes = bucket.provider.max_put_bytes();
-    if request.size > max_put_bytes && !request.multipart {
-        return Err(ApiError::unprocessable(
-            "multipart_required",
-            format!("a file of more than {max_put_bytes} bytes needs \"multipart\": true"),
-        ));
-    }
     let is_accepted = bucket.content_types.is_empty()
         || bucket
             .content_types
             .iter()
-            .any(|pattern| pattern.matches(&request.content_type));
+            .any(|pattern| pattern.matches(content_type));
     if !is_accepted {
         return Err(ApiError::unprocessable(
             "content_type_not_allowed",
@@ -294,6 +399,17 @@ fn with_request(upload: Upload, bucket: &Bucket) -> UploadBody {
         multipart,
         ..upload.into()
     }
+}
+
+fn idempotency_conflict() -> ApiError {
+    ApiError::conflict(
+        "idempotency_conflict",
+        "the Idempotency-Key was used for a different request",
+    )
+}
+
+fn not_completed(message: &'static str) -> ApiError {
+    ApiError::conflict("upload_not_completed", message)
 }
 
 fn key_taken() -> ApiError {

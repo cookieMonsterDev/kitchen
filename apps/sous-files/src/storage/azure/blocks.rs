@@ -48,13 +48,11 @@ impl Azure<'_> {
         signed_at: Timestamp,
         lifetime: Duration,
     ) -> Vec<PresignedRequest> {
-        let presign = |block: &String| {
-            let query = [("comp", "block"), ("blockid", block)];
-            PresignedRequest {
-                method: "PUT",
-                url: self.presign_create(key, &query, signed_at + lifetime),
-                headers: Default::default(),
-            }
+        let blob = self.presign_create(key, signed_at + lifetime);
+        let presign = |block: &String| PresignedRequest {
+            method: "PUT",
+            url: blob.url(&[("comp", "block"), ("blockid", block)]),
+            headers: Default::default(),
         };
         let (blocks, _) = blocks_and_type(multipart, size);
         blocks.iter().map(presign).collect()

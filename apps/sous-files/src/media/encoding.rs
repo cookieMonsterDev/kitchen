@@ -38,14 +38,15 @@ pub async fn run(
     if let Some(picture) = picture {
         arguments.extend(picture.options.iter().map(OsString::from));
     }
-    arguments.extend(input_options(source));
+    arguments.extend(input_options(source, picture));
     arguments.extend(options);
     let reports = process::run(Tool::Ffmpeg, &arguments, source).await?;
     Ok(String::from_utf8_lossy(&reports).into_owned())
 }
 
-pub fn input_options(source: Source<'_>) -> Vec<OsString> {
-    probe::input_arguments(source, THREADS)
+pub fn input_options(source: Source<'_>, picture: Option<&Picture>) -> Vec<OsString> {
+    let sizes = picture.map_or([].as_slice(), |picture| &picture.decoded_sizes);
+    probe::input_arguments(source, probe::decoder_limit(sizes, source), THREADS)
 }
 
 /// Rounds down to even sides, because colors are stored for blocks of 2x2 pixels.
@@ -97,6 +98,8 @@ fn filter_graph(picture: &Picture, sizes: &[(u32, u32)], last_filters: &str) -> 
     graph += ",format=yuv420p,sidedata=mode=delete,setsar=1\
         ,setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709";
     graph += last_filters;
+    // `scale` passes on a picture that has the size already, so leaving it out for the largest
+    // one, or `split` for the only one, saves no time.
     let copies: String = (0..sizes.len())
         .map(|index| format!("[copy{index}]"))
         .collect();

@@ -1,0 +1,6 @@
+[
+  { "label": "program, two nodes with Redis", "os": "ubuntu-latest", "arguments": "--redis", "pnpm": "tests/sdk" },
+  { "label": "program, two nodes with Valkey", "os": "ubuntu-latest", "arguments": "--valkey", "pnpm": "tests/sdk" },
+  { "label": "image, one node", "os": "ubuntu-latest", "arguments": "--image", "pnpm": "tests/sdk" },
+  { "label": "image, one node", "os": "ubuntu-24.04-arm", "arguments": "--image", "pnpm": "tests/sdk" }
+]

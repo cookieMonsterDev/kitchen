@@ -3,9 +3,10 @@ use std::{
     num::NonZeroU32,
 };
 
+use kitchen_config::{SecretHash, parse_hash};
 use serde::Deserialize;
 
-pub type SecretHash = [u8; 32];
+use super::{PREFIX, webhook::Webhook};
 
 #[derive(Clone, Debug)]
 pub struct ApiKey {
@@ -18,6 +19,8 @@ pub struct ApiKey {
     pub requests_per_second: NonZeroU32,
     pub max_waiting_uploads: u32,
     pub max_waiting_uploads_per_owner: u32,
+    /// The name of the webhook that gets its events. `None` stands for the default one.
+    pub webhook: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -33,6 +36,7 @@ pub struct ApiKeyEntry {
     max_waiting_uploads: u32,
     #[serde(default = "default_max_waiting_uploads_per_owner")]
     max_waiting_uploads_per_owner: u32,
+    pub webhook: Option<String>,
 }
 
 fn default_requests_per_second() -> NonZeroU32 {
@@ -47,17 +51,11 @@ fn default_max_waiting_uploads_per_owner() -> u32 {
     100
 }
 
-pub fn parse_hash(field: &str, text: &str) -> Result<SecretHash, String> {
-    let mut hash = SecretHash::default();
-    hex::decode_to_slice(text, &mut hash)
-        .map_err(|_| format!("{field} must be the 64 hexadecimal digits of a SHA-256"))?;
-    Ok(hash)
-}
-
-/// Checks the keys against the configured bucket aliases.
+/// Checks the keys against the configured bucket aliases and the names of the webhooks.
 pub fn resolve<'a>(
     entries: BTreeMap<String, ApiKeyEntry>,
     bucket_aliases: impl Iterator<Item = &'a String> + Clone,
+    webhooks: &BTreeMap<String, Webhook>,
 ) -> Result<Vec<ApiKey>, String> {
     if entries.is_empty() {
         return Err("needs at least one API key".to_owned());
@@ -71,12 +69,22 @@ pub fn resolve<'a>(
             if !hashes.insert(secret_sha256) {
                 return Err(format!("key {id}: another key has the same secret"));
             }
-            let unknown = entry
-                .buckets
-                .iter()
-                .find(|alias| !bucket_aliases.clone().any(|known| known == *alias));
-            if let Some(alias) = unknown {
-                return Err(format!("key {id}: bucket {alias} is not configured"));
+            let is_configured = |alias| bucket_aliases.clone().any(|known| known == alias);
+            if !entry.buckets.iter().all(is_configured) {
+                let aliases: Vec<_> = bucket_aliases.clone().map(String::as_str).collect();
+                let aliases = aliases.join(", ");
+                return Err(format!("key {id}: buckets may only contain {aliases}"));
+            }
+            if let Some(webhook) = &entry.webhook
+                && !webhooks.contains_key(webhook)
+            {
+                let names: Vec<_> = webhooks.keys().map(String::as_str).collect();
+                let expected = if names.is_empty() {
+                    format!("needs a table in {PREFIX}WEBHOOKS")
+                } else {
+                    format!("may only be {}", names.join(", "))
+                };
+                return Err(format!("key {id}: webhook {expected}"));
             }
             Ok(ApiKey {
                 id,
@@ -86,6 +94,7 @@ pub fn resolve<'a>(
                 requests_per_second: entry.requests_per_second,
                 max_waiting_uploads: entry.max_waiting_uploads,
                 max_waiting_uploads_per_owner: entry.max_waiting_uploads_per_owner,
+                webhook: entry.webhook,
             })
         })
         .collect()

@@ -20,7 +20,6 @@ use tracing::{info, warn};
 use url::Url;
 
 use super::{Api, error::ApiError, id::Id};
-use crate::http_client;
 use message::{Message, possible_keys};
 
 /// Room for hundreds of events. While JSON is read, it can take a hundred times as much memory.
@@ -64,7 +63,7 @@ async fn confirm(client: &reqwest::Client, url: Url) -> Result<(), ApiError> {
     let reason = match request.send().await {
         Ok(response) if response.status().is_success() => return Ok(()),
         Ok(response) => format!("status {}", response.status().as_u16()),
-        Err(error) => http_client::describe(error),
+        Err(error) => kitchen_http::describe(error),
     };
     warn!(reason, "cannot confirm a subscription of SNS");
     Err(ApiError::unavailable("cannot confirm the subscription"))

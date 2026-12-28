@@ -18,6 +18,8 @@ secret_access_key = "..."
 
 Set [`public_endpoint`](../../guides/storage/#another-address-for-clients) only when clients reach the server under another address than sous-files.
 
+SeaweedFS can pause parallel uploads for about a second while it adds a volume. A job that stores its outputs then takes that much longer.
+
 ## Permissions
 
 Use a key with read, write, list and delete access to this bucket only. The commands below [need more rights](../../guides/storage/#permissions).

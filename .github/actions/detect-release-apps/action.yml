@@ -5,7 +5,7 @@ description: >
   checked out the repository with fetch-depth: 0.
 
 inputs:
-  packages:
+  apps:
     description: Space-separated app names matching the top-level keys in `filters`
     required: true
   filters:
@@ -33,27 +33,27 @@ runs:
       shell: bash
       env:
         EVENT: ${{ github.event_name }}
-        PACKAGES: ${{ inputs.packages }}
+        APPS: ${{ inputs.apps }}
         DISPATCH_APP: ${{ inputs.dispatch_app }}
         CHANGES: ${{ steps.filter.outputs.changes }}
       run: |
         set -euo pipefail
         if [[ "$EVENT" == "workflow_dispatch" && "$DISPATCH_APP" != "auto" && "$DISPATCH_APP" != "all" ]]; then
           found=false
-          for name in $PACKAGES; do
+          for name in $APPS; do
             if [[ "$name" == "$DISPATCH_APP" ]]; then
               found=true
               break
             fi
           done
           if [[ "$found" != "true" ]]; then
-            echo "::error::Unknown app '${DISPATCH_APP}'. Expected auto, all, or one of: ${PACKAGES}"
+            echo "::error::Unknown app '${DISPATCH_APP}'. Expected auto, all, or one of: ${APPS}"
             exit 1
           fi
         fi
 
         result='{}'
-        for name in $PACKAGES; do
+        for name in $APPS; do
           value=false
           if [[ "$EVENT" == "workflow_dispatch" && "$DISPATCH_APP" != "auto" ]]; then
             if [[ "$DISPATCH_APP" == "$name" || "$DISPATCH_APP" == "all" ]]; then

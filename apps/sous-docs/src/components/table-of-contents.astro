@@ -14,7 +14,7 @@ const { headings } = Astro.props;
       <a
         href={`#${heading.slug}`}
         class:list={[
-          'text-muted-foreground hover:text-foreground aria-[current=location]:text-foreground relative block py-1 transition-colors aria-[current=location]:font-medium',
+          'text-muted-foreground hover:text-foreground aria-[current=location]:text-foreground relative block py-1.5 transition-colors aria-[current=location]:font-medium pointer-coarse:py-2',
           'before:bg-primary before:absolute before:top-1 before:bottom-1 before:-left-px before:w-0.5 before:rounded-full before:opacity-0 aria-[current=location]:before:opacity-100',
           heading.depth === 2 ? 'pl-3' : 'pl-6',
         ]}

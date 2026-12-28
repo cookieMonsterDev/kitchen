@@ -1,4 +1,5 @@
 import { appOf, hrefFor, type DocsEntry } from '@/lib/docs';
+import { summarizeChartBlocks } from '@/lib/rehype-chart';
 import { absoluteUrl, versionOf } from '@/lib/site';
 
 /** The Markdown export of a page, for people and coding agents that read it outside of the site. */
@@ -12,7 +13,7 @@ ${entry.data.description}
 App: ${app.id} ${versionOf(app)}
 Page: ${url}
 
-${resolveLinks(entry.body ?? '', url)}
+${resolveLinks(summarizeChartBlocks(entry.body ?? ''), url)}
 `;
 }
 

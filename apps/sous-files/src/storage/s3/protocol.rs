@@ -5,7 +5,7 @@ use super::signer::{AWS4, Dialect, GOOG4};
 use crate::config::Provider;
 
 pub struct Protocol {
-    pub dialect: Dialect,
+    pub dialect: &'static Dialect,
     /// The header that makes a `PUT` fail when the key is taken.
     pub create_only: Option<(&'static str, &'static str)>,
     /// Whether parts can be joined with `If-None-Match: *`, so that this fails when the key
@@ -29,7 +29,7 @@ impl Protocol {
     /// Returns `None` for a provider that does not speak S3.
     pub fn of(provider: Provider) -> Option<Self> {
         let basic = Self {
-            dialect: AWS4,
+            dialect: &AWS4,
             create_only: None,
             joins_create_only: false,
             has_sha256: false,
@@ -75,7 +75,7 @@ impl Protocol {
                 ..basic
             },
             Provider::Gcs => Self {
-                dialect: GOOG4,
+                dialect: &GOOG4,
                 create_only: Some(("x-goog-if-generation-match", "0")),
                 joins_create_only: false,
                 has_sha256: false,

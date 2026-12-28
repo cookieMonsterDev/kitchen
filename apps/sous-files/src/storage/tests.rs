@@ -1,3 +1,4 @@
+use kitchen_config::Secret;
 use reqwest::header::CONTENT_LENGTH;
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -10,7 +11,7 @@ use tokio::{
 
 use super::*;
 use crate::{
-    config::{Provider, Secret},
+    config::Provider,
     testing::{self, bucket_config, url_of},
 };
 
@@ -43,7 +44,11 @@ fn tells_an_unreadable_file_from_a_failure() {
             code: Some(code.to_owned()),
         })
     };
-    for code in ["BlobArchived", "BlobUsesCustomerSpecifiedEncryption"] {
+    for code in [
+        "BlobArchived",
+        "BlobUsesCustomerSpecifiedEncryption",
+        "InvalidObjectState",
+    ] {
         assert!(matches!(error(code), StorageError::Unreadable), "{code}");
     }
     let unavailable = error("AccountBeingCreated");
@@ -243,11 +248,11 @@ pub mod live {
     use super::*;
 
     pub fn seaweedfs() -> Bucket {
-        bucket(Provider::Seaweedfs, "http://127.0.0.1:58333")
+        bucket(Provider::Seaweedfs, "http://127.0.0.1:31833")
     }
 
     pub fn garage() -> Bucket {
-        let mut bucket = bucket(Provider::Garage, "http://127.0.0.1:53900");
+        let mut bucket = bucket(Provider::Garage, "http://127.0.0.1:31839");
         bucket.config.region = "garage".to_owned();
         bucket.config.access_key_id = "GK000000000000000000000000".to_owned();
         bucket.config.secret_access_key = Secret::new("1".repeat(64));
@@ -257,7 +262,7 @@ pub mod live {
     pub fn azurite() -> Bucket {
         const ACCOUNT_KEY: &str = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/\
                                    K1SZFPTOtr/KBHBeksoGMGw==";
-        let endpoint = "http://127.0.0.1:50000/devstoreaccount1";
+        let endpoint = "http://127.0.0.1:31810/devstoreaccount1";
         let mut bucket = bucket(Provider::Azure, endpoint);
         bucket.config.access_key_id = "devstoreaccount1".to_owned();
         bucket.config.secret_access_key = Secret::new(ACCOUNT_KEY);
@@ -455,6 +460,50 @@ pub mod live {
 
     #[tokio::test]
     #[ignore = "needs compose.test.yaml"]
+    async fn lists_the_files_under_a_prefix_page_by_page() {
+        for bucket in [seaweedfs(), garage(), azurite()] {
+            let key = new_key("é &<'\"+% cat.png");
+            let prefix = format!("{key}.outputs/");
+            let names = ["a b/1.m4s", "a b/2.m4s", "a+b/&amp;.webp", "z", "é/😀.png"];
+            let expected = names.map(|name| format!("{prefix}{name}"));
+            let others = [
+                key.clone(),
+                format!("{key}.outputs-1/a"),
+                format!("{key}.a"),
+            ];
+            for key in expected.iter().chain(&others) {
+                store(&bucket, key, b"hello").await;
+            }
+
+            let (mut listed, mut next, mut pages) = (Vec::new(), None, 0);
+            loop {
+                let page = bucket.list(&prefix, next.as_deref(), 2).await.unwrap();
+                assert!(page.keys.len() <= 2, "{page:?}");
+                // Deleting what was listed does not disturb the next page.
+                for key in &page.keys {
+                    bucket.delete(key).await.unwrap();
+                }
+                listed.extend(page.keys);
+                pages += 1;
+                next = page.next;
+                if next.is_none() {
+                    break;
+                }
+            }
+            listed.sort();
+            assert_eq!(listed, expected);
+            assert!(pages >= 3, "{pages}");
+            let page = bucket.list(&prefix, None, MAX_LISTED_KEYS).await.unwrap();
+            assert_eq!((page.keys.len(), page.next), (0, None));
+            for key in &others {
+                assert!(bucket.stat(key).await.unwrap().is_some());
+                bucket.delete(key).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs compose.test.yaml"]
     async fn never_calls_a_file_absent_because_of_a_wrong_configuration() {
         for provider in [seaweedfs, garage, azurite] {
             let mut wrong_name = provider();
@@ -463,9 +512,12 @@ pub mod live {
             // Azure's are in base64.
             wrong_secret.config.secret_access_key = Secret::new("d3Jvbmc=");
             for (bucket, reason) in [(wrong_name, "404"), (wrong_secret, "403")] {
-                let error = bucket.stat("a").await.unwrap_err();
-                assert!(matches!(error, StorageError::Unavailable(_)));
-                assert!(error.to_string().contains(reason), "{error}");
+                let stat = bucket.stat("a").await.unwrap_err();
+                let list = bucket.list("a", None, 1).await.unwrap_err();
+                for error in [stat, list] {
+                    assert!(matches!(error, StorageError::Unavailable(_)));
+                    assert!(error.to_string().contains(reason), "{error}");
+                }
             }
         }
     }

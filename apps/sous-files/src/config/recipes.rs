@@ -1,10 +1,11 @@
 use std::{collections::BTreeSet, ops::RangeInclusive};
 
-use serde::Deserialize;
+use kitchen_config::expected;
+use serde::{Deserialize, Deserializer};
 
 use crate::{
     content_type::ContentTypePattern,
-    media::InputFormat,
+    media::{InputFormat, OutputFormat, Quality},
     recipes::{JobSpec, NO_RECIPE, Recipe, RecipeJob, Recipes},
 };
 
@@ -26,15 +27,17 @@ pub struct RecipesDocument {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecipeEntry {
+    #[serde(deserialize_with = "name")]
     name: String,
     #[serde(default, rename = "match")]
-    patterns: Vec<String>,
+    patterns: Vec<ContentTypePattern>,
     #[serde(default, rename = "job")]
     jobs: Vec<JobEntry>,
 }
 
 #[derive(Deserialize)]
 struct JobEntry {
+    #[serde(deserialize_with = "name")]
     name: String,
     /// Refuses unknown fields.
     #[serde(flatten)]
@@ -53,7 +56,6 @@ pub fn resolve(document: RecipesDocument) -> Result<Recipes, String> {
 }
 
 fn resolve_recipe(entry: RecipeEntry, previous: &[Recipe]) -> Result<Recipe, String> {
-    check_name(&entry.name)?;
     if entry.name == NO_RECIPE {
         return Err("this name means no processing, so choose another".to_owned());
     }
@@ -69,29 +71,36 @@ fn resolve_recipe(entry: RecipeEntry, previous: &[Recipe]) -> Result<Recipe, Str
         let job = resolve_job(entry, &jobs).map_err(|problem| format!("job {name}: {problem}"))?;
         jobs.push(job);
     }
+    check_patterns(&entry.patterns, &jobs)?;
     Ok(Recipe {
-        patterns: resolve_patterns(entry.patterns, &jobs)?,
+        patterns: entry.patterns,
         name: entry.name,
         jobs,
     })
 }
 
 fn resolve_job(entry: JobEntry, previous: &[RecipeJob]) -> Result<RecipeJob, String> {
-    check_name(&entry.name)?;
     if previous.iter().any(|job| job.name == entry.name) {
         return Err("another job of the recipe has the same name".to_owned());
     }
     match &entry.spec {
-        JobSpec::Thumbnail { sizes, .. } => {
+        JobSpec::Thumbnail {
+            format,
+            sizes,
+            quality,
+            ..
+        } => {
             check_numbers("sizes", sizes, MAX_SIZES, MIN_SIZE..=MAX_SIZE)?;
+            check_quality(*quality, OutputFormat::Image(*format))?;
         }
+        JobSpec::Convert { format, quality } => check_quality(*quality, *format)?,
         JobSpec::Hls { resolutions } => check_numbers(
             "resolutions",
             resolutions,
             MAX_RESOLUTIONS,
             MIN_RESOLUTION..=MAX_RESOLUTION,
         )?,
-        JobSpec::Convert { .. } => {}
+        JobSpec::Probe {} => {}
     }
     Ok(RecipeJob {
         name: entry.name,
@@ -120,42 +129,50 @@ fn check_numbers(
     }
 }
 
+fn check_quality(quality: Option<Quality>, target: OutputFormat) -> Result<(), String> {
+    let is_lossy_image = matches!(target, OutputFormat::Image(format) if format.is_lossy());
+    if quality.is_none() || is_lossy_image {
+        Ok(())
+    } else {
+        Err("quality works only with jpeg, webp and avif, so remove it".to_owned())
+    }
+}
+
 /// Job names become folders in the bucket.
-fn check_name(name: &str) -> Result<(), String> {
-    let is_valid = (1..=MAX_NAME_BYTES).contains(&name.len())
-        && name
+fn name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    let is_valid = (1..=MAX_NAME_BYTES).contains(&text.len())
+        && text
             .bytes()
             .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'));
     if is_valid {
-        Ok(())
+        Ok(text)
     } else {
-        Err(format!(
-            "a name must have 1 to {MAX_NAME_BYTES} characters from a-z, 0-9, - and _"
-        ))
+        Err(expected(&format!(
+            "a name of 1 to {MAX_NAME_BYTES} characters from a-z, 0-9, - and _"
+        )))
     }
 }
 
 /// Without patterns the recipe needs at least one type for which a request can name it.
-fn resolve_patterns(
-    patterns: Vec<String>,
-    jobs: &[RecipeJob],
-) -> Result<Vec<ContentTypePattern>, String> {
+fn check_patterns(patterns: &[ContentTypePattern], jobs: &[RecipeJob]) -> Result<(), String> {
     let has_input = InputFormat::ALL
         .into_iter()
         .any(|format| jobs.iter().all(|job| format.supports(&job.spec)));
     if patterns.is_empty() && !has_input {
         return Err("no content type supports all of its jobs, so split it".to_owned());
     }
-    patterns
-        .into_iter()
-        .map(|text| resolve_pattern(text, jobs))
-        .collect()
+    for (index, pattern) in patterns.iter().enumerate() {
+        // The pattern could be a misplaced secret, so the error has its position instead.
+        check_pattern(pattern, jobs)
+            .map_err(|problem| format!("match at position {}: {problem}", index + 1))?;
+    }
+    Ok(())
 }
 
 /// A pattern stands only for the types sous-files can process, so `image/*` does not
 /// include SVG. Every job must support each of them.
-fn resolve_pattern(text: String, jobs: &[RecipeJob]) -> Result<ContentTypePattern, String> {
-    let pattern = ContentTypePattern::try_from(text.clone())?;
+fn check_pattern(pattern: &ContentTypePattern, jobs: &[RecipeJob]) -> Result<(), String> {
     let mut inputs = InputFormat::ALL
         .into_iter()
         .flat_map(|format| {
@@ -167,9 +184,7 @@ fn resolve_pattern(text: String, jobs: &[RecipeJob]) -> Result<ContentTypePatter
         .filter(|(_, content_type)| pattern.matches(content_type))
         .peekable();
     if inputs.peek().is_none() {
-        return Err(format!(
-            "match {text}: sous-files cannot process this content type, so remove it"
-        ));
+        return Err("sous-files cannot process this content type, so remove it".to_owned());
     }
     for (format, content_type) in inputs {
         if let Some(job) = jobs.iter().find(|job| !format.supports(&job.spec)) {
@@ -179,5 +194,5 @@ fn resolve_pattern(text: String, jobs: &[RecipeJob]) -> Result<ContentTypePatter
             ));
         }
     }
-    Ok(pattern)
+    Ok(())
 }

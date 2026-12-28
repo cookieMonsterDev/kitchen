@@ -3,15 +3,18 @@
 
 use std::{
     fs::{self, Permissions},
+    io::Cursor,
     os::unix::fs::PermissionsExt,
+    time::Duration,
 };
 
+use image::{GrayImage, ImageFormat, Rgba, RgbaImage};
 use serde_json::json;
 
 use crate::{
     fixtures::{
-        Fixture, M4A_SOUND, PORTRAIT_VIDEO, TILED_HEIC, TRANSPARENT_PNG, TRANSPARENT_WEBP,
-        TURNED_JPEG, VIDEO,
+        FASTER, Fixture, IMAGES, M4A_SOUND, PORTRAIT_VIDEO, TILED_HEIC, TRANSPARENT_PNG,
+        TRANSPARENT_WEBP, TURNED_JPEG, VIDEO, VIDEOS,
     },
     support::{
         AZURITE, COMPLETION_EVENTS, Database, GARAGE, JOB_EVENTS, SEAWEEDFS, ServerConfig,
@@ -20,7 +23,7 @@ use crate::{
 };
 
 /// Makes a small WebP image of every picture.
-const THUMBNAIL: &str = r#"
+pub const THUMBNAIL: &str = r#"
     [[recipe]]
     name = "photo"
     match = ["image/*"]
@@ -261,6 +264,11 @@ async fn names_the_reason_why_a_video_has_no_thumbnail() {
             "the video codec is vp8, which is not supported in MP4 files",
         ),
         (
+            with_damaged_data(VIDEO.file, 1),
+            "invalid_file",
+            "the file is damaged, or not in the MP4 format",
+        ),
+        (
             M4A_SOUND.file.to_vec(),
             "missing_track",
             "the file has no picture",
@@ -273,6 +281,11 @@ async fn names_the_reason_why_a_video_has_no_thumbnail() {
         assert_eq!(job["error"], json!({ "code": code, "message": message }));
         assert_eq!(job["attempts"], 1);
     }
+    // Only the start of this one is unreadable.
+    let file = with_damaged_data(FASTER.file, 4);
+    let request = FASTER.upload_request_for(&file);
+    let id = server.client().upload(&request, &file).await;
+    receiver.first_try(&id, "job.completed").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -296,6 +309,10 @@ async fn converts_no_video_beyond_the_limits() {
         name = "sound"
         kind = "convert"
         format = "mp3"
+
+        [[recipe.job]]
+        name = "media"
+        kind = "probe"
     "#;
     for (variable, limit, fixture, message) in [
         (
@@ -330,16 +347,157 @@ async fn converts_no_video_beyond_the_limits() {
         let jobs = &ready.event["data"]["jobs"];
         assert_eq!(jobs[0]["status"], "completed", "a poster has no such limit");
         let error = json!({ "code": "limit_exceeded", "message": message });
-        assert_eq!(jobs[1]["error"], error);
-        assert_eq!(jobs[1]["attempts"], 1);
+        for job in [&jobs[1], &jobs[2]] {
+            assert_eq!(job["error"], error, "{}", job["name"]);
+            assert_eq!(job["attempts"], 1);
+        }
     }
 }
 
+fn black_png(width: u32, height: u32) -> Vec<u8> {
+    let mut file = Cursor::new(Vec::new());
+    GrayImage::new(width, height)
+        .write_to(&mut file, ImageFormat::Png)
+        .unwrap();
+    file.into_inner()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn calls_no_file_damaged_because_of_its_size() {
+    if !is_image_tested() {
+        return;
+    }
+    let film = r#"
+        [[recipe]]
+        name = "film"
+        match = ["video/*"]
+
+        [[recipe.job]]
+        name = "poster"
+        kind = "thumbnail"
+        format = "jpeg"
+        sizes = [100]
+
+        [[recipe.job]]
+        name = "video"
+        kind = "convert"
+        format = "mp4"
+
+        [[recipe.job]]
+        name = "stream"
+        kind = "hls"
+        resolutions = [180]
+    "#;
+    // ffmpeg rounds this width up before it compares the pixels with its limit.
+    let (width, height) = (180, 320);
+    let limit = width * height;
+    let within = Fixture {
+        name: "black.png",
+        file: black_png(width, height).leak(),
+        size: Some((width, height)),
+        ..TRANSPARENT_PNG
+    };
+    let database = Database::new();
+    let receiver = WebhookReceiver::start().await;
+    let server = ServerConfig::new(&database, &receiver)
+        .set("RECIPES", format!("{THUMBNAIL}{film}"))
+        .set("MAX_IMAGE_PIXELS", limit)
+        .set("MAX_VIDEO_PIXELS", limit)
+        .start()
+        .await;
+    for fixture in [&within].into_iter().chain(&IMAGES).chain(&VIDEOS) {
+        let request = fixture.upload_request();
+        let id = server.client().upload(&request, fixture.file).await;
+        let ready = receiver.first_try(&id, "file.ready").await;
+        let (width, height) = fixture.size.unwrap();
+        for job in ready.event["data"]["jobs"].as_array().unwrap() {
+            let name = format!("{} of {}", job["name"], fixture.name);
+            if width * height <= limit {
+                assert_eq!(job["status"], "completed", "{name}: {}", job["error"]);
+                continue;
+            }
+            assert_eq!(job["error"]["code"], "limit_exceeded", "{name}");
+            let message = text(&job["error"]["message"]);
+            let reason = format!(" pixels, more than the allowed {limit}");
+            assert!(message.ends_with(&reason), "{name}: {message}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn makes_a_large_avif_image_of_a_transparent_screenshot() {
+    if !is_image_tested() {
+        return;
+    }
+    let recipe = r#"
+        [[recipe]]
+        name = "photo"
+        match = ["image/*"]
+
+        [[recipe.job]]
+        name = "large"
+        kind = "thumbnail"
+        format = "avif"
+        sizes = [8192]
+    "#;
+    let database = Database::new();
+    let mut receiver = WebhookReceiver::start().await;
+    // The time that ffmpeg has by default.
+    receiver.patience = Duration::from_secs(120);
+    let server = ServerConfig::new(&database, &receiver)
+        .set("RECIPES", recipe)
+        .start()
+        .await;
+
+    // libaom takes few colors and many edges for a screenshot, and would look for repeated parts.
+    // It would do so twice, because an AVIF file has the transparency as a second picture. The
+    // picture is as wide as its thumbnail, because a change of size would blur the edges.
+    let squares = RgbaImage::from_fn(1024, 762, |x, y| match (x + y) % 2 {
+        0 => Rgba([20, 30, 60, 255]),
+        _ => Rgba([240, 240, 230, 128]),
+    });
+    let mut file = Cursor::new(Vec::new());
+    squares.write_to(&mut file, ImageFormat::Png).unwrap();
+    // ffmpeg tells the format of a picture from the name of its file.
+    let enlarge = "cat > /tmp/squares.png && ffmpeg -v error -i /tmp/squares.png -sws_flags neighbor \
+        -vf scale=8192:6096,format=rgba64be -c:v png -f image2 -update 1 pipe:1";
+    let file = server.pipe_through(&["sh", "-c", enlarge], file.get_ref());
+
+    let request = TRANSPARENT_PNG.upload_request_for(&file);
+    let id = server.client().upload(&request, &file).await;
+    let ready = receiver.first_try(&id, "file.ready").await;
+    let job = &ready.event["data"]["jobs"][0];
+    assert_eq!(job["status"], "completed", "{}", job["error"]);
+    assert_eq!(job["attempts"], 1);
+    let output = &job["outputs"][0];
+    assert_eq!(
+        (&output["width"], &output["height"]),
+        (&json!(8192), &json!(6096))
+    );
+}
+
 /// Makes an MP4 file with H.264 claim another codec.
-fn with_codec(file: &[u8], codec: &[u8; 4]) -> Vec<u8> {
+pub fn with_codec(file: &[u8], codec: &[u8; 4]) -> Vec<u8> {
+    replace(file, b"avc1", codec)
+}
+
+/// Makes the first part of the pictures and sounds in an MP4 file unreadable, such as a quarter
+/// for 4.
+pub fn with_damaged_data(file: &[u8], part: usize) -> Vec<u8> {
     let mut file = file.to_vec();
-    while let Some(start) = file.windows(4).position(|bytes| bytes == b"avc1") {
-        file[start..start + 4].copy_from_slice(codec);
+    let name = file.windows(4).position(|bytes| bytes == b"mdat").unwrap();
+    let size = u32::from_be_bytes(file[name - 4..name].try_into().unwrap()) as usize;
+    file[name + 4..][..(size - 8) / part].fill(0xff);
+    file
+}
+
+/// Replaces some bytes everywhere in a file by others of the same length.
+pub fn replace(file: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    let mut file = file.to_vec();
+    while let Some(start) = file.windows(old.len()).position(|bytes| bytes == old) {
+        file[start..start + old.len()].copy_from_slice(new);
     }
     file
 }

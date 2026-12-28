@@ -20,7 +20,7 @@ export SOUS_FILES_BUCKETS='
   [photos]
   provider = "seaweedfs"
   bucket = "files"
-  endpoint = "http://127.0.0.1:58333"
+  endpoint = "http://127.0.0.1:31833"
   access_key_id = "test-access"
   secret_access_key = "test-secret"
 '

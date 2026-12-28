@@ -3,9 +3,12 @@ use std::{
     fmt::Display,
     fs::{self, File},
     io::Write,
-    net::TcpListener,
+    net::{TcpListener, UdpSocket},
     process::{Child, Command, ExitStatus, Output, Stdio},
-    sync::atomic::{AtomicU16, Ordering},
+    sync::{
+        LazyLock,
+        atomic::{AtomicU16, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -17,7 +20,7 @@ use tokio::time::sleep;
 
 use super::{
     AZURITE, Bucket, Client, Database, GARAGE, Gate, METADATA_MARKER, PATIENCE, SEAWEEDFS,
-    WEBHOOK_SECRET, WebhookReceiver,
+    WebhookReceiver, webhook_secret_marker,
 };
 
 /// The network that `compose.test.yaml` creates. Its services are reachable there by name.
@@ -34,6 +37,9 @@ const DATABASE_PASSWORD: &str = "test-database-password";
 /// The token of every bucket event in the tests.
 pub const EVENT_TOKEN: &str = "e2e-event-token";
 
+/// Time for Docker to start a container, which can take long while other tests use all CPUs.
+const CONTAINER_START_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Longer than the default shutdown timeout with the time to hand work back.
 const STOP_TIMEOUT: Duration = Duration::from_secs(50);
 
@@ -45,6 +51,15 @@ fn image() -> Option<String> {
     std::env::var("TEST_IMAGE").ok()
 }
 
+/// How long to wait for a server that has just been started.
+fn start_patience() -> Duration {
+    if is_image_tested() {
+        CONTAINER_START_TIMEOUT + PATIENCE
+    } else {
+        PATIENCE
+    }
+}
+
 /// A configuration in which everything but the changes of a test is usual.
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -53,6 +68,7 @@ pub struct ServerConfig {
     /// TOML tables by name, like `api_keys`.
     buckets: BTreeMap<String, String>,
     api_keys: BTreeMap<String, String>,
+    webhooks: BTreeMap<String, String>,
 }
 
 impl ServerConfig {
@@ -62,6 +78,7 @@ impl ServerConfig {
             variables: BTreeMap::new(),
             buckets: BTreeMap::new(),
             api_keys: BTreeMap::new(),
+            webhooks: BTreeMap::new(),
         };
         let (variable, value) = database.variable();
         config
@@ -69,7 +86,7 @@ impl ServerConfig {
             // The most detailed level, because the output is searched for secrets.
             .set("LOG", "trace")
             .set("WEBHOOK_URL", &receiver.url)
-            .set("WEBHOOK_SECRETS", WEBHOOK_SECRET)
+            .set("WEBHOOK_SECRETS", &receiver.secret)
             .bucket(SEAWEEDFS.alias, &SEAWEEDFS, "")
             .bucket(GARAGE.alias, &GARAGE, "")
             .bucket(AZURITE.alias, &AZURITE, "")
@@ -114,33 +131,32 @@ impl ServerConfig {
         self
     }
 
-    /// Runs the server until it exits, which it is expected to do at once.
-    pub fn run_to_exit(self) -> Output {
-        self.command(free_port()).output().unwrap()
+    /// Adds a webhook with this name, for the option `webhook` of an API key.
+    pub fn webhook(mut self, name: &str, receiver: &WebhookReceiver) -> Self {
+        let WebhookReceiver { url, secret, .. } = receiver;
+        let entry = format!("url = \"{url}\"\nsecrets = [\"{secret}\"]\n");
+        self.webhooks.insert(name.to_owned(), entry);
+        self
     }
 
-    fn command(self, port: u16) -> Command {
+    /// Runs the server until it exits, which it is expected to do soon.
+    pub fn run_to_exit(self) -> Output {
+        self.spawn().expect_exit(start_patience())
+    }
+
+    /// Runs the server without waiting until it is ready.
+    pub fn spawn(self) -> Server {
         let (buckets, api_keys) = (toml(&self.buckets), toml(&self.api_keys));
-        let config = self.set("BUCKETS", buckets).set("API_KEYS", api_keys);
-        server_command(port, config.volume.as_deref(), &config.variables)
+        let webhooks = toml(&self.webhooks);
+        let config = self
+            .set("BUCKETS", buckets)
+            .set("API_KEYS", api_keys)
+            .set("WEBHOOKS", webhooks);
+        Server::spawn(config.volume.as_deref(), &config.variables)
     }
 
     pub async fn start(self) -> Server {
-        let port = free_port();
-        let output = tempfile::tempdir().unwrap();
-        let process = self
-            .command(port)
-            .stdout(File::create(output.path().join("stdout")).unwrap())
-            .stderr(File::create(output.path().join("stderr")).unwrap())
-            .spawn()
-            .unwrap();
-        let mut server = Server {
-            process,
-            url: format!("http://127.0.0.1:{port}"),
-            container: container_name(port),
-            output,
-            is_stopped: false,
-        };
+        let mut server = self.spawn();
         server.wait_until_ready().await;
         server
     }
@@ -158,6 +174,23 @@ pub struct Server {
 impl Server {
     pub async fn start(database: &Database, receiver: &WebhookReceiver) -> Self {
         ServerConfig::new(database, receiver).start().await
+    }
+
+    fn spawn(volume: Option<&str>, variables: &BTreeMap<String, String>) -> Self {
+        let port = free_port();
+        let output = tempfile::tempdir().unwrap();
+        let process = server_command(port, volume, variables)
+            .stdout(File::create(output.path().join("stdout")).unwrap())
+            .stderr(File::create(output.path().join("stderr")).unwrap())
+            .spawn()
+            .unwrap();
+        Self {
+            process,
+            url: format!("http://127.0.0.1:{port}"),
+            container: container_name(port),
+            output,
+            is_stopped: false,
+        }
     }
 
     /// A client with the API key that may use every bucket.
@@ -231,24 +264,40 @@ impl Server {
         self.is_stopped = true;
         let started_at = Instant::now();
         send_sigterm(&self.process);
-        let status = loop {
-            if let Some(status) = self.process.try_wait().unwrap() {
-                break status;
-            }
-            if started_at.elapsed() > STOP_TIMEOUT {
-                self.end();
-                panic!("the server ignored SIGTERM:\n{}", self.output());
-            }
-            thread::sleep(Duration::from_millis(5));
-        };
+        let status = self.wait_for_exit(STOP_TIMEOUT, "the server ignored SIGTERM");
         let duration = started_at.elapsed();
         assert!(status.success(), "{status}:\n{}", self.output());
         self.check_output();
         duration
     }
 
-    async fn wait_until_ready(&mut self) {
-        let deadline = Instant::now() + PATIENCE;
+    /// Expects the server to exit by itself.
+    fn expect_exit(mut self, patience: Duration) -> Output {
+        self.is_stopped = true;
+        let status = self.wait_for_exit(patience, "the server did not exit");
+        let read = |name| fs::read(self.output.path().join(name)).unwrap();
+        Output {
+            status,
+            stdout: read("stdout"),
+            stderr: read("stderr"),
+        }
+    }
+
+    /// Ends a server that still runs after this time, and panics with the problem and its output.
+    fn wait_for_exit(&mut self, patience: Duration, problem: &str) -> ExitStatus {
+        let deadline = Instant::now() + patience;
+        while Instant::now() < deadline {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                return status;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.end();
+        panic!("{problem}:\n{}", self.output());
+    }
+
+    pub async fn wait_until_ready(&mut self) {
+        let deadline = Instant::now() + start_patience();
         while self.status("/health/ready").await != Some(200) {
             if let Some(status) = self.process.try_wait().unwrap() {
                 self.is_stopped = true;
@@ -259,7 +308,16 @@ impl Server {
         }
     }
 
-    fn output(&self) -> String {
+    /// Waits until a server that has just been started has written this to its log.
+    pub async fn wait_until_logged(&self, text: &str) {
+        let deadline = Instant::now() + start_patience();
+        while !self.output().contains(text) {
+            assert!(Instant::now() < deadline, "the server did not log: {text}");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub fn output(&self) -> String {
         ["stdout", "stderr"]
             .map(|name| fs::read_to_string(self.output.path().join(name)).unwrap())
             .concat()
@@ -272,7 +330,6 @@ impl Server {
             assert!(entry.is_ok(), "not a JSON log line: {line}");
         }
 
-        let webhook_secret = WEBHOOK_SECRET.trim_start_matches("whsec_");
         let forbidden = [
             API_KEY_SECRET_PREFIX,
             EVENT_TOKEN,
@@ -280,7 +337,7 @@ impl Server {
             SEAWEEDFS.secret_access_key,
             GARAGE.secret_access_key,
             AZURITE.secret_access_key,
-            webhook_secret,
+            &webhook_secret_marker(),
             DATABASE_PASSWORD,
             "X-Amz-Signature",
             "&sig=",
@@ -319,15 +376,14 @@ impl Drop for Server {
     }
 }
 
-/// Runs the server with exactly these variables, named without `SOUS_FILES_`, until it exits.
+/// Runs the server with exactly these variables, named without `SOUS_FILES_`, until it exits,
+/// which it is expected to do soon.
 pub fn run_to_exit(variables: &[(&str, &str)]) -> Output {
     let variables = variables
         .iter()
         .map(|(name, value)| (format!("SOUS_FILES_{name}"), (*value).to_owned()))
         .collect();
-    server_command(free_port(), None, &variables)
-        .output()
-        .unwrap()
+    Server::spawn(None, &variables).expect_exit(start_patience())
 }
 
 fn server_command(
@@ -360,8 +416,9 @@ fn server_command(
     command
 }
 
+/// Has the process ID, because an interrupted run can leave a container that holds no port.
 fn container_name(port: u16) -> String {
-    format!("sous-files-e2e-{port}")
+    format!("sous-files-e2e-{}-{port}", std::process::id())
 }
 
 fn api_key_secret(name: &str) -> String {
@@ -375,17 +432,22 @@ fn toml(tables: &BTreeMap<String, String>) -> String {
     tables.collect()
 }
 
-/// A port that no other test of this process gets. Ports that the system assigns to
-/// receivers and outgoing connections start above this range.
+/// A port that no other test of sous-files gets, also when several runs share the machine. Ports
+/// that the system assigns to receivers and outgoing connections start above all of these.
 fn free_port() -> u16 {
-    const FIRST: u16 = 10_000;
-    const COUNT: u16 = 20_000;
+    const COUNT: u16 = 1_000;
+    /// Claims a range for this process until it ends, by its first port. The claim is for UDP, so
+    /// that a server can still use the port.
+    static RANGE: LazyLock<UdpSocket> = LazyLock::new(|| {
+        (10_000..30_000)
+            .step_by(COUNT.into())
+            .find_map(|first| UdpSocket::bind(("127.0.0.1", first)).ok())
+            .expect("other test runs have all the ports")
+    });
     static USED: AtomicU16 = AtomicU16::new(0);
-    // Test runs at the same time start at different ports.
-    let offset = (std::process::id() % 200) as u16 * 100;
+    let first = RANGE.local_addr().unwrap().port();
     loop {
-        let number = USED.fetch_add(1, Ordering::Relaxed);
-        let port = FIRST + (offset + number) % COUNT;
+        let port = first + USED.fetch_add(1, Ordering::Relaxed) % COUNT;
         if TcpListener::bind(("127.0.0.1", port)).is_ok() {
             return port;
         }
@@ -398,4 +460,21 @@ fn send_sigterm(process: &Child) {
         .status()
         .unwrap();
     assert!(sent.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ends_a_server_that_does_not_exit() {
+    let (database, receiver) = (Database::new(), WebhookReceiver::start().await);
+    let mut server = ServerConfig::new(&database, &receiver).spawn();
+    server.wait_until_ready().await;
+    let url = server.url.clone();
+
+    let waiting = thread::spawn(|| server.expect_exit(Duration::from_millis(100)));
+    let panic = waiting.join().unwrap_err();
+    let message = panic.downcast_ref::<String>().unwrap();
+    assert!(
+        message.starts_with("the server did not exit:\n{"),
+        "{message}"
+    );
+    assert!(reqwest::get(url).await.is_err());
 }

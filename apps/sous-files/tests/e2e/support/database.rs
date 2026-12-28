@@ -84,15 +84,24 @@ impl Database {
         Some((gate, url))
     }
 
-    /// Keeps the servers from writing until the connection is closed.
-    pub async fn lock(&self) -> AnyConnection {
-        let (_, location) = self.variable();
-        let (url, statement) = match self {
-            Self::Postgres(_) => (location, "BEGIN; LOCK TABLE uploads IN EXCLUSIVE MODE"),
-            _ => (format!("sqlite://{location}"), "BEGIN IMMEDIATE"),
+    /// A connection next to those of the servers. Not for a volume, whose files are out of reach.
+    pub async fn connect(&self) -> AnyConnection {
+        let url = match self {
+            Self::Postgres(url) => url.to_string(),
+            _ => format!("sqlite://{}", self.variable().1),
         };
         install_default_drivers();
-        let mut connection = AnyConnection::connect(&url).await.unwrap();
+        AnyConnection::connect(&url).await.unwrap()
+    }
+
+    /// Keeps the servers from writing until the connection is closed.
+    pub async fn lock(&self) -> AnyConnection {
+        let statement = match self {
+            // The lock that every write of a server takes, also when it starts.
+            Self::Postgres(_) => "BEGIN; SELECT pg_advisory_xact_lock(7291846350)",
+            _ => "BEGIN IMMEDIATE",
+        };
+        let mut connection = self.connect().await;
         connection.execute(statement).await.unwrap();
         connection
     }

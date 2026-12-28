@@ -1,10 +1,16 @@
 use std::{num::NonZeroU32, path::PathBuf, str::FromStr};
 
-use super::{env::EnvReader, non_zero, seconds};
-use crate::media::{Limits, PlaybackLimits};
+use kitchen_config::EnvReader;
+
+use super::{non_zero, seconds};
+use crate::{
+    media::{InputFormat, InputKind, Limits, PlaybackLimits},
+    model::JobClass,
+    recipes::JobSpec,
+};
 
 /// Enough for an image with the default number of pixels.
-const DEFAULT_IMAGE_MEMORY_BYTES: u64 = 2560 * 1024 * 1024;
+const DEFAULT_IMAGE_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Enough for a video with the default number of pixels.
 const DEFAULT_VIDEO_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -43,7 +49,7 @@ impl FromStr for Role {
 
 #[derive(Clone, Debug)]
 pub struct ProcessingSettings {
-    /// For jobs that make images.
+    /// For jobs that make images, or only examine a file.
     pub image: ClassSettings,
     /// For jobs that make video or sound.
     pub video: ClassSettings,
@@ -54,6 +60,25 @@ pub struct ClassSettings {
     /// Jobs of the class that run ffmpeg at the same time.
     pub concurrency: NonZeroU32,
     pub limits: Limits,
+}
+
+impl ProcessingSettings {
+    pub fn limits(&self, spec: &JobSpec, format: InputFormat) -> Limits {
+        let class = match spec.class() {
+            JobClass::Image => self.image.limits,
+            JobClass::Video => self.video.limits,
+        };
+        match (spec, format.kind()) {
+            // A probe decodes no more than an image job, but refuses the recordings that the jobs
+            // which play them would refuse.
+            (JobSpec::Probe {}, InputKind::Video | InputKind::Audio) => Limits {
+                max_pixels: self.video.limits.max_pixels,
+                playback: self.video.limits.playback,
+                ..class
+            },
+            _ => class,
+        }
+    }
 }
 
 pub fn settings(env: &mut EnvReader) -> ProcessingSettings {

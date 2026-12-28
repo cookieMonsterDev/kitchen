@@ -12,7 +12,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use super::{COMPLETION_EVENTS, PATIENCE, text};
+use super::{COMPLETION_EVENTS, PATIENCE, eventually, text};
 
 /// Calls the API with one API key.
 #[derive(Clone)]
@@ -62,14 +62,31 @@ impl Client {
         connection
     }
 
-    pub async fn create(&self, idempotency_key: &str, upload: &Value) -> Answer {
-        let request = self.request(Method::POST, "/v1/uploads");
+    async fn post(&self, path: &str, idempotency_key: &str, body: &Value) -> Answer {
+        let request = self.request(Method::POST, path);
         Answer::to(
             request
                 .header("idempotency-key", idempotency_key)
-                .json(upload),
+                .json(body),
         )
         .await
+    }
+
+    pub async fn create(&self, idempotency_key: &str, upload: &Value) -> Answer {
+        self.post("/v1/uploads", idempotency_key, upload).await
+    }
+
+    /// Imports a file that is in the bucket already.
+    pub async fn import(&self, idempotency_key: &str, import: &Value) -> Answer {
+        self.post("/v1/uploads/import", idempotency_key, import)
+            .await
+    }
+
+    /// Runs a recipe on the file of a completed upload.
+    pub async fn process(&self, idempotency_key: &str, upload_id: &str, recipe: &str) -> Answer {
+        let path = format!("/v1/uploads/{upload_id}/process");
+        self.post(&path, idempotency_key, &json!({ "recipe": recipe }))
+            .await
     }
 
     pub async fn read(&self, upload_id: &str) -> Answer {
@@ -80,6 +97,28 @@ impl Client {
     pub async fn check(&self, upload_id: &str) -> Answer {
         let path = format!("/v1/uploads/{upload_id}/check");
         Answer::to(self.request(Method::POST, &path)).await
+    }
+
+    /// Asks for a URL to download the file or an output.
+    pub async fn download(&self, upload_id: &str, body: &Value) -> Answer {
+        let path = format!("/v1/uploads/{upload_id}/download");
+        Answer::to(self.request(Method::POST, &path).json(body)).await
+    }
+
+    pub async fn delete(&self, upload_id: &str) -> Answer {
+        let path = format!("/v1/uploads/{upload_id}");
+        Answer::to(self.request(Method::DELETE, &path)).await
+    }
+
+    /// Repeats the request to delete an upload until nothing is left to do.
+    pub async fn wait_until_deleted(&self, upload_id: &str) -> Value {
+        let is_done = async || {
+            let answer = self.delete(upload_id).await;
+            (answer.status() != 202).then_some(answer)
+        };
+        eventually("the end of the deletion", is_done)
+            .await
+            .expect(200)
     }
 
     pub async fn retry_job(&self, job_id: &str) -> Answer {
@@ -159,6 +198,12 @@ impl Answer {
 
     pub fn status(&self) -> u16 {
         self.status
+    }
+
+    /// The status, and the code of an error, such as `409 key_taken`.
+    pub fn outcome(&self) -> String {
+        let code = self.body["error"]["code"].as_str().unwrap_or_default();
+        format!("{} {code}", self.status).trim_end().to_owned()
     }
 
     /// Returns the body of an answer with this status.

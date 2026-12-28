@@ -1,13 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use serde::Deserialize;
+use kitchen_config::{Secret, SecretHash, expected, parse_hash};
+use serde::{Deserialize, Deserializer};
 use url::Url;
 
-use super::{
-    api_keys::{SecretHash, parse_hash},
-    secret::Secret,
-};
 use crate::content_type::ContentTypePattern;
 
 /// The largest file one `PUT` can store at S3 and most compatible providers, and also the
@@ -81,7 +78,9 @@ pub struct BucketEntry {
     provider: Provider,
     bucket: String,
     region: Option<String>,
+    #[serde(default, deserialize_with = "optional_url")]
     endpoint: Option<Url>,
+    #[serde(default, deserialize_with = "optional_url")]
     public_endpoint: Option<Url>,
     access_key_id: String,
     secret_access_key: Secret,
@@ -91,6 +90,14 @@ pub struct BucketEntry {
     #[serde(default)]
     keep_rejected: bool,
     event_token_sha256: Option<String>,
+}
+
+/// The error of `Url` itself would quote the text.
+fn optional_url<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Url>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    Url::parse(&text)
+        .map(Some)
+        .map_err(|_| expected("a URL such as https://host"))
 }
 
 /// Buckets by alias.

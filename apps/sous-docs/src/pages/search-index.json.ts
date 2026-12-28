@@ -2,6 +2,7 @@ import { getCollection, render } from 'astro:content';
 import type { APIRoute } from 'astro';
 import { APPS } from '@/lib/apps';
 import { appOf, hrefFor, pagesOf, sectionLabel } from '@/lib/docs';
+import { summarizeChartBlocks } from '@/lib/rehype-chart';
 import type { SearchDoc } from '@/lib/search';
 
 export const GET: APIRoute = async () => {
@@ -15,7 +16,7 @@ export const GET: APIRoute = async () => {
       description: entry.data.description,
       section: sectionLabel(entry),
       headings: (await render(entry)).headings.map(({ text, slug }) => ({ text, slug })),
-      body: entry.body ?? '',
+      body: summarizeChartBlocks(entry.body ?? ''),
     })),
   );
   return Response.json(index);

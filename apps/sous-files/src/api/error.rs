@@ -2,14 +2,14 @@ use std::{borrow::Cow, time::Duration};
 
 use axum::{
     Json,
-    extract::rejection::JsonRejection,
+    extract::rejection::{JsonRejection, QueryRejection},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
 use tracing::warn;
 
-use crate::{storage::StorageError, store::StoreError};
+use crate::{model::Rejection, storage::StorageError, store::StoreError};
 
 const UNAVAILABLE_RETRY_AFTER: Duration = Duration::from_secs(1);
 
@@ -17,7 +17,7 @@ const UNAVAILABLE_RETRY_AFTER: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
-    code: &'static str,
+    code: Cow<'static, str>,
     message: Cow<'static, str>,
     retry_after: Option<Duration>,
 }
@@ -25,13 +25,13 @@ pub struct ApiError {
 impl ApiError {
     fn new(
         status: StatusCode,
-        code: &'static str,
+        code: impl Into<Cow<'static, str>>,
         message: impl Into<Cow<'static, str>>,
         retry_after: Option<Duration>,
     ) -> Self {
         Self {
             status,
-            code,
+            code: code.into(),
             message: message.into(),
             retry_after,
         }
@@ -44,6 +44,11 @@ impl ApiError {
     pub fn unknown_event() -> Self {
         let message = "the body is not an event of a supported sender";
         Self::new(StatusCode::BAD_REQUEST, "unknown_event", message, None)
+    }
+
+    pub fn invalid_cursor() -> Self {
+        let message = "cursor must be the next_cursor of an earlier page of this list";
+        Self::new(StatusCode::BAD_REQUEST, "invalid_cursor", message, None)
     }
 
     pub fn body_too_large(message: &'static str) -> Self {
@@ -69,6 +74,10 @@ impl ApiError {
 
     pub fn conflict(code: &'static str, message: &'static str) -> Self {
         Self::new(StatusCode::CONFLICT, code, message, None)
+    }
+
+    pub fn upload_deleted() -> Self {
+        Self::conflict("upload_deleted", "the files of this upload were deleted")
     }
 
     pub fn invalid_request(message: impl Into<Cow<'static, str>>) -> Self {
@@ -129,6 +138,13 @@ impl From<StorageError> for ApiError {
     }
 }
 
+/// For a file that was checked during the request.
+impl From<Rejection> for ApiError {
+    fn from(Rejection { code, message }: Rejection) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, message, None)
+    }
+}
+
 impl From<JsonRejection> for ApiError {
     fn from(rejection: JsonRejection) -> Self {
         let status = rejection.status();
@@ -139,5 +155,11 @@ impl From<JsonRejection> for ApiError {
             _ => "malformed_json",
         };
         Self::new(status, code, rejection.body_text(), None)
+    }
+}
+
+impl From<QueryRejection> for ApiError {
+    fn from(rejection: QueryRejection) -> Self {
+        Self::invalid_request(rejection.body_text())
     }
 }

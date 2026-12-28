@@ -1,8 +1,7 @@
 use std::path::PathBuf;
 
+use kitchen_config::{EnvReader, Secret};
 use url::Url;
-
-use super::{Secret, env::EnvReader};
 
 /// Where the nodes keep their state.
 #[derive(Clone, Debug)]

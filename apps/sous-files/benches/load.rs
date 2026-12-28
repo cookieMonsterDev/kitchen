@@ -7,11 +7,13 @@
 //!
 //! With `--unreported 1000` it measures instead how long that many files wait when nobody asks
 //! for their checks. With `SOUS_FILES_DATABASE_URL`, which must name an empty database, the nodes
-//! use PostgreSQL instead of SQLite.
+//! use PostgreSQL instead of SQLite. With `--telemetry metrics` they also record metrics, which
+//! they export once a minute, and with `--telemetry full` they export traces and logs too.
 //!
-//! The bucket and the receiver of the webhooks are stubs in this process, so the results are
-//! about sous-files and its database. Requests start at a fixed rate, also when earlier ones
-//! are not answered yet, and their time counts from the moment when they should have started.
+//! The bucket, the receiver of the webhooks and the collector of telemetry are stubs in this
+//! process, so the results are about sous-files and its database. Requests start at a fixed rate,
+//! also when earlier ones are not answered yet, and their time counts from the moment when they
+//! should have started.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -26,6 +28,7 @@ use std::{
 
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{Path, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
@@ -50,6 +53,14 @@ const COMPLETED: &str = "upload.completed";
 /// Each may use half of the slots of a node, so one alone could not fill it.
 const API_KEYS: usize = 4;
 
+/// What a node exports.
+#[derive(Clone, Copy, Debug)]
+enum Telemetry {
+    Off,
+    Metrics,
+    Full,
+}
+
 const TICK: Duration = Duration::from_millis(1);
 
 /// How long the start of a node may take, and the last events after the load has ended.
@@ -71,6 +82,7 @@ struct Options {
     deliveries: Option<u64>,
     /// Uploads that only scheduled checks find. They take the place of all others.
     unreported: u64,
+    telemetry: Telemetry,
 }
 
 impl Options {
@@ -85,6 +97,7 @@ impl Options {
             answer_milliseconds: 20,
             deliveries: None,
             unreported: 0,
+            telemetry: Telemetry::Off,
         };
         // Cargo adds `--bench`.
         let mut arguments = std::env::args().skip(1).filter(|name| name != "--bench");
@@ -108,6 +121,14 @@ impl Options {
                 "--answer-milliseconds" => options.answer_milliseconds = number(),
                 "--deliveries" => options.deliveries = Some(number()),
                 "--unreported" => options.unreported = number(),
+                "--telemetry" => {
+                    options.telemetry = match value.as_str() {
+                        "off" => Telemetry::Off,
+                        "metrics" => Telemetry::Metrics,
+                        "full" => Telemetry::Full,
+                        _ => panic!("{name} needs off, metrics or full"),
+                    };
+                }
                 _ => panic!("unknown option {name}"),
             }
         }
@@ -150,7 +171,7 @@ async fn main() {
         world.drain(PATIENCE).await;
         world.results.print(rate);
         let memory = world.peak_memory.swap(0, Ordering::Relaxed) / 1024;
-        notes.push(format!("| {rate} | {cores:.1} | {memory} MiB |"));
+        notes.push(format!("| {rate} | {cores:.2} | {memory} MiB |"));
     }
     println!("\n| Rate | CPU cores | Peak memory of a node |");
     println!("| --- | --- | --- |");
@@ -209,6 +230,7 @@ impl World {
         let router = Router::new()
             .route("/{bucket}/{*key}", get(answer_as_bucket))
             .route("/webhooks", post(receive_event))
+            .route("/v1/{kind}", post(receive_telemetry))
             .with_state(Arc::clone(&stubs));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let stubs_url = format!("http://{}", listener.local_addr().unwrap());
@@ -444,6 +466,7 @@ fn start_node(database: &std::path::Path, stubs_url: &str, options: &Options) ->
             let name = "SOUS_FILES_MAX_CONCURRENT_DELIVERIES";
             (name, number.to_string())
         }))
+        .envs(telemetry_variables(options.telemetry, stubs_url))
         .env("SOUS_FILES_LOG", "warn")
         .stdout(Stdio::null())
         .spawn()
@@ -452,6 +475,22 @@ fn start_node(database: &std::path::Path, stubs_url: &str, options: &Options) ->
         process,
         url: format!("http://{address}"),
     }
+}
+
+fn telemetry_variables(telemetry: Telemetry, stubs_url: &str) -> Vec<(&'static str, &str)> {
+    let mut variables = vec![
+        ("SOUS_FILES_OTEL_ENABLED", "true"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", stubs_url),
+    ];
+    match telemetry {
+        Telemetry::Off => return vec![],
+        Telemetry::Metrics => variables.extend([
+            ("OTEL_TRACES_EXPORTER", "none"),
+            ("OTEL_LOGS_EXPORTER", "none"),
+        ]),
+        Telemetry::Full => {}
+    }
+    variables
 }
 
 fn api_key_secret(number: usize) -> String {
@@ -486,6 +525,9 @@ async fn receive_event(State(stubs): State<Arc<Stubs>>, Json(event): Json<Value>
     sleep(stubs.answer_delay).await;
     StatusCode::NO_CONTENT
 }
+
+/// Reads the whole body, so that the connection can be used again.
+async fn receive_telemetry(_body: Bytes) {}
 
 async fn watch_memory(processes: Vec<u32>, peak: Arc<AtomicU64>) {
     loop {
