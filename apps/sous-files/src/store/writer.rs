@@ -72,7 +72,9 @@ impl Writer {
         self.queue
             .try_send(Box::new(pending))
             .map_err(|_| StoreError::Busy)?;
-        result.await.map_err(|_| StoreError::Busy)?
+        // The task that runs the writes ended, maybe during the commit.
+        let lost = |_| StoreError::Unconfirmed(Arc::new(sqlx::Error::WorkerCrashed));
+        result.await.map_err(lost)?
     }
 
     pub async fn close(&self) {
@@ -136,7 +138,8 @@ async fn run_batches(engine: Engine, pool: AnyPool, mut queue: mpsc::Receiver<Bo
             Err(_) => kept = None,
         }
         while !batch.is_empty() {
-            match run_batch(engine, &pool, &mut kept, &mut batch).await {
+            let mut is_committing = false;
+            match run_batch(engine, &pool, &mut kept, &mut batch, &mut is_committing).await {
                 Ok(Ok(count)) => {
                     for write in batch.drain(..count) {
                         write.finish(Ok(()));
@@ -146,8 +149,13 @@ async fn run_batches(engine: Engine, pool: AnyPool, mut queue: mpsc::Receiver<Bo
                 Ok(Err((refused, error))) => batch.remove(refused).finish(Err(error.into())),
                 Err(error) => {
                     let error = Arc::new(error);
+                    let failure = if is_committing {
+                        StoreError::Unconfirmed
+                    } else {
+                        StoreError::Database
+                    };
                     for write in batch.drain(..) {
-                        write.finish(Err(StoreError::Database(Arc::clone(&error))));
+                        write.finish(Err(failure(Arc::clone(&error))));
                     }
                 }
             }
@@ -164,13 +172,14 @@ async fn run_batch(
     pool: &AnyPool,
     kept: &mut Option<PoolConnection<Any>>,
     batch: &mut [Box<dyn Write>],
+    is_committing: &mut bool,
 ) -> sqlx::Result<Outcome> {
     let mut connection = match kept.take().filter(|_| !pool.is_closed()) {
         Some(connection) => connection,
         None => pool.acquire().await?,
     };
     let outcome = run_on(&mut connection, async |connection| {
-        commit(engine, connection, batch).await
+        commit(engine, connection, batch, is_committing).await
     });
     let outcome = outcome.await?;
     if outcome.is_ok() && !pool.is_closed() {
@@ -181,10 +190,14 @@ async fn run_batch(
 
 /// Commits the first writes together, once no other node writes, and returns their number. When the
 /// database refuses one of them, commits none and returns its position with the error.
+///
+/// Sets `is_committing` before the commit. From then on, also when this future is dropped, only a
+/// success tells whether the writes are stored.
 async fn commit(
     engine: Engine,
     connection: &mut AnyConnection,
     batch: &mut [Box<dyn Write>],
+    is_committing: &mut bool,
 ) -> sqlx::Result<Outcome> {
     let deadline = Instant::now() + TURN_TIMEOUT;
     let mut transaction = loop {
@@ -207,6 +220,53 @@ async fn commit(
             break;
         }
     }
+    *is_committing = true;
     transaction.commit().await?;
     Ok(Ok(count))
+}
+
+#[cfg(test)]
+mod testing {
+    use sqlx::Executor;
+
+    use super::*;
+
+    impl Writer {
+        /// From now on every write is stored, but its commit fails, like that of a connection that
+        /// breaks before the answer comes. Only for one write at a time.
+        pub fn lose_answers(&mut self) {
+            let (queue, mut writes) = mpsc::channel(QUEUE_CAPACITY);
+            let writer = std::mem::replace(&mut self.queue, queue);
+            tokio::spawn(async move {
+                while let Some(write) = writes.recv().await {
+                    let _ = writer.send(Box::new(StoredUnanswered(write))).await;
+                }
+            });
+        }
+    }
+
+    struct StoredUnanswered(Box<dyn Write>);
+
+    impl Write for StoredUnanswered {
+        fn apply<'a>(
+            &'a mut self,
+            connection: &'a mut AnyConnection,
+        ) -> BoxFuture<'a, sqlx::Result<()>> {
+            Box::pin(async move {
+                self.0.apply(connection).await?;
+                connection.execute("COMMIT").await?;
+                // The commit of the writer comes after this one. SQLite refuses it, but PostgreSQL
+                // would only warn.
+                if connection.backend_name() == "PostgreSQL" {
+                    let end = "SELECT pg_terminate_backend(pg_backend_pid())";
+                    connection.execute(end).await.unwrap_err();
+                }
+                Ok(())
+            })
+        }
+
+        fn finish(self: Box<Self>, result: Result<(), StoreError>) {
+            self.0.finish(result);
+        }
+    }
 }

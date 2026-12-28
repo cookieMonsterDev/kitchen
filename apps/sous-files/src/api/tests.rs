@@ -587,14 +587,19 @@ async fn repeats_the_requests_for_all_parts() {
     assert_eq!(read.body.get("multipart"), None);
 }
 
-#[tokio::test]
-async fn aborts_the_multipart_upload_of_a_refused_request() {
+/// A bucket that starts and aborts multipart uploads, and has no file.
+async fn bucket_for_parts() -> (Bucket, Requests) {
     let script = |operation: &str| match operation {
         "HEAD" => (404, ""),
         "POST uploads" => (200, "<UploadId>id</UploadId>"),
         _ => (204, ""),
     };
-    let (bucket, requests) = scripted_bucket(Provider::Garage, script).await;
+    scripted_bucket(Provider::Garage, script).await
+}
+
+#[tokio::test]
+async fn aborts_the_multipart_upload_of_a_refused_request() {
+    let (bucket, requests) = bucket_for_parts().await;
     let full = ApiKey {
         max_waiting_uploads: 0,
         ..api_key("web")
@@ -606,6 +611,37 @@ async fn aborts_the_multipart_upload_of_a_refused_request() {
     answer.assert_error(429, "too_many_waiting_uploads");
     let operations = requests.take_operations();
     assert_eq!(operations, ["HEAD", "POST uploads", "DELETE uploadId"]);
+}
+
+#[tokio::test]
+async fn aborts_the_multipart_upload_when_nothing_was_stored() {
+    let (bucket, requests) = bucket_for_parts().await;
+    let node = Node::with_bucket(bucket, vec![api_key("web")], 10).await;
+    node.store.close_writer().await;
+    let mut request = upload_request();
+    request["multipart"] = true.into();
+    let answer = node.create(&request).await;
+    answer.assert_error(503, "unavailable");
+    let operations = requests.take_operations();
+    assert_eq!(operations, ["HEAD", "POST uploads", "DELETE uploadId"]);
+}
+
+#[tokio::test]
+async fn keeps_the_multipart_upload_when_the_upload_may_be_stored() {
+    let (bucket, requests) = bucket_for_parts().await;
+    let database = Arc::new(TestDatabase::that_loses_answers());
+    let node = Node::on(database, bucket, vec![api_key("web")], 10, vec![]).await;
+    let mut request = upload_request();
+    request["multipart"] = true.into();
+    let answer = node.create(&request).await;
+    answer.assert_error(503, "unavailable");
+
+    let repeated = node.create(&request).await;
+    assert_eq!(repeated.status, 200, "{}", repeated.body);
+    let part = &repeated.body["multipart"]["parts"][0]["url"];
+    assert!(part.as_str().unwrap().contains("uploadId=id"), "{part}");
+    // Nothing aborted it, so the URLs work.
+    assert_eq!(requests.take_operations(), ["HEAD", "POST uploads"]);
 }
 
 #[tokio::test]
