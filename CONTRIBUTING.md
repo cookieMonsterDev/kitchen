@@ -186,7 +186,7 @@ A PR should do **one** thing. Do not mix a feature with a repo-wide reformat. Di
 
 [`ci.yml`](.github/workflows/ci.yml) uses `dorny/paths-filter` and [`.github/scripts/discover-apps.mjs`](.github/scripts/discover-apps.mjs) on pull requests and pushes to run checks only for the apps, packages and lockfiles that changed:
 
-- **Commit messages** always runs on pull requests.
+- **Commit messages** always runs on pull requests, but checks nothing in those into `master`, because the commits of a release cannot be reworded anymore.
 - **Lint and unit** and **E2E** run only for the Rust apps whose `apps/<app>/` or whose packages changed, and **Lint and unit** also for the changed packages and those that use them — or for all of them when shared workspace files (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.cargo/`) change.
 - **Documentation site** runs when `apps/sous-docs/`, any `apps/*/Cargo.toml`, or any Markdown file changes.
 - **Dependency scan (OSV)** runs when any lockfile changes.

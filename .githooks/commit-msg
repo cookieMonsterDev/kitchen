@@ -1,6 +1,6 @@
 #!/bin/sh
-# Checks the subject of a commit against "Commits" in CONTRIBUTING.md. CI runs it on every pull
-# request.
+# Checks the subject of a commit against "Commits" in CONTRIBUTING.md. CI runs it on pull
+# requests.
 set -eu
 
 types='feat|fix|docs|style|refactor|perf|test|build|chore|ci|revert'
