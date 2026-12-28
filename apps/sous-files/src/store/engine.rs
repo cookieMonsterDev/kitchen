@@ -7,7 +7,7 @@ use sqlx::{
     AnyConnection, AnyPool, Connection, Executor,
     any::{AnyConnectOptions, AnyPoolOptions},
     error::DatabaseError,
-    migrate::Migrator,
+    migrate::{Migrate, Migrator},
 };
 use tokio::time::{Instant, sleep, timeout};
 use tracing::warn;
@@ -17,7 +17,8 @@ use crate::config::DatabaseConfig;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a starting node waits for another one that prepares the database.
+/// How long a starting node waits for another one that prepares the database. The time that its own
+/// migrations take does not count.
 const PREPARE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long it waits before it says so. Nodes that start together often wait for a moment. An attempt
@@ -85,7 +86,7 @@ impl Engine {
 
     /// During a rolling update an older node can restart after a newer one has migrated, so
     /// migrations this version does not know are accepted.
-    fn migrator(self) -> Migrator {
+    pub(super) fn migrator(self) -> Migrator {
         let mut migrator = match self {
             Self::Sqlite => sqlx::migrate!("migrations/sqlite"),
             Self::Postgres => sqlx::migrate!("migrations/postgres"),
@@ -96,10 +97,13 @@ impl Engine {
 
     /// Applies all pending migrations, while other nodes may be doing the same.
     pub async fn prepare(self, options: &AnyConnectOptions) -> Result<(), StoreError> {
-        let start = Instant::now();
+        let migrator = self.migrator();
+        let mut start = Instant::now();
         let mut is_wait_logged = false;
         loop {
-            match self.migrate(options).await {
+            match self.migrate(&migrator, options).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => start = Instant::now(),
                 Err(StoreError::Database(error))
                     if self.is_locked(&error) && start.elapsed() < PREPARE_TIMEOUT =>
                 {
@@ -111,12 +115,21 @@ impl Engine {
                     }
                     sleep(Duration::from_millis(20)).await;
                 }
-                result => return result,
+                Err(error) => return Err(error),
             }
         }
     }
 
-    async fn migrate(self, options: &AnyConnectOptions) -> Result<(), StoreError> {
+    /// Applies the first pending migration, and returns whether it was the last one.
+    ///
+    /// Each has a transaction of its own. In a common one, PostgreSQL would keep the tables of the
+    /// first migrations locked, and a reader that waits for one of them while it holds the table of a
+    /// later migration would be a deadlock.
+    async fn migrate(
+        self,
+        migrator: &Migrator,
+        options: &AnyConnectOptions,
+    ) -> Result<bool, StoreError> {
         let connected = timeout(CONNECT_TIMEOUT, AnyConnection::connect_with(options));
         let mut connection = connected.await.map_err(|_| timed_out())??;
         let settings = match self {
@@ -126,9 +139,19 @@ impl Engine {
         };
         connection.execute(settings).await?;
         let mut transaction = connection.begin_with(self.begin_write()).await?;
-        self.migrator().run(&mut *transaction).await?;
+        // Under the lock, because another node may have applied some since the last time.
+        let table = &migrator.table_name;
+        transaction.ensure_migrations_table(table).await?;
+        let applied = transaction.list_applied_migrations(table).await?;
+        let mut pending = migrator
+            .iter()
+            .map(|migration| migration.version)
+            .filter(|version| applied.iter().all(|applied| applied.version != *version));
+        let next = pending.next().unwrap_or(i64::MAX);
+        migrator.run_to(next, &mut *transaction).await?;
         transaction.commit().await?;
-        Ok(connection.close().await?)
+        connection.close().await?;
+        Ok(pending.next().is_none())
     }
 
     /// Connections for reads, which run next to each other and to a write. In the rare moments when

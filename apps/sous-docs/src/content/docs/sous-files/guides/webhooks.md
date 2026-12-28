@@ -217,11 +217,13 @@ A failed event is sent again after about 5 seconds. The wait then doubles up to 
 
 With a `429` or `503` answer you can send `Retry-After`, in seconds or as a date. It is honoured when it is longer than the planned wait, up to 6 hours.
 
-`GET /v1/uploads/{id}` lists the events of an upload with their status, tries and last error.
+`GET /v1/uploads/{id}` lists the events of an upload with their status, tries and last error, and [`GET /v1/events?status=failed`](../../reference/api/#list-uploads-jobs-and-events) all events whose tries have ended.
 
 ## Redelivery
 
 [Ask for a redelivery](../../reference/api/#redeliver-an-event) to send an event again, whether it failed or was delivered. It keeps its `webhook-id` and body.
+
+After your endpoint was down for longer than the retries last, list the events with `status=failed` and ask for a redelivery of each. They disappear from the list as you do so.
 
 ## Several services
 

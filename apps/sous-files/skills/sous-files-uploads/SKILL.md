@@ -6,7 +6,8 @@ description: >
   parts, asking for a check, presigned download URLs with a file name for files and outputs,
   cancelling an upload or deleting its files, verifying Standard Webhooks signatures, handling
   upload.completed, upload.rejected, upload.expired, upload.deleted, job.completed, job.failed and
-  file.ready, or debugging an upload that stays pending or was rejected.
+  file.ready, listing uploads, failed jobs or failed events, or debugging an upload that stays
+  pending or was rejected.
 metadata:
   purpose: >-
     Writes the backend endpoint that creates uploads, the client code that sends the file, the
@@ -215,6 +216,37 @@ account. Do not delete the files in the bucket yourself.
 `GET /v1/uploads/{id}` lists the status, the jobs with their errors, and every event with its tries
 and last error. A failed job can run again with `POST /v1/jobs/{id}/retry`, an event can be sent
 again with `POST /v1/events/{id}/redeliver`.
+
+Without the ID of the upload, find it in a list:
+
+- `GET /v1/uploads?external_id=<record id>`, or `?status=pending&owner=<user id>` after a
+  `429 too_many_waiting_uploads`.
+- `GET /v1/jobs?status=failed` and `GET /v1/events?status=failed`, to repair many at once after a
+  wrong limit or when your endpoint was down for days.
+
+```ts
+async function callSousFiles(method: string, path: string) {
+  const headers = { authorization: `Bearer ${process.env.SOUS_FILES_API_KEY}` };
+  while (true) {
+    const response = await fetch(process.env.SOUS_FILES_URL + path, { method, headers });
+    if (response.ok) return response.json();
+    if (response.status !== 429) throw new Error(`sous-files: ${response.status}`);
+    // Thousands of events reach the limit. A proxy may answer without the header.
+    const seconds = Number(response.headers.get('retry-after')) || 1;
+    await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+  }
+}
+
+export async function redeliverFailedEvents() {
+  let cursor: string | null = null;
+  do {
+    const query = new URLSearchParams({ status: 'failed', limit: '100', ...(cursor && { cursor }) });
+    const page = await callSousFiles('GET', `/v1/events?${query}`);
+    for (const { id } of page.events) await callSousFiles('POST', `/v1/events/${id}/redeliver`);
+    cursor = page.next_cursor; // a page can be empty and still have a next one
+  } while (cursor);
+}
+```
 
 | Answer                         | Meaning                                                | Send again?                   |
 | ------------------------------ | ------------------------------------------------------ | ----------------------------- |

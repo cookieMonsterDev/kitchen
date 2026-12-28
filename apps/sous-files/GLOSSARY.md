@@ -53,7 +53,7 @@ The person or tenant in the user's own product on whose behalf an upload is requ
 _Avoid_: user, customer
 
 **External ID**:
-The ID of the caller's own record of the file. sous-files only stores and returns it.
+The ID of the caller's own record of the file. sous-files stores and returns it, and lists uploads by it.
 _Avoid_: reference, foreign ID
 
 **Idempotency key**:
@@ -183,6 +183,16 @@ _Avoid_: attempt (used for jobs)
 **Redelivery**:
 A new series of delivery tries for an event, started by the user.
 _Avoid_: replay
+
+## Lists
+
+**Page**:
+The part of a list of uploads, jobs or events that one request returns, the newest first.
+_Avoid_: batch, chunk
+
+**Cursor**:
+The text that names where the next page of a list starts. Only sous-files knows what it means.
+_Avoid_: offset, page number, token
 
 ## Nodes
 

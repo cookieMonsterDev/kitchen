@@ -40,6 +40,7 @@ It has no client library: every call is plain HTTP with JSON.
 | ------------------------------------------------------------------------- | -------------------- |
 | Request an upload, send the file, receive and verify webhooks             | `sous-files-uploads` |
 | Let a user download or open a file or an output                           | `sous-files-uploads` |
+| Find uploads, failed jobs or failed events, and repeat them               | `sous-files-uploads` |
 | Make thumbnails, convert images, video or audio, stream video with HLS    | `sous-files-recipes` |
 | Find out the dimensions, duration and codecs of files                     | `sous-files-recipes` |
 | Run the Docker image, set up buckets, events, CORS, several nodes         | `sous-files-hosting` |

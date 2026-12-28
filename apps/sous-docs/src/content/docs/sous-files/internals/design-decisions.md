@@ -40,13 +40,17 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Older versions accept newer migrations.** During a rolling update an old node may restart after a new one has migrated. Startup therefore ignores migrations it does not know, and each migration must keep the previous version working.
 
+**Each migration is committed on its own.** With PostgreSQL, nobody can read a table after an `ALTER TABLE` until the transaction ends. In a transaction for several migrations, the tables of the first ones would stay locked until the last one is done. It can also end in a deadlock: a request that reads an upload has read one table and waits for another one, while the migration holds that and waits for the first. So a migration for PostgreSQL may keep readers from one table at most, and should do that last. When a migration fails, those before it stay, and the next start goes on with it. Only one node changes the database at a time, and looks before each migration at which ones are left. Another one that starts meanwhile stops after 60 seconds.
+
 **Events have the API key of their upload, for the queue of each webhook.** A node looks for the events of each API key by an index that begins with it. With 100,000 due events for a webhook that hangs, the worker of another one took its events in 0.02 ms with SQLite and 0.1 ms with PostgreSQL if it had 2 API keys, and in 2 and 7 ms if it had 1200. Looking the API key up in the upload instead reads all that wait for others, which took 60 ms with PostgreSQL. An older node does not know the column, so triggers fill it in for its events.
 
 **The query for the events of several API keys differs between the databases.** It takes the oldest events of all of them together. PostgreSQL would read and sort everything that is due for these API keys, so it gets a limit for each one with `LATERAL`, which SQLite does not have. SQLite stops by itself when an API key has no older event left. One query of plain `UNION`s worked for both, but took 17 and 46 ms with 1200 API keys.
 
 **The index of an API key contains `due_at + 0` instead of `due_at`.** With the plain column, PostgreSQL chose the index of all due events when its statistics were old or most events had the same API key, and read 100,000 events of others in 45 ms. An expression that only one index has leaves it no such choice.
 
-**The migration fills in the API key only of events that are not delivered yet.** Nothing can be written while it runs, and other nodes wait at most 5 seconds for a write. With a million finished and 100,000 waiting events, it took 0.9 seconds with SQLite and a second with PostgreSQL. All events would have taken 3.8 and 7.5 seconds. The finished ones get their API key when they are redelivered.
+**Existing events and jobs get their API key in two migrations.** Nothing can be written while one runs. So 0003 changes only the events that are not delivered yet, because the queues need no others. With a million finished and 100,000 waiting events, it took 0.9 seconds with SQLite and a second with PostgreSQL. All events would have taken 3.8 and 7.5 seconds. 0004 accepts that wait for the finished events and for all jobs, because a [list](#lists) without them would hide what is old, and nobody could tell. Filling them in later, next to other work, would leave the lists incomplete for that time, and need code that every later version has to keep.
+
+**During a long migration, other nodes answer with errors instead of waiting.** With 1.5 million uploads and jobs and 4.4 million events, 0003 and 0004 together took a minute and a half with SQLite, and ten seconds more with PostgreSQL. A write of another node fails after 5 seconds. With SQLite, reads go on. With PostgreSQL, a request that reads an upload needs `events`, which 0003 locked for a second, and `jobs`, which 0004 locked for about 15 seconds. It fails after 10. 0004 changes `jobs` last, because it would otherwise lock that table for the whole time.
 
 ## Docker image
 
@@ -336,6 +340,22 @@ Choices that are not obvious from the code, with the reason for each.
 **The database does not store where an event goes.** The API key of the upload and the configuration decide it for every try. A stored URL would send waiting events to an endpoint that was replaced. A stored name would do the same after an API key has moved to another webhook.
 
 **Events of a removed API key wait once a webhook is named.** Their data belongs to one service, and nothing in the configuration says any more to which. The default webhook could be that of another one. Without named webhooks, there is only one receiver, so it still gets them.
+
+## Lists
+
+**A list looks at no more than 2,000 rows for a page.** Every filter with an index of its own would slow down each new upload, for lists that somebody reads now and then. So only the status and the IDs have one. The other filters compare the newest 2,000 rows that are left, and the cursor then goes on after them. That took 2 ms, and with 1.5 million uploads that did not fit in memory 10 to 24 ms. The price is that a page can be short or empty although more follow.
+
+**The four indexes cost some of the speed of writes.** `uploads_list` is in the way of every new upload: at 20,000 requests a second with SQLite, half of them took 33 ms without it and 1 to 2.5 ms more with it. At 10,000 a second, and with PostgreSQL, the difference was too small to measure. `uploads_external_id` has only the uploads with an external ID, and SQLite worked 15% longer to create one of those. `jobs_list` and `events_list` do not affect new uploads, but what follows: SQLite worked 2% longer to complete an upload with a job, and 7% longer to finish that job. Indexes of only what failed would be cheaper. But then an API key with few uploads among many would get one empty page after the other, and cursors with the IDs of others.
+
+**One API key reads at most 4 lists at a time at each node.** A node has 16 connections for reads. With 10,000 rows for a page and no such limit, 100 lists a second, the default rate of an API key, took all of them when the uploads did not fit in memory. Other API keys and `/health/ready` then waited 4 seconds or got `503` with SQLite, and waited 2 seconds with PostgreSQL. With both limits, they waited a millisecond.
+
+**Lists that overlap keep SQLite from reusing its WAL.** It can start again at the beginning of that file only when nobody reads from it. At 400 lists a second, the file grew to 15 MB in 15 seconds with 10,000 rows for a page, and stayed below 2 MB with 2,000. The limit of 4 lists does not prevent this: an API key with a much higher rate than the default that lists without a pause lets the file grow until it stops.
+
+**The status comes before the ID in the indexes.** What somebody looks for is often what failed, a few rows among millions. An index without the status would find them only by reading all others. A list of every status takes the newest rows of each one and merges them.
+
+**Jobs have the API key of their upload too**, like [events](#database). It never changes, so a copy cannot become wrong. Without it, the newest jobs could only be found through all uploads of the API key: with a million of them, SQLite took half a second to a second for one page. A trigger adds it to the jobs that an older version of sous-files creates.
+
+**A cursor is the ID of an item, not a position.** IDs begin with the time of their creation, so the next page starts at the same place, however many items were created in the meantime. It is encoded, so that its content can change without breaking a client that reads it.
 
 ## Telemetry
 

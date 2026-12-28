@@ -172,7 +172,8 @@ frames per second takes 1.5 hours and more on 6 fast cores.
 | `unavailable`       | The bucket, disk or ffmpeg failed for 24 hours. Fix it, then retry               |
 | `upload_deleted`    | The upload was deleted before the job ended. It cannot be retried                |
 
-Retry with `POST /v1/jobs/{id}/retry`. The upload stays `completed` when a job fails.
+`GET /v1/jobs?status=failed` lists the failed jobs (see `sous-files-uploads`). Retry with
+`POST /v1/jobs/{id}/retry`. The upload stays `completed` when a job fails.
 
 ## Common Mistakes
 

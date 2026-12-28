@@ -2,7 +2,7 @@ use std::{borrow::Cow, time::Duration};
 
 use axum::{
     Json,
-    extract::rejection::JsonRejection,
+    extract::rejection::{JsonRejection, QueryRejection},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -44,6 +44,11 @@ impl ApiError {
     pub fn unknown_event() -> Self {
         let message = "the body is not an event of a supported sender";
         Self::new(StatusCode::BAD_REQUEST, "unknown_event", message, None)
+    }
+
+    pub fn invalid_cursor() -> Self {
+        let message = "cursor must be the next_cursor of an earlier page of this list";
+        Self::new(StatusCode::BAD_REQUEST, "invalid_cursor", message, None)
     }
 
     pub fn body_too_large(message: &'static str) -> Self {
@@ -143,5 +148,11 @@ impl From<JsonRejection> for ApiError {
             _ => "malformed_json",
         };
         Self::new(status, code, rejection.body_text(), None)
+    }
+}
+
+impl From<QueryRejection> for ApiError {
+    fn from(rejection: QueryRejection) -> Self {
+        Self::invalid_request(rejection.body_text())
     }
 }

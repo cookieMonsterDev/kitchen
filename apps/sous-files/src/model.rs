@@ -16,6 +16,9 @@ macro_rules! text_enum {
         pub enum $name { $($variant),+ }
 
         impl $name {
+            /// The texts of all variants.
+            pub const TEXTS: &[&str] = &[$($text),+];
+
             pub fn as_str(self) -> &'static str {
                 match self { $(Self::$variant => $text),+ }
             }
@@ -35,6 +38,14 @@ macro_rules! text_enum {
         impl Serialize for $name {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let text = String::deserialize(deserializer)?;
+                let unknown = |_| serde::de::Error::unknown_variant(&text, Self::TEXTS);
+                text.parse().map_err(unknown)
             }
         }
     };
@@ -288,6 +299,14 @@ pub struct Event {
     pub tries: u32,
     pub last_error: Option<String>,
     pub created_at: Timestamp,
+}
+
+/// A job or an event in a list, where it is not part of its upload.
+#[derive(Clone, Debug, Serialize)]
+pub struct Listed<T> {
+    #[serde(flatten)]
+    pub item: T,
+    pub upload_id: String,
 }
 
 /// Whose events a webhook gets.

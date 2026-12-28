@@ -266,6 +266,8 @@ While the bucket or the disk does not work, the job stays `pending` and is tried
 
 A failed job does not affect the others or the upload, which stays `completed`. [Retry](../../reference/api/#retry-a-job) it through the API.
 
+When many jobs failed for one cause, such as a limit that was too low, solve it and get the jobs with [`GET /v1/jobs?status=failed`](../../reference/api/#list-uploads-jobs-and-events). Look at the `error.code` of each to decide which ones to retry.
+
 ## Limits
 
 [Configuration](../../reference/configuration/) has the variables and their defaults.

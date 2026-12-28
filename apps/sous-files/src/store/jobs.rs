@@ -19,7 +19,8 @@ use crate::{
     recipes::JobSpec,
 };
 
-const COLUMNS: &str = "id, name, spec, status, attempts, outputs, error, finished_at";
+pub(super) const COLUMNS: &str =
+    "id, upload_id, name, spec, status, attempts, outputs, error, finished_at";
 
 pub const TAKE_JOBS: &str = "UPDATE jobs \
     SET lease_token = $1, due_at = $2, attempts = attempts + 1 \
@@ -272,9 +273,10 @@ pub async fn insert_jobs(
         return Ok(());
     }
     let query = format!(
-        "INSERT INTO jobs (id, upload_id, bucket, name, spec, class, status, attempts, due_at) \
-         SELECT job.column1, uploads.id, uploads.bucket, job.column2, job.column3, job.column4, \
-             'pending', 0, $1 \
+        "INSERT INTO jobs (id, upload_id, api_key_id, bucket, name, spec, class, status, attempts, \
+             due_at) \
+         SELECT job.column1, uploads.id, uploads.api_key_id, uploads.bucket, job.column2, \
+             job.column3, job.column4, 'pending', 0, $1 \
          FROM uploads, (VALUES {}) AS job WHERE uploads.id = $2",
         value_rows(3, jobs.len(), 4)
     );
@@ -305,7 +307,7 @@ pub async fn jobs_of(connection: &mut AnyConnection, upload_id: &str) -> sqlx::R
     .collect()
 }
 
-fn job_from_row(row: &AnyRow) -> sqlx::Result<Job> {
+pub(super) fn job_from_row(row: &AnyRow) -> sqlx::Result<Job> {
     Ok(Job {
         id: row.try_get("id")?,
         name: row.try_get("name")?,
