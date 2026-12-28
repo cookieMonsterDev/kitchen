@@ -117,6 +117,21 @@ async fn watchers_learn_the_status_from_all_connections() {
     assert_eq!(without_time(status), offline());
 }
 
+/// The backend gets the last active time only while it is not now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_is_active_again_has_no_last_active_time() {
+    let server = open_server().await;
+    let (mut watcher, _) = watcher(&server).await;
+    let mut robot = Client::connect_as(server.address(), "robot").await;
+    news(&mut watcher).await;
+    for status in ["busy", "ready"] {
+        set(&mut robot, status).await.unwrap();
+        assert_eq!(news(&mut watcher).await["status"], status);
+    }
+    let result = server.result("status", json!({ "ids": ["robot"] })).await;
+    assert_eq!(result["statuses"]["robot"], json!({ "status": "ready" }));
+}
+
 /// It does not matter which connection has it, or on which node that is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_status_that_comes_first_in_the_list_counts() {

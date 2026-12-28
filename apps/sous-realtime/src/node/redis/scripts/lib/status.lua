@@ -25,27 +25,34 @@ local function status_of(user, names)
   return best
 end
 
--- Tells the watchers if what they may see has changed: when the user last had the first status of the
--- list, or nothing while it is that one, and the status. Returns what is true.
-local function tell(user, names)
+-- What is true about a user: the status, when the user last had the first one of the list, or nothing
+-- while it is that one, and whether others may not know it. Then what watchers may see of that, and
+-- what they were told last: the time, a space and the status.
+local function look_at(user, names)
   local status = status_of(user, names)
-  local key = about(user)
-  local last, hidden, told = unpack(redis.call('HMGET', key, 'last', 'hidden', 'told'))
-  if not last or status == names[1] then
-    last = ''
+  local last_active, hidden, told = unpack(redis.call('HMGET', about(user), 'last', 'hidden', 'told'))
+  if not last_active or status == names[1] then
+    last_active = ''
   end
   -- Others go on to see somebody who went offline when it was hidden.
-  local seen = hidden and hidden .. ' ' or last .. ' ' .. status
-  if seen ~= (told or ' ') then
+  local seen = hidden and hidden .. ' ' or last_active .. ' ' .. status
+  return status, last_active, hidden ~= false, seen, told or ' '
+end
+
+-- Tells the watchers if what they may see has changed. Returns the status and the last active time.
+local function tell(user, names)
+  local status, last_active, is_hidden, seen, told = look_at(user, names)
+  local key = about(user)
+  if seen ~= told then
     redis.call('HSET', key, 'told', seen)
     send('u:' .. user, '', seen)
   end
-  if status == '' and not hidden then
+  if status == '' and not is_hidden then
     redis.call('EXPIRE', key, MEMORY)
   else
     redis.call('PERSIST', key)
   end
-  return status, last
+  return status, last_active
 end
 
 -- Tells all nodes whether a user is hidden. They say it again when Redis has lost it.

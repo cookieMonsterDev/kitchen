@@ -5,17 +5,19 @@ end
 
 -- Removes the messages of the history that are older than the TTL, which are at its start. `last` is the
 -- offset of the last message. Messages can be large, so this reads only a few to see their times.
+-- Returns the size of the message that was the oldest, or nothing without any.
 local function trim(history, last, ttl)
   local oldest = now() - ttl
   local function look(from)
     local entry = redis.call('XRANGE', history, from, '+', 'COUNT', 1)[1]
     if entry then
-      return tonumber(string.match(entry[1], '^%d+')), tonumber(entry[2][2]) > oldest
+      local offset = tonumber(string.match(entry[1], '^%d+'))
+      return offset, tonumber(entry[2][2]) > oldest, #entry[2][4]
     end
   end
-  local old, is_young = look('-')
+  local old, is_young, size = look('-')
   if not old or is_young then
-    return
+    return size
   end
   local young = last + 1
   while young - old > 1 do
@@ -28,6 +30,7 @@ local function trim(history, last, ttl)
     end
   end
   redis.call('XTRIM', history, 'MINID', id(young))
+  return size
 end
 
 -- The epoch and the offset of the channel, which are remembered for the TTL from now.
@@ -49,11 +52,13 @@ end
 -- many bytes they take in the reply to a client: about 40 more for each, for the offset and the names
 -- of the fields, as in `Publication::size`.
 -- Redis loads whole messages, and does nothing else meanwhile. So a batch has only as many as still fit
--- if they are as large as those before. Large ones can follow small ones, so it has at most 8, and a
--- read never loads more than 8 messages that it does not return.
-local function read(history, command, from, to, count, max_bytes)
-  local found, bytes, batch = {}, 0, 1
+-- if they are as large as those before. For the first one that is `size`, which `trim` returns. Large
+-- ones can follow small ones, so it has at most 8, and a read never loads more than 8 messages that it
+-- does not return.
+local function read(history, command, from, to, count, max_bytes, size)
+  local found, bytes = {}, 0
   count = count < 0 and math.huge or count
+  local batch = math.min(8, count, math.ceil(max_bytes / ((size or 0) + 40)))
   while count > 0 and bytes < max_bytes do
     local entries = redis.call(command, history, from, to, 'COUNT', batch)
     for _, entry in ipairs(entries) do

@@ -10,7 +10,7 @@ since = tonumber(since)
 if since and since_epoch ~= '' and since_epoch ~= epoch then
   return { epoch }
 end
-trim(history, offset, tonumber(history_ttl))
+local size = trim(history, offset, tonumber(history_ttl))
 -- Clients can ask for any position.
 since = since and math.min(since, offset + 1)
 local command, from, to = 'XRANGE', '-', '+'
@@ -19,4 +19,5 @@ if order == '1' then
 elseif since then
   from = id(since + 1)
 end
-return { epoch, offset, (read(history, command, from, to, tonumber(max_count), tonumber(max_bytes))) }
+max_count, max_bytes = tonumber(max_count), tonumber(max_bytes)
+return { epoch, offset, (read(history, command, from, to, max_count, max_bytes, size)) }
