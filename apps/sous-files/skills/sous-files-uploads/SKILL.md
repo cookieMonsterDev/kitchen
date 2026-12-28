@@ -15,7 +15,7 @@ metadata:
     user download the file.
   type: sub-skill
   library: 'sous-files'
-  library_version: '0.1.0'
+  library_version: '1.0.0'
 requires:
   - sous-files
 sources:
