@@ -149,6 +149,24 @@ async fn refuses_what_is_not_a_token() {
 }
 
 #[tokio::test]
+async fn refuses_claims_in_an_array() {
+    // Serde also reads an array into a struct, by the position of the fields.
+    for length in 0..=16 {
+        for place in 0..=length {
+            let mut claims = vec![Value::Null; length];
+            if let Some(claim) = claims.get_mut(place) {
+                *claim = json!("news");
+            }
+            let claims = Value::from(claims);
+            let result = admission(claims.clone()).await;
+            assert_eq!(result, Err(TokenError::Invalid), "{claims}");
+            let result = subscription(claims.clone()).await;
+            assert_eq!(result, Err(TokenError::Invalid), "{claims}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn without_a_key_no_token_is_valid() {
     let auth = Auth::new(TokenSettings::default()).unwrap();
     let token = token(&json!({"sub": "42", "channel": "news"}));
@@ -204,12 +222,20 @@ async fn tells_that_a_token_is_not_valid_now() {
         json!({"exp": now() - 5, "expire_at": now() + 1000}),
         // Not valid yet. The client can come back.
         json!({"nbf": now() + 60}),
+        // Also wrong in another way.
+        json!({"exp": 1, "sub": 42}),
     ] {
         let result = admission(claims.clone()).await;
         assert_eq!(result, Err(TokenError::Expired), "{claims}");
     }
-    let expired = json!({"channel": "news", "exp": now() - 5});
-    assert_eq!(subscription(expired).await, Err(TokenError::Expired));
+    for claims in [
+        json!({"channel": "news", "exp": now() - 5}),
+        json!({"channel": "news", "nbf": now() + 60}),
+        json!({"exp": now() - 5}),
+    ] {
+        let result = subscription(claims.clone()).await;
+        assert_eq!(result, Err(TokenError::Expired), "{claims}");
+    }
 }
 
 #[tokio::test]
@@ -335,6 +361,10 @@ async fn reads_what_a_subscription_gets() {
     endless["expire_at"] = json!(0);
     let token = subscription(endless).await.unwrap();
     assert_eq!(token.grant.expire_at, None);
+
+    let binary = json!({"channel": "news", "b64info": "AAE="});
+    let token = subscription(binary).await.unwrap();
+    assert_eq!(token.grant.info, vec![0, 1]);
 
     let token = subscription(json!({"channel": "news"})).await.unwrap();
     assert_eq!((token.user.as_str(), token.grant), ("", Grant::default()));

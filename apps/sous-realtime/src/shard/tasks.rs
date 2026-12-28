@@ -3,9 +3,10 @@
 use std::{mem, rc::Rc, sync::Arc, time::Duration};
 
 use futures_util::{StreamExt, stream};
+use uuid::Uuid;
 
 use super::{
-    Shard,
+    SessionId, Shard,
     commands::{Job, Task},
     connection::Connection,
 };
@@ -56,7 +57,19 @@ impl Shard {
                 connection.add_task(Task::Control(Arc::clone(control)));
             }
         };
-        if control.target.user.is_empty() {
+        let target = &control.target;
+        if let Some(session) = &target.session {
+            // It says where its connection is.
+            if let Ok(session) = session.parse::<SessionId>()
+                && session.shard == self.index
+                && let Some(connection) = connections.get(session.place)
+                && self.is_for(control, connection)
+            {
+                pass_on(connection);
+            }
+            return;
+        }
+        if target.user.is_empty() {
             // Anonymous connections have nothing by which they could be found faster.
             let all = connections.iter().map(|(_, connection)| connection);
             return all
@@ -64,7 +77,7 @@ impl Shard {
                 .for_each(pass_on);
         }
         let users = self.users.borrow();
-        let places = users.get(&*control.target.user).into_iter().flatten();
+        let places = users.get(&*target.user).into_iter().flatten();
         places
             .filter_map(|place| connections.get(*place))
             .filter(|connection| self.is_for(control, connection))
@@ -73,17 +86,18 @@ impl Shard {
 
     fn is_for(&self, control: &Control, connection: &Connection) -> bool {
         let target = &control.target;
+        if connection.identity.get().is_none() || connection.user_name() != target.user {
+            return false;
+        }
+        // Not a `String`, because an order can look at every connection of the shard.
+        let mut buffer = Uuid::encode_buffer();
+        let id = &*connection.id.hyphenated().encode_lower(&mut buffer);
         let session = || connection.session_id(self.index).map(|id| id.to_string());
         let stays = match &control.order {
-            Order::Disconnect { except, .. } => except.contains(&connection.id.to_string()),
+            Order::Disconnect { except, .. } => except.iter().any(|stays| stays == id),
             _ => false,
         };
-        connection.user_name() == target.user
-            && connection.identity.get().is_some()
-            && target
-                .client
-                .as_ref()
-                .is_none_or(|id| *id == connection.id.to_string())
+        target.client.as_ref().is_none_or(|client| client == id)
             && target
                 .session
                 .as_ref()
@@ -428,5 +442,241 @@ pub fn expiry(expire_at: Option<u64>, renewer: Renewer) -> Expiry {
         expires: true,
         // SDKs expect at least a second.
         ttl: u32::try_from(left.max(1)).unwrap_or(u32::MAX),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use bytes::Bytes;
+    use futures_util::future::AbortHandle;
+
+    use super::{
+        super::{
+            connection::{Identity, Link},
+            stream::Stream,
+        },
+        *,
+    };
+    use crate::{
+        backend::ClientHeaders,
+        frame::Wire,
+        node::{Target, testing},
+    };
+
+    /// Adds a connection that has a session, but of which nobody knows yet whose it is.
+    fn open(shard: &Shard) -> Rc<Connection> {
+        let mut connections = shard.connections.borrow_mut();
+        let entry = connections.vacant_entry();
+        let stream = Stream::new(Bytes::new(), AbortHandle::new_pair().0);
+        let connection = Rc::new(Connection::new(
+            Link::Stream(Box::new(stream)),
+            Wire::HttpStreamJson,
+            ClientHeaders::default(),
+            entry.key(),
+            1024,
+            Arc::clone(&shard.stats),
+        ));
+        entry.insert(Rc::clone(&connection));
+        connection
+    }
+
+    fn identify(shard: &Shard, connection: &Connection, user: &str) {
+        let user = (!user.is_empty()).then(|| shard.node.users.enter(user, None).unwrap());
+        if let Some(user) = &user {
+            let mut users = shard.users.borrow_mut();
+            let places = users.entry(Arc::clone(&user.name)).or_default();
+            places.push(connection.place);
+        }
+        let identity = Identity {
+            user,
+            info: RefCell::default(),
+            meta: RefCell::default(),
+            expire_at: Cell::default(),
+            renewer: Cell::new(Renewer::Nobody),
+        };
+        assert!(connection.identity.set(Box::new(identity)).is_ok());
+    }
+
+    fn connect(shard: &Shard, user: &str) -> Rc<Connection> {
+        let connection = open(shard);
+        identify(shard, &connection, user);
+        connection
+    }
+
+    fn session_of(shard: &Shard, connection: &Connection) -> String {
+        connection.session_id(shard.index).unwrap().to_string()
+    }
+
+    /// Whether an order waits for its turn in the connection.
+    fn has_order(connection: &Connection) -> bool {
+        let order = |task: &Task| matches!(task, Task::Control(_)).then_some(());
+        connection.find_task(order).is_some()
+    }
+
+    /// The numbers of the connections that an order to disconnect reaches. The first two of six are
+    /// anonymous, the next two are of the user `42`, and the last two of the user `43`.
+    fn reached(target: impl Fn(&Shard, &[Rc<Connection>]) -> (Target, Vec<String>)) -> Vec<usize> {
+        let (node, _inboxes) = testing::node("", 2);
+        let shard = Shard::new(node, 1);
+        let users = ["", "", "42", "42", "43", "43"];
+        let connections = users.map(|user| connect(&shard, user));
+        let (target, except) = target(&shard, &connections);
+        let reason = Disconnect::FORCED;
+        let order = Order::Disconnect { reason, except };
+        shard.control(&Arc::new(Control { target, order }));
+        let closed = (0..).zip(&connections);
+        let closed = closed.filter(|(_, connection)| !connection.is_open());
+        closed.map(|(number, _)| number).collect()
+    }
+
+    fn target(user: &str, client: Option<String>, session: Option<String>) -> Target {
+        Target {
+            user: user.to_owned(),
+            client,
+            session,
+        }
+    }
+
+    #[test]
+    fn an_order_reaches_the_connections_of_its_user() {
+        let of_user = |user| reached(|_, _| (target(user, None, None), Vec::new()));
+        assert_eq!(of_user(""), [0, 1]);
+        assert_eq!(of_user("42"), [2, 3]);
+        assert_eq!(of_user("44"), [0; 0]);
+    }
+
+    #[test]
+    fn an_order_for_a_client_needs_its_exact_id_and_its_user() {
+        let of_client = |user, number: usize, change: fn(String) -> String| {
+            reached(|_, connections| {
+                let id = change(connections[number].id.to_string());
+                (target(user, Some(id), None), Vec::new())
+            })
+        };
+        assert_eq!(of_client("", 1, |id| id), [1]);
+        assert_eq!(of_client("42", 2, |id| id), [2]);
+        assert_eq!(of_client("43", 2, |id| id), [0; 0]);
+        assert_eq!(of_client("", 2, |id| id), [0; 0]);
+        let changes: [fn(String) -> String; 5] = [
+            |id| id.replace('-', ""),
+            |id| format!("{{{id}}}"),
+            |id| format!("urn:uuid:{id}"),
+            |id| format!("{id} "),
+            |_| "c".to_owned(),
+        ];
+        for change in changes {
+            assert_eq!(of_client("42", 2, change), [0; 0]);
+        }
+    }
+
+    #[test]
+    fn an_order_for_a_session_needs_its_exact_name_and_its_user() {
+        let of_session = |user, number: usize, change: fn(String) -> String| {
+            reached(|shard, connections| {
+                let session = change(session_of(shard, &connections[number]));
+                (target(user, None, Some(session)), Vec::new())
+            })
+        };
+        assert_eq!(of_session("", 1, |session| session), [1]);
+        assert_eq!(of_session("42", 3, |session| session), [3]);
+        assert_eq!(of_session("43", 3, |session| session), [0; 0]);
+        assert_eq!(of_session("", 3, |session| session), [0; 0]);
+        let changes: [fn(String) -> String; 7] = [
+            // Another shard, the place of somebody else, and one that is free.
+            |session| session.replacen("1-3-", "0-3-", 1),
+            |session| session.replacen("1-3-", "1-2-", 1),
+            |session| session.replacen("1-3-", "1-99-", 1),
+            |session| session.replacen("1-3-", "01-3-", 1),
+            |session| format!("{session}a"),
+            |_| format!("1-3-{}", testing::id(1).simple()),
+            |_| "s".to_owned(),
+        ];
+        for change in changes {
+            assert_eq!(of_session("42", 3, change), [0; 0]);
+        }
+    }
+
+    #[test]
+    fn an_order_that_waits_for_its_turn_is_only_in_the_connection_of_its_session() {
+        let channel = "news".to_owned();
+        for order in [
+            Order::Unsubscribe { channel },
+            Order::Refresh(Extension::default()),
+        ] {
+            let (node, _inboxes) = testing::node("", 2);
+            let shard = Shard::new(node, 1);
+            let connections = ["42", "42", "42", ""].map(|user| connect(&shard, user));
+            let target = target("42", None, Some(session_of(&shard, &connections[1])));
+            shard.control(&Arc::new(Control { target, order }));
+            let reached = connections.map(|connection| has_order(&connection));
+            assert_eq!(reached, [false, true, false, false]);
+        }
+    }
+
+    #[test]
+    fn an_order_for_anonymous_users_spares_who_has_not_said_who_it_is() {
+        let (node, _inboxes) = testing::node("", 2);
+        let shard = Shard::new(node, 1);
+        let unknown = open(&shard);
+        let anonymous = connect(&shard, "");
+        let session = session_of(&shard, &unknown);
+        for session in [None, Some(session)] {
+            let target = target("", None, session);
+            let reason = Disconnect::FORCED;
+            let except = Vec::new();
+            let order = Order::Disconnect { reason, except };
+            shard.control(&Arc::new(Control { target, order }));
+            assert!(unknown.is_open());
+            assert!(!has_order(&unknown));
+        }
+        assert!(!anonymous.is_open());
+    }
+
+    #[test]
+    fn an_order_for_a_session_reaches_a_connection_that_is_entering() {
+        let (node, _inboxes) = testing::node("", 2);
+        let shard = Shard::new(node, 1);
+        let connection = open(&shard);
+        shard.entering.borrow_mut().insert(connection.place);
+        let target = target("42", None, Some(session_of(&shard, &connection)));
+        let reason = Disconnect::FORCED;
+        let except = Vec::new();
+        let order = Order::Disconnect { reason, except };
+        shard.control(&Arc::new(Control { target, order }));
+        // Nobody knows yet whether the order is for it.
+        assert!(connection.is_open());
+        assert_eq!(shard.is_to_go(&connection), None);
+        identify(&shard, &connection, "42");
+        assert_eq!(shard.is_to_go(&connection), Some(Disconnect::FORCED));
+    }
+
+    #[test]
+    fn an_order_needs_both_the_client_and_the_session() {
+        let of_both = |client: usize, session: usize| {
+            reached(|shard, connections| {
+                let client = connections[client].id.to_string();
+                let session = session_of(shard, &connections[session]);
+                let target = target("42", Some(client), Some(session));
+                (target, Vec::new())
+            })
+        };
+        assert_eq!(of_both(2, 2), [2]);
+        assert_eq!(of_both(2, 3), [0; 0]);
+    }
+
+    #[test]
+    fn excepted_connections_stay() {
+        let without = |numbers: &[usize]| {
+            reached(|_, connections| {
+                let ids = numbers.iter().map(|&number| connections[number].id);
+                let ids = ids.map(|id| id.to_string()).collect();
+                (target("42", None, None), ids)
+            })
+        };
+        assert_eq!(without(&[3]), [2]);
+        assert_eq!(without(&[4, 2, 3]), [0; 0]);
+        assert_eq!(without(&[0]), [2, 3]);
     }
 }
