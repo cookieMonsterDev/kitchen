@@ -36,7 +36,7 @@ case "${1:-}" in
 --redis | --valkey)
     export COMPOSE_PROFILES="${1#--}"
     shift
-    export TEST_NODES=2 TEST_REDIS_URL=redis://127.0.0.1:56379
+    export TEST_NODES=2 TEST_REDIS_URL=redis://127.0.0.1:31863
     TEST_REDIS_IMAGE="$($compose config --images)"
     export TEST_REDIS_IMAGE
     clean_up_at_the_end

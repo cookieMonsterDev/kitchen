@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use crate::support::{
-    CONTENT_MARKER, Client, Server, ServerConfig, seconds_from_now, serve, token, wait_until,
+    CONTENT_MARKER, Client, Server, ServerConfig, seconds_from_now, serve, start_what_ends_soon,
+    token, wait_until,
 };
 
 const NAMESPACES: &str = "[default]
@@ -87,6 +88,7 @@ async fn start_with(namespaces: &str, methods: &[&str], answers: Answers) -> (Se
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_few_questions_about_subscriptions_that_expire_go_out_at_once() {
     const COUNT: usize = 20;
+    const AT_ONCE: usize = 8;
     /// The numbers of questions that were answered, that wait now, and that waited at most.
     #[derive(Default)]
     struct Load {
@@ -96,32 +98,42 @@ async fn a_few_questions_about_subscriptions_that_expire_go_out_at_once() {
     }
     let load = Arc::new(Load::default());
     let of_backend = Arc::clone(&load);
-    let subscribe = async || Json(json!({ "result": { "expire_at": seconds_from_now(2) } }));
     let refresh = async move || {
         let waiting = of_backend.waiting.fetch_add(1, SeqCst) + 1;
         of_backend.most_waiting.fetch_max(waiting, SeqCst);
+        while of_backend.most_waiting.load(SeqCst) < AT_ONCE {
+            sleep(Duration::from_millis(5)).await;
+        }
+        // One more than allowed would come now.
         sleep(Duration::from_millis(50)).await;
         of_backend.waiting.fetch_sub(1, SeqCst);
         of_backend.answered.fetch_add(1, SeqCst);
         Json(json!({ "result": { "expire_at": seconds_from_now(100) } }))
     };
-    let router = Router::new()
-        .route("/subscribe", axum::routing::post(subscribe))
-        .route("/sub_refresh", axum::routing::post(refresh));
+    let router = Router::new().route("/", axum::routing::post(refresh));
     let backend = serve(router).await;
-    let endpoints = ["subscribe", "sub_refresh"]
-        .map(|method| format!("[{method}]\nurl = \"{backend}/{method}\"\ntimeout = \"5s\"\n"));
+    // Longer than the test waits, so that no question is given up and asked again.
+    let endpoint = format!("[sub_refresh]\nurl = \"{backend}\"\ntimeout = \"30s\"\n");
     let namespaces = "[default]
-        subscribe = \"backend\"
+        subscribe = \"everyone\"
         backend_renews_subscriptions = true";
     let config = ServerConfig::new().set("NAMESPACES", namespaces);
-    let server = config.set("BACKEND", endpoints.concat()).start().await;
-    let mut client = Client::connect(server.address()).await;
-    for number in 0..COUNT {
-        client.subscribe(&format!("news{number}")).await;
-    }
+    let server = config.set("BACKEND", endpoint).start().await;
+    // All in one command, so that they also expire together.
+    let mut client = start_what_ends_soon(async |expire_at| {
+        let subs = (0..COUNT).map(|number| {
+            let grant = json!({ "expire_at": expire_at });
+            (format!("news{number}"), grant)
+        });
+        let subs: serde_json::Map<_, _> = subs.collect();
+        let mut client = Client::open(server.address()).await;
+        let connect = json!({ "token": token(&json!({ "sub": "42", "subs": subs })) });
+        client.try_result("connect", connect).await?;
+        Ok(client)
+    })
+    .await;
     wait_until("all answered", async || load.answered.load(SeqCst) == COUNT).await;
-    assert_eq!(load.most_waiting.load(SeqCst), 8);
+    assert_eq!(load.most_waiting.load(SeqCst), AT_ONCE);
     client.subscribe("news").await;
 }
 
@@ -296,7 +308,8 @@ async fn what_was_allowed_for_a_time_has_to_start_again() {
     // This one got a token since, so it has time to bring the next one.
     let (mut with_token, _) = Client::connect_with(server.address(), connect()).await;
     with_token.subscribe("news").await;
-    let mut claims = json!({ "sub": "42", "exp": seconds_from_now(2) });
+    // Time for both requests, but over before the other client has to go.
+    let mut claims = json!({ "sub": "42", "exp": seconds_from_now(3) });
     let request = json!({ "token": token(&claims) });
     with_token.result("refresh", request).await;
     claims["channel"] = "news".into();

@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 /// The key of all tokens in the tests.
 pub const TOKEN_SECRET: &str = "e2e-token-secret-e2e-token-secret";
 
+/// The code of the error for a token that is over already.
+const TOKEN_EXPIRED: u64 = 109;
+
 /// A token with these claims.
 pub fn token(claims: &Value) -> String {
     let encode = |bytes: &[u8]| BASE64_URL_SAFE_NO_PAD.encode(bytes);
@@ -22,4 +25,19 @@ pub fn token(claims: &Value) -> String {
 pub fn seconds_from_now(seconds: i64) -> i64 {
     let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
     i64::try_from(now).unwrap() + seconds
+}
+
+/// Starts something with tokens that end at the time that `start` gets, which is soon. `start`
+/// returns the code of the error if the server refuses one. When a slow machine needed so long that
+/// the end came first, it gets more time.
+pub async fn start_what_ends_soon<T>(mut start: impl AsyncFnMut(i64) -> Result<T, u64>) -> T {
+    let mut seconds = 1;
+    loop {
+        let end = seconds_from_now(seconds);
+        match start(end).await {
+            Ok(started) => return started,
+            Err(TOKEN_EXPIRED) if end <= seconds_from_now(0) => seconds *= 2,
+            Err(code) => panic!("refused {seconds} s before the end: {code}"),
+        }
+    }
 }

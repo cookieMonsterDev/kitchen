@@ -26,7 +26,7 @@ pub use reader::{Event, Reader, publish_numbers};
 pub use redis::Redis;
 pub use server::{API_KEY, Server, ServerConfig, run_to_exit};
 pub use stream::StreamClient;
-pub use token::{TOKEN_SECRET, seconds_from_now, token};
+pub use token::{TOKEN_SECRET, seconds_from_now, start_what_ends_soon, token};
 pub use webhooks::{WebhookBackend, failure};
 
 /// Lets this process have as many connections as the system allows. The usual limit is close to
