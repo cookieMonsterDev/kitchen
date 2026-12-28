@@ -4,7 +4,9 @@ use futures_util::future::try_join_all;
 use kitchen_config::Secret;
 use sqlx::{
     Any, AnyConnection, AssertSqlSafe, Connection, Executor, Postgres, Row,
-    any::install_default_drivers, migrate::MigrateDatabase, pool::PoolConnection,
+    any::install_default_drivers,
+    migrate::{MigrateDatabase, Migrator},
+    pool::PoolConnection,
 };
 use tempfile::TempDir;
 use tokio::sync::OnceCell;
@@ -85,14 +87,13 @@ impl TestDatabase {
         Ok(store)
     }
 
-    /// Prepares the database like a version whose last migration is this one.
-    pub async fn migrate_to(&self, version: i64) {
+    /// Applies pending migrations from a custom migrator.
+    pub async fn prepare_with(&self, migrator: &Migrator) -> Result<(), StoreError> {
         // Otherwise done by the first store.
         install_default_drivers();
         self.is_created.get_or_init(|| self.create()).await;
-        let (engine, _) = Engine::of(&self.config).unwrap();
-        let (migrator, mut connection) = (engine.migrator(), self.connect().await);
-        migrator.run_to(version, &mut connection).await.unwrap();
+        let (engine, options) = Engine::of(&self.config)?;
+        engine.prepare_with(migrator, &options).await
     }
 
     /// A connection next to those of the nodes.

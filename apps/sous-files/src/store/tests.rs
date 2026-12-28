@@ -10,7 +10,10 @@ use std::{
 
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use jiff::Timestamp;
-use sqlx::{Connection, Executor};
+use sqlx::{
+    Connection, Executor, SqlSafeStr,
+    migrate::{Migration, MigrationType, Migrator},
+};
 use tokio::{runtime::Handle, task::block_in_place};
 
 use super::{
@@ -314,37 +317,70 @@ async fn opens_a_new_database_from_several_nodes_at_once() {
     }
 }
 
+fn migrator_with(engine: Engine, extra: &[(i64, &'static str)]) -> Migrator {
+    let mut migrations = engine.migrator().migrations.into_owned();
+    for &(version, sql) in extra {
+        migrations.push(Migration::new(
+            version,
+            format!("test_{version}").into(),
+            MigrationType::Simple,
+            sql.into_sql_str(),
+            false,
+        ));
+    }
+    let mut migrator = Migrator::with_migrations(migrations);
+    migrator.set_ignore_missing(true);
+    migrator
+}
+
 /// Each migration is committed on its own, so the next start goes on where this one failed.
 #[tokio::test]
 async fn keeps_the_migrations_before_one_that_fails() {
     let database = TestDatabase::new();
-    database.migrate_to(1).await;
+    let store = database.open().await;
+    let migrator = migrator_with(
+        store.engine,
+        &[
+            (2, "CREATE INDEX test_first ON events (id)"),
+            (3, "CREATE INDEX test_second ON events (id)"),
+        ],
+    );
     let mut connection = database.connect().await;
     // The third migration creates it.
-    let index = "CREATE INDEX events_api_key_queue ON events (id)";
+    let index = "CREATE INDEX test_second ON events (id)";
     connection.execute(index).await.unwrap();
-    let failed = database.try_open().await.err().unwrap();
+    let failed = database.prepare_with(&migrator).await.err().unwrap();
     assert!(matches!(failed, StoreError::Migration(_)), "{failed}");
     let applied = "SELECT version FROM _sqlx_migrations ORDER BY version";
     let applied = sqlx::query_scalar::<_, i64>(applied);
     assert_eq!(applied.fetch_all(&mut connection).await.unwrap(), [1, 2]);
 
-    let index = "DROP INDEX events_api_key_queue";
+    let index = "DROP INDEX test_second";
     connection.execute(index).await.unwrap();
-    let store = database.open().await;
+    database.prepare_with(&migrator).await.unwrap();
+    let applied = "SELECT version FROM _sqlx_migrations ORDER BY version";
+    let applied = sqlx::query_scalar::<_, i64>(applied);
+    assert_eq!(applied.fetch_all(&mut connection).await.unwrap(), [1, 2, 3]);
     create(&store, &new_upload("a.png")).await;
 }
 
-/// It holds `jobs`, which 0004 changes, and then needs `events`, which 0003 changes. In a common
-/// transaction, that is a deadlock.
+/// It holds `jobs`, which the third migration changes, and then needs `events`, which the second
+/// changes. In a common transaction, that is a deadlock.
 #[tokio::test]
 async fn migrates_next_to_a_request_that_reads_an_upload() {
     let database = TestDatabase::new();
-    database.migrate_to(2).await;
-    let mut reader = database.connect().await;
-    if reader.backend_name() != "PostgreSQL" {
+    let store = database.open().await;
+    if store.engine != Engine::Postgres {
         return;
     }
+    let migrator = migrator_with(
+        store.engine,
+        &[
+            (2, "ALTER TABLE events ADD COLUMN test_extra TEXT"),
+            (3, "ALTER TABLE jobs ADD COLUMN test_extra TEXT"),
+        ],
+    );
+    let mut reader = database.connect().await;
     let begin = Engine::Postgres.begin_read();
     let mut snapshot = reader.begin_with(begin).await.unwrap();
     snapshot.execute("SELECT id FROM jobs").await.unwrap();
@@ -358,9 +394,9 @@ async fn migrates_next_to_a_request_that_reads_an_upload() {
         snapshot.rollback().await.unwrap();
         events
     };
-    let (events, store) = tokio::join!(read, database.try_open());
+    let (events, migrated) = tokio::join!(read, database.prepare_with(&migrator));
     events.unwrap();
-    store.unwrap();
+    migrated.unwrap();
 }
 
 #[tokio::test]
@@ -1096,47 +1132,6 @@ async fn event_of_api_key(store: &Store, api_key_id: &str, key: &str) -> String 
     let completed = store.complete_upload(&lease, &file, vec![], events);
     assert!(completed.await.unwrap());
     upload.id
-}
-
-#[tokio::test]
-async fn finds_the_api_keys_of_events_from_an_older_version() {
-    let database = TestDatabase::new();
-    let store = database.open().await;
-    let delivered_id = event_of_api_key(&store, "web", "a.png").await;
-    let delivered = take_delivery(&store).await.unwrap();
-    assert!(store.record_delivered(&delivered.lease).await.unwrap());
-    event_of_api_key(&store, "web", "b.png").await;
-    let restore_schema = match store.engine {
-        Engine::Sqlite => {
-            "DROP TRIGGER event_is_recorded; DROP TRIGGER event_is_due; \
-             DROP INDEX events_api_key_queue; DROP INDEX events_list"
-        }
-        Engine::Postgres => "DROP FUNCTION set_event_api_key CASCADE",
-    };
-    store.close().await;
-    let mut connection = database.connect().await;
-    for change in [
-        restore_schema,
-        "ALTER TABLE events DROP COLUMN api_key_id",
-        "DELETE FROM _sqlx_migrations WHERE version = 3",
-    ] {
-        connection.execute(change).await.unwrap();
-    }
-
-    let store = database.open().await;
-    let [web, other] = [deliveries_of(&["web"]), deliveries_of(&["other"])];
-    let take = async |scope| store.take_deliveries(scope, 10, LEASE).await.unwrap().len();
-    assert_eq!((take(&other).await, take(&web).await), (0, 1));
-    let redelivered = store.redeliver("web", &delivered.item.event_id).await;
-    assert!(redelivered.unwrap().is_some());
-    assert_eq!((take(&other).await, take(&web).await), (0, 1));
-
-    // As an older node records it.
-    let insert = "INSERT INTO events (id, upload_id, type, payload, status, tries, due_at, \
-        created_at) VALUES ('evt_old', $1, 'upload.deleted', '{}', 'pending', 0, 1, 1)";
-    let inserted = sqlx::query(insert).bind(delivered_id);
-    inserted.execute(&mut connection).await.unwrap();
-    assert_eq!((take(&other).await, take(&web).await), (0, 1));
 }
 
 /// However many events wait for other webhooks.

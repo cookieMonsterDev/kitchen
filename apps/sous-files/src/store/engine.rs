@@ -97,11 +97,18 @@ impl Engine {
 
     /// Applies all pending migrations, while other nodes may be doing the same.
     pub async fn prepare(self, options: &AnyConnectOptions) -> Result<(), StoreError> {
-        let migrator = self.migrator();
+        self.prepare_with(&self.migrator(), options).await
+    }
+
+    pub(super) async fn prepare_with(
+        self,
+        migrator: &Migrator,
+        options: &AnyConnectOptions,
+    ) -> Result<(), StoreError> {
         let mut start = Instant::now();
         let mut is_wait_logged = false;
         loop {
-            match self.migrate(&migrator, options).await {
+            match self.migrate(migrator, options).await {
                 Ok(true) => return Ok(()),
                 Ok(false) => start = Instant::now(),
                 Err(StoreError::Database(error))
