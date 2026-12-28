@@ -37,7 +37,7 @@ const LIFETIME: Duration = Duration::from_secs(60);
 
 pub const SEAWEEDFS: Bucket = Bucket {
     alias: "seaweedfs",
-    public_endpoint: "http://127.0.0.1:58333",
+    public_endpoint: "http://127.0.0.1:31833",
     container_endpoint: "http://seaweedfs:8333",
     region: "us-east-1",
     access_key_id: "test-access",
@@ -46,7 +46,7 @@ pub const SEAWEEDFS: Bucket = Bucket {
 
 pub const GARAGE: Bucket = Bucket {
     alias: "garage",
-    public_endpoint: "http://127.0.0.1:53900",
+    public_endpoint: "http://127.0.0.1:31839",
     container_endpoint: "http://garage:3900",
     region: "garage",
     access_key_id: "GK000000000000000000000000",
@@ -55,7 +55,7 @@ pub const GARAGE: Bucket = Bucket {
 
 pub const AZURITE: Bucket = Bucket {
     alias: "azure",
-    public_endpoint: "http://127.0.0.1:50000/devstoreaccount1",
+    public_endpoint: "http://127.0.0.1:31810/devstoreaccount1",
     container_endpoint: "http://azurite:10000/devstoreaccount1",
     region: "",
     access_key_id: "devstoreaccount1",
