@@ -1,6 +1,6 @@
 ---
 title: Hosting
-description: Run sous-files on a server with or without Docker, keep its secrets in files, back it up and upgrade it.
+description: Run sous-files on a server with or without Docker, put a reverse proxy in front of it, back it up, upgrade it, and know what to do when something fails.
 order: 5
 ---
 
@@ -86,7 +86,7 @@ volumes:
   sous-files-data:
 ```
 
-- **Put a reverse proxy with TLS in front of it.** API keys and presigned URLs are in the requests.
+- **Put a [reverse proxy with TLS](#put-a-reverse-proxy-in-front-of-it) in front of it.** API keys and presigned URLs are in the requests.
 - **Keep the volume for `/data` on a local disk.** It has the database. SQLite's locks do not work on a network file system, and the file gets damaged.
 - **Leave the secret files readable.** Compose mounts them with their own permissions, and the image runs as the user `10001`. The folder keeps other users out.
 - **Write your [recipes](../processing/#turn-it-on) into `recipes.toml`,** or remove the three places that name them when nothing is processed.
@@ -135,13 +135,51 @@ Environment=SOUS_FILES_WEBHOOK_SECRETS_FILE=%d/webhook
 Environment=SOUS_FILES_BUCKETS_FILE=%d/buckets
 Environment=SOUS_FILES_API_KEYS_FILE=%d/api-keys
 Restart=always
+RestartSec=5
 TimeoutStopSec=45
 
 [Install]
 WantedBy=multi-user.target
 ```
 
-For recipes, add `recipes.toml` in the same way, with one more `LoadCredential` and `SOUS_FILES_RECIPES_FILE`. Start the service with `sudo systemctl enable --now sous-files`. The reverse proxy with TLS and the local disk are as important as with Docker.
+For recipes, add `recipes.toml` in the same way, with one more `LoadCredential` and `SOUS_FILES_RECIPES_FILE`. Start the service with `sudo systemctl enable --now sous-files`. `RestartSec=5` keeps systemd trying while a node cannot start, for example because its database is down. By default, it gives up after 5 starts in 10 seconds. The reverse proxy with TLS and the local disk are as important as with Docker.
+
+## Put a reverse proxy in front of it
+
+This example is for [nginx](https://nginx.org) on the machine of the node. [Configuration](../../reference/configuration/#network) says why a node needs each part:
+
+```nginx
+# /etc/nginx/conf.d/sous-files.conf
+limit_conn_zone $binary_remote_addr zone=clients:10m;
+
+upstream sous_files {
+    server 127.0.0.1:8080;
+    keepalive 32;
+    keepalive_timeout 60s;
+}
+
+server {
+    listen 443 ssl;
+    server_name files.example.com;
+    ssl_certificate /etc/letsencrypt/live/files.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/files.example.com/privkey.pem;
+
+    limit_conn clients 100;
+    limit_conn_status 429;
+
+    location / {
+        proxy_pass http://sous_files;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_request_buffering on;
+    }
+}
+```
+
+- **`keepalive_timeout`** must stay below the 75 seconds after which a node closes idle connections itself.
+- **`limit_conn`** allows each address 100 open requests. More get `429` with a web page instead of the usual [JSON](../../reference/api/#errors). Your backend is one address too, so raise the number if it needs more. Behind another proxy, all clients share its address. nginx can [take theirs from a header](https://nginx.org/en/docs/http/ngx_http_realip_module.html), but let it accept that only from the addresses of this proxy.
+- **`proxy_request_buffering`** keeps slow clients from holding connections to the node.
+- **The access log** has the URL of every request, also with a [token of bucket events](../bucket-events/) in the query. If your provider can send it only there, add a `location` for `/v1/bucket-events/` with the same `proxy_` lines and `access_log off`. The error log still has the URL of requests that fail.
 
 ## Run several nodes
 
@@ -221,3 +259,18 @@ Change the version in the Compose file, or build your image again, and run `dock
 - **Webhook:** see [Rotate the secret](../webhooks/#rotate-the-secret).
 - **API key:** see [API keys](../../reference/configuration/#api-keys).
 - **Bucket:** configure the new credentials and restart. URLs signed with the old ones work until you delete those credentials.
+
+## When something fails
+
+Nodes repeat what failed, and go on by themselves when the cause is gone. Do not restart them: while the database is down or a disk is full, a node that starts can stop with an error. Clients that get `503` [send the same request again](../../reference/api/#repeat-a-request-safely).
+
+- **`/health/ready`** only tests whether a node can read its database, so it can stay `200` in every case but the first. [Metrics and logs](../telemetry/#work-that-waits) show the others.
+- **Jobs** that cannot run wait as `pending`, and are tried at least every 15 minutes. After 24 hours they fail with [`unavailable`](../processing/#failures), and you have to [retry](../../reference/api/#retry-a-job) them.
+
+| What fails | What the nodes do | What clients see | What to do |
+| --- | --- | --- | --- |
+| The PostgreSQL server | Keep running, but are not ready. `/health/live` stays `200`. A node that [starts meanwhile](../../reference/configuration/#postgresql) stops | `503` with `Retry-After` | Repair the database. Let Docker or systemd start stopped nodes again |
+| The disk of the SQLite file is full | Store nothing new, so checks, jobs and webhooks wait | Uploads can be read, and files downloaded. New uploads and other changes get `503` | Free some space, but keep `sous-files.db-wal` and `sous-files.db-shm`. They are part of the database |
+| The bucket | Repeat checks and [deletions](../../reference/api/#delete-an-upload) at least every 15 minutes. Jobs wait | New uploads get `503`. Files cannot be sent or downloaded, and waiting uploads stay `pending` | Repair the bucket. An upload whose file is still missing after its [grace period](../../reference/configuration/) then becomes `expired`, and the client needs a new one |
+| The webhook endpoint | Try each event for [about 3 days](../webhooks/#retries), and then mark it as `failed` | Nothing. Uploads still complete | Repair the endpoint. The next try can be 6 hours away. [Redeliver](../../reference/api/#redeliver-an-event) events that are `failed`, or that you need sooner |
+| The disk for [temporary files](../processing/#temporary-disk) is full | Jobs wait | Uploads still complete | Free some space |
