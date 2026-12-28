@@ -146,7 +146,7 @@ pub struct Upload {
 impl Upload {
     /// How the keys of all files start that jobs store.
     pub fn outputs_prefix(&self) -> String {
-        format!("{}.outputs/", self.key)
+        outputs_prefix(&self.key)
     }
 
     /// Whether it was deleted while it waited for its file.
@@ -181,6 +181,11 @@ impl From<NewUpload> for Upload {
             deleted_at: None,
         }
     }
+}
+
+/// How the keys of all files start that jobs store for the file at `key`.
+pub fn outputs_prefix(key: &str) -> String {
+    format!("{key}.outputs/")
 }
 
 /// How the file of an upload is sent in parts.

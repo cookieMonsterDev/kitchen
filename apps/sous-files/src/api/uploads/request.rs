@@ -5,8 +5,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     api::error::ApiError,
     content_type,
-    model::Metadata,
-    recipes::{NO_RECIPE, Recipes},
+    model::{Metadata, NewJob},
+    recipes::{NO_RECIPE, Recipe, Recipes},
     storage::is_sha256,
 };
 
@@ -50,17 +50,7 @@ pub struct CreateRequest {
 impl CreateRequest {
     /// Checks everything that does not depend on the configuration.
     pub fn validate(&self) -> Result<(), ApiError> {
-        if !is_valid_key(&self.key) {
-            return Err(ApiError::invalid_request(format!(
-                "key must have 1 to {MAX_KEY_BYTES} bytes, no control characters, no \\, and \
-                 no segment that is empty, . or .., or ends in .outputs",
-            )));
-        }
-        if !is_content_type(&self.content_type) {
-            return Err(ApiError::invalid_request(
-                "content_type must look like image/png",
-            ));
-        }
+        validate_file(&self.key, Some(&self.content_type))?;
         // Not every provider accepts an empty part.
         if self.multipart && self.size == 0 {
             return Err(ApiError::invalid_request(
@@ -72,41 +62,91 @@ impl CreateRequest {
                 "checksum_sha256 must be the 32 bytes of a SHA-256 in base64",
             ));
         }
-        check_name("owner", Some(&self.owner))?;
-        check_name("external_id", self.external_id.as_deref())?;
-        if to_json(&self.metadata).len() > MAX_METADATA_BYTES {
-            return Err(ApiError::invalid_request(
-                "metadata must have at most 8192 bytes as JSON",
-            ));
-        }
-        Ok(())
+        validate_record(&self.owner, self.external_id.as_deref(), &self.metadata)
     }
 
     /// Returns the name of the recipe to run, or `None` for no processing.
     pub fn resolve_recipe(&self, recipes: &Recipes) -> Result<Option<String>, ApiError> {
-        let recipe = match self.recipe.as_deref() {
-            None => recipes.matching(&self.content_type),
-            Some(NO_RECIPE) => None,
-            Some(name) => {
-                let recipe = recipes.named(name).ok_or_else(|| {
-                    ApiError::unprocessable("unknown_recipe", "no recipe has this name")
-                })?;
-                if !recipe.supports(&self.content_type) {
-                    return Err(ApiError::unprocessable(
-                        "recipe_not_applicable",
-                        "the recipe does not support the content_type",
-                    ));
-                }
-                Some(recipe)
-            }
-        };
+        let recipe = resolve_recipe(self.recipe.as_deref(), &self.content_type, recipes)?;
+        if recipe.is_some_and(|recipe| !recipe.supports(&self.content_type)) {
+            return Err(recipe_not_applicable());
+        }
         Ok(recipe.map(|recipe| recipe.name.clone()))
     }
 
-    /// Identifies the request, whatever the order and spacing of its JSON.
     pub fn hash(&self) -> String {
-        hex::encode(Sha256::digest(to_json(self)))
+        hash(self)
     }
+}
+
+/// The recipe that a request names, or without a name the one that matches the content type.
+pub fn resolve_recipe<'a>(
+    name: Option<&str>,
+    content_type: &str,
+    recipes: &'a Recipes,
+) -> Result<Option<&'a Recipe>, ApiError> {
+    match name {
+        None => Ok(recipes.matching(content_type)),
+        Some(NO_RECIPE) => Ok(None),
+        Some(name) => named_recipe(name, recipes).map(Some),
+    }
+}
+
+pub fn named_recipe<'a>(name: &str, recipes: &'a Recipes) -> Result<&'a Recipe, ApiError> {
+    recipes
+        .named(name)
+        .ok_or_else(|| ApiError::unprocessable("unknown_recipe", "no recipe has this name"))
+}
+
+/// The jobs of the recipe for a file that is there already.
+pub fn new_jobs(recipe: &Recipe, content_type: &str) -> Result<Vec<NewJob>, ApiError> {
+    recipe
+        .new_jobs(content_type)
+        .ok_or_else(recipe_not_applicable)
+}
+
+fn recipe_not_applicable() -> ApiError {
+    ApiError::unprocessable(
+        "recipe_not_applicable",
+        "the recipe does not support the content_type",
+    )
+}
+
+/// Identifies a request, whatever the order and spacing of its JSON.
+pub fn hash(request: &impl Serialize) -> String {
+    hex::encode(Sha256::digest(to_json(request)))
+}
+
+/// Checks the fields that say where a file is and what it holds.
+pub fn validate_file(key: &str, content_type: Option<&str>) -> Result<(), ApiError> {
+    if !is_valid_key(key) {
+        return Err(ApiError::invalid_request(format!(
+            "key must have 1 to {MAX_KEY_BYTES} bytes, no control characters, no \\, and \
+             no segment that is empty, . or .., or ends in .outputs",
+        )));
+    }
+    if !content_type.is_none_or(is_content_type) {
+        return Err(ApiError::invalid_request(
+            "content_type must look like image/png",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the fields that describe the file for the caller. Limits count uploads by `owner`.
+pub fn validate_record(
+    owner: &str,
+    external_id: Option<&str>,
+    metadata: &Metadata,
+) -> Result<(), ApiError> {
+    check_name("owner", Some(owner))?;
+    check_name("external_id", external_id)?;
+    if to_json(metadata).len() > MAX_METADATA_BYTES {
+        return Err(ApiError::invalid_request(
+            "metadata must have at most 8192 bytes as JSON",
+        ));
+    }
+    Ok(())
 }
 
 pub fn idempotency_key(headers: &HeaderMap) -> Result<String, ApiError> {

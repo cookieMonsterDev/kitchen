@@ -144,7 +144,7 @@ key_prefixes = ["users/"]
 
 Only the hash is configured, so a leaked configuration does not reveal the secret. The hash is fast to compute, so the secret must be random rather than chosen. The hosting guide has the [commands](../../guides/hosting/#create-the-secrets) for both.
 
-To replace a secret without an interruption, add a second API key, with its secret in another file and the same `webhook`, and move your backend to it. Uploads belong to the API key that created them, so keep the old one until its uploads have ended and [their events are delivered](../../guides/webhooks/#change-the-configuration). If the secret leaked, replace the hash of the same API key instead, and restart all nodes. An API key that loses a bucket or a prefix can create no more uploads there, but can still read, check, retry, redeliver and delete its old ones. It gets no more [download URLs](../api/#download-a-file) for them.
+To replace a secret without an interruption, add a second API key, with its secret in another file and the same `webhook`, and move your backend to it. Uploads belong to the API key that created them, so keep the old one until its uploads have ended and [their events are delivered](../../guides/webhooks/#change-the-configuration). If the secret leaked, replace the hash of the same API key instead, and restart all nodes. An API key that loses a bucket or a prefix can create no more uploads there, but can still read, check, retry, redeliver and delete its old ones. It gets no more [download URLs](../api/#download-a-file) for them, and can no longer [process](../api/#process-a-file-again) them.
 
 ## Webhooks
 

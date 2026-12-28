@@ -25,7 +25,7 @@ use crate::{
     worker::{self, LeaseKeeper, Shutdown},
 };
 
-pub use payload::{file_ready, job_events, upload_event};
+pub use payload::{completion_events, job_events, upload_event};
 
 /// Covers a whole try, from connecting to the end of the answer.
 const TRY_TIMEOUT: Duration = Duration::from_secs(15);

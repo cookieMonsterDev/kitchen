@@ -9,7 +9,7 @@ use axum::{
 use serde_json::json;
 use tracing::warn;
 
-use crate::{storage::StorageError, store::StoreError};
+use crate::{model::Rejection, storage::StorageError, store::StoreError};
 
 const UNAVAILABLE_RETRY_AFTER: Duration = Duration::from_secs(1);
 
@@ -17,7 +17,7 @@ const UNAVAILABLE_RETRY_AFTER: Duration = Duration::from_secs(1);
 #[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
-    code: &'static str,
+    code: Cow<'static, str>,
     message: Cow<'static, str>,
     retry_after: Option<Duration>,
 }
@@ -25,13 +25,13 @@ pub struct ApiError {
 impl ApiError {
     fn new(
         status: StatusCode,
-        code: &'static str,
+        code: impl Into<Cow<'static, str>>,
         message: impl Into<Cow<'static, str>>,
         retry_after: Option<Duration>,
     ) -> Self {
         Self {
             status,
-            code,
+            code: code.into(),
             message: message.into(),
             retry_after,
         }
@@ -135,6 +135,13 @@ impl From<StorageError> for ApiError {
     fn from(error: StorageError) -> Self {
         warn!(%error, "a request failed");
         Self::unavailable("the bucket is unavailable")
+    }
+}
+
+/// For a file that was checked during the request.
+impl From<Rejection> for ApiError {
+    fn from(Rejection { code, message }: Rejection) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, code, message, None)
     }
 }
 

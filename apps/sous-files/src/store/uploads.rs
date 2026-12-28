@@ -1,11 +1,15 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     time::Duration,
 };
 
 use jiff::Timestamp;
 use serde_json::Value;
-use sqlx::{AnyConnection, AssertSqlSafe, Connection, Row, any::AnyRow};
+use sqlx::{
+    Any, AnyConnection, AssertSqlSafe, Connection, Row,
+    any::{AnyArguments, AnyRow},
+    query::Query,
+};
 use uuid::Uuid;
 
 use super::{
@@ -14,6 +18,7 @@ use super::{
     jobs::{insert_jobs, jobs_of},
     placeholders,
     row::{decode, json, number, optional_json, optional_timestamp, timestamp, to_json},
+    wake::classes,
 };
 use crate::model::{
     Event, File, Job, Media, NewEvent, NewJob, NewUpload, Rejection, Upload, UploadStatus,
@@ -22,6 +27,11 @@ use crate::model::{
 pub(super) const COLUMNS: &str = "id, bucket, key, content_type, size, \
     checksum_sha256, owner, external_id, recipe, metadata, multipart, traceparent, status, \
     created_at, expires_at, checks_end_at, tries, file, rejection, finished_at, deleted_at";
+
+/// What every new upload has.
+pub(super) const NEW_COLUMNS: &str = "id, api_key_id, idempotency_key, request_hash, bucket, \
+    key, content_type, size, checksum_sha256, owner, external_id, recipe, metadata, multipart, \
+    traceparent, created_at, expires_at, checks_end_at";
 
 /// Asks for a check now, at `$1`. The lease of a running check stays; it ends with another
 /// check.
@@ -39,6 +49,11 @@ pub(super) const DUE_CHECKS: &str = "SELECT id FROM ( \
             WHERE bucket = $1 AND check_requested = 0 AND due_at <= $2 \
             ORDER BY due_at LIMIT $4) AS scheduled) AS due \
     ORDER BY check_requested DESC, due_at LIMIT $3";
+
+/// Whether the upload that holds a key gives it up to a new one: it expired, or its file was rejected
+/// and nothing is left to do about it.
+pub(super) const GIVES_UP_KEY: &str = "(status = 'expired' \
+    OR (status = 'rejected' AND deletes_file = 0 AND lease_token IS NULL))";
 
 /// Most keys that one stored file can stand for, when its event does not say how it is encoded.
 pub const MAX_KEYS_OF_FILE: usize = 4;
@@ -408,7 +423,7 @@ impl Store {
             jobs,
             events,
         } = end;
-        let job_classes: HashSet<_> = jobs.iter().map(|job| job.class).collect();
+        let job_classes = classes(&jobs);
         let input = (lease.clone(), json, jobs, events);
         let ended = self
             .writer
@@ -453,10 +468,7 @@ impl Store {
         let Some((bucket, check_requested, api_key_id)) = ended else {
             return Ok(false);
         };
-        for class in job_classes {
-            let bucket = bucket.clone();
-            self.wake(&Worker::Jobs { bucket, class });
-        }
+        self.wake_jobs(&bucket, job_classes);
         if let Some(api_key_id) = api_key_id {
             self.wake_deliveries(&api_key_id);
         }
@@ -492,23 +504,36 @@ async fn create_upload(
     if !fits_limits(connection, upload, limits).await? {
         return Ok(CreateOutcome::TooManyWaiting);
     }
-    let released = sqlx::query(
-        "UPDATE uploads SET holds_key = 0, due_at = NULL, lease_token = NULL \
-         WHERE bucket = $1 AND key = $2 AND holds_key = 1 AND (status = 'expired' \
-         OR (status = 'rejected' AND deletes_file = 0 AND lease_token IS NULL))",
-    )
-    .bind(&upload.bucket)
-    .bind(&upload.key)
-    .execute(&mut *connection)
-    .await?;
-    let is_free = released.rows_affected() > 0;
+    let released = release_key(connection, upload, GIVES_UP_KEY).await?;
     Ok(
-        if is_free && insert_upload(connection, upload, limits).await? {
+        if released.is_some() && insert_upload(connection, upload, limits).await? {
             created()
         } else {
             CreateOutcome::KeyTaken
         },
     )
+}
+
+/// Takes the key of the new upload from the one that holds it, if `condition` is true for that one,
+/// which deletes nothing at the key from then on. Returns the `checks_end_at` of that upload, or
+/// `None` if the key stays with it.
+pub(super) async fn release_key(
+    connection: &mut AnyConnection,
+    upload: &NewUpload,
+    condition: &str,
+) -> sqlx::Result<Option<Timestamp>> {
+    let query = format!(
+        "UPDATE uploads SET holds_key = 0, due_at = NULL, lease_token = NULL \
+         WHERE bucket = $1 AND key = $2 AND holds_key = 1 AND {condition} \
+         RETURNING checks_end_at"
+    );
+    sqlx::query(AssertSqlSafe(query))
+        .bind(&upload.bucket)
+        .bind(&upload.key)
+        .fetch_optional(connection)
+        .await?
+        .map(|row| timestamp(&row, "checks_end_at"))
+        .transpose()
 }
 
 async fn fits_limits(
@@ -537,46 +562,53 @@ async fn insert_upload(
     upload: &NewUpload,
     limits: WaitingLimits,
 ) -> sqlx::Result<bool> {
-    let inserted = sqlx::query(
-        "INSERT INTO uploads (id, api_key_id, idempotency_key, request_hash, bucket, \
-         key, content_type, size, checksum_sha256, owner, external_id, recipe, metadata, \
-         multipart, traceparent, created_at, expires_at, checks_end_at, due_at, status, holds_key, \
-         check_requested, deletes_file) \
+    let query = format!(
+        "INSERT INTO uploads ({NEW_COLUMNS}, due_at, status, holds_key, check_requested, \
+         deletes_file) \
          SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
          $19, 'pending', 1, 0, 0 \
          WHERE COALESCE((SELECT uploads FROM waiting_uploads \
              WHERE api_key_id = $2 AND owner = ''), 0) < $20 \
          AND COALESCE((SELECT uploads FROM waiting_uploads \
              WHERE api_key_id = $2 AND owner = $10), 0) < $21 \
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(&upload.id)
-    .bind(&upload.api_key_id)
-    .bind(&upload.idempotency_key)
-    .bind(&upload.request_hash)
-    .bind(&upload.bucket)
-    .bind(&upload.key)
-    .bind(&upload.content_type)
-    .bind(upload.size as i64)
-    .bind(&upload.checksum_sha256)
-    .bind(&upload.owner)
-    .bind(&upload.external_id)
-    .bind(&upload.recipe)
-    .bind(to_json(&upload.metadata))
-    .bind(upload.multipart.as_ref().map(to_json))
-    .bind(&upload.traceparent)
-    .bind(upload.created_at.as_millisecond())
-    .bind(upload.expires_at.as_millisecond())
-    .bind(upload.checks_end_at.as_millisecond())
-    .bind(upload.first_check_at.as_millisecond())
-    .bind(i64::from(limits.per_api_key))
-    .bind(i64::from(limits.per_owner))
-    .execute(connection)
-    .await?;
+         ON CONFLICT DO NOTHING"
+    );
+    let inserted = bind_new_columns(sqlx::query(AssertSqlSafe(query)), upload)
+        .bind(upload.first_check_at.as_millisecond())
+        .bind(i64::from(limits.per_api_key))
+        .bind(i64::from(limits.per_owner))
+        .execute(connection)
+        .await?;
     Ok(inserted.rows_affected() == 1)
 }
 
-async fn find_repeated_request(
+/// Binds the values of [`NEW_COLUMNS`], which are `$1` to `$18`.
+pub(super) fn bind_new_columns<'q>(
+    query: Query<'q, Any, AnyArguments>,
+    upload: &'q NewUpload,
+) -> Query<'q, Any, AnyArguments> {
+    query
+        .bind(&upload.id)
+        .bind(&upload.api_key_id)
+        .bind(&upload.idempotency_key)
+        .bind(&upload.request_hash)
+        .bind(&upload.bucket)
+        .bind(&upload.key)
+        .bind(&upload.content_type)
+        .bind(upload.size as i64)
+        .bind(&upload.checksum_sha256)
+        .bind(&upload.owner)
+        .bind(&upload.external_id)
+        .bind(&upload.recipe)
+        .bind(to_json(&upload.metadata))
+        .bind(upload.multipart.as_ref().map(to_json))
+        .bind(&upload.traceparent)
+        .bind(upload.created_at.as_millisecond())
+        .bind(upload.expires_at.as_millisecond())
+        .bind(upload.checks_end_at.as_millisecond())
+}
+
+pub(super) async fn find_repeated_request(
     connection: &mut AnyConnection,
     api_key_id: &str,
     idempotency_key: &str,

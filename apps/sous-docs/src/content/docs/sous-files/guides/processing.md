@@ -71,7 +71,7 @@ An upload gets its recipe when it is created:
 
 A pattern stands only for the types in the [table below](#conversions). `image/*` therefore does not match SVG, and such an upload completes without processing.
 
-The jobs are created when the upload completes, from the recipe as it is configured then. Later changes do not affect them. While a recipe is missing from the configuration, the uploads that need it do not complete, so keep it until they have ended.
+The jobs are created when the upload completes, from the recipe as it is configured then. Later changes do not affect them, but you can [process the file again](#process-files-again). While a recipe is missing from the configuration, the uploads that need it do not complete, so keep it until they have ended.
 
 A node refuses to start when a recipe asks for something that cannot work, for example a `match` that fits no supported type, or a video made from a photo.
 
@@ -247,6 +247,24 @@ Only the playlists of a stream are in `outputs`, because an hour in three resolu
 - [Deleting the upload](../../reference/api/#delete-an-upload) deletes the original and everything under `<key>.outputs/`. If you delete files in the bucket yourself, delete both. After a `probe` there is only the original.
 - After a failed job, some of its files may be in the bucket. Use only those listed in `outputs`.
 
+## Process files again
+
+After you have changed a recipe or added one, the files that you already have keep their old outputs until you ask for new ones:
+
+- **A completed upload:** [`POST /v1/uploads/{id}/process`](../../reference/api/#process-a-file-again) runs a recipe on its file, without a new upload. [List the uploads](../../reference/api/#list-uploads-jobs-and-events) of a bucket, or the jobs that failed, to find the IDs, and skip uploads with a `deleted_at` or with a `content_type` that the recipe does not support.
+- **A file that sous-files does not know:** [`POST /v1/uploads/import`](../../reference/api/#import-a-file) creates an upload for a file in one of your buckets and runs a recipe on it. The file itself is never changed.
+
+Change the recipes and restart every node before you send the first request. A node that still has the old recipe would create the jobs of that one.
+
+The new outputs replace the old ones under the same keys, so your URLs stay the same. This has consequences:
+
+- **A CDN or a browser may show the old file** for as long as it is cached. Clear the cache of the CDN when `file.ready` arrives, or add something that changes to the URLs in your app, such as `?v=2`. If you need the old and the new files side by side, give the job another name.
+- **While the job runs, old and new files can be mixed,** because each one is replaced when it is made. For a stream this can disturb a player that has already started.
+- **Stale outputs, which the job no longer makes, stay in the bucket,** for example those of a size that you removed or of another format. They are no longer in `outputs` and get no [download URL](../../reference/api/#download-a-file), but a URL of your own still finds them. [Deleting the upload](../../reference/api/#delete-an-upload) deletes them too.
+- **If the new job fails,** the upload has no `outputs` for this name, although old files may still be there. [Retry](../../reference/api/#retry-a-job) it, or process the file again.
+
+The jobs of many files wait in the same queue as those of new uploads, in the order in which you asked for them. To keep new uploads fast, process old files in small groups, and send the next one when `file.ready` has arrived for the last.
+
 ## Failures
 
 A failed attempt is repeated after 10 seconds and then after a minute. After the third one the job fails. These failures are final at once: `invalid_file`, `limit_exceeded`, `missing_track` and `file_changed`.
@@ -254,9 +272,9 @@ A failed attempt is repeated after 10 seconds and then after a minute. After the
 | `error.code` | Meaning | What to do |
 | --- | --- | --- |
 | `invalid_file` | The file is damaged, is not what its content type says, or has a codec that is [not supported](#codecs) | Upload another file |
-| `limit_exceeded` | The file is beyond a [limit](#limits), or the picture is longer than the [format](#images) can be. `message` says which | For a limit, raise it and retry. For a side that is too long, change the recipe and upload the file under a new key |
-| `missing_track` | The job needs a picture or sound, and the file has none | Use another recipe for such files |
-| `file_changed` | The verified file was replaced, archived or deleted | Upload it again under a new key |
+| `limit_exceeded` | The file is beyond a [limit](#limits), or the picture is longer than the [format](#images) can be. `message` says which | For a limit, raise it and retry. For a side that is too long, change the recipe and [process the file again](#process-files-again) |
+| `missing_track` | The job needs a picture or sound, and the file has none | [Run another recipe](#process-files-again) on such files |
+| `file_changed` | The verified file was replaced, archived or deleted | Upload it again under a new key, or restore the archived file and [retry](../../reference/api/#retry-a-job) the job |
 | `conversion_failed` | ffmpeg failed, took too long or ran out of memory, three times | Retry. If it fails again, look at the [limits](#limits) |
 | `interrupted` | The node stopped during the last of the three attempts, for example because it ran out of memory | Look at the logs of the nodes before you retry |
 | `unavailable` | The bucket, the temporary disk or ffmpeg did not work for 24 hours | Solve the cause, then retry |
@@ -278,7 +296,7 @@ When many jobs failed for one cause, such as a limit that was too low, solve it 
 - **Threads** are not. A large HEIC image needs about 200, so do not limit the container to fewer than 256 for each image job, for example with `--pids-limit`.
 - **Jobs at the same time** are limited for each node, separately for those that make images and those that make video or audio. A poster therefore never waits for an hour of encoding.
 - **A `probe`** runs next to the jobs that make images, with their memory and time. For a video or audio file it has the limits of a conversion for pixels, duration and frame rate, such as `SOUS_FILES_MAX_VIDEO_PIXELS`.
-- **Jobs of one owner** are not limited. Those of a bucket run in the order in which their files completed, and the [limits for waiting uploads](../../reference/configuration/#api-keys) do not count them. One owner with many long videos therefore delays the videos of all others. If you do not know your users, limit in your backend how much each of them may send.
+- **Jobs of one owner** are not limited. Those of a bucket run in the order in which they were created, and the [limits for waiting uploads](../../reference/configuration/#api-keys) do not count them. One owner with many long videos therefore delays the videos of all others. If you do not know your users, limit in your backend how much each of them may send.
 - **Memory of the machine:** ffmpeg can use up to `SOUS_FILES_IMAGE_JOBS` times `SOUS_FILES_IMAGE_MEMORY_BYTES` plus `SOUS_FILES_VIDEO_JOBS` times `SOUS_FILES_VIDEO_MEMORY_BYTES`, in addition to the memory of the node itself. With the defaults that is 12 GiB, but only while it converts two images of 50 megapixels and a 4K video at once. If your machine has less, lower one of the limits: a node that runs out of memory is stopped by the system.
 
 ### What a video needs

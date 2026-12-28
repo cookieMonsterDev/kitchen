@@ -3,9 +3,14 @@
 use reqwest::{Method, StatusCode};
 use serde_json::json;
 
-use crate::support::{
-    Answer, COMPLETION_EVENTS, Database, GARAGE, Reply, SEAWEEDFS, ServerConfig, WEBHOOK_SECRET,
-    WebhookReceiver, send_file, start_server, text, unique_key, upload_request,
+use crate::{
+    fixtures::TRANSPARENT_PNG,
+    processing::THUMBNAIL,
+    support::{
+        Answer, COMPLETION_EVENTS, Database, GARAGE, JOB_EVENTS, Reply, SEAWEEDFS, ServerConfig,
+        WEBHOOK_SECRET, WebhookReceiver, is_image_tested, send_file, start_server, text,
+        unique_key, upload_request,
+    },
 };
 
 const FILE: &[u8] = b"hello";
@@ -169,6 +174,51 @@ async fn sends_each_service_only_its_own_events() {
             assert_eq!(receiver.received().len(), COMPLETION_EVENTS.len());
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs compose.test.yaml"]
+async fn sends_the_events_of_an_import_and_a_later_run_to_the_webhook_of_its_api_key() {
+    let database = Database::new();
+    let [default, posts] = [
+        WebhookReceiver::start().await,
+        WebhookReceiver::start_for("posts").await,
+    ];
+    let mut config = ServerConfig::new(&database, &default)
+        .webhook("posts", &posts)
+        .api_key("posts", &[SEAWEEDFS.alias], "webhook = \"posts\"");
+    // Only the image has the tools for jobs.
+    if is_image_tested() {
+        config = config.set("RECIPES", THUMBNAIL);
+    }
+    let server = config.start().await;
+    let client = server.client_of("posts");
+    let key = unique_key("cat.png");
+    SEAWEEDFS.put(&key, "image/png", TRANSPARENT_PNG.file).await;
+    let request = json!({
+        "bucket": SEAWEEDFS.alias,
+        "key": key,
+        "owner": "ann",
+        "recipe": "none",
+    });
+    let imported = client.import(&key, &request).await.expect(201);
+    let id = text(&imported["id"]);
+    client.wait_until_delivered(id, &COMPLETION_EVENTS).await;
+    let mut expected = COMPLETION_EVENTS.to_vec();
+    if is_image_tested() {
+        client.process(&key, id, "photo").await.expect(202);
+        expected.extend(&JOB_EVENTS[1..]);
+        client.wait_until_delivered(id, &expected).await;
+    }
+    let received = posts.received();
+    let mut types: Vec<_> = received
+        .iter()
+        .map(|try_| text(&try_.event["type"]))
+        .collect();
+    types.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(types, expected);
+    assert!(default.received().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

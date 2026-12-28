@@ -1,14 +1,14 @@
 //! Wakes the workers of this node without waiting for their next poll.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
 use tokio::sync::Notify;
 
 use super::Store;
-use crate::model::{DeliveryScope, JobClass};
+use crate::model::{DeliveryScope, JobClass, NewJob};
 
 /// A worker of a node, named by the work that it takes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -29,12 +29,23 @@ pub enum Worker {
 
 pub type Wakers = Arc<Mutex<HashMap<Worker, Arc<Notify>>>>;
 
+pub(super) fn classes(jobs: &[NewJob]) -> HashSet<JobClass> {
+    jobs.iter().map(|job| job.class).collect()
+}
+
 impl Store {
     /// Notifies its waiters when work for the worker was created or asked for on this node. What the
     /// clock, the end of a lease or another node makes due is left to the next poll.
     pub fn wanted(&self, worker: Worker) -> Arc<Notify> {
         let mut wakers = self.wakers.lock().expect("no panic while locked");
         Arc::clone(wakers.entry(worker).or_default())
+    }
+
+    pub(super) fn wake_jobs(&self, bucket: &str, classes: HashSet<JobClass>) {
+        for class in classes {
+            let bucket = bucket.to_owned();
+            self.wake(&Worker::Jobs { bucket, class });
+        }
     }
 
     /// Does nothing when this node runs no such worker, as for a bucket that only other nodes have.

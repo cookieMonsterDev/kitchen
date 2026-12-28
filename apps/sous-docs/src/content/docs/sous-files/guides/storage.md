@@ -140,7 +140,7 @@ Most providers take the rule in the format of S3. Save it as `cors.json`, and se
 
 Keep the bucket private. In a public one, everybody can open a file before it was checked, and the originals with metadata such as GPS positions. Serve files with [download URLs](#download-urls), through your backend, or with a CDN that has signed URLs or cookies, once their upload has completed.
 
-Use credentials that reach only the configured buckets, with the rights to read, write, list and delete. They also write the [outputs](../processing/#outputs) of jobs, which are under `<key>.outputs/`. [Deleting an upload](../../reference/api/#delete-an-upload) lists that folder to find them.
+Use credentials that reach only the configured buckets, with the rights to read, write, list and delete. They also write the [outputs](../processing/#outputs) of jobs, which are under `<key>.outputs/`. [Deleting an upload](../../reference/api/#delete-an-upload) lists that folder to find them, and an [import](../../reference/api/#import-a-file) to make sure that it is empty.
 
 The commands that set CORS, lifecycle rules and events need more rights than that. Run them with your own credentials, and never give those to sous-files.
 
