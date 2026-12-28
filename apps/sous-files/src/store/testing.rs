@@ -30,6 +30,8 @@ use crate::{
     webhooks::upload_event,
 };
 
+pub use super::pruning::PAGE;
+
 /// The URL of a PostgreSQL server that the tests use instead of SQLite.
 const SERVER_VARIABLE: &str = "TEST_DATABASE_URL";
 
@@ -186,6 +188,11 @@ impl Store {
     /// Makes every later write fail before it reaches the database.
     pub async fn close_writer(&self) {
         self.writer.close().await;
+    }
+
+    /// Waits for its turn behind the reads that wait already.
+    pub async fn take_reader(&self) -> PoolConnection<Any> {
+        self.reader.acquire().await.unwrap()
     }
 
     /// As an older node does it, also for a deleted upload.

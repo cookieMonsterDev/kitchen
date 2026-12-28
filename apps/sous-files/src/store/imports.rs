@@ -6,7 +6,10 @@ use super::{
     events::insert_events,
     jobs::insert_jobs,
     row::to_json,
-    uploads::{GIVES_UP_KEY, NEW_COLUMNS, bind_new_columns, find_repeated_request, release_key},
+    uploads::{
+        GIVES_UP_KEY, NEW_COLUMNS, OWNS_NO_REJECTED_FILE, bind_new_columns, find_repeated_request,
+        release_key,
+    },
     wake::classes,
 };
 use crate::model::{File, NewEvent, NewJob, NewUpload};
@@ -14,7 +17,7 @@ use crate::model::{File, NewEvent, NewJob, NewUpload};
 /// Whether an import gets a file whose key another upload holds. Beside what a new upload needs, the
 /// bucket must not have kept the file of the other one, which still belongs to it.
 fn gives_up_key() -> String {
-    format!("{GIVES_UP_KEY} AND (COALESCE(is_file_kept, 0) = 0 OR deleted_at IS NOT NULL)")
+    format!("{GIVES_UP_KEY} AND {OWNS_NO_REJECTED_FILE}")
 }
 
 /// A verified file that was in the bucket before, with the upload that is to stand for it.
@@ -39,7 +42,8 @@ impl Store {
         self.read(async |connection| {
             let query = format!(
                 "SELECT id FROM uploads \
-                 WHERE bucket = $1 AND key = $2 AND holds_key = 1 AND NOT ({})",
+                 WHERE bucket = $1 AND key = $2 AND holds_key = 1 AND NOT ({}) \
+                 UNION ALL SELECT key FROM used_keys WHERE bucket = $1 AND key = $2",
                 gives_up_key()
             );
             let holder = sqlx::query(AssertSqlSafe(query))

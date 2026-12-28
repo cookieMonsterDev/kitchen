@@ -39,7 +39,7 @@ use crate::{
         testing::{MemoryBucket, Requests, answering_bucket, scripted_bucket},
     },
     store::{
-        CreateOutcome,
+        CreateOutcome, Records,
         testing::{CheckReason, TestDatabase, new_job},
     },
     testing::{
@@ -1838,4 +1838,128 @@ async fn processes_only_what_the_api_key_may_use_now() {
     node.record_completed(vec![]).await;
     let answer = node.process("first", "photo").await;
     answer.assert_error(403, "forbidden");
+}
+
+impl Node {
+    /// Delivers the events of a completed upload, and deletes its record as an old one.
+    async fn prune(&self, id: &str) {
+        let deliver = "UPDATE events SET status = 'delivered', due_at = NULL";
+        let mut connection = self.database.connect().await;
+        connection.execute(deliver).await.unwrap();
+        let records = Records::Uploads(UploadStatus::Completed);
+        let later = Timestamp::now() + Duration::from_hours(1);
+        let pruned = self.store.prune(records, later, vec![id.to_owned()]);
+        assert_eq!(pruned.await.unwrap(), 1);
+    }
+
+    /// Sends a request that reads the database twice, and deletes the upload between its reads.
+    async fn prune_during(&self, id: &str, request: impl Future<Output = Answer>) -> Answer {
+        let mut readers = self.store.take_readers().await;
+        let prune = async {
+            let turn = self.store.take_reader().await;
+            self.prune(id).await;
+            drop(turn);
+        };
+        // They ask for a reader in this order, and get the only one in turn.
+        let (answer, (), ()) = tokio::join!(request, prune, async { drop(readers.pop()) });
+        answer
+    }
+}
+
+#[tokio::test]
+async fn answers_as_if_a_deleted_record_had_never_been() {
+    let node = Node::start().await;
+    let event_id = node.record_completed(vec![new_job("web")]).await;
+    let jobs = node.store.take_jobs("photos", JobClass::Image, 1, LEASE);
+    let job = jobs.await.unwrap().remove(0);
+    let finished = node
+        .store
+        .finish_job(&job.lease, Ok(vec![]), None, job_events);
+    assert!(finished.await.unwrap());
+    node.prune("upl_1").await;
+
+    for (method, path) in [
+        ("GET", "/v1/uploads/upl_1".to_owned()),
+        ("DELETE", "/v1/uploads/upl_1".to_owned()),
+        ("POST", "/v1/uploads/upl_1/check".to_owned()),
+        ("POST", "/v1/uploads/upl_1/download".to_owned()),
+        ("POST", format!("/v1/jobs/{}/retry", job.item.id)),
+        ("POST", format!("/v1/events/{event_id}/redeliver")),
+    ] {
+        node.call(method, &path)
+            .await
+            .assert_error(404, "not_found");
+    }
+    let processed = node.process("again", "photo").await;
+    processed.assert_error(404, "not_found");
+    for list in ["uploads", "jobs", "events"] {
+        let listed = node.call("GET", &format!("/v1/{list}")).await;
+        assert_eq!(listed.status, 200);
+        assert_eq!(listed.body[list], json!([]));
+        assert_eq!(listed.body["next_cursor"], json!(null));
+    }
+}
+
+/// Its rows then go in several steps.
+#[tokio::test]
+async fn answers_about_a_detached_upload_as_if_it_were_deleted() {
+    let recipes = vec![recipe("photo", &["image/*"], &["web"])];
+    let node = Node::with_recipes(bucket(), vec![api_key("web")], 10, recipes).await;
+    node.record_completed(vec![]).await;
+    assert_eq!(node.process("first", "photo").await.status, 202);
+    let mut connection = node.database.connect().await;
+    let detach = "UPDATE uploads SET api_key_id = id";
+    connection.execute(detach).await.unwrap();
+    for is_request_deleted in [false, true] {
+        if is_request_deleted {
+            let delete = "DELETE FROM process_requests";
+            connection.execute(delete).await.unwrap();
+        }
+        let repeated = node.process("first", "photo").await;
+        repeated.assert_error(404, "not_found");
+        for (method, path) in [("GET", ""), ("DELETE", ""), ("POST", "/download")] {
+            let answer = node.call(method, &format!("/v1/uploads/upl_1{path}")).await;
+            answer.assert_error(404, "not_found");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_request_that_repeats_a_deleted_one_finds_the_key_taken() {
+    let memory = MemoryBucket::default();
+    let node = Node::with_bucket(memory.start().await, vec![api_key("web")], 10).await;
+    node.record_completed(vec![]).await;
+    assert_eq!(node.create(&upload_request()).await.status, 200);
+    node.prune("upl_1").await;
+    for has_file in [false, true] {
+        if has_file {
+            memory.put("ann/cat.png", "image/png", PICTURE);
+        }
+        let created = node.create(&upload_request()).await;
+        created.assert_error(409, "key_taken");
+        let imported = node.import("request-1", &import_request()).await;
+        imported.assert_error(409, "key_taken");
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_import_notices_that_its_upload_was_deleted_meanwhile() {
+    let memory = MemoryBucket::default();
+    memory.put("ann/cat.png", "image/png", PICTURE);
+    let node = Node::with_bucket(memory.start().await, vec![api_key("web")], 10).await;
+    let imported = node.import("first", &import_request()).await;
+    assert_eq!(imported.status, 201, "{}", imported.body);
+    let id = imported.body["id"].as_str().unwrap();
+    let request = import_request();
+    let repeated = node.prune_during(id, node.import("first", &request)).await;
+    repeated.assert_error(409, "key_taken");
+}
+
+#[tokio::test]
+async fn a_request_to_process_notices_that_its_upload_was_deleted_meanwhile() {
+    let recipes = vec![recipe("photo", &["image/*"], &["web"])];
+    let node = Node::with_recipes(bucket(), vec![api_key("web")], 10, recipes).await;
+    node.record_completed(vec![]).await;
+    let processed = node.prune_during("upl_1", node.process("again", "photo"));
+    processed.await.assert_error(404, "not_found");
 }

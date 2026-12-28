@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use super::{
-    UploadBody, check_bucket_limits, current_second, describe, permitted_bucket, recorded,
+    UploadBody, check_bucket_limits, current_second, key_taken, permitted_bucket, recorded,
     request::{
         hash, idempotency_key, new_jobs, resolve_recipe, traceparent, validate_file,
         validate_record,
@@ -95,7 +95,10 @@ pub async fn import(
     if status == StatusCode::CREATED {
         info!(upload_id = upload.id, "imported a file");
     }
-    Ok((status, describe(&api, &api_key, &upload.id).await?))
+    let details = api.store.upload(&api_key.id, &upload.id).await?;
+    // That of a repeated request can be so old that it was deleted since. Its key stays taken.
+    let details = details.ok_or_else(key_taken)?;
+    Ok((status, Json(details.into())))
 }
 
 /// What the bucket and the configuration say about the file of a request.

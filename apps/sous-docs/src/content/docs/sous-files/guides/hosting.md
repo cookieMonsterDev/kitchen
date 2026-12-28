@@ -250,6 +250,31 @@ docker run --rm --volumes-from "$(docker compose ps --quiet sous-files)" \
 
 A plain copy of the file can be incomplete. The image has no `sqlite3`, so another container runs it. Without Docker, run the last two commands as root, with the paths of your machine. To restore the copy, stop all nodes, replace the database with it, delete `sous-files.db-wal` and `sous-files.db-shm` next to it, and give the file to the owner of its folder, which is the user `10001` in the image.
 
+## Limit the size of the database
+
+sous-files keeps every record forever, unless you set a [retention](../../reference/configuration/#retention) period. Each upload with one job and its events takes about 3 KB. To delete the events after 30 days, and the uploads that failed after 90:
+
+```yaml
+environment:
+  SOUS_FILES_EVENT_RETENTION_DAYS: 30
+  SOUS_FILES_FAILED_UPLOAD_RETENTION_DAYS: 90
+```
+
+Before you also set `SOUS_FILES_COMPLETED_UPLOAD_RETENTION_DAYS`, remember that the files stay in the bucket, but sous-files no longer knows them. Your backend then has to delete them itself, with their outputs. If you want sous-files to do that, [delete the uploads](../../reference/api/#delete-an-upload) before the period ends.
+
+What is deleted cannot be brought back, so [make a backup](#back-up-the-database) first. When there are many old records, the first round takes a while: for a million completed uploads, [a laptop](../../internals/design-decisions/#retention) took about 20 minutes with SQLite and 40 with PostgreSQL, without other work. The API goes on meanwhile, but [some writes wait longer](../../internals/design-decisions/#retention). A node logs `deleted old records` with their numbers at the end of a round.
+
+**The file of SQLite does not shrink by itself.** New records reuse the space, so it only grows more slowly. What stays still adds up: here the completed uploads, and with a period for those, the bucket and key of each. To give the space back to the system, stop all nodes and run `VACUUM`. It needs free space of up to twice the size of the database:
+
+```sh
+docker compose stop
+docker run --rm --volumes-from "$(docker compose ps --all --quiet sous-files)" alpine \
+  sh -c 'apk add --quiet sqlite && sqlite3 /data/sous-files.db VACUUM'
+docker compose start
+```
+
+PostgreSQL also reuses the space, after its autovacuum. `VACUUM FULL` gives it back to the system, but locks each table, so stop the nodes for that too.
+
 ## Upgrade
 
 Change the version in the Compose file, or build your image again, and run `docker compose up --detach`. Without Docker, install the new program and restart the service. With several nodes, replace one after the other, with `docker compose up --detach --no-deps <service>` for each: a new version works with the database next to the previous one. A variable that an older version does not know is only logged, so a rollback starts too. A recipe that it does not know stops it: give the nodes recipes with something new, such as a [`probe`](../processing/#only-examine-files) or a [`quality`](../processing/#jobs), only after all of them have the new version, and take it out before a rollback. The same goes for the [`webhook` of an API key](../webhooks/#add-the-first-named-webhook). Give each node [45 seconds to stop](../../reference/configuration/#stopping-a-node).

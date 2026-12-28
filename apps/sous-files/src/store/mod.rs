@@ -9,6 +9,7 @@ mod jobs;
 mod lease;
 mod lists;
 mod process_requests;
+mod pruning;
 mod queues;
 mod row;
 #[cfg(test)]
@@ -35,6 +36,7 @@ pub use jobs::{JobWork, RetryOutcome};
 pub use lease::{Lease, Leased, Queue};
 pub use lists::{EventFilter, JobFilter, PageRequest, UploadFilter};
 pub use process_requests::{NewProcessRequest, ProcessOutcome};
+pub use pruning::{MAX_ROWS, ROUND_INTERVAL, Records};
 pub use queues::QueueState;
 pub use uploads::{CreateOutcome, MAX_KEYS_OF_FILE, TakenChecks, UploadDetails, WaitingLimits};
 pub use wake::Worker;

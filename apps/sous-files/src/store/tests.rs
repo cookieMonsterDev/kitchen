@@ -1,3 +1,5 @@
+mod pruning;
+
 use std::{
     sync::{
         Arc,

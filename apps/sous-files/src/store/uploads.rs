@@ -55,6 +55,11 @@ pub(super) const DUE_CHECKS: &str = "SELECT id FROM ( \
 pub(super) const GIVES_UP_KEY: &str = "(status = 'expired' \
     OR (status = 'rejected' AND deletes_file = 0 AND lease_token IS NULL))";
 
+/// Whether an upload has no file in the bucket that is still its own after a rejection. The bucket
+/// kept such a file until somebody deleted the upload.
+pub(super) const OWNS_NO_REJECTED_FILE: &str =
+    "(COALESCE(is_file_kept, 0) = 0 OR deleted_at IS NOT NULL)";
+
 /// Most keys that one stored file can stand for, when its event does not say how it is encoded.
 pub const MAX_KEYS_OF_FILE: usize = 4;
 

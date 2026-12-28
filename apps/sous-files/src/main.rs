@@ -9,6 +9,7 @@ mod jobs;
 mod media;
 mod model;
 mod outage;
+mod pruning;
 mod rate;
 mod recipes;
 mod sandbox;

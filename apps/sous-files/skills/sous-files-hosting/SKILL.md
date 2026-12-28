@@ -103,6 +103,20 @@ Use a second one to keep conversions from slowing down the API: one container wi
 [guide](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/#run-several-nodes).
 Without a node of the role `processing` or `all`, jobs wait forever.
 
+### Limit the database
+
+Records are kept forever by default. `SOUS_FILES_EVENT_RETENTION_DAYS`,
+`SOUS_FILES_FAILED_UPLOAD_RETENTION_DAYS` and `SOUS_FILES_COMPLETED_UPLOAD_RETENTION_DAYS` delete
+old ones after 7 days or more: ended events from their creation, uploads from the last thing that
+happened to them. See
+[Retention](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/configuration/#retention).
+
+- Set the last one only when the user has agreed: the files stay in the bucket, but sous-files can no
+  longer sign downloads of them, process them or delete them. Their keys stay taken.
+- Uploads without a record answer `404`, and their `Idempotency-Key` is free again.
+- A clock that is ahead deletes records too early. Check NTP first.
+- The SQLite file does not shrink without a `VACUUM` while all nodes are stopped.
+
 ### Watch it
 
 - `GET /health/live` answers while the process runs, `GET /health/ready` while it can read its

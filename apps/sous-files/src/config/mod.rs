@@ -5,6 +5,7 @@ mod buckets;
 mod database;
 mod processing;
 mod recipes;
+mod retention;
 mod webhook;
 
 use std::{
@@ -25,6 +26,7 @@ pub use database::DatabaseConfig;
 #[cfg(test)]
 pub use processing::ClassSettings;
 pub use processing::{ProcessingSettings, Role};
+pub use retention::Retention;
 pub use webhook::WebhookConfig;
 
 /// What the names of all variables start with.
@@ -42,6 +44,7 @@ pub struct Config {
     /// Those that API keys use.
     pub webhooks: Vec<WebhookConfig>,
     pub uploads: UploadSettings,
+    pub retention: Retention,
     pub role: Role,
     pub recipes: Recipes,
     pub processing: ProcessingSettings,
@@ -104,6 +107,7 @@ impl Config {
             needs_default_webhook,
         );
         let uploads = upload_settings(&mut env);
+        let retention = retention::read(&mut env);
         let role = env.parsed("ROLE", Role::All);
         let recipes = env
             .optional_toml("RECIPES")
@@ -129,6 +133,7 @@ impl Config {
             api_keys,
             webhooks,
             uploads,
+            retention,
             role,
             recipes,
             processing,
@@ -227,6 +232,7 @@ pub mod tests {
         assert_eq!(config.role, Role::All);
         assert!(config.recipes.0.is_empty());
         assert!(config.telemetry.is_none());
+        assert_eq!(config.retention, Retention::default());
         let with_telemetry = load(&[("OTEL_ENABLED", "true")]).unwrap();
         assert!(with_telemetry.telemetry.is_some());
     }
@@ -250,6 +256,9 @@ pub mod tests {
             ("MAX_VIDEO_SECONDS", "0"),
             ("MAX_VIDEO_FRAME_RATE", "0"),
             ("TEMP_DIR", "hunter2"),
+            ("EVENT_RETENTION_DAYS", "hunter2"),
+            ("FAILED_UPLOAD_RETENTION_DAYS", "0"),
+            ("COMPLETED_UPLOAD_RETENTION_DAYS", "-1"),
         ];
         let message = problem(&changes);
         for (name, _) in changes {
@@ -277,6 +286,42 @@ pub mod tests {
             let expected = format!("SOUS_FILES_{name} must be at most 604800");
             assert!(message.contains(&expected), "{message}");
             problem(&[(name, "0")]);
+        }
+    }
+
+    #[test]
+    fn reads_each_retention_period_on_its_own() {
+        let days = |days: u64| Some(Duration::from_hours(24 * days));
+        for (name, expected) in [
+            (
+                "EVENT_RETENTION_DAYS",
+                Retention {
+                    events: days(7),
+                    ..Retention::default()
+                },
+            ),
+            (
+                "FAILED_UPLOAD_RETENTION_DAYS",
+                Retention {
+                    failed_uploads: days(7),
+                    ..Retention::default()
+                },
+            ),
+            (
+                "COMPLETED_UPLOAD_RETENTION_DAYS",
+                Retention {
+                    completed_uploads: days(7),
+                    ..Retention::default()
+                },
+            ),
+        ] {
+            assert_eq!(load(&[(name, "7")]).unwrap().retention, expected);
+            assert!(load(&[(name, "36500")]).is_ok());
+            for refused in ["0", "6", "36501"] {
+                let message = problem(&[(name, refused)]);
+                let expected = format!("SOUS_FILES_{name} must be between 7 and 36500");
+                assert!(message.contains(&expected), "{message}");
+            }
         }
     }
 
