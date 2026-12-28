@@ -1,4 +1,5 @@
-//! The server API, with the paths, fields and codes of Centrifugo's HTTP API.
+//! The server API. Except for the statuses, its paths, fields and codes are a contract, because the
+//! server SDKs of Centrifugo use them.
 
 mod calls;
 mod requests;

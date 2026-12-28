@@ -1,12 +1,16 @@
 ---
 title: Performance
-description: How fast sous-realtime is, what a connection costs, and how it compares with Centrifugo.
+description: How many messages sous-realtime delivers and how fast, what a connection costs, and a comparison with Centrifugo.
 order: 4
 ---
 
+With 2 CPUs, one node sustains 91,102 messages per second in 1,000 channels with 10 subscribers each. At 20,000 messages per second, the median latency there is 36 µs, and the 99th percentile 62 µs. An idle connection needs 5.8 KiB of memory. The clients ran on the same machine, so no real network is included: see [how it was measured](#how-it-was-measured).
+
+## Compared with Centrifugo
+
 On the same two CPUs, sous-realtime passes on 2.1 to 20 times as many messages as the free version of Centrifugo before it falls behind. An idle connection needs about a fifth of the memory, and a new one half the CPU time. With two nodes and many small channels, the advantage shrinks to 1.1 to 1.4 times, and Redis has more to do. At a light load both are fast.
 
-## The goals
+### The goals
 
 | Goal, compared with Centrifugo | Result |
 | --- | --- |
@@ -17,7 +21,7 @@ On the same two CPUs, sous-realtime passes on 2.1 to 20 times as many messages a
 
 The first goal is about what a core can do, so the highest rates decide about it. When both servers get the same load, sous-realtime does 1.0 to 2.6 times as much with the same CPU time. At a lower rate, a server has time to send each message on its own. Sending packets is then a large part of the work, and neither server can avoid it. The more there is to do, the more messages sous-realtime sends together.
 
-The tables show the median of 5 runs, with the lowest and the highest in parentheses. The ratio is sous-realtime divided by Centrifugo. Above 1 is better for messages, deliveries and connections that a server manages, and below 1 for everything else, also for what each client receives in [Activity](#activity).
+The sections below show both servers. Each value in their tables is the median of 5 runs, with the lowest and the highest in parentheses. The ratio is sous-realtime divided by Centrifugo. Above 1 is better for messages, deliveries and connections that a server manages, and below 1 for everything else, also for what each client receives in [Activity](#activity).
 
 ## The highest rate
 
@@ -2602,7 +2606,7 @@ The [load generator and the comparison](https://github.com/cookieMonsterDev/kitc
 cargo bench -p sous-realtime --bench compare -- --complete
 ```
 
-This takes about two and a half hours. The directory that it prints gets the raw results of each run as JSON, and the charts and tables of this page. If it was stopped, the same command with `--output <directory>` measures only what is missing. With `--quick` it only shows that everything works.
+This takes about two and a half hours. The directory that it prints gets the raw results of each run as JSON, and the charts and tables of this page, except the table with the goals. That one and the opening are written by hand. If it was stopped, the same command with `--output <directory>` measures only what is missing. With `--quick` it only shows that everything works.
 
 - **Machine:** an Apple M5 with 10 cores, of which four are fast, and 32 GB of memory. Docker Desktop runs Linux in a virtual machine with 6 CPUs.
 - **Centrifugo:** the free version, 6.10.6, the latest stable release in December 2026, with its default settings for messages. Centrifugo PRO was not measured, so nothing here is about it. For idle connections and a reconnect storm, it uses the write buffer pool and read buffers of 512 bytes, which save memory according to its documentation. Before the memory of idle connections is read, it collects its garbage. For presence with Redis, each entry expires on its own, which its documentation offers from Redis 7.4 on. Its license, Apache 2.0, allows publishing results.

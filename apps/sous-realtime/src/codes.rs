@@ -1,4 +1,4 @@
-//! The codes of Centrifugo's client protocol, with which a server explains what it did.
+//! The codes of the client protocol and the server API, with which a server explains what it did.
 
 use std::borrow::Cow;
 

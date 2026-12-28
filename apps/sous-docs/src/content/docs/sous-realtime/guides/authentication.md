@@ -35,7 +35,7 @@ const token = await new SignJWT({ sub: "42", info: { name: "Ann" } })
   .sign(secret);
 ```
 
-The client needs a function that gets a token from your backend. The SDK calls it to connect, and again when the token is about to expire:
+The client needs a function that gets a token from your backend. The [SDK](../../reference/compatibility/#sdks) calls it to connect, and again when the token is about to expire. With the JavaScript client SDK:
 
 ```js
 import { Centrifuge, UnauthorizedError } from "centrifuge";
@@ -115,7 +115,7 @@ To let in only your own clients, leave this off and sign tokens. `sub` can be th
 
 ## Ask your backend
 
-sous-realtime can ask your backend through HTTP when something happens. The requests are those that Centrifugo calls [proxy events](https://centrifugal.dev/docs/server/proxy), so its examples for many languages apply.
+sous-realtime can ask your backend through HTTP whether a client may connect, subscribe or publish, and pass on its RPC calls. The format is that of Centrifugo, so its examples for many languages apply: see [Compatibility](../../reference/compatibility/#channels-and-access).
 
 ```toml
 # SOUS_REALTIME_BACKEND

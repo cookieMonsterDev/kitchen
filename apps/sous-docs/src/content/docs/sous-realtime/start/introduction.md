@@ -4,7 +4,7 @@ description: What sous-realtime does, and how a message reaches the clients of a
 order: 1
 ---
 
-sous-realtime is a self-hosted server that keeps connections to the clients of your app, such as browsers, phones or machines, and delivers messages to them in real time. It does the job of [Centrifugo](https://centrifugal.dev) and speaks its client protocol, for which there are official client SDKs.
+sous-realtime is a self-hosted server that keeps connections to the clients of your app, such as browsers, phones or machines, and delivers messages to them in real time.
 
 - **Channels** with permissions, history, recovery of missed messages, and presence
 - **Activity:** what somebody is doing in a channel right now, such as typing. Your app names the kinds
@@ -17,7 +17,7 @@ sous-realtime is a self-hosted server that keeps connections to the clients of y
 
 ## How it works
 
-1. A client connects with one of the [client SDKs](https://centrifugal.dev/docs/transports/client_sdk) and subscribes to channels, such as `news`.
+1. A client connects with one of the official [client SDKs](../../reference/compatibility/#sdks) of [Centrifugo](https://centrifugal.dev) and subscribes to channels, such as `news`.
 2. Your backend, or another client, publishes a message to a channel.
 3. sous-realtime sends it to every connection that is subscribed to the channel.
 
@@ -29,6 +29,7 @@ sous-realtime is a self-hosted server that keeps connections to the clients of y
 - [Hosting](../../guides/hosting/) is about Docker, proxies and several nodes, and [Moving from Centrifugo](../../guides/moving-from-centrifugo/) about a switch.
 - [Agent skills](../agent-skills/) teach a coding agent all of this.
 - [Configuration](../../reference/configuration/) has every setting.
-- [Compatibility](../../reference/compatibility/) and [Performance](../../reference/performance/) compare it with Centrifugo.
+- [Compatibility](../../reference/compatibility/) lists the SDKs and the transports, and what differs or is missing.
+- [Performance](../../reference/performance/) has the throughput, the latency, and the memory per connection.
 - [Design decisions](../../internals/design-decisions/) has the reasons behind it.
 - The [glossary](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-realtime/GLOSSARY.md) defines the terms used here.
