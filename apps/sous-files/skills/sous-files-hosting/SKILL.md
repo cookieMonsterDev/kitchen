@@ -43,7 +43,8 @@ of the guide. The program does not include ffmpeg. The
 - Each secret is in a file that is not committed, named in a `_FILE` variable.
 - `api-keys.toml` has only the hash of an API key. The key itself goes to your backend.
 - The database is on a local disk, unless it is PostgreSQL. With Docker, `/data` is a volume.
-- The port is bound to `127.0.0.1`, behind a reverse proxy with TLS.
+- The port is bound to `127.0.0.1`, behind a reverse proxy with TLS. The guide has an
+  [example for nginx](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/#put-a-reverse-proxy-in-front-of-it).
 - `stop_grace_period` is `45s`, or `TimeoutStopSec` with systemd.
 - With Docker, the secret files stay readable, and their folder keeps other users out, because the image runs as
   user `10001`.
@@ -102,6 +103,8 @@ Without a node of the role `processing` or `all`, jobs wait forever.
   [Work that waits](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/telemetry/#work-that-waits).
 - An outage of the database logs `cannot take work` once, `still cannot take work` every 5 minutes, and
   `can take work again` at its end.
+- When the database, the bucket, the webhook endpoint or a disk fails, follow
+  [When something fails](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/#when-something-fails).
 
 ### Back up, upgrade and rotate secrets
 
