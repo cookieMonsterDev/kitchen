@@ -37,6 +37,7 @@ const SERVER_VARIABLE: &str = "TEST_DATABASE_URL";
 pub struct TestDatabase {
     config: DatabaseConfig,
     is_created: OnceCell<()>,
+    loses_answers: bool,
     _directory: TempDir,
 }
 
@@ -55,7 +56,16 @@ impl TestDatabase {
         Self {
             config,
             is_created: OnceCell::new(),
+            loses_answers: false,
             _directory: directory,
+        }
+    }
+
+    /// Stores what its nodes write, but none of them gets an answer to a commit.
+    pub fn that_loses_answers() -> Self {
+        Self {
+            loses_answers: true,
+            ..Self::new()
         }
     }
 
@@ -66,7 +76,11 @@ impl TestDatabase {
 
     pub async fn try_open(&self) -> Result<Store, StoreError> {
         self.is_created.get_or_init(|| self.create()).await;
-        Store::open(&self.config).await
+        let mut store = Store::open(&self.config).await?;
+        if self.loses_answers {
+            store.writer.lose_answers();
+        }
+        Ok(store)
     }
 
     /// Prepares the database like a version whose last migration is this one.
@@ -167,6 +181,11 @@ impl Store {
         let count = self.reader.options().get_max_connections();
         let connections = (0..count).map(|_| self.reader.acquire());
         try_join_all(connections).await.unwrap()
+    }
+
+    /// Makes every later write fail before it reaches the database.
+    pub async fn close_writer(&self) {
+        self.writer.close().await;
     }
 
     /// As an older node does it, also for a deleted upload.

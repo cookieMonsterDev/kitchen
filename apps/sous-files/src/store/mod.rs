@@ -43,12 +43,18 @@ pub use wake::Worker;
 /// or the server of a database fails, no answer may ever come.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A write that goes through the [`Writer`] and fails has stored nothing and never will, except for
+/// [`Self::Unconfirmed`].
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("the database failed: {0}")]
     Database(Arc<sqlx::Error>),
     #[error("too many writes are waiting")]
     Busy,
+    /// The commit failed or got no answer, so the write may be stored. A look into the database
+    /// cannot tell that it is not, because the commit may still arrive.
+    #[error("the database may have stored a write: {0}")]
+    Unconfirmed(Arc<sqlx::Error>),
     #[error("cannot migrate the schema: {0}")]
     Migration(#[from] MigrateError),
 }

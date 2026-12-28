@@ -89,6 +89,16 @@ fn event(kind: EventType) -> NewEvent {
     }
 }
 
+async fn wait_until(mut is_met: impl AsyncFnMut() -> bool) {
+    let wait = async {
+        while !is_met().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(20), wait).await;
+    waited.expect("it happens in time");
+}
+
 /// Cargo reads these options only in this workspace, and without them SQLite is much slower.
 #[tokio::test]
 async fn is_built_with_its_options() {
@@ -182,6 +192,50 @@ async fn replaces_the_connection_of_a_write_that_failed() {
     let lost = store.create_upload(new_upload("b.png"), NO_LIMITS).await;
     assert!(matches!(lost, Err(StoreError::Database(_))), "{lost:?}");
     create(&store, &new_upload("b.png")).await;
+}
+
+#[tokio::test]
+async fn does_not_know_what_a_writer_stored_that_went_away() {
+    let store = TestDatabase::new().open().await;
+    let write = store.writer.run((), |(), _| Box::pin(async { panic!() }));
+    let lost: Result<(), _> = write.await;
+    assert!(matches!(lost, Err(StoreError::Unconfirmed(_))), "{lost:?}");
+}
+
+/// The commit waits for a lock until the node has given up.
+#[tokio::test]
+async fn a_commit_can_arrive_after_the_node_gave_up() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    if store.engine != Engine::Postgres {
+        return;
+    }
+    let mut other = database.connect().await;
+    let slow_commits = "CREATE FUNCTION wait() RETURNS trigger LANGUAGE plpgsql \
+            SET lock_timeout = 0 \
+            AS 'BEGIN PERFORM pg_advisory_xact_lock(1); RETURN NULL; END'; \
+        CREATE CONSTRAINT TRIGGER wait AFTER INSERT ON uploads \
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wait()";
+    other.execute(slow_commits).await.unwrap();
+    other.execute("SELECT pg_advisory_lock(1)").await.unwrap();
+
+    let upload = new_upload("a.png");
+    let give_up = async {
+        let waits = "SELECT COUNT(*) FROM pg_locks JOIN pg_database d ON d.oid = database \
+            WHERE datname = current_database() AND locktype = 'advisory' AND NOT granted";
+        let waits = || sqlx::query_scalar::<_, i64>(waits);
+        wait_until(async || waits().fetch_one(&mut other).await.unwrap() > 0).await;
+        // Nothing else is left to do, so the clock moves on to the time limit.
+        tokio::time::pause();
+    };
+    let created = store.create_upload(upload.clone(), NO_LIMITS);
+    let (lost, ()) = tokio::join!(created, give_up);
+    tokio::time::resume();
+    assert!(matches!(lost, Err(StoreError::Unconfirmed(_))), "{lost:?}");
+    assert!(store.upload("web", &upload.id).await.unwrap().is_none());
+
+    other.execute("SELECT pg_advisory_unlock(1)").await.unwrap();
+    wait_until(async || store.upload("web", &upload.id).await.unwrap().is_some()).await;
 }
 
 #[tokio::test]
@@ -297,9 +351,7 @@ async fn migrates_next_to_a_request_that_reads_an_upload() {
         let waits = "SELECT COUNT(*) FROM pg_locks \
             WHERE relation = 'jobs'::regclass AND NOT granted";
         let waits = || sqlx::query_scalar::<_, i64>(waits);
-        while waits().fetch_one(&mut observer).await.unwrap() == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_until(async || waits().fetch_one(&mut observer).await.unwrap() > 0).await;
         let events = snapshot.execute("SELECT id FROM events").await;
         snapshot.rollback().await.unwrap();
         events

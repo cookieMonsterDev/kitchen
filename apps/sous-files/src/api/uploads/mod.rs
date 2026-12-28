@@ -27,7 +27,7 @@ use crate::{
     config::{ApiKey, BucketConfig},
     model::{Event, File, Job, Metadata, NewUpload, Rejection, Upload, UploadStatus, new_id},
     storage::{Bucket, PresignedRequest, PutConditions},
-    store::{CreateOutcome, DeletedUpload, UploadDetails, UploadFilter, WaitingLimits},
+    store::{CreateOutcome, DeletedUpload, StoreError, UploadDetails, UploadFilter, WaitingLimits},
     telemetry::current_traceparent,
     webhooks::upload_event,
 };
@@ -176,8 +176,13 @@ pub async fn create(
     let key = upload.key.clone();
     let multipart = upload.multipart.clone();
     let outcome = api.store.create_upload(upload, limits).await;
+    // A repeated request returns the URLs of the parts of an upload that is stored after all.
+    let may_be_stored = matches!(
+        outcome,
+        Ok(CreateOutcome::Created(_)) | Err(StoreError::Unconfirmed(_))
+    );
     if let Some(multipart) = multipart
-        && !matches!(outcome, Ok(CreateOutcome::Created(_)))
+        && !may_be_stored
     {
         let aborted = bucket.abort_multipart(&key, &multipart).await;
         if let Err(error) = aborted {
