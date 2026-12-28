@@ -84,7 +84,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A file with several problems is rejected for the first of them:** `unreadable`, then the size, the type, the contents and the checksum. Even a checksum that the bucket reports is compared only after the contents: when a web page was sent as a picture, that explains more than another checksum.
 
-**A new upload asks the bucket about its key first.** Not every provider refuses to replace a file, and a client should learn about a taken key before it sends gigabytes. The price is one request to the bucket for each new upload.
+**A new upload asks the bucket about its key first.** Not every provider refuses to replace a file, and a client should learn about a taken key before it sends gigabytes. The price is one request to the bucket for each new upload. If there is a file, the database is asked once more, because the same request may have succeeded in the meantime and its client has sent the file.
 
 **A rejected file is deleted twice.** Its presigned URL still works until it expires, so a client could store the file again. Providers look at the expiry only when a request starts, so a slow one can end long after it. The second deletion therefore runs a minute after the grace period, which exists for such requests. The same rule holds for cancelled and deleted uploads, whose URLs are no different. A new upload can take the key of a rejected one in between, which cancels the second deletion.
 
