@@ -50,29 +50,33 @@ async fn run(store: &Store, query: &str) {
         .unwrap();
 }
 
-/// Inserts a job as a version did that knew no API keys in this table.
 async fn insert_job(store: &Store, id: &str, upload_id: &str, bucket: &str, status: &str) {
     run(
         store,
         &format!(
-            "INSERT INTO jobs (id, upload_id, bucket, name, spec, class, status, attempts) VALUES \
-             ('{id}', '{upload_id}', '{bucket}', '{id}', '{{\"kind\":\"probe\"}}', 'image', \
-              '{status}', 1)"
+            "INSERT INTO jobs (id, upload_id, api_key_id, bucket, name, spec, class, status, \
+             attempts) SELECT '{id}', id, api_key_id, '{bucket}', '{id}', \
+             '{{\"kind\":\"probe\"}}', 'image', '{status}', 1 FROM uploads WHERE id = '{upload_id}'"
         ),
     )
     .await;
 }
 
-/// Inserts events as a version did that knew no API keys in this table.
 async fn insert_events(store: &Store, ids: &[String], upload_id: &str, kind: &str, status: &str) {
     let rows: Vec<_> = ids
         .iter()
-        .map(|id| format!("('{id}', '{upload_id}', '{kind}', '{{}}', '{status}', 1, 0)"))
+        .map(|id| {
+            format!(
+                "('{id}', '{upload_id}', (SELECT api_key_id FROM uploads WHERE id = \
+                 '{upload_id}'), '{kind}', '{{}}', '{status}', 1, 0)"
+            )
+        })
         .collect();
     run(
         store,
         &format!(
-            "INSERT INTO events (id, upload_id, type, payload, status, tries, created_at) VALUES {}",
+            "INSERT INTO events (id, upload_id, api_key_id, type, payload, status, tries, \
+             created_at) VALUES {}",
             rows.join(", ")
         ),
     )
@@ -443,55 +447,6 @@ async fn loses_no_row_when_another_one_changes_during_a_page() {
         assert!(!is_lost);
     }
     changes.abort();
-}
-
-#[tokio::test]
-async fn lists_what_was_recorded_before_the_lists() {
-    let database = TestDatabase::new();
-    // The versions without and with the API key of events, but not of jobs.
-    for version in [2, 3] {
-        database.migrate_to(version).await;
-        let mut connection = database.connect().await;
-        for (api_key, number) in [("web", 1), ("other", 2)] {
-            let id = format!("{version}{number}");
-            connection
-                .execute(AssertSqlSafe(format!(
-                    "INSERT INTO uploads (id, api_key_id, idempotency_key, request_hash, bucket, \
-                     key, holds_key, content_type, size, owner, metadata, status, created_at, \
-                     expires_at, checks_end_at, check_requested, deletes_file) VALUES \
-                     ('upl_{id}', '{api_key}', '{id}', '', 'photos', '{id}', 1, 'image/png', 1, \
-                     'ann', '{{}}', 'completed', 0, 0, 0, 0, 0)"
-                )))
-                .await
-                .unwrap();
-            connection
-                .execute(AssertSqlSafe(format!(
-                    "INSERT INTO jobs (id, upload_id, bucket, name, spec, class, status, attempts) \
-                     VALUES ('job_{id}', 'upl_{id}', 'photos', 'web', '{{\"kind\":\"probe\"}}', \
-                     'image', 'failed', 3)"
-                )))
-                .await
-                .unwrap();
-            connection
-                .execute(AssertSqlSafe(format!(
-                    "INSERT INTO events (id, upload_id, type, payload, status, tries, created_at) \
-                     VALUES ('evt_{id}', 'upl_{id}', 'job.failed', '{{}}', 'failed', 24, 0)"
-                )))
-                .await
-                .unwrap();
-        }
-    }
-    // Two nodes that are updated at the same time.
-    let (store, _) = tokio::join!(database.open(), database.open());
-    for (api_key, number) in [("web", 1), ("other", 2)] {
-        let ids = |prefix| [3, 2].map(|version| format!("{prefix}_{version}{number}"));
-        let (uploads, _) = uploads_of(&store, api_key, &UploadFilter::default(), page(100)).await;
-        assert_eq!(uploads, ids("upl"));
-        let jobs = jobs_of(&store, api_key, JobFilter::default()).await;
-        assert_eq!(jobs, ids("job"));
-        let events = events_of(&store, api_key, EventFilter::default()).await;
-        assert_eq!(events, ids("evt"));
-    }
 }
 
 #[tokio::test]

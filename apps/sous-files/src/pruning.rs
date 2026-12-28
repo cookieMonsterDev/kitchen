@@ -274,8 +274,9 @@ mod tests {
             ))
             .await;
             self.change(&format!(
-                "INSERT INTO events (id, upload_id, type, payload, status, tries, created_at) \
-                 VALUES ('{event_id}', '{id}', 'upload.{status}', '{{}}', 'delivered', 1, {time})"
+                "INSERT INTO events (id, upload_id, api_key_id, type, payload, status, tries, \
+                 created_at) SELECT '{event_id}', id, api_key_id, 'upload.{status}', '{{}}', \
+                 'delivered', 1, {time} FROM uploads WHERE id = '{id}'"
             ))
             .await;
         }
@@ -336,9 +337,9 @@ mod tests {
         async fn add_events(&mut self, count: u64) {
             for number in 0..count {
                 self.change(&format!(
-                    "INSERT INTO events (id, upload_id, type, payload, status, tries, created_at) \
-                     SELECT 'evt_{number}', id, 'file.ready', '{{}}', 'delivered', 1, 1 \
-                     FROM uploads"
+                    "INSERT INTO events (id, upload_id, api_key_id, type, payload, status, tries, \
+                     created_at) SELECT 'evt_{number}', id, api_key_id, 'file.ready', '{{}}', \
+                     'delivered', 1, 1 FROM uploads"
                 ))
                 .await;
             }

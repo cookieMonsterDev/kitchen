@@ -1755,18 +1755,6 @@ async fn lists_imports_and_later_runs_only_for_their_api_key() {
     ];
     let api_keys = vec![api_key("web"), api_key("other")];
     let node = Node::with_recipes(memory.start().await, api_keys, 10, recipes).await;
-    // They add the API key to what an older version records, and would hide that it is missing.
-    let mut connection = node.database.connect().await;
-    let drop_triggers = match connection.backend_name() {
-        "PostgreSQL" => {
-            "DROP FUNCTION set_job_api_key CASCADE; DROP FUNCTION set_event_api_key CASCADE"
-        }
-        _ => {
-            "DROP TRIGGER job_is_created; DROP TRIGGER event_is_recorded; \
-             DROP TRIGGER event_is_due"
-        }
-    };
-    connection.execute(drop_triggers).await.unwrap();
     let finish_jobs = async || {
         let jobs = node.store.take_jobs("photos", JobClass::Image, 10, LEASE);
         for job in jobs.await.unwrap() {

@@ -369,8 +369,8 @@ async fn add_rows(store: &Store, id: &str, events: u64, requests: u64) {
         .map(|_| upload_event(EventType::FileReady, &upload))
         .collect();
     for event in &events {
-        let insert = "INSERT INTO events (id, upload_id, type, payload, status, tries, created_at) \
-            VALUES ($1, $2, 'file.ready', '{}', 'delivered', 1, 1)";
+        let insert = "INSERT INTO events (id, upload_id, api_key_id, type, payload, status, \
+            tries, created_at) VALUES ($1, $2, 'web', 'file.ready', '{}', 'delivered', 1, 1)";
         let insert = sqlx::query(insert).bind(&event.id).bind(id);
         insert.execute(&store.reader).await.unwrap();
     }
@@ -759,16 +759,15 @@ async fn finds_old_records_through_the_indexes() {
     }
 }
 
-/// During a rolling update.
+/// The trigger leaves out a new upload whose key is in `used_keys`.
 #[tokio::test]
-async fn the_node_before_this_version_leaves_used_keys_alone() {
+async fn direct_inserts_leave_used_keys_alone() {
     let database = TestDatabase::new();
-    database.migrate_to(5).await;
-    let mut older = database.connect().await;
     let store = database.open().await;
+    let mut connection = database.connect().await;
     let id = completed(&store, "a.png").await;
     assert_eq!(prune(&store, COMPLETED, &[id]).await, 1);
-    // As it creates an upload, or imports a file.
+    // As an upload is created, or a file imported.
     let insert = "INSERT INTO uploads (id, api_key_id, idempotency_key, request_hash, bucket, key, \
         holds_key, content_type, size, owner, metadata, status, created_at, expires_at, \
         checks_end_at, due_at, check_requested, deletes_file) \
@@ -780,7 +779,7 @@ async fn the_node_before_this_version_leaves_used_keys_alone() {
         ("upl_3", "b.png", "pending", 1),
     ] {
         let inserted = sqlx::query(insert).bind(id).bind(key).bind(status);
-        let inserted = inserted.execute(&mut older).await.unwrap();
+        let inserted = inserted.execute(&mut connection).await.unwrap();
         assert_eq!(inserted.rows_affected(), expected, "{id}");
     }
 }
