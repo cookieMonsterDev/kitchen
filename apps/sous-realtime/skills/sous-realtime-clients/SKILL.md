@@ -2,10 +2,10 @@
 name: sous-realtime-clients
 description: >
   Use when a browser, an app or a backend works with sous-realtime: connecting and subscribing
-  clients, getToken and JWT claims, letting the backend decide who connects or subscribes,
-  namespaces and permissions, publishing with the server API, idempotency keys, history, recovery
-  after a lost connection, presence, errors and disconnect codes such as 100, 103, 109, 3008, 3500
-  and 3501, or using centrifuge-js, centrifuge-python or another official Centrifugo SDK with it.
+  clients over WebSocket, HTTP streaming or SSE, getToken and JWT claims, letting the backend
+  decide who connects or subscribes, namespaces and permissions, publishing with the server API,
+  idempotency keys, history, recovery after a lost connection, presence, or errors and disconnect
+  codes such as 100, 103, 109, 3008, 3500 and 3501.
 metadata:
   purpose: >-
     Connects clients safely, lets each one see only what it may, delivers messages from the backend,
@@ -16,6 +16,7 @@ metadata:
 requires:
   - sous-realtime
 sources:
+  - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-realtime/guides/clients.md'
   - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-realtime/guides/authentication.md'
   - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-realtime/guides/channels.md'
   - 'cookieMonsterDev/kitchen:apps/sous-docs/src/content/docs/sous-realtime/reference/api.md'
@@ -44,8 +45,10 @@ This skill builds on `sous-realtime`. Read it first for the rules every task sha
 
    `chat` has no `subscribe`, so a client needs a token for each of its channels.
 
-2. Install the [SDK](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/compatibility/#sdks)
-   in the client. For JavaScript, that is `npm install centrifuge`.
+2. Connect clients over `/connection/websocket` with any standard WebSocket library (`WebSocket` in
+   browsers and Node.js 22+, `ws`, Python `websockets`, Go `coder/websocket`, etc.), or copy
+   [`createClient`](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/clients/#reusable-websocket-client)
+   for automatic reconnects, token renewal and recovery.
 3. Give the backend the address of the server, an [API key](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/configuration/#api-keys),
    and the secret of tokens, which is `SOUS_REALTIME_TOKEN_HMAC_SECRET` on the server and has at least
    32 bytes.
@@ -79,33 +82,34 @@ export function realtimeToken(userId, channel) {
 
 ### Connect and subscribe
 
-```js
-import { Centrifuge, UnauthorizedError } from "centrifuge";
+With [`createClient`](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/clients/#reusable-websocket-client):
 
+```js
 async function getToken(url) {
   const response = await fetch(url);
-  if (response.status === 401 || response.status === 403) throw new UnauthorizedError();
-  if (!response.ok) throw new Error("no token now"); // the SDK tries again
+  if (response.status === 401 || response.status === 403) {
+    throw Object.assign(new Error("unauthorized"), { unauthorized: true });
+  }
+  if (!response.ok) throw new Error("no token now"); // the client tries again
   return response.text();
 }
 
-const client = new Centrifuge("wss://realtime.example.com/connection/websocket", {
+const client = createClient("wss://realtime.example.com/connection/websocket", {
   getToken: () => getToken("/realtime-token"),
 });
-const room = client.newSubscription("chat:room-1", {
+const room = client.subscribe("chat:room-1", {
   getToken: ({ channel }) => getToken(`/realtime-token?channel=${encodeURIComponent(channel)}`),
 });
-room.on("subscribed", ({ wasRecovering, recovered }) => {
-  if (!wasRecovering || !recovered) loadStateFromBackend();
+room.on("subscribed", ({ was_recovering, recovered }) => {
+  if (!was_recovering || !recovered) loadStateFromBackend();
 });
 room.on("publication", ({ data }) => show(data));
-room.subscribe();
 client.connect();
 ```
 
 - Make one client for the whole app, and one subscription for each channel.
-- The SDK reconnects, renews tokens and recovers by itself. Do not write that again.
-- Register the event handlers before `subscribe()`. Load the state in `subscribed`, not before, or
+- Always split incoming WebSocket text frames on `\n` and answer empty `{}` server pings with `{}`.
+- Register the event handlers before connecting. Load the state in `subscribed`, not before, or
   messages in between are lost. The state can already have a message that also arrives live, so give
   each an ID and show it once.
 
@@ -155,10 +159,10 @@ is out there works until it expires, so keep its time short.
 
 | Code                      | What to do                                                                     |
 | ------------------------- | ------------------------------------------------------------------------------ |
-| `100`, `111`              | Temporary, or too many commands. SDKs try again                                |
+| `100`, `111`              | Temporary, or too many commands. Retry with backoff                            |
 | `102`                     | The namespace is not configured                                                |
 | `103`                     | The client may not do this. Look at the options of the namespace, and at the secret and audience of a token for the channel |
-| `109`                     | The token has expired. The SDK calls `getToken`                                |
+| `109`                     | The token has expired. Fetch a new token and reconnect or resubscribe          |
 | `112`                     | The position belongs to a lost history. Load the state from the backend        |
 | `3008`                    | The client reads too slowly. Send less, or smaller messages                    |
 | `3500`                    | The secret or audience of the token to connect is wrong, or a token for a channel has another `sub` or `channel` |
@@ -179,8 +183,8 @@ The [API page](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/ref
   send anything, without the backend. Let it send to the backend, or use `publish = "backend"`.
 - **HIGH — Loading the state before subscribing.** What is published in between is missing.
 - **HIGH — Ignoring `recovered: false`.** The history was too short, and the page shows old data.
-- **HIGH — Returning an empty token from `getToken` after a failure.** The SDK then gives up for good.
-  Throw instead.
+- **HIGH — Returning an empty token from `getToken` after a failure.** The client then gives up for
+  good. Throw instead.
 - **MEDIUM — `join_leave = "always"` in large channels.** Everybody gets a message for each change.
   Read `presence_stats` for a number.
 - **MEDIUM — `join_leave` without `presence = true`.** The server does not start. Clients cannot read
@@ -192,10 +196,12 @@ The [API page](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/ref
 - A client connects, subscribes and gets a message that the backend has published.
 - After the network was off for some seconds, it gets what it missed, or loads the state again.
 - A user who may not read a channel gets the event `unsubscribed`: with the code `103` from the server,
-  or `1` when `getToken` has thrown `UnauthorizedError`.
+  or `1` when `getToken` rejects with `unauthorized: true`.
 - No API key and no secret is in the code of the client.
 
 ## References
+
+- [Clients](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/clients/): wire protocol, WebSocket library examples and `createClient`.
 
 - [Authentication](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/authentication/): claims, keys, questions to the backend, origins.
 - [Channels](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/channels/): permissions, history, recovery, presence.

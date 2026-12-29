@@ -4,8 +4,6 @@ description: Connect your own Garage server, with CORS and a lifecycle rule.
 order: 9
 ---
 
-Tested with Garage 2.6.0 on a local server.
-
 ```toml
 [photos]
 provider = "garage"

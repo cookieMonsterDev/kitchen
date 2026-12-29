@@ -12,11 +12,11 @@ Choices that are not obvious from the code, with the reason for each.
 
 **The messages are written by hand as Rust types, not generated.** One type has the names for JSON and the numbers for Protobuf, so both encodings share it. The build needs no Protobuf compiler.
 
-**Compatibility ends at the client protocol and the server API.** The official SDKs need both, and nobody has to write new ones. Settings, defaults and everything else are what fits this server best. Where the documentation of the protocol leaves something open, such as a second `connect`, a container with Centrifugo was asked, because the SDKs expect what it does. [Compatibility](../../reference/compatibility/) lists the differences.
+**Compatibility ends at the client protocol and the server API.** Settings, defaults and everything else are what fits this server best. Where the documentation of the protocol leaves something open, such as a second `connect`, a container with Centrifugo was asked so the wire behavior matches. [Compatibility](../../reference/compatibility/) lists the differences.
 
 **Features that few apps need are missing**, such as delta compression and map subscriptions. Each would make the path of every message longer or the code harder to change.
 
-**Only the subprotocol chooses the encoding.** A client that asks for `centrifuge-protobuf` gets Protobuf, and every other gets JSON. The official SDKs do this.
+**Only the subprotocol chooses the encoding.** A client that asks for `centrifuge-protobuf` gets Protobuf, and every other gets JSON.
 
 **Payloads are passed on unread.** The `data` of a message is only checked to be valid JSON, and is otherwise just bytes.
 
@@ -34,7 +34,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **The status `401` or `403` of the backend refuses.** Most web frameworks answer with these when a session is over, without any code for sous-realtime. Any other unusual status counts as a failure, which must not end anything. There is one exception: when something is to be renewed, every redirect and client error refuses, except `404`, `408` and `429`, which can be over soon. The same request would get the same answer again, such as the way to a login page, or an error about a header that the client has chosen. So the client could keep its access for ever. For other questions these are a failure, because a faulty version of the backend would otherwise send clients away for good.
 
-**What the backend allowed for a time starts again after it.** A client without a token has nothing to renew, and SDKs give up for good when they are told to. So such a client is not told. Its connection or subscription ends on time with a code after which SDKs come back, and the backend decides again.
+**What the backend allowed for a time starts again after it.** A client without a token has nothing to renew, and would give up if told to refresh one. So such a client is not told. Its connection or subscription ends on time with a code after which clients reconnect, and the backend decides again.
 
 **Impossible combinations stop the start**, such as access to a history that is not kept. Otherwise the option would do nothing, and nobody would know why.
 
@@ -64,7 +64,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **The request for SSE may only connect.** Everything of it is in the URL, and any page can make a browser open that with the cookies of the user. Older browsers do not say which page it was.
 
-**Many clients at once wait for a turn.** By default, at most 256 are let in at the same time, which protects the backend from a storm of questions after an interruption. A turn ends when the client is let in, and does not wait until the other nodes have learned that it has joined a channel. Who has waited for 3 seconds is told to come back later. SDKs do so after a random time that grows with each attempt, so the storm spreads out. Clients that the server has to subscribe again because a history is lost wait in the same line, but as long as it takes, because they are connected already.
+**Many clients at once wait for a turn.** By default, at most 256 are let in at the same time, which protects the backend from a storm of questions after an interruption. A turn ends when the client is let in, and does not wait until the other nodes have learned that it has joined a channel. Who has waited for 3 seconds is told to come back later. Clients reconnect after a random delay that grows with each attempt, so the storm spreads out. Clients that the server has to subscribe again because a history is lost wait in the same line, but as long as it takes, because they are connected already.
 
 **Limits of commands count with one number.** It says when all commands so far would have ended if each took its share of a second. This needs 8 bytes for each connection and no timer. Refused commands count too, so a client that does not slow down is disconnected.
 
@@ -98,7 +98,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **Replies do not make a client too slow, because it has asked for them.** When it comes back to many channels at once, it can get much more than 1 MiB. If that counted, it would be disconnected every time it comes back. Instead, its next command waits while more than 64 KiB of replies do. So a client that does not read gets nothing more, and costs no more memory than one reply.
 
-**A client that has missed more than 1 MiB in one channel has to load the state anew.** After it was too slow in a single busy channel, that is always so. A larger reply would not help it: SDKs give up after five seconds, connect again and ask for the same, so a client with a slow connection would never get on.
+**A client that has missed more than 1 MiB in one channel has to load the state anew.** After it was too slow in a single busy channel, that is always so. A larger reply would not help it: a slow client would time out waiting for the reply, connect again and ask for the same, and never catch up.
 
 **Positions of idle channels have a limit.** A client can invent names, and a channel with a history remembers its position for 30 days. The oldest of these are forgotten when there are more than 250,000. That is safe, because the channel then gets a new epoch, and clients learn that they cannot recover.
 
@@ -106,7 +106,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **The app names everything.** There is no kind of activity and no status in the code, except `offline`, which only the server can notice. A chat needs other names than a workshop with machines, and some apps have no users at all.
 
-**Clients use what every SDK already has.** They say something with an RPC call, and learn about others through a subscription. So nobody has to write an SDK, or wait for one.
+**Clients use the commands the protocol already has.** They say something with an `rpc` call, and learn about others through a `subscribe` command. No extra wire commands are needed.
 
 **Activity is a channel beside the channel.** Most subscribers of a large channel need not know who is typing there, and get nothing about it. It also shows clients that know nothing about activity no messages that they cannot read.
 
@@ -130,7 +130,7 @@ Choices that are not obvious from the code, with the reason for each.
 
 **A new connection takes the place of one that has just ended**, with its status. The server cannot tell a reconnect from another device. If every new connection began with the first status, somebody who is away would seem to be back whenever the phone changes the network. When several have ended, it takes the place of the last one. That can be the wrong one, but others only see the combination, which stays the same. If the client then says that it has another status, the server knows whose place it should have had, and the two swap. That is one reason why a client says its status again after it has connected.
 
-**The token of a client that connects cannot show somebody who is hidden.** SDKs use the one that they have, which can be older than the wish to hide. When they renew it, they ask the app for another one, so only then `false` in it counts.
+**The token of a client that connects cannot show somebody who is hidden.** A client may reuse a token that is older than the wish to hide. When it renews the token, it asks the app for a fresh one, so only then `false` in it counts.
 
 **Hidden looks like offline for others**, with the last active time that the user had at the moment of hiding. An answer such as "hidden", or without a time, would tell for as long as it lasts what the user wanted to hide. Only whoever watches at that moment can notice that the delay before `offline` was missing. To keep a user visible for some seconds after the wish to hide would be worse.
 

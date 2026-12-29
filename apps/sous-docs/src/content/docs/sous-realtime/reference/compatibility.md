@@ -1,23 +1,10 @@
 ---
 title: Compatibility
-description: The SDKs and transports that work, and what differs from Centrifugo or is missing.
+description: The transports that work, and what differs from Centrifugo or is missing.
 order: 3
 ---
 
-sous-realtime implements the client protocol and the server API of Centrifugo from their public documentation and the [schema of the protocol](https://github.com/centrifugal/protocol), so that its official SDKs work without changes. This page compares it with version 6.10.6 of the free Centrifugo. It is an independent implementation and not affiliated with Centrifugal Labs. The settings are its own, and [Moving from Centrifugo](../../guides/moving-from-centrifugo/#write-the-configuration) has the old and the new names side by side.
-
-## SDKs
-
-[More than 300 tests](https://github.com/cookieMonsterDev/kitchen/tree/master/apps/sous-realtime/tests/sdk) use the server with unmodified SDKs. The same tests also pass with Centrifugo, so they expect what it does. The exceptions are those for what is [only here](#only-here).
-
-| SDK | What it uses |
-| --- | --- |
-| [centrifuge-js](https://github.com/centrifugal/centrifuge-js) | WebSocket and HTTP streaming with JSON and Protobuf, and SSE |
-| [centrifuge-python](https://github.com/centrifugal/centrifuge-python) | WebSocket with JSON and Protobuf |
-| [jscent](https://github.com/centrifugal/jscent) | The server API |
-| [cent](https://github.com/centrifugal/pycent) | The server API |
-
-Their versions are in [`package.json`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-realtime/tests/sdk/package.json) and [`requirements.in`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-realtime/tests/sdk/python/requirements.in). The other official [client SDKs](https://centrifugal.dev/docs/transports/client_sdk) and [server SDKs](https://centrifugal.dev/docs/server/server_sdks) use the same protocol and API and should work, but are not tested.
+sous-realtime implements the client wire protocol and the server API of Centrifugo from their public documentation and the [schema of the protocol](https://github.com/centrifugal/protocol). This page compares it with version 6.10.6 of the free Centrifugo. It is an independent implementation and not affiliated with Centrifugal Labs. The settings are its own, and [Moving from Centrifugo](../../guides/moving-from-centrifugo/#write-the-configuration) has the old and the new names side by side.
 
 ## Clients
 
@@ -25,7 +12,7 @@ Their versions are in [`package.json`](https://github.com/cookieMonsterDev/kitch
 | --- | --- |
 | WebSocket with JSON and Protobuf | Same |
 | HTTP streaming with JSON and Protobuf, SSE | Same. The request that opens an SSE connection can only have the command `connect` |
-| WebTransport, SockJS, and all unidirectional transports | Missing. Clients need an SDK with WebSocket, HTTP streaming or SSE |
+| WebTransport, SockJS, and all unidirectional transports | Missing. Clients connect over [WebSocket, HTTP streaming or SSE](../../guides/clients/) |
 | WebSocket compression | Missing |
 | Order of commands | One connection's commands are done one after the other, as by default in Centrifugo. `client.concurrency` is missing. A client with many channels gets them faster with [tokens](../../guides/authentication/#token-for-a-subscription) than with a question to the backend for each |
 | Limit of commands per second | On by default, with [settings of its own](../configuration/#limits). In Centrifugo it is off by default |
@@ -42,7 +29,7 @@ Their versions are in [`package.json`](https://github.com/cookieMonsterDev/kitch
 
 ## Only here
 
-[Activity](../../guides/activity/), [status](../../guides/status/) and [webhooks](../../guides/webhooks/) are not in the free Centrifugo. The first two need no SDK of their own, because clients use them with RPC calls and ordinary subscriptions. The server SDKs have no functions for `status` and `status_update` of the server API, so call these with an ordinary HTTP request.
+[Activity](../../guides/activity/), [status](../../guides/status/) and [webhooks](../../guides/webhooks/) are not in the free Centrifugo. Clients use activity and status over the existing `rpc` and `subscribe` commands, and backends call `status` and `status_update` as ordinary HTTP requests to the [server API](../api/#statuses).
 
 A channel in a [token](../../guides/authentication/#claims-of-a-connection) can also end before the token does, with `expire_at` in `subs`. The client then connects again with a new token.
 
@@ -58,7 +45,7 @@ A channel in a [token](../../guides/authentication/#claims-of-a-connection) can 
 | [Questions to the backend](../../guides/authentication/#ask-your-backend) through HTTP, which Centrifugo calls [proxy events](https://centrifugal.dev/docs/server/proxy) | Same format, so its examples for many languages apply. All RPC methods go to one endpoint, and all namespaces to the same one |
 | Backend that answers with a status | `401` and `403` refuse, and [sometimes others](../../guides/authentication/#when-the-backend-does-not-answer). Every other status except `200` is a failure |
 | The same through gRPC, and `subscribe_stream` | Missing |
-| `expire_at` in the answer about `connect` or `subscribe`, without the questions `refresh` or `sub_refresh` | The connection or the subscription ends at that time, and the SDK starts it again. In Centrifugo the client needs a token then |
+| `expire_at` in the answer about `connect` or `subscribe`, without the questions `refresh` or `sub_refresh` | The connection or the subscription ends at that time, and the client starts it again. In Centrifugo the client needs a token then |
 | A connect question without a result | Always closed with `3501`. Centrifugo can let the client in as anonymous |
 | Redirects of the backend | Not followed |
 | Origins | Same patterns. A page from the same host is allowed without a setting when the browser says so |

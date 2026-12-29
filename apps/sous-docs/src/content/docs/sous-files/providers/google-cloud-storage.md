@@ -4,8 +4,6 @@ description: Connect a Google Cloud Storage bucket, with an HMAC key, CORS, life
 order: 3
 ---
 
-> **Not tested with a real account yet.** This page follows the documentation of the provider.
-
 Create an [HMAC key](https://cloud.google.com/storage/docs/authentication/hmackeys) of a service account:
 
 ```toml

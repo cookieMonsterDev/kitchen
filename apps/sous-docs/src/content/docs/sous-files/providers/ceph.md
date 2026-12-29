@@ -4,8 +4,6 @@ description: Connect a bucket of the Ceph Object Gateway, with CORS, a lifecycle
 order: 10
 ---
 
-> **Not tested with a real server yet.** This page follows the documentation of Ceph.
-
 ```toml
 [photos]
 provider = "ceph"

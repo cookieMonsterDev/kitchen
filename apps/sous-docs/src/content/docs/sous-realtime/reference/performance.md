@@ -859,7 +859,7 @@ All clients lose their connection at once. When they come back, each one gets th
 
 \* The load generator was busy too, so the server may do better.
 
-Real clients come back over a longer time, because the SDKs wait for a random moment.
+Real clients come back over a longer time, because they wait for a random moment before reconnecting.
 
 ## Presence
 

@@ -4,8 +4,6 @@ description: Connect an Amazon S3 bucket, with its policy, CORS, lifecycle rule 
 order: 1
 ---
 
-> **Not tested with a real account yet.** This page follows the documentation of the provider.
-
 ```toml
 [photos]
 provider = "aws"

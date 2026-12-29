@@ -10,7 +10,7 @@ A self-hosted server that keeps connections to the clients of your app and deliv
 
 Each [release](https://github.com/cookieMonsterDev/kitchen/releases) has a Docker image and programs for Linux and macOS. [Hosting](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/hosting/) says how to run them.
 
-Clients connect with the official [SDKs](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/compatibility/#sdks) of [Centrifugo](https://centrifugal.dev), whose client protocol the server speaks.
+Clients connect over [WebSocket, HTTP streaming or SSE](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/clients/) with any WebSocket library using newline-delimited JSON (or Protobuf).
 
 ## In this folder
 
@@ -25,7 +25,7 @@ The source of the documentation is in [`sous-docs`](../sous-docs/src/content/doc
 
 ```sh
 cargo test -p sous-realtime                      # no services needed
-apps/sous-realtime/scripts/test-e2e.sh           # end to end, also with the official SDKs of Centrifugo
+apps/sous-realtime/scripts/test-e2e.sh           # end to end, including client protocol tests
 apps/sous-realtime/scripts/test-e2e.sh --image   # the same against the Docker image
 apps/sous-realtime/scripts/test-e2e.sh --redis   # the same with two nodes that share a Redis
 apps/sous-realtime/scripts/test-e2e.sh --valkey  # the same with Valkey

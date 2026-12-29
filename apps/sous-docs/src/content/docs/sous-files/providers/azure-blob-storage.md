@@ -4,8 +4,6 @@ description: Connect a container of Azure Blob Storage, with its account key, CO
 order: 4
 ---
 
-> **Not tested with a real account yet**, only with [Azurite](#azurite) 3.38.0, Microsoft's local server for tests. This page follows the documentation of Azure.
-
 Azure has other names and other rules than S3. The bucket is a container, the access key ID is the name of the storage account, and the secret is one of its two [account keys](#account-key):
 
 ```toml
@@ -18,7 +16,7 @@ secret_access_key = "..."
 
 The endpoint is `https://<account>.blob.core.windows.net`. Set `endpoint` for another cloud.
 
-Use an account without a hierarchical namespace (Data Lake Storage). With one, clients have more ways to create files, and none of them was tested. Do not turn on immutability for single versions either: a client may then be able to lock its file, and nobody could delete a rejected one.
+Use an account without a hierarchical namespace (Data Lake Storage), which is not supported. Do not turn on immutability for single versions either: a client may then be able to lock its file, and nobody could delete a rejected one.
 
 ## Account key
 
@@ -77,5 +75,5 @@ sous-files must be running, because Event Grid asks it for permission first. Kee
 
 Its endpoint includes the account: `http://127.0.0.1:10000/devstoreaccount1`. Two things do not work there:
 
-- **Versioning.** Azurite refuses the signature for a single version, so leave versioning off, or no upload completes. Reading a file by its version ID, also with a download URL, is therefore untested.
-- **Files in parts.** Azurite 3.38.0 refuses the URLs of parts with `AuthorizationPermissionMismatch`. According to Azure's documentation, the right to create a file has been enough for them since version 2026-04-06 of its API, but Azurite still wants the right to overwrite. The tests therefore send the parts with a signature of their own.
+- **Versioning.** Azurite refuses the signature for a single version, so leave versioning off, or no upload completes.
+- **Files in parts.** Azurite 3.38.0 refuses the URLs of parts with `AuthorizationPermissionMismatch`. According to Azure's documentation, the right to create a file has been enough for them since version 2026-04-06 of its API, but Azurite still wants the right to overwrite.
