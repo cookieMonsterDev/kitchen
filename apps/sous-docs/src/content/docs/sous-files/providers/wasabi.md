@@ -4,8 +4,6 @@ description: Connect a Wasabi bucket, with a lifecycle rule and events.
 order: 7
 ---
 
-> **Not tested with a real account yet.** This page follows the documentation of the provider.
-
 ```toml
 [photos]
 provider = "wasabi"

@@ -69,7 +69,7 @@ of the guide. The program does not include ffmpeg. The
    upload.
 
 The [page of each provider](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/#providers) has the settings and commands for all of
-this, and says what was never tested with a real account. When clients reach the bucket under
+this. When clients reach the bucket under
 another address than sous-files, set `public_endpoint`.
 
 ### Share it between services
