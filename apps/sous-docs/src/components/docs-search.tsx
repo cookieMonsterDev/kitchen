@@ -146,7 +146,7 @@ export function DocsSearch({ indexUrl, currentApp }: Props) {
             autoCorrect="off"
             autoCapitalize="off"
             value={query}
-            placeholder="Field, variable, error code or provider"
+            placeholder="Search pages, endpoints, variables, or errors"
             aria-label="Search terms"
             className="border-border-strong bg-background placeholder:text-muted-foreground hover:border-input focus-visible:border-ring h-10 w-full rounded-lg border px-3 text-base transition-[color,border-color] duration-150 ease-out md:text-sm pointer-coarse:min-h-11"
             onChange={(event) => {
@@ -191,7 +191,7 @@ export function DocsSearch({ indexUrl, currentApp }: Props) {
                 className="aria-selected:bg-accent hover:bg-muted/60 block rounded-lg p-3 transition-colors"
               >
                 <span className="text-muted-foreground block text-xs">
-                  {hit.app} · {hit.section}
+                  {hit.appName} · {hit.section}
                 </span>
                 <span className="block text-sm font-semibold">{hit.title}</span>
                 <span className="text-muted-foreground block text-xs">{hit.detail}</span>

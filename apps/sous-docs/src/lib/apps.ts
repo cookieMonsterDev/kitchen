@@ -1,8 +1,11 @@
 export type App = {
   /** The folder under `apps/` and under `src/content/docs/`, and the name of the logo. */
   id: string;
-  /** Shown under the name in the app switcher. */
+  /** Display name shown on the home page, in the app switcher, and in page titles. */
+  name: string;
+  /** Short role shown under the name in the app switcher. */
   blurb: string;
+  /** Short summary shown on the home page and in `llms.txt`. */
   description: string;
 };
 
@@ -10,15 +13,15 @@ export type App = {
 export const APPS = [
   {
     id: 'sous-files',
-    blurb: 'Bucket uploads',
-    description:
-      'A self-hosted server that replaces the cloud functions apps use to confirm bucket uploads. It issues presigned URLs, verifies the uploaded files, processes them with ffmpeg, and reports to your API through webhooks.',
+    name: 'Sous Files',
+    blurb: 'File uploads & media',
+    description: 'Direct-to-storage uploads, verification, media processing with ffmpeg, and signed webhooks.',
   },
   {
     id: 'sous-realtime',
-    blurb: 'Real-time messages',
-    description:
-      'A self-hosted server that keeps connections to the clients of your app and delivers messages to them in real time, with history, presence, activity and status. It runs as one process or as several nodes that share a Redis, and works with the official Centrifugo client SDKs.',
+    name: 'Sous Realtime',
+    blurb: 'Real-time messaging',
+    description: 'Real-time messaging with channels, history, presence, and status, using Centrifugo SDKs.',
   },
 ] as const satisfies App[];
 

@@ -6,6 +6,7 @@ export type SearchHeading = {
 export type SearchDoc = {
   href: string;
   app: string;
+  appName: string;
   title: string;
   description: string;
   section: string;
@@ -16,6 +17,7 @@ export type SearchDoc = {
 export type SearchHit = {
   href: string;
   app: string;
+  appName: string;
   title: string;
   detail: string;
   section: string;
@@ -80,6 +82,7 @@ function toHit(doc: SearchDoc, heading?: SearchHeading): SearchHit {
   return {
     href: heading == null ? doc.href : `${doc.href}#${heading.slug}`,
     app: doc.app,
+    appName: doc.appName,
     title: doc.title,
     detail: heading?.text ?? doc.description,
     section: doc.section,

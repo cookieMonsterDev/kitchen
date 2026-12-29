@@ -17,7 +17,7 @@ const current = Astro.props.app;
     <span class="min-w-0 flex-1">
       <span class="sr-only">App:</span>
       <span class="block truncate text-sm font-medium" translate="no">
-        {current.id}
+        {current.name}
       </span>
       <span class="text-muted-foreground block truncate text-xs">{current.blurb}</span>
     </span>
@@ -38,7 +38,7 @@ const current = Astro.props.app;
             <Logo name={app.id} size={28} />
             <span class="min-w-0 flex-1">
               <span class="block truncate text-sm font-medium" translate="no">
-                {app.id}
+                {app.name}
               </span>
               <span class="text-muted-foreground block truncate text-xs">{app.blurb}</span>
             </span>
