@@ -3,10 +3,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 import {
   WIRES,
+  addressOf,
   askedBackend,
   connected,
   connectedAs,
-  connectedOverLink,
+  connectionToken,
   payload,
   refused,
   requestApi,
@@ -14,8 +15,9 @@ import {
   subscriptionToken,
   uniqueName,
 } from '../support/clients.js';
-import { Latest } from '../support/events.js';
+import { Events, Latest } from '../support/events.js';
 import { exampleOf } from '../support/examples.js';
+import { Link } from '../support/link.js';
 import { ownSuite, test } from '../support/test.js';
 import { PATIENCE_MS } from '../support/time.js';
 
@@ -46,9 +48,22 @@ ownSuite('status', () => {
   }
 
   test('the function of the documentation shows the truth, also after an interruption', async (t) => {
-    const watchStatuses = await exampleOf(PAGE, 'watchStatuses');
+    const [createClient, watchStatuses] = await Promise.all([
+      exampleOf('guides/clients.md', 'createClient'),
+      exampleOf(PAGE, 'watchStatuses'),
+    ]);
     const [first, second] = [uniqueName('user'), uniqueName('user')];
-    const { link, client } = await connectedOverLink(t);
+    const link = await Link.to(addressOf('main'), t);
+    const client = createClient(`ws://${link.address}/connection/websocket`, {
+      token: connectionToken('user'),
+      minReconnectDelay: 20,
+      maxReconnectDelay: 200,
+    });
+    t.after(() => client.close());
+    const events = new Events(client, 'the WebSocket client');
+    client.connect();
+    await events.next('connecting');
+    await events.next('connected');
     const seen = new Latest('statuses');
     const subscription = watchStatuses(client, [first], (statuses) => seen.set(names(statuses)));
     await seen.until({ [first]: 'offline' });
@@ -56,7 +71,7 @@ ownSuite('status', () => {
     await seen.until({ [first]: 'ready' });
 
     link.cut();
-    await client.events.next('connecting');
+    await events.next('connecting');
     await laptop.rpc('status:set', { status: 'busy' });
     link.repair();
     await seen.until({ [first]: 'busy' });

@@ -21,7 +21,8 @@ export const APPS = [
     id: 'sous-realtime',
     name: 'Sous Realtime',
     blurb: 'Real-time messaging',
-    description: 'Real-time messaging with channels, history, presence, and status, using Centrifugo SDKs.',
+    description:
+      'Real-time messaging with channels, history, presence, and status over WebSocket, HTTP streaming, and SSE.',
   },
 ] as const satisfies App[];
 

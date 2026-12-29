@@ -1,7 +1,7 @@
 ---
 title: Status
 description: Show who is online, away, or whatever else your app calls it, and when they were active last.
-order: 4
+order: 5
 ---
 
 The status of a user says whether they are there, and how. Your app names the statuses: `online,away` for people, or `ready,busy,charging` for robots. Only `offline` is that of the server, because only the server notices it.
@@ -24,7 +24,7 @@ So begin with the status of somebody who is there and can be reached, such as `o
 
 ## Change the status
 
-A client sets the status of its own connection with an RPC method, which the server answers itself:
+A client sets the status of its own connection with an `rpc` command, which the server answers itself (here with [`createClient`](../clients/#reusable-websocket-client), or as `{"id": 3, "rpc": {"method": "status:set", "data": {"status": "away"}}}` over any WebSocket):
 
 ```js
 await client.rpc("status:set", { status: "away" });
@@ -44,14 +44,13 @@ export function watchStatuses(client, ids, onChange, getToken) {
     Object.entries(data).forEach(([id, status]) => statuses.set(id, status));
     onChange(statuses);
   };
-  const subscription = client.newSubscription("status", { data: { ids }, getToken });
+  const subscription = client.subscribe("status", { data: { ids }, getToken });
   subscription.on("subscribed", (context) => {
     // These are all whom the client watches now.
     statuses.clear();
     apply(context);
   });
   subscription.on("publication", apply);
-  subscription.subscribe();
   return subscription;
 }
 ```

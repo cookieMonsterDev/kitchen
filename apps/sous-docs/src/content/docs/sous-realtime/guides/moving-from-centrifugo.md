@@ -1,10 +1,10 @@
 ---
 title: Moving from Centrifugo
 description: What stays the same, what the settings are called here, and how to switch without lost messages.
-order: 8
+order: 9
 ---
 
-Clients keep their SDK, their tokens and the names of their channels. Your backend keeps its requests. Only the configuration has to be written again, because the settings are different ones.
+Clients keep the wire protocol, their tokens and the names of their channels. Your backend keeps its requests. Only the configuration has to be written again, because the settings are different ones.
 
 This guide is about the free Centrifugo 6. sous-realtime is an independent project and not affiliated with Centrifugal Labs.
 

@@ -58,7 +58,7 @@ Modern apps often rely on a patchwork of hosted third-party services for everyda
 - **Activity & status** — Shows [what clients are doing](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/activity/) right now, such as typing or moving a cursor, and [who is online](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/status/), without requests to your backend.
 - **One node or many** — Starts as one process that keeps everything in memory, and shares its work through Redis or Valkey when you [add nodes](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/hosting/#run-several-nodes).
 - **Measured** — [Performance](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/performance/) has the throughput, the latency, and the memory per connection, and how they were measured.
-- **Client SDKs** — Clients connect over WebSocket, HTTP streaming or SSE with the official [SDKs](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/compatibility/#sdks) of [Centrifugo](https://centrifugal.dev), whose client protocol the server speaks.
+- **Standard transports** — Clients connect over [WebSocket, HTTP streaming or SSE](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/clients/) using any WebSocket library and newline-delimited JSON (or Protobuf).
 
 ### Planned services
 

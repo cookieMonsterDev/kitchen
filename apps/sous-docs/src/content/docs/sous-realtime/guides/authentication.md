@@ -1,7 +1,7 @@
 ---
 title: Authentication
 description: Let users connect and subscribe with tokens, or let your backend decide when they do.
-order: 1
+order: 2
 ---
 
 A connection belongs to a user, by an ID that you choose. The user can be a person, but also a device or a service. There are three ways to find out who it is:
@@ -35,27 +35,27 @@ const token = await new SignJWT({ sub: "42", info: { name: "Ann" } })
   .sign(secret);
 ```
 
-The client needs a function that gets a token from your backend. The [SDK](../../reference/compatibility/#sdks) calls it to connect, and again when the token is about to expire. With the JavaScript client SDK:
+The client needs a function that gets a token from your backend, both to connect and to renew before it expires. With [`createClient`](../clients/#reusable-websocket-client):
 
 ```js
-import { Centrifuge, UnauthorizedError } from "centrifuge";
-
 async function getToken(url) {
   const response = await fetch(url);
-  // The user may not have one, so the SDK gives up.
-  if (response.status === 401 || response.status === 403) throw new UnauthorizedError();
-  // After any other error, the SDK tries again.
+  // The user may not have one, so the client gives up.
+  if (response.status === 401 || response.status === 403) {
+    throw Object.assign(new Error("unauthorized"), { unauthorized: true });
+  }
+  // After any other error, the client tries again.
   if (!response.ok) throw new Error(`no token: ${response.status}`);
   return response.text();
 }
 
-const client = new Centrifuge("wss://realtime.example.com/connection/websocket", {
+const client = createClient("wss://realtime.example.com/connection/websocket", {
   getToken: () => getToken("/realtime-token"),
 });
 client.connect();
 ```
 
-Check the status as here. The server refuses the text of an error page as a token, and the SDK then never connects again.
+Over a raw WebSocket, send the token in `connect` (`{"id": 1, "connect": {"token": "<jwt>"}}`) and send `{"id": 2, "refresh": {"token": "<jwt>"}}` before `ttl` seconds elapse. Check the HTTP status before sending a token: the server closes the connection with code `3500` if it receives the text of an error page as a token.
 
 ### Claims of a connection
 
@@ -81,11 +81,12 @@ A token can also let a user subscribe to one channel. It has `sub` with the same
 With the function `getToken` from above:
 
 ```js
-const subscription = client.newSubscription("chat:room-1", {
+const subscription = client.subscribe("chat:room-1", {
   getToken: ({ channel }) => getToken(`/realtime-token?channel=${encodeURIComponent(channel)}`),
 });
-subscription.subscribe();
 ```
+
+Over a raw WebSocket, pass `token` in `{"id": 2, "subscribe": {"channel": "chat:room-1", "token": "<jwt>"}}` and renew it with `sub_refresh`.
 
 Your backend decides in that request whether the user may read the channel.
 
@@ -164,7 +165,7 @@ Answer with the status `401` or `403` to refuse, or with `200` and one of these:
 | `{"error": {"code": 1000, "message": "…"}}` | The command fails with this error |
 | `{"disconnect": {"code": 4500, "reason": "…"}}` | The connection ends. The client comes back after codes below 3500 and between 4000 and 4499 |
 
-A refused command fails with the error `103`. When that was `connect`, SDKs close the connection and do not come back by themselves. The questions `refresh` and `sub_refresh` belong to no command. There, a refusal, an `error` and a `disconnect` mean the same as `"expired": true`, and the client comes back.
+A refused command fails with the error `103`. When that was `connect`, clients close the connection and do not come back by themselves. The questions `refresh` and `sub_refresh` belong to no command. There, a refusal, an `error` and a `disconnect` mean the same as `"expired": true`, and the client comes back.
 
 | Question | Fields of the result |
 | --- | --- |
@@ -175,7 +176,7 @@ A refused command fails with the error `103`. When that was `connect`, SDKs clos
 | `refresh` | `expire_at`, which is required, or `"expired": true` to end the connection. `info`, `meta` and `hidden` replace the earlier ones |
 | `sub_refresh` | `expire_at`, or `"expired": true` to end the subscription. `info` replaces the earlier one |
 
-What your backend allows until `expire_at` has to start again after that: the connection or the subscription ends, the SDK comes back by itself, and your backend gets the question `connect` or `subscribe` again. With `refresh` or `sub_refresh` it goes on without an interruption instead.
+What your backend allows until `expire_at` has to start again after that: the connection or the subscription ends, the client comes back by itself, and your backend gets the question `connect` or `subscribe` again. With `refresh` or `sub_refresh` it goes on without an interruption instead.
 
 ### Headers
 
@@ -183,7 +184,7 @@ What your backend allows until `expire_at` has to start again after that: the co
 
 ### When the backend does not answer
 
-A question may take one second, and the [configuration](../../reference/configuration/#backend) can change that. When there is no useful answer, the command fails with the temporary error `100`, and SDKs try again. A connection or a subscription whose time is over stays, and the backend is asked again a minute later. So a backend that is down ends nothing that it has allowed before. An answer with another status than `200`, `401` and `403` counts as none.
+A question may take one second, and the [configuration](../../reference/configuration/#backend) can change that. When there is no useful answer, the command fails with the temporary error `100`, and clients try again. A connection or a subscription whose time is over stays, and the backend is asked again a minute later. So a backend that is down ends nothing that it has allowed before. An answer with another status than `200`, `401` and `403` counts as none.
 
 For `refresh` and `sub_refresh`, every redirect and every other status from `400` to `499` refuses too, except `404`, `408` and `429`, which can be over soon. A client could otherwise keep its access for ever, for example when your framework sends a user who is no longer signed in to a login page, or when the client chooses a [header](#headers) that your server cannot read. So pass on only headers that say who the client is, such as `Cookie`. Answer `401` or `403`, and not `404`, for a user who no longer exists, and set no rate limit for these questions.
 

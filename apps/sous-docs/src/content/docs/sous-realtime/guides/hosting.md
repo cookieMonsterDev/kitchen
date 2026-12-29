@@ -1,7 +1,7 @@
 ---
 title: Hosting
 description: Run sous-realtime on a server with or without Docker, put a proxy in front of it, and share the work between several nodes.
-order: 6
+order: 7
 ---
 
 sous-realtime is one program, which runs from its Docker image or [without Docker](#run-it-without-docker). A single node keeps everything in its memory and needs nothing else. [Several nodes](#run-several-nodes) share what they know through Redis or Valkey.
@@ -193,7 +193,7 @@ Also:
 | --- | --- |
 | A node stops or crashes | They connect to another one, and recover what they have missed |
 | A node crashes | For about 20 seconds, others still see its clients in the presence, what they were doing, and the users with their last status |
-| Redis is gone | They stay connected, but get no messages from other nodes. To publish, to subscribe, and to read the history or the presence fails with the error `100`, after which SDKs try again. Statuses stay as they are, and the activity of clients on other nodes ends after 15 seconds |
+| Redis is gone | They stay connected, but get no messages from other nodes. To publish, to subscribe, and to read the history or the presence fails with the error `100`, after which clients try again. Statuses stay as they are, and the activity of clients on other nodes ends after 15 seconds |
 | Redis is back | In channels with recovery, they get what they have missed, or learn that they could not. In all others, and where they learn who comes and goes, they are subscribed again within 10 seconds, because something may be missing. They stay connected for that, also in [channels that the server chose](../channels/#channels-that-the-server-chooses). Presence can show a client twice for a moment. Users who seem to have gone offline in the meantime stay online for others for another 10 seconds, until that is certain |
 | One node was without Redis for more than 15 seconds | If your backend has used a method such as `disconnect` or `unsubscribe` meanwhile, the node cannot know for whom. So its clients connect again within 10 seconds after it is back, with the code `3010`, and what they may do is checked again |
 | Redis is full, and can remove nothing | To publish to channels with a history, or with an idempotency key, fails with the error `100`, and so can the first subscription to a channel on a node. Everything else goes on. But if a node loses its connection now, Redis 8.12 lets it come back only when there is memory again. Valkey does not have this problem |
