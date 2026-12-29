@@ -52,8 +52,6 @@ OTEL_METRICS_EXPORTER=none
 
 Sentry shows the traces and logs, and accepts no OTLP metrics. Its documentation does not promise that failures arriving this way become issues, so set up alerts on the logs or traces instead.
 
-This is tested with a local receiver, not with a real account of Sentry or of another service.
-
 To send to several services, or to one that accepts another format, put an [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/) in between. `SOUS_FILES_OTEL_HEADERS` goes to every endpoint, so do not give the three kinds of telemetry endpoints of different services.
 
 ## What is exported

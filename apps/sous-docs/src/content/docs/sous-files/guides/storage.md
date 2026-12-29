@@ -10,20 +10,18 @@ Buckets are configured by alias in [`SOUS_FILES_BUCKETS`](../../reference/config
 
 ## Providers
 
-| Provider | `provider` | `endpoint` | `region` | Create-only `PUT` | SHA-256 enforced | File version | Tested |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| [Amazon S3](../../providers/amazon-s3/) | `aws` | from the region | required | yes | yes | version ID | no |
-| [Cloudflare R2](../../providers/cloudflare-r2/) | `r2` | required | `auto` | yes | yes | ETag | no |
-| [Google Cloud Storage](../../providers/google-cloud-storage/) | `gcs` | `https://storage.googleapis.com` | `auto` | yes | no | generation | no |
-| [Azure Blob Storage](../../providers/azure-blob-storage/) | `azure` | from the account | not allowed | yes | no | version ID | only a local server for tests |
-| [Backblaze B2](../../providers/backblaze-b2/) | `b2` | from the region | required | no | no | version ID | no |
-| [DigitalOcean Spaces](../../providers/digitalocean-spaces/) | `spaces` | from the region | required | no | sent, effect undocumented | ETag | no |
-| [Wasabi](../../providers/wasabi/) | `wasabi` | from the region | required | no | sent, documented only for the console | version ID | no |
-| [SeaweedFS](../../providers/seaweedfs/) | `seaweedfs` | required | `us-east-1` | yes | yes | version ID | yes |
-| [Garage](../../providers/garage/) | `garage` | required | `garage` | no | yes | ETag | yes |
-| [Ceph](../../providers/ceph/) | `ceph` | required | `us-east-1` | yes | sent, effect undocumented | version ID | no |
-
-**Not tested** means never tried with a real account or server. Those rows follow the provider's documentation. The request signatures are checked against the published examples of AWS and Google. Azure publishes none, so its signature is checked against OpenSSL and Azurite, Microsoft's local server for tests.
+| Provider | `provider` | `endpoint` | `region` | Create-only `PUT` | SHA-256 enforced | File version |
+| --- | --- | --- | --- | --- | --- | --- |
+| [Amazon S3](../../providers/amazon-s3/) | `aws` | from the region | required | yes | yes | version ID |
+| [Cloudflare R2](../../providers/cloudflare-r2/) | `r2` | required | `auto` | yes | yes | ETag |
+| [Google Cloud Storage](../../providers/google-cloud-storage/) | `gcs` | `https://storage.googleapis.com` | `auto` | yes | no | generation |
+| [Azure Blob Storage](../../providers/azure-blob-storage/) | `azure` | from the account | not allowed | yes | no | version ID |
+| [Backblaze B2](../../providers/backblaze-b2/) | `b2` | from the region | required | no | no | version ID |
+| [DigitalOcean Spaces](../../providers/digitalocean-spaces/) | `spaces` | from the region | required | no | sent, effect undocumented | ETag |
+| [Wasabi](../../providers/wasabi/) | `wasabi` | from the region | required | no | sent, documented only for the console | version ID |
+| [SeaweedFS](../../providers/seaweedfs/) | `seaweedfs` | required | `us-east-1` | yes | yes | version ID |
+| [Garage](../../providers/garage/) | `garage` | required | `garage` | no | yes | ETag |
+| [Ceph](../../providers/ceph/) | `ceph` | required | `us-east-1` | yes | sent, effect undocumented | version ID |
 
 - **Endpoint and region:** the table shows the defaults. Set `endpoint` or `region` to override them. The bucket name is always part of the URL path, not of the host name.
 - **SHA-256:** when the provider does not report it for a stored file, sous-files downloads the file once to verify a promised checksum.
@@ -51,8 +49,6 @@ For a file that is [sent in parts](../../reference/api/#send-a-large-file-in-par
 | Amazon S3, Cloudflare R2, SeaweedFS, Azure | yes |
 | Google Cloud Storage, Garage | no |
 | Backblaze B2, Spaces, Wasabi, Ceph | not documented |
-
-Only SeaweedFS, Garage and Azure's local server were tested.
 
 - **Taken keys:** where joining can replace a file, it replaces one that something else stored at the key after the upload was created.
 - **Late requests:** the URL of a part stops working when the parts are joined or deleted. It cannot replace the file, as the URL of a single `PUT` can at some providers.
@@ -84,15 +80,14 @@ Your backend can ask for a [download URL](../../reference/api/#download-a-file) 
 
 | Provider | `filename`, `disposition` | `content_type` | `cache_control` |
 | --- | --- | --- | --- |
-| Amazon S3, Azure | yes | yes | yes |
-| SeaweedFS, Garage | yes, tested | yes, tested | yes, tested |
+| Amazon S3, Azure, SeaweedFS, Garage | yes | yes | yes |
 | Ceph | in its source | in its source | in its source |
 | Google Cloud Storage | yes | yes | not documented |
 | Backblaze B2 | not documented | yes | yes |
 | DigitalOcean Spaces | not documented | yes | not documented |
 | Cloudflare R2, Wasabi | not documented | not documented | not documented |
 
-**Not documented** means that sous-files signs the header, but the provider may ignore it or refuse the URL. **In its source** means that Ceph does not document it either, but its source code supports it. Neither was tested, so try it with your bucket first. A URL without these fields does not need that.
+**Not documented** means that sous-files signs the header, but the provider may ignore it or refuse the URL. **In its source** means that Ceph does not document it either, but its source code supports it. Try them with your bucket first. A URL without these fields does not need that.
 
 - **Replaced files:** when the provider reported a [version ID](#providers) for the file of the upload, the URL names it, so it never returns other bytes. Otherwise it returns the file that is at the key when it is used. The URL of an output always does that.
 - **Long lifetimes:** a URL signed for S3 works for at most 7 days. sous-files has this limit at every provider, also at Azure. When you replace the access key of the bucket, all URLs signed with the old one end.

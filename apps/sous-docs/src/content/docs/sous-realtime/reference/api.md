@@ -4,7 +4,7 @@ description: The server API for your backend, with every method, field, error co
 order: 1
 ---
 
-Your backend controls sous-realtime with HTTP requests. The [server SDKs](../compatibility/#sdks) of Centrifugo work too, but have no functions for [`status`](#status) and [`status_update`](#status_update). [Compatibility](../compatibility/#server-api) lists what differs.
+Your backend controls sous-realtime with HTTP requests. [Compatibility](../compatibility/#server-api) lists what differs from Centrifugo.
 
 ## Requests
 
@@ -141,7 +141,7 @@ Decides whether others may know the status of a user. It needs `id`, and `hidden
 
 ## Calls of clients
 
-Clients call these with the method `rpc` of their SDK. All other names go to [your backend](../../guides/authentication/#ask-your-backend).
+Clients call these with the [`rpc` command](../../guides/clients/#commands). All other names go to [your backend](../../guides/authentication/#ask-your-backend).
 
 | Method | Data | Answer |
 | --- | --- | --- |
@@ -181,7 +181,7 @@ A batch without an answer may be only partly done, so send it again. A long one 
 
 ## Errors
 
-Clients get the same codes as the backend. After a temporary error, the same command may work later, and SDKs repeat it.
+Clients get the same codes as the backend. After a temporary error, the same command may work later, and clients can repeat it.
 
 | Code | Meaning |
 | --- | --- |
@@ -193,7 +193,7 @@ Clients get the same codes as the backend. After a temporary error, the same com
 | `106` | Too many subscriptions or watched users, the data of an activity is too large, or the replies of a batch are |
 | `107` | The request is not valid, for example because a field is missing |
 | `108` | The namespace does not have this feature turned on, or the server does not have it. The same goes for an activity or a status that is not configured |
-| `109` | The token has expired, or something that it allows has ended. SDKs get a new one |
+| `109` | The token has expired, or something that it allows has ended. Clients get a new one |
 | `110` | What your backend has allowed has already ended |
 | `111` | Too many commands, or an activity was updated too soon. Temporary |
 | `112` | The position in the history is not valid any more |
@@ -218,9 +218,9 @@ Clients get the same codes as the backend. After a temporary error, the same com
 | `3506` | A client with JSON would have to get data that is not JSON | no |
 | `3508` | The client asked for something that does not exist here | no |
 
-Your backend can choose its own from 4000 to 4999. SDKs come back after those from 4000 to 4499.
+Your backend can choose its own from 4000 to 4999. Clients should reconnect after those from 4000 to 4499.
 
-The end of a subscription has a code too. `2000` is one by the backend, or that of a feed of [activity](../../guides/activity/#follow-what-others-do) whose channel the client has left, and SDKs do not subscribe again. They do after `2500`, when messages may be missing or a client may no longer watch all of the same users, and after `2501`, when the subscription has expired, but only to channels to which the client has subscribed itself. In [those that the server chose](../../guides/channels/#channels-that-the-server-chooses), the server subscribes the client again right after `2500`, and the end of the time closes the connection with `3006`.
+The end of a subscription has a code too. `2000` is one by the backend, or that of a feed of [activity](../../guides/activity/#follow-what-others-do) whose channel the client has left, and clients do not subscribe again. They do after `2500`, when messages may be missing or a client may no longer watch all of the same users, and after `2501`, when the subscription has expired, but only to channels to which the client has subscribed itself. In [those that the server chose](../../guides/channels/#channels-that-the-server-chooses), the server subscribes the client again right after `2500`, and the end of the time closes the connection with `3006`.
 
 ## Health
 

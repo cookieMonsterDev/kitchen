@@ -2,19 +2,20 @@ import assert from 'node:assert/strict';
 
 import {
   WIRES,
+  addressOf,
   apiOf,
   channelIn,
   connected,
   connectedAs,
-  connectedOverLink,
   connectionToken,
   payload,
   refused,
   subscribed,
   subscriptionToken,
 } from '../support/clients.js';
-import { Latest } from '../support/events.js';
+import { Events, Latest } from '../support/events.js';
 import { exampleOf } from '../support/examples.js';
+import { Link } from '../support/link.js';
 import { ownSuite, test } from '../support/test.js';
 
 const PAGE = 'guides/activity.md';
@@ -47,15 +48,34 @@ ownSuite('activity', () => {
   }
 
   test('the functions of the documentation show the truth, also after an interruption', async (t) => {
-    const [startActivity, followActivity] = await Promise.all([
+    const [createClient, startActivity, followActivity] = await Promise.all([
+      exampleOf('guides/clients.md', 'createClient'),
       exampleOf(PAGE, 'startActivity'),
       exampleOf(PAGE, 'followActivity'),
     ]);
+    const connectOverLink = async (options = {}) => {
+      const link = await Link.to(addressOf('main'), t);
+      const client = createClient(`ws://${link.address}/connection/websocket`, {
+        minReconnectDelay: 20,
+        maxReconnectDelay: 200,
+        ...options,
+      });
+      t.after(() => client.close());
+      const events = new Events(client, 'the WebSocket client');
+      client.connect();
+      await events.next('connected');
+      return { link, client, events };
+    };
+    const join = async (client, channel) => {
+      const sub = client.subscribe(channel);
+      await new Events(sub, `the subscription to ${channel}`).next('subscribed');
+      return sub;
+    };
     const channel = channelIn('activity-tests');
     const bob = await connectedAs(t, 'bob');
-    const { link: linkOfAnn, client: ann } = await connectedOverLink(t, { token: connectionToken('ann') });
-    const { link, client } = await connectedOverLink(t);
-    await Promise.all([ann, bob, client].map((each) => subscribed(each, channel)));
+    const { link: linkOfAnn, client: ann } = await connectOverLink({ token: connectionToken('ann') });
+    const { link, client } = await connectOverLink({ token: connectionToken('user') });
+    await Promise.all([subscribed(bob, channel), join(ann, channel), join(client, channel)]);
     const seen = new Latest('activity');
     followActivity(client, channel, (kinds) => {
       seen.set(Object.fromEntries([...kinds].map(([kind, { listed }]) => [kind, [...listed.keys()]])));
@@ -81,7 +101,7 @@ ownSuite('activity', () => {
 
     // For this client the server has chosen the channel.
     const token = connectionToken('cleo', { channels: [channel] });
-    const { link: linkOfCleo, client: cleo } = await connectedOverLink(t, { token });
+    const { link: linkOfCleo, client: cleo } = await connectOverLink({ token });
     const stopOfCleo = startActivity(cleo, channel, 'scan');
     await seen.until({ scan: ['cleo'] });
     linkOfCleo.cut();

@@ -4,8 +4,6 @@ description: Connect a Cloudflare R2 bucket, with CORS, unfinished uploads and e
 order: 2
 ---
 
-> **Not tested with a real account yet.** This page follows the documentation of the provider.
-
 ```toml
 [photos]
 provider = "r2"

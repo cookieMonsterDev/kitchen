@@ -1,7 +1,7 @@
 ---
 title: Telemetry
 description: Export traces, metrics and logs with OpenTelemetry, and what each metric means.
-order: 7
+order: 8
 ---
 
 sous-realtime always writes JSON logs to standard output. It can also export traces, metrics and logs with [OpenTelemetry](https://opentelemetry.io), which most monitoring services and the OpenTelemetry Collector accept. This is off by default.

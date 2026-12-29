@@ -31,25 +31,31 @@ Only programs on your computer reach this server, and all of them can subscribe 
 
 ## Connect a client
 
-The client uses `centrifuge`, the JavaScript [client SDK](../../reference/compatibility/#sdks) of Centrifugo, whose protocol the server speaks. In a second terminal:
-
-```sh
-mkdir client && cd client
-npm init -y && npm install centrifuge
-```
+Any WebSocket client works — Node.js 22+ and browsers have `WebSocket` built in, with no packages to install. Save this as `client.mjs`:
 
 ```js
 // client.mjs
-import { Centrifuge } from "centrifuge";
+const ws = new WebSocket("ws://localhost:8080/connection/websocket");
 
-const client = new Centrifuge("ws://localhost:8080/connection/websocket");
-const news = client.newSubscription("news");
-news.on("publication", ({ data }) => console.log(data));
-news.subscribe();
-client.connect();
+ws.addEventListener("open", () => {
+  ws.send(JSON.stringify({ id: 1, connect: {} }));
+  ws.send(JSON.stringify({ id: 2, subscribe: { channel: "news" } }));
+});
+
+ws.addEventListener("message", (event) => {
+  for (const line of String(event.data).split("\n")) {
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (Object.keys(msg).length === 0) {
+      ws.send("{}"); // answer server ping
+    } else if (msg.push?.pub) {
+      console.log(msg.push.pub.data);
+    }
+  }
+});
 ```
 
-Run it with `node client.mjs`. In a browser, also allow the address of your page with `SOUS_REALTIME_ALLOWED_ORIGINS`, such as `http://localhost:3000`.
+Run it with `node client.mjs`. In a browser, also allow the address of your page with `SOUS_REALTIME_ALLOWED_ORIGINS`, such as `http://localhost:3000`. See [Clients](../../guides/clients/) for examples with `ws`, Python `websockets`, Go, SSE and a reusable reconnecting client.
 
 ## Publish a message
 

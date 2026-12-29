@@ -4,8 +4,6 @@ description: Connect your own SeaweedFS server, with CORS, cleanup and events.
 order: 8
 ---
 
-Tested with SeaweedFS 4.59 on a local server.
-
 ```toml
 [photos]
 provider = "seaweedfs"

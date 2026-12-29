@@ -4,8 +4,6 @@ description: Connect a DigitalOcean Space, with CORS and a lifecycle rule.
 order: 6
 ---
 
-> **Not tested with a real account yet.** This page follows the documentation of the provider.
-
 ```toml
 [photos]
 provider = "spaces"

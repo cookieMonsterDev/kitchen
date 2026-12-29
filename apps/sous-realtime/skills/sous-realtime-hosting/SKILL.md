@@ -96,7 +96,7 @@ come online or go offline. Turn them on for a namespace with `webhooks = true`, 
 
 ### Move from Centrifugo
 
-Clients keep their SDK, tokens and channel names. The configuration has to be written again. Follow
+Clients keep the wire protocol, tokens and channel names. The configuration has to be written again. Follow
 [the guide](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/moving-from-centrifugo/), which has the old and the new names side
 by side, and look first for what is missing. A `$` does not protect a channel here: give private channels
 a namespace without `subscribe`.

@@ -4,8 +4,6 @@ description: Connect a Backblaze B2 bucket, with CORS, lifecycle settings and ev
 order: 5
 ---
 
-> **Not tested with a real account yet.** This page follows the documentation of the provider.
-
 ```toml
 [photos]
 provider = "b2"

@@ -1,7 +1,7 @@
 ---
 title: Activity
 description: Show what others in a channel are doing right now, and never show it for longer than it lasts.
-order: 3
+order: 4
 ---
 
 Activity is what somebody is doing in a channel right now. Your app decides what that can be: `typing` in a chat, the `cursor` of a visitor on a shared board, or `printing` for a machine in a workshop. The server has no kinds of its own.
@@ -28,7 +28,7 @@ A namespace without kinds has no activity. [Configuration](../../reference/confi
 
 ## Say what a client does
 
-A client that is subscribed to the channel calls two RPC methods. The server answers them itself:
+A client that is subscribed to the channel calls two `rpc` commands. The server answers them itself (here with [`createClient`](../clients/#reusable-websocket-client), or as `{"id": 3, "rpc": {"method": "activity:set", "data": …}}` over any WebSocket):
 
 ```js
 const board = { channel: "board:1", kind: "cursor" };
@@ -44,8 +44,8 @@ For everything else, this function goes on until you call the one that it return
 
 ```js
 export function startActivity(client, channel, kind, data) {
-  // If the server has chosen the channel, the client itself has the event.
-  const source = client.getSubscription(channel) ?? client;
+  // If the server has chosen the channel, the client itself emits "subscribed".
+  const source = client.channel(channel) ?? client;
   let isOver = false;
   let timer;
   const renew = async () => {
@@ -60,12 +60,15 @@ export function startActivity(client, channel, kind, data) {
     }
   };
   // After a reconnect it has to begin again.
-  source.on("subscribed", renew);
+  const onSubscribed = (event) => {
+    if (source !== client || event.channel === channel) renew();
+  };
+  source.on("subscribed", onSubscribed);
   renew();
   return () => {
     isOver = true;
     clearTimeout(timer);
-    source.off("subscribed", renew);
+    source.off("subscribed", onSubscribed);
     // If this gets lost, the activity ends with its lifetime.
     client.rpc("activity:clear", { channel, kind }).catch(() => {});
   };
@@ -116,13 +119,12 @@ export function followActivity(client, channel, onChange) {
     kinds.clear();
     onChange(kinds);
   };
-  const feed = client.newSubscription(`activity:${channel}`);
+  const feed = client.subscribe(`activity:${channel}`);
   feed.on("subscribed", apply);
   feed.on("publication", apply);
   // Without a connection, nobody knows what goes on.
   feed.on("subscribing", forget);
   feed.on("unsubscribed", forget);
-  feed.subscribe();
   return feed;
 }
 ```

@@ -8,8 +8,8 @@ description: >
   activity:<channel> and status.
 metadata:
   purpose: >-
-    Adds activity and status to an app with the ordinary SDKs, so that nobody seems to be typing or
-    online forever, and nobody sees a status that they may not see.
+    Adds activity and status to an app over the standard WebSocket protocol, so that nobody seems
+    to be typing or online forever, and nobody sees a status that they may not see.
   type: sub-skill
   library: 'sous-realtime'
   library_version: '1.0.0'
@@ -141,5 +141,6 @@ so that it lasts after a restart. The presence of channels and activity still sh
 
 ## References
 
+- [Clients](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/clients/): wire protocol and `createClient`.
 - [Activity](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/activity/) and [Status](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/status/): the functions, messages and rules.
 - [Configuration](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/configuration/#activity): the options of a kind, and the variables for statuses.
