@@ -211,15 +211,18 @@ html:not(.js) [data-requires-js] {
   position: absolute;
   inset: 0;
   z-index: -1;
-  display: grid;
-  place-items: center;
+  overflow: hidden;
   pointer-events: none;
   mask-image: radial-gradient(ellipse 82% 72% at 50% 42%, black 22%, transparent 82%);
 }
 .hero-canvas {
+  position: absolute;
+  top: 50%;
+  left: 50%;
   width: min(64rem, 125vw);
   height: auto;
   max-height: 100%;
+  transform: translate(-50%, -50%);
 }
 .hero-heat {
   transform-origin: 480px 270px;

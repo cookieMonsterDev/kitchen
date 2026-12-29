@@ -4,7 +4,7 @@ description: What sous-files does, how an upload goes through it, and what it ne
 order: 1
 ---
 
-sous-files is a self-hosted server that replaces the cloud functions apps use to confirm bucket uploads. It issues presigned URLs, detects and verifies the uploaded files, processes them with ffmpeg, and reports to your API through webhooks.
+sous-files is a self-hosted service for direct-to-storage file uploads and media processing. It issues presigned URLs, detects and verifies uploaded files, processes them with ffmpeg, and reports back to your API through signed webhooks.
 
 ## How it works
 
