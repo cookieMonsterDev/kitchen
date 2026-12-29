@@ -4,7 +4,7 @@
 
 <h1 align="center">sous-files</h1>
 
-A self-hosted server that replaces the cloud functions apps use to confirm bucket uploads. It issues presigned URLs, detects and verifies the uploaded files, processes them with ffmpeg, and reports to your API through webhooks.
+A self-hosted service for direct-to-storage file uploads and media processing. It issues presigned URLs, detects and verifies uploaded files, processes them with ffmpeg, and notifies your API through signed webhooks.
 
 **[Documentation](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/introduction/)** · [Getting started](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/getting-started/) · [Hosting](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/) · [API](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/api/) · [Glossary](GLOSSARY.md)
 

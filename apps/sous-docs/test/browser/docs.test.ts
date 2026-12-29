@@ -27,13 +27,44 @@ for (const [device, viewport] of Object.entries({ desktop: DESKTOP, mobile: MOBI
   }
 }
 
+test('the home page lists each app by display name without default-app hero buttons', async ({ page }) => {
+  await page.setViewportSize(DESKTOP);
+  await page.goto('');
+  await expect(page.getByRole('link', { name: 'Get started', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Introduction', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('link', { name: 'Sous Files', exact: true })).toHaveAttribute(
+    'href',
+    /\/docs\/sous-files\/start\/introduction\/$/,
+  );
+  await expect(page.getByRole('link', { name: 'Sous Realtime', exact: true })).toHaveAttribute(
+    'href',
+    /\/docs\/sous-realtime\/start\/introduction\/$/,
+  );
+
+  for (const viewport of [DESKTOP, MOBILE, { width: 320, height: 800 }]) {
+    await page.setViewportSize(viewport);
+    const stage = await page.locator('.hero-stage').boundingBox();
+    const canvas = await page.locator('.hero-canvas').boundingBox();
+    expect(stage).not.toBeNull();
+    expect(canvas).not.toBeNull();
+    const stageCenter = stage!.x + stage!.width / 2;
+    const canvasCenter = canvas!.x + canvas!.width / 2;
+    expect(Math.abs(canvasCenter - stageCenter)).toBeLessThanOrEqual(1);
+
+    const cardHeights = await page
+      .locator('section[aria-labelledby="choose-app"] li')
+      .evaluateAll((cards) => cards.map((card) => Math.round(card.getBoundingClientRect().height)));
+    expect(new Set(cardHeights).size).toBe(1);
+  }
+});
+
 test('search opens with the keyboard, finds a page of an app, and goes there', async ({ page }) => {
   await page.goto('');
   const button = page.getByRole('button', { name: 'Search documentation' });
   await button.click();
   await page.getByRole('combobox', { name: 'Search terms' }).fill('SOUS_FILES_LEASE_SECONDS');
   const results = page.getByRole('listbox', { name: 'Search results' }).getByRole('option');
-  await expect(results.first()).toContainText('sous-files · Reference');
+  await expect(results.first()).toContainText('Sous Files · Reference');
   await expectAccessible(page);
 
   await page.keyboard.press('Control+k');
@@ -84,7 +115,7 @@ test('the app switcher leads to the introduction of an app', async ({ page }) =>
   await page.setViewportSize(DESKTOP);
   await page.goto(PAGE);
   const switcher = page.locator('.docs-column .app-switcher');
-  const app = switcher.getByRole('navigation', { name: 'Apps' }).getByRole('link', { name: /^sous-files/ });
+  const app = switcher.getByRole('navigation', { name: 'Apps' }).getByRole('link', { name: /^Sous Files/ });
 
   await switcher.locator('summary').click();
   await expect(switcher.locator('summary svg.logo-sous-files')).toBeVisible();
@@ -100,10 +131,10 @@ test('the app switcher leads to the introduction of an app', async ({ page }) =>
   await expect(app).toBeHidden();
 
   await switcher.locator('summary').click();
-  await switcher.getByRole('link', { name: /^sous-realtime/ }).click();
+  await switcher.getByRole('link', { name: /^Sous Realtime/ }).click();
   await expect(page).toHaveURL(/\/docs\/sous-realtime\/start\/introduction\/$/);
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Introduction');
-  await expect(switcher.locator('summary')).toContainText('sous-realtime');
+  await expect(switcher.locator('summary')).toContainText('Sous Realtime');
 });
 
 test('the mobile menu keeps the focus, and Escape closes the switcher before the menu', async ({ page }) => {

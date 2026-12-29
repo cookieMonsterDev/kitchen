@@ -8,7 +8,7 @@ export const GET: APIRoute = async () => {
   const entries = await getCollection('docs');
   const lines = ['# Kitchen', '', '> Self-hosted Rust services to cut costs on SaaS.'];
   for (const app of APPS) {
-    lines.push('', `## ${app.id} ${versionOf(app)}`, '', app.description, '');
+    lines.push('', `## ${app.name} (${app.id} ${versionOf(app)})`, '', app.description, '');
     for (const entry of pagesOf(entries, app)) {
       lines.push(`- [${entry.data.title}](${absoluteUrl(markdownHref(entry))}): ${entry.data.description}`);
     }

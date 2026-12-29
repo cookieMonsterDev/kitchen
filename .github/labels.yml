@@ -7,66 +7,66 @@
   color: 'd73a4a'
   description: Something is broken or behaves unexpectedly
 - name: enhancement
-  color: 'a2eeef'
+  color: '22c55e'
   description: A new feature or improvement
 - name: documentation
-  color: '0075ca'
+  color: '2563eb'
   description: Docs-only change or request
 - name: question
-  color: 'd876e3'
+  color: 'c084fc'
   description: Further information is requested
 - name: chore
-  color: 'fef2c0'
+  color: 'facc15'
   description: Maintenance work with no user-facing behavior change
 
 # Scope — which app a PR or issue touches, or the packages that apps share
 - name: 'app: sous-files'
-  color: 'c4532b'
-  description: The server for bucket uploads
+  color: 'ff6324'
+  description: File uploads and media processing service
 - name: 'app: sous-realtime'
-  color: 'e0912f'
-  description: The server for real-time messages
+  color: '06b6d4'
+  description: Real-time messaging and presence service
 - name: 'app: sous-docs'
-  color: '8a4b2d'
+  color: '9333ea'
   description: The documentation site
 - name: packages
-  color: 'b08968'
+  color: '14b8a6'
   description: Code that apps share
 
 # Status — where something stands in the review/triage flow
 - name: needs-triage
-  color: 'ededed'
+  color: 'f59e0b'
   description: Not yet reviewed by a maintainer
 - name: needs-repro
-  color: 'ededed'
+  color: 'fb7185'
   description: Waiting on a minimal reproduction from the reporter
 - name: blocked
-  color: 'b60205'
+  color: '64748b'
   description: Blocked on another issue, PR, or external dependency
 - name: breaking-change
-  color: 'b60205'
+  color: '991b1b'
   description: Breaks the API, configuration or webhooks of an app
 
 # Community — signals for external contributors
 - name: good-first-issue
-  color: '7057ff'
+  color: '6366f1'
   description: Small, well-scoped, good for a first contribution
 - name: help-wanted
-  color: '008672'
+  color: '15803d'
   description: A maintainer would welcome a PR for this
 
 # Resolution — how an issue or PR was closed
 - name: duplicate
-  color: 'cfd3d7'
+  color: '9ca3af'
   description: This already exists elsewhere
 - name: wontfix
-  color: 'ffffff'
+  color: '334155'
   description: This will not be worked on
 - name: invalid
-  color: 'e4e669'
+  color: 'ec4899'
   description: "This doesn't seem right"
 
 # Automation
 - name: dependencies
-  color: '0366d6'
+  color: '0284c7'
   description: Dependency updates (applied by Dependabot)
