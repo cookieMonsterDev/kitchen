@@ -27,7 +27,8 @@ Simulated providers: Apple, Firebase and push services for the web
 Usage: simulator --credentials <DIRECTORY> [OPTIONS]
 
 Options:
-  --credentials <DIRECTORY>  Where to write the keys of the simulated accounts and the CA
+  --credentials <DIRECTORY>  Where to write the keys of the simulated accounts and the CA. A VAPID
+                             key that is there stays, because browsers are subscribed with it
   --listen <ADDRESS>         Have all services at one address, by the names of the real ones.
                              By default each has its own port on 127.0.0.1, and apps.toml in
                              the directory has an app that uses them
@@ -64,7 +65,9 @@ async fn main() -> ExitCode {
 
 async fn run(arguments: &[String]) -> anyhow::Result<()> {
     let options = Options::parse(arguments)?;
-    let credentials = Credentials::generate();
+    let mut credentials = Credentials::generate();
+    setup::keep_vapid_key(&mut credentials, &options.credentials)
+        .context("cannot use the VAPID key of the directory")?;
     let cannot_write = || format!("cannot write to {}", options.credentials.display());
     setup::write_credentials(&credentials, &options.credentials).with_context(cannot_write)?;
     let keep = Keep::First(options.keep);

@@ -1,6 +1,12 @@
 //! What a server needs to use the simulated providers.
 
-use std::{fs, io, path::Path};
+use std::{
+    fs,
+    io::{self, ErrorKind},
+    path::Path,
+};
+
+use rcgen::KeyPair;
 
 use crate::sim::{
     credentials::{
@@ -8,6 +14,19 @@ use crate::sim::{
     },
     local::Local,
 };
+
+const VAPID_KEY: &str = "vapid.pem";
+
+/// Uses the VAPID key that an earlier start has written, if there is one. Browsers stay subscribed with
+/// it, and a server has it with their devices.
+pub fn keep_vapid_key(credentials: &mut Credentials, directory: &Path) -> anyhow::Result<()> {
+    match fs::read_to_string(directory.join(VAPID_KEY)) {
+        Ok(pem) => credentials.vapid_key = KeyPair::from_pem(&pem)?,
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
 
 /// Writes the keys of the simulated accounts and the CA.
 pub fn write_credentials(credentials: &Credentials, directory: &Path) -> io::Result<()> {
@@ -17,7 +36,7 @@ pub fn write_credentials(credentials: &Credentials, directory: &Path) -> io::Res
         ("apns.p8", credentials.production_key.serialize_pem()),
         ("apns-sandbox.p8", credentials.sandbox_key.serialize_pem()),
         ("firebase.json", credentials.service_account_file()),
-        ("vapid.pem", credentials.vapid_key.serialize_pem()),
+        (VAPID_KEY, credentials.vapid_key.serialize_pem()),
         ("vapid.pub", application_server_key(&credentials.vapid_key)),
     ];
     for (name, content) in files {
@@ -62,7 +81,7 @@ default_link = "https://shop.example"
         file("firebase.json"),
         local.fcm,
         local.fcm,
-        file("vapid.pem"),
+        file(VAPID_KEY),
     );
     fs::write(directory.join("apps.toml"), app)?;
     Ok(format!(

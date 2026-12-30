@@ -2,8 +2,8 @@ use std::fs;
 
 use super::{CREDENTIALS, simulator};
 use crate::{
-    setup::{write_app, write_credentials},
-    sim::behaviour::Behaviour,
+    setup::{keep_vapid_key, write_app, write_credentials},
+    sim::{behaviour::Behaviour, credentials::Credentials},
 };
 
 #[tokio::test]
@@ -30,4 +30,18 @@ async fn an_app_for_the_server_names_files_and_services_that_exist() {
     for url in [&local.apns, &local.apns_sandbox, &local.fcm] {
         assert!(app.contains(url.as_str()), "{app}");
     }
+}
+
+#[test]
+fn browsers_stay_subscribed_after_a_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut first = Credentials::generate();
+    let generated = first.vapid_key.serialize_pem();
+    keep_vapid_key(&mut first, directory.path()).unwrap();
+    assert_eq!(first.vapid_key.serialize_pem(), generated);
+    write_credentials(&first, directory.path()).unwrap();
+
+    let mut second = Credentials::generate();
+    keep_vapid_key(&mut second, directory.path()).unwrap();
+    assert_eq!(second.vapid_key.serialize_pem(), generated);
 }
