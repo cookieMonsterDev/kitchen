@@ -103,6 +103,7 @@ fn campaign_batch_message(
     })
 }
 
+/// Their types, in the order in which receivers get them. Checks that their times have the same order.
 async fn event_types(database: &TestDatabase) -> Vec<String> {
     let mut conn = database.connect().await;
     let rows = sqlx::query("SELECT body FROM event_batches ORDER BY id")
@@ -110,13 +111,16 @@ async fn event_types(database: &TestDatabase) -> Vec<String> {
         .await
         .unwrap();
     let mut types = Vec::new();
+    let mut times = Vec::<jiff::Timestamp>::new();
     for row in rows {
         let body: String = row.get(0);
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         for event in value["data"]["events"].as_array().unwrap() {
             types.push(event["type"].as_str().unwrap().to_owned());
+            times.push(event["timestamp"].as_str().unwrap().parse().unwrap());
         }
     }
+    assert!(times.is_sorted(), "{types:?}: {times:?}");
     types
 }
 
@@ -277,6 +281,59 @@ async fn create_pause_resume_cancel_and_idempotency() {
             "campaign.cancelled",
         ]
     );
+}
+
+#[tokio::test]
+async fn a_pause_before_the_start_does_not_start_a_campaign() {
+    let database = TestDatabase::new();
+    let store = database.open().await;
+    let app: AppName = APP.into();
+    let at = now();
+    let id = CampaignId::new();
+    let part = Part {
+        number: 0,
+        provider: ProviderKind::Apns,
+        zones: None,
+        starts_at: at + 3_600_000,
+        due_at: at + 3_600_000,
+    };
+    let campaign = new_campaign(id, vec![part]);
+    store.create_campaign(campaign, None, at).await.unwrap();
+    store.pause_campaign(&app, id).await.unwrap();
+    let CampaignChange::Changed(resumed) = store.resume_campaign(&app, id).await.unwrap() else {
+        panic!("it has not ended");
+    };
+    assert_eq!(resumed.status, CampaignStatus::Scheduled);
+    assert_eq!(resumed.started_at, None);
+    assert_eq!(resumed.parts[0].starts_at, at + 3_600_000);
+    assert_eq!(resumed.parts[0].reason, Some(Reason::Scheduled.into()));
+    let before = ["campaign.paused", "campaign.resumed"];
+    assert_eq!(event_types(&database).await, before);
+
+    // Its first page starts it.
+    let page = FeedPart {
+        campaign_id: id,
+        app: app.clone(),
+        name: None,
+        campaign_status: CampaignStatus::Scheduled,
+        part: 0,
+        old_cursor: None,
+        new_cursor: Some(AudienceKey {
+            user: "ann".into(),
+            device: "phone".into(),
+        }),
+        next_due: at,
+        part_reason: None,
+        scanned: 1,
+        devices: 1,
+        batches: Vec::new(),
+        node: store.lease().node(),
+    };
+    store.feed_part(page).await.unwrap();
+    let started = store.campaign(&app, id).await.unwrap().unwrap();
+    assert_eq!(started.status, CampaignStatus::Running);
+    let after = ["campaign.paused", "campaign.resumed", "campaign.started"];
+    assert_eq!(event_types(&database).await, after);
 }
 
 #[tokio::test]

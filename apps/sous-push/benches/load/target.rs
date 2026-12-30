@@ -91,6 +91,28 @@ impl Requests {
         }
     }
 
+    /// Starts a campaign for all devices. Its latencies count from `due_us`.
+    pub fn campaign(&self, group: &str, due_us: i64, speed: Option<u32>) -> Request<Vec<u8>> {
+        let mut body = json!({
+            "audience": "everyone",
+            "title": TITLE,
+            "text": self.text,
+            "data": { "bench": format!("{group}.{due_us}.0") },
+        });
+        if let Some(speed) = speed {
+            body["speed"] = json!(speed);
+        }
+        let request = self.request(&format!("/v1/apps/{}/campaigns", self.app));
+        finish(with_key(request), body)
+    }
+
+    /// Reads a campaign.
+    pub fn read_campaign(&self, id: &str) -> Request<Vec<u8>> {
+        let request = self.request(&format!("/v1/apps/{}/campaigns/{id}", self.app));
+        let request = with_key(request).method(Method::GET);
+        request.body(Vec::new()).expect("the parts are valid")
+    }
+
     fn to_sous_push(&self, batch: &Batch) -> Request<Vec<u8>> {
         let message = |number| {
             let mut users = self.devices_of(batch, number).map(user);
@@ -113,7 +135,7 @@ impl Requests {
             ("messages/batch", json!({ "messages": messages }))
         };
         let request = self.request(&format!("/v1/apps/{}/{path}", self.app));
-        let mut request = request.header(header::AUTHORIZATION, format!("Bearer {API_KEY}"));
+        let mut request = with_key(request);
         if self.has_keys {
             let key = format!("{}-{}-{}", batch.group, batch.due_us, batch.number);
             request = request.header("idempotency-key", key);
@@ -203,6 +225,10 @@ impl Requests {
             Provider::Fcm | Provider::WebPush => "",
         }
     }
+}
+
+fn with_key(request: http::request::Builder) -> http::request::Builder {
+    request.header(header::AUTHORIZATION, format!("Bearer {API_KEY}"))
 }
 
 /// How the simulator finds the latency of a message, and messages that arrived twice.

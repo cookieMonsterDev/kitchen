@@ -211,10 +211,12 @@ CREATE TABLE campaigns (
     started_at          BIGINT,
     finished_at         BIGINT,
     progress_at         BIGINT,
+    progress            BIGINT NOT NULL DEFAULT 0,
     story               TEXT
 );
 
 CREATE INDEX campaigns_app ON campaigns (app, id);
+CREATE INDEX campaigns_running ON campaigns (progress_at) WHERE progress_at IS NOT NULL;
 
 CREATE TABLE campaign_parts (
     campaign_id         BYTEA NOT NULL,

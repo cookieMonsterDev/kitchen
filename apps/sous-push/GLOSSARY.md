@@ -141,7 +141,7 @@ A named filter on facts of devices.
 _Avoid_: audience (which is any choice of recipients), cohort
 
 **Audience**:
-Who a campaign is for: a topic, a segment or everyone.
+Who a campaign is for: a topic, a segment, a filter or everyone.
 _Avoid_: target group
 
 **Campaign**:
@@ -152,9 +152,21 @@ _Avoid_: broadcast (Apple's word for Live Activities), blast, bulk message
 Several things that are done together: the messages of one request, deliveries that are stored in one transaction, or up to 1,000 devices of a campaign.
 _Avoid_: chunk, page, job
 
-**Pass**:
-One walk through an audience. A campaign at a local time has one for each moment at which it is that time somewhere.
-_Avoid_: wave, iteration
+**Part**:
+What a campaign does with one provider, and at a local time also for one moment at which it is that time somewhere. It has its own place in the audience and its own reason to wait.
+_Avoid_: pass, wave, shard
+
+**Speed**:
+How many devices a campaign reaches in a minute with each provider.
+_Avoid_: rate, throttle
+
+**Progress**:
+The counts of a running campaign, which its event tells about every 10 seconds while they change.
+_Avoid_: percentage (nobody knows the size of an audience before its end)
+
+**Certainty**:
+How much an answer to "why not" is worth: recorded, derived from facts that have not changed, or unknown.
+_Avoid_: confidence, probability
 
 ## Rules
 

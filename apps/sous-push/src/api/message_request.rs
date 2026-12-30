@@ -10,12 +10,13 @@ use serde_json::value::RawValue;
 use super::{
     error::ApiError,
     request::{Entries, List, ReadBody, Text, check_name, check_text, hint},
-    times,
+    times::{self, Schedule},
 };
 use crate::{
+    campaigns::moments,
     config::App,
-    message::{Content, MAX_LIFE, Message, Options, Positions, Recipient},
-    model::{MessageId, ReplaceId, Urgency, millis},
+    message::{Content, MAX_LIFE, Message, Positions, Recipient},
+    model::{MessageId, Millis, ReplaceId, Urgency, millis},
     providers::Providers,
     rich, rules, sealing,
     story::Story,
@@ -36,7 +37,7 @@ const MAX_DATA_ENTRIES: usize = 100;
 pub const MAX_CATEGORY_BYTES: usize = 64;
 const MAX_REPLACE_KEY_BYTES: usize = 255;
 const MAX_LINK_BYTES: usize = 2000;
-const MAX_ACTIONS: usize = 3;
+pub const MAX_ACTIONS: usize = 3;
 const MIN_FALLBACK_AFTER: u32 = 60;
 const MAX_FALLBACK_AFTER: u32 = 86_400;
 
@@ -72,7 +73,7 @@ struct MessageRequest<'a> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TemplateRequest<'a> {
+pub struct TemplateRequest<'a> {
     #[serde(borrow)]
     name: Text<'a>,
     variables: Option<&'a RawValue>,
@@ -80,7 +81,7 @@ struct TemplateRequest<'a> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ActionRequest<'a> {
+pub struct ActionRequest<'a> {
     #[serde(borrow)]
     id: Text<'a>,
     title: Text<'a>,
@@ -176,6 +177,115 @@ impl MessageRequest<'_> {
     fn check(self, context: &SendContext<'_>, id: MessageId) -> Result<Message, ApiError> {
         let app = context.app;
         let recipients = check_recipients(self.to)?;
+        if self.group.is_some() {
+            rules::grouping::check()?;
+        }
+        if let Some(after) = self.fallback_after
+            && !(MIN_FALLBACK_AFTER..=MAX_FALLBACK_AFTER).contains(&after)
+        {
+            let message = format!(
+                "fallback_after must be from {MIN_FALLBACK_AFTER} to {MAX_FALLBACK_AFTER} seconds"
+            );
+            return Err(ApiError::invalid_request(message));
+        }
+        if self.only_when_needed.is_some() || self.fallback_after.is_some() {
+            rules::needed::check()?;
+        }
+        let shared = SharedFields {
+            title: self.title,
+            subtitle: self.subtitle,
+            text: self.text,
+            data: self.data,
+            link: self.link,
+            category: self.category,
+            urgency: self.urgency,
+            replace_key: self.replace_key,
+            expires_in: self.expires_in,
+            send_at: self.send_at,
+            send_at_local: self.send_at_local,
+            template: self.template,
+            image: self.image,
+            actions: self.actions,
+            sound: self.sound,
+            badge: self.badge,
+            silent: self.silent,
+            sealed: self.sealed,
+        };
+        let checked = shared.check(app, "message", id.created_at())?;
+        let expires_at = if let Some(send_at) = checked.schedule.send_at {
+            send_at.saturating_add(checked.lifetime)
+        } else if let Some(local) = checked.schedule.send_at_local.as_deref() {
+            let latest = moments::latest_moment(local, id.created_at());
+            // Keep room for one try at the latest time zone when `expires_in` is 0.
+            let life = if checked.lifetime == 0 {
+                5_000
+            } else {
+                checked.lifetime
+            };
+            latest.saturating_add(life)
+        } else {
+            // From the time in the ID, so that `expires_in: 0` can be seen: then both are equal.
+            id.created_at() + checked.lifetime
+        };
+        let message = Message {
+            id,
+            app: app.name.clone(),
+            lane: checked.urgency.lane(),
+            urgency: checked.urgency,
+            replace_id: checked.replace_id,
+            expires_at,
+            recipients,
+            category: checked.category,
+            content: checked.content,
+            is_partial: false,
+            story: Story::default(),
+            traceparent: context.trace.as_deref().map(Into::into),
+            campaign: None,
+            options: checked.schedule.options().map(Box::new),
+            done: Positions::default(),
+        };
+        let size = context.providers.check_size(&message);
+        size.map_err(ApiError::payload_too_large)?;
+        Ok(message)
+    }
+}
+
+/// The fields that a message and a campaign have in common.
+pub struct SharedFields<'a> {
+    pub title: Option<Text<'a>>,
+    pub subtitle: Option<Text<'a>>,
+    pub text: Option<Text<'a>>,
+    pub data: Option<&'a RawValue>,
+    pub link: Option<Text<'a>>,
+    pub category: Option<Text<'a>>,
+    pub urgency: Option<Text<'a>>,
+    pub replace_key: Option<Text<'a>>,
+    pub expires_in: Option<u32>,
+    pub send_at: Option<Text<'a>>,
+    pub send_at_local: Option<Text<'a>>,
+    pub template: Option<TemplateRequest<'a>>,
+    pub image: Option<Text<'a>>,
+    pub actions: Option<List<ActionRequest<'a>, MAX_ACTIONS>>,
+    pub sound: Option<Text<'a>>,
+    pub badge: Option<u32>,
+    pub silent: Option<bool>,
+    pub sealed: Option<&'a RawValue>,
+}
+
+/// [`SharedFields`] after their checks.
+pub struct CheckedFields {
+    pub content: Content,
+    pub category: Option<Box<str>>,
+    pub urgency: Urgency,
+    pub replace_id: Option<ReplaceId>,
+    pub schedule: Schedule,
+    /// `expires_in`, or the default of the app.
+    pub lifetime: Millis,
+}
+
+impl SharedFields<'_> {
+    /// `what` is the word for the errors: `message` or `campaign`.
+    pub fn check(self, app: &App, what: &str, now: Millis) -> Result<CheckedFields, ApiError> {
         let urgency = match &self.urgency {
             Some(name) => name.parse().map_err(|_| {
                 ApiError::must_be_one_of("urgency", Urgency::ALL.iter().map(|known| known.name()))
@@ -192,109 +302,55 @@ impl MessageRequest<'_> {
         if let Some(replace_key) = &self.replace_key {
             check_name("replace_key", replace_key, MAX_REPLACE_KEY_BYTES)?;
         }
-        let schedule = if self.send_at.is_some() || self.send_at_local.is_some() {
-            times::check(
-                self.send_at.as_deref(),
-                self.send_at_local.as_deref(),
-                id.created_at(),
-            )?
-        } else {
-            times::Schedule::default()
-        };
+        let schedule = times::check(self.send_at.as_deref(), self.send_at_local.as_deref(), now)?;
         if let Some(template) = &self.template {
             templates::render(app, &template.name)?;
         }
-        let is_silent = self.silent.unwrap_or(false);
         if self.image.is_some()
             || self.actions.is_some()
             || self.sound.is_some()
             || self.badge.is_some()
             || self.silent.is_some()
         {
-            if let Some(actions) = &self.actions
-                && actions.is_too_long()
-            {
+            if self.actions.as_ref().is_some_and(List::is_too_long) {
                 let message = format!("actions can have at most {MAX_ACTIONS} entries");
                 return Err(ApiError::invalid_request(message));
             }
             rich::check()?;
         }
-        if self.group.is_some() {
-            rules::grouping::check()?;
-        }
-        if let Some(after) = self.fallback_after
-            && !(MIN_FALLBACK_AFTER..=MAX_FALLBACK_AFTER).contains(&after)
-        {
-            let message = format!(
-                "fallback_after must be from {MIN_FALLBACK_AFTER} to {MAX_FALLBACK_AFTER} seconds"
-            );
-            return Err(ApiError::invalid_request(message));
-        }
-        if self.only_when_needed.is_some() || self.fallback_after.is_some() {
-            rules::needed::check()?;
-        }
         if self.sealed.is_some() {
             sealing::check()?;
         }
-        let expiry = self.expires_in.map_or(app.default_expiry, |seconds| {
+        let lifetime = self.expires_in.map_or(app.default_expiry, |seconds| {
             Duration::from_secs(seconds.into())
         });
-        if expiry > MAX_LIFE {
+        if lifetime > MAX_LIFE {
             let longest = MAX_LIFE.as_secs();
             let message = format!("expires_in must be from 0 to {longest} seconds");
             return Err(ApiError::invalid_request(message));
         }
-        let expiry_ms = millis(expiry);
-        let expires_at = if let Some(send_at) = schedule.send_at {
-            send_at.saturating_add(expiry_ms)
-        } else if let Some(local) = schedule.send_at_local.as_deref() {
-            let latest = crate::campaigns::moments::latest_moment(local, id.created_at());
-            // Keep room for one try at the latest time zone when `expires_in` is 0.
-            let life = if expiry.is_zero() { 5_000 } else { expiry_ms };
-            latest.saturating_add(life)
-        } else {
-            // From the time in the ID, so that `expires_in: 0` can be seen: then both are equal.
-            id.created_at() + expiry_ms
-        };
-        let options = (schedule.send_at.is_some() || schedule.send_at_local.is_some()).then(|| {
-            Box::new(Options {
-                send_at: schedule.send_at,
-                send_at_local: schedule.send_at_local,
-                ..Options::default()
-            })
-        });
         let replace_key = self.replace_key.as_deref();
-        let message = Message {
-            id,
-            app: app.name.clone(),
-            lane: urgency.lane(),
-            urgency,
-            replace_id: replace_key.map(|key| ReplaceId::of(&app.name, key)),
-            expires_at,
-            recipients,
-            category: self.category.map(Into::into),
+        Ok(CheckedFields {
             content: check_content(
                 app,
+                what,
                 [self.title, self.subtitle, self.text],
                 self.data,
                 self.link,
-                is_silent,
+                self.silent.unwrap_or(false),
             )?,
-            is_partial: false,
-            story: Story::default(),
-            traceparent: context.trace.as_deref().map(Into::into),
-            campaign: None,
-            options,
-            done: Positions::default(),
-        };
-        let size = context.providers.check_size(&message);
-        size.map_err(ApiError::payload_too_large)?;
-        Ok(message)
+            category: self.category.map(Into::into),
+            urgency,
+            replace_id: replace_key.map(|key| ReplaceId::of(&app.name, key)),
+            schedule,
+            lifetime: millis(lifetime),
+        })
     }
 }
 
 fn check_content(
     app: &App,
+    what: &str,
     [title, subtitle, text]: [Option<Text<'_>>; 3],
     data: Option<&RawValue>,
     link: Option<Text<'_>>,
@@ -306,7 +362,7 @@ fn check_content(
         check_text(name, text)?;
     }
     if !is_silent && given.iter().all(|(_, text)| text.is_empty()) {
-        let message = "a message needs a title, a subtitle or a text";
+        let message = format!("a {what} needs a title, a subtitle or a text");
         return Err(ApiError::invalid_request(message));
     }
     match &link {

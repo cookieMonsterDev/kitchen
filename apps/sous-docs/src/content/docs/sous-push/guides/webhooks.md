@@ -52,7 +52,7 @@ An app without `webhook` has no events. Several apps can name the same webhook. 
 | `campaign.resumed` | A paused campaign resumed sending |
 | `campaign.finished` | A campaign finished sending to its audience |
 | `campaign.cancelled` | A campaign was cancelled |
-| `campaign.progress` | Periodic progress update for a running campaign |
+| `campaign.progress` | The counts of a running campaign have changed. It comes about every 10 seconds |
 | `device.removed` | A device lost its address, and not because you removed it: the provider says that it is gone, another device registered the address, the app replaced it, or the user has more than 100 devices |
 | `provider.alert` | A provider has a [problem that a person has to solve](../../reference/reasons/#reasons-for-an-alert), such as refused credentials |
 | `provider.recovered` | This problem is over |
@@ -120,8 +120,8 @@ The `data` of an event depends on its type:
 | `message.delayed` | `id`, `user`, `device`, `reason`, `until` |
 | `message.fallback` | `id`, `user`, `category`, `reason`, `waited_seconds` |
 | `message.opened` | `id`, `campaign`, `user`, `device`, `opened_at` |
-| `campaign.started`, `.paused`, `.resumed`, `.finished`, `.cancelled` | `id`, `status`, `counts` (`accepted`, `failed`, `stopped`, `waiting`, `delivered`, `opened`) |
-| `campaign.progress` | `id`, `percent`, `counts` (`accepted`, `failed`, `stopped`, `waiting`, `delivered`, `opened`) |
+| `campaign.started`, `.paused`, `.resumed`, `.finished`, `.cancelled` | `id`, `name`, `reason`, `scanned`, `devices`, `accepted`, `failed`, `stopped`, `reasons` |
+| `campaign.progress` | `id`, `name`, `scanned`, `devices`, `accepted`, `failed`, `stopped`, `per_minute` |
 | `device.removed` | `user`, `device`, `platform`, `reason` |
 | `provider.alert`, `provider.recovered` | `provider`, `scope`, `reason`, `count`, `since` |
 | `user.erased` | `user` |

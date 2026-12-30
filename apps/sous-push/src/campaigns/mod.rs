@@ -1,4 +1,4 @@
-//! Campaign engine, local-time moments, progress and "why not" (S2, Phases 2B, 2C, 2D, 3D).
+//! Campaign engine, local-time moments, progress and "why not".
 
 pub mod feeder;
 pub mod moments;
@@ -12,8 +12,9 @@ use std::num::NonZeroU32;
 use crate::{
     audience::Zones,
     config::App,
-    message::{Positions, Recipient},
-    model::{Millis, ProviderKind},
+    message::{Content, InCampaign, Message, Options, Positions, Recipient},
+    model::{AppName, Lane, MessageId, Millis, ProviderKind, ReplaceId, Urgency},
+    story::Story,
 };
 
 /// Google asks to spread a 1 million device Firebase campaign over 5 minutes (200,000/min).
@@ -27,6 +28,55 @@ pub const MAX_BATCH_RECIPIENTS: usize = 1_000;
 pub struct CampaignSchedule<'a> {
     pub send_at: Option<Millis>,
     pub send_at_local: Option<&'a str>,
+}
+
+/// What all batches of a campaign have in common. The feeder and the preview make their messages with
+/// it, so the same rules get the same facts.
+#[derive(Clone, Debug)]
+pub struct BatchContent {
+    pub app: AppName,
+    pub content: Content,
+    pub category: Option<Box<str>>,
+    pub urgency: Urgency,
+    pub replace_id: Option<ReplaceId>,
+    /// From the start of a part.
+    pub lifetime: Millis,
+}
+
+impl BatchContent {
+    /// The batch `place` of a part that starts at `starts_at`.
+    pub fn message(
+        &self,
+        id: MessageId,
+        place: InCampaign,
+        starts_at: Millis,
+        recipients: Vec<Recipient>,
+    ) -> Message {
+        Message {
+            id,
+            app: self.app.clone(),
+            lane: Lane::Campaign,
+            urgency: self.urgency,
+            category: self.category.clone(),
+            replace_id: self.replace_id,
+            expires_at: starts_at.saturating_add(self.lifetime),
+            recipients,
+            content: self.content.clone(),
+            is_partial: false,
+            story: Story::default(),
+            traceparent: None,
+            campaign: Some(place),
+            options: Some(Box::new(Options {
+                // The lifetime counts from the start of the part, and not from that of the batch.
+                // Without one, each batch gets its one try whenever its turn comes.
+                send_at: (self.lifetime > 0).then_some(starts_at),
+                part: Some(place.part),
+                batch: Some(place.batch),
+                ..Options::default()
+            })),
+            done: Positions::default(),
+        }
+    }
 }
 
 /// One provider and local-time slice of a campaign (`campaign_parts` row).

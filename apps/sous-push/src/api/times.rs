@@ -1,9 +1,10 @@
-//! Parsing and validation of `send_at` and `send_at_local` (Phase 2C).
+//! Parsing and validation of `send_at` and `send_at_local`.
 
 use jiff::Timestamp;
 
 use super::error::ApiError;
 use crate::{
+    message::Options,
     model::Millis,
     rules::local_time::{parse_local, to_millis},
 };
@@ -18,6 +19,18 @@ const MAX_TIME_BYTES: usize = 64;
 pub struct Schedule {
     pub send_at: Option<Millis>,
     pub send_at_local: Option<Box<str>>,
+}
+
+impl Schedule {
+    /// What the rows of messages keep of it. `None` when it begins now.
+    pub fn options(self) -> Option<Options> {
+        let is_later = self.send_at.is_some() || self.send_at_local.is_some();
+        is_later.then(|| Options {
+            send_at: self.send_at,
+            send_at_local: self.send_at_local,
+            ..Options::default()
+        })
+    }
 }
 
 /// Validates optional `send_at` (RFC 3339 timestamp with UTC offset) and `send_at_local` (wall-clock

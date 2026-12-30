@@ -1,5 +1,7 @@
 //! One time on two clocks: that of the process for waiting, and that of the system for the database.
 
+use std::time::Duration;
+
 use tokio::time::Instant;
 
 use crate::model::Millis;
@@ -19,6 +21,15 @@ impl Time {
         }
     }
 
+    /// This time, or `earliest` when that is later.
+    pub fn not_before(self, earliest: Millis) -> Self {
+        let wait = u64::try_from(earliest - self.millis).unwrap_or_default();
+        Self {
+            instant: self.instant + Duration::from_millis(wait),
+            millis: self.millis.max(earliest),
+        }
+    }
+
     /// When the clock of the process shows this, seen from this time.
     pub fn millis_at(self, instant: Instant) -> Millis {
         let ahead = crate::model::millis(instant.saturating_duration_since(self.instant));
@@ -34,7 +45,7 @@ fn system_time(_: Instant) -> Millis {
 /// Follows the clock of tokio, which tests pause and move.
 #[cfg(test)]
 fn system_time(instant: Instant) -> Millis {
-    use std::{sync::LazyLock, time::Duration};
+    use std::sync::LazyLock;
 
     use crate::model::{millis, now};
 
@@ -45,4 +56,19 @@ fn system_time(instant: Instant) -> Millis {
     });
     let (start, millis_at_start) = *START;
     millis_at_start + millis(instant.into_std() - start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn moves_both_clocks_to_a_later_time() {
+        let now = Time::now();
+        let later = now.not_before(now.millis + 5_000);
+        assert_eq!(later.millis, now.millis + 5_000);
+        assert_eq!(later.instant, now.instant + Duration::from_secs(5));
+        let earlier = now.not_before(now.millis - 5_000);
+        assert_eq!((earlier.millis, earlier.instant), (now.millis, now.instant));
+    }
 }

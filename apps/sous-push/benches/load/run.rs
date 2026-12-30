@@ -30,7 +30,7 @@ use crate::{
 
 const WARM_UP: &str = "warm-up";
 const MAIN: &str = "main";
-const URGENT: &str = "urgent";
+pub const URGENT: &str = "urgent";
 
 const URGENT_CONNECTIONS: usize = 4;
 
@@ -39,16 +39,16 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// What has not arrived after so much time without any arrival is lost. Longer than the time after
 /// which the servers repeat a request, which is up to 72 seconds after Firebase has asked to wait.
-const PATIENCE: Duration = Duration::from_secs(100);
+pub const PATIENCE: Duration = Duration::from_secs(100);
 
 /// For the server to store the last results, which it does after the provider has answered.
-const SETTLE_TIME: Duration = Duration::from_secs(1);
+pub const SETTLE_TIME: Duration = Duration::from_secs(1);
 
 const HIGHEST_LATENCY_US: u64 = 3_600_000_000;
 
 /// Requests of one form to the server.
 #[derive(Clone)]
-struct Stream {
+pub struct Stream {
     group: &'static str,
     connections: usize,
     /// Deliveries for each second.
@@ -60,10 +60,24 @@ struct Stream {
     first_device: u64,
 }
 
+impl Stream {
+    pub fn urgent(options: &Options) -> Self {
+        Self {
+            group: URGENT,
+            connections: URGENT_CONNECTIONS,
+            rate: Some(options.urgent_rate),
+            total: None,
+            messages: 1,
+            recipients: 1,
+            first_device: options.devices / 2,
+        }
+    }
+}
+
 /// What became of the requests of a stream.
 #[derive(Default)]
-struct Sent {
-    deliveries: AtomicU64,
+pub struct Sent {
+    pub deliveries: AtomicU64,
     /// Deliveries of requests that the server refused, by the status, and those of requests without
     /// an answer.
     refused: Mutex<BTreeMap<u16, u64>>,
@@ -74,25 +88,28 @@ struct Sent {
     answers: Mutex<Option<Histogram<u64>>>,
 }
 
-struct Run {
-    options: Options,
+pub struct Run {
+    pub options: Options,
     requests: Requests,
-    simulator: Simulator,
+    pub simulator: Simulator,
 }
 
 pub async fn run(options: Options) -> anyhow::Result<Value> {
     if options.target == Target::SousPush {
         wait_until_ready(&options.server).await?;
     }
-    let run = Arc::new(Run {
-        requests: Requests::new(&options),
-        simulator: Simulator::new(&options.control)?,
-        options,
-    });
-    run.measure().await
+    Arc::new(Run::new(options)?).measure().await
 }
 
 impl Run {
+    pub fn new(options: Options) -> anyhow::Result<Self> {
+        Ok(Self {
+            requests: Requests::new(&options),
+            simulator: Simulator::new(&options.control)?,
+            options,
+        })
+    }
+
     async fn measure(self: Arc<Self>) -> anyhow::Result<Value> {
         let options = &self.options;
         if let Some(behaviour) = &options.behaviour {
@@ -126,15 +143,7 @@ impl Run {
         self.simulator.forget().await?;
         let mut streams = vec![main];
         if options.urgent_rate > 0 {
-            streams.push(Stream {
-                group: URGENT,
-                connections: URGENT_CONNECTIONS,
-                rate: Some(options.urgent_rate),
-                total: None,
-                messages: 1,
-                recipients: 1,
-                first_device: options.devices / 2,
-            });
+            streams.push(Stream::urgent(options));
         }
         let meter = Meter::start(&options.cgroups)?;
         let started_at = Timestamp::now().as_microsecond();
@@ -149,7 +158,7 @@ impl Run {
         Ok(self.report(&sent, &counts, started_at, usage))
     }
 
-    async fn change_behaviour(self: Arc<Self>) -> anyhow::Result<()> {
+    pub async fn change_behaviour(self: Arc<Self>) -> anyhow::Result<()> {
         let started_at = Instant::now();
         for (after, behaviour) in &self.options.later_behaviours {
             sleep_until(started_at + *after).await;
@@ -222,7 +231,13 @@ impl Run {
         }
     }
 
-    fn report(&self, sent: &[Arc<Sent>], counts: &Counts, started_at: i64, usage: Value) -> Value {
+    pub fn report(
+        &self,
+        sent: &[Arc<Sent>],
+        counts: &Counts,
+        started_at: i64,
+        usage: Value,
+    ) -> Value {
         let expected = sent
             .iter()
             .map(|sent| sent.deliveries.load(Ordering::Relaxed));
@@ -278,16 +293,16 @@ impl Run {
 }
 
 /// Sends the requests of one stream.
-struct Sender {
-    run: Arc<Run>,
-    stream: Stream,
-    sent: Arc<Sent>,
-    window: Arc<Semaphore>,
-    is_over: Arc<AtomicBool>,
+pub struct Sender {
+    pub run: Arc<Run>,
+    pub stream: Stream,
+    pub sent: Arc<Sent>,
+    pub window: Arc<Semaphore>,
+    pub is_over: Arc<AtomicBool>,
 }
 
 impl Sender {
-    async fn send(self: Arc<Self>) -> anyhow::Result<()> {
+    pub async fn send(self: Arc<Self>) -> anyhow::Result<()> {
         let next = Arc::new(AtomicU64::new(0));
         let start = (Instant::now(), Timestamp::now().as_microsecond());
         let mut workers = JoinSet::new();

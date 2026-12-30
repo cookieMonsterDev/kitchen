@@ -35,7 +35,7 @@ use crate::{
     story::{DeliveryEnd, EntryView, Story},
 };
 
-const IDEMPOTENCY_KEY: &str = "idempotency-key";
+pub const IDEMPOTENCY_KEY: &str = "idempotency-key";
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
 
 /// The names of the lists, for their cursors.
@@ -162,7 +162,7 @@ async fn find_repeated(api: &Api, key: Option<&IdempotencyKey>) -> Option<Accept
     api.node.ask(api.node.store.repeated(key?)).await.ok()?
 }
 
-fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
+pub fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     let Some(key) = headers.get(IDEMPOTENCY_KEY) else {
         return Ok(None);
     };

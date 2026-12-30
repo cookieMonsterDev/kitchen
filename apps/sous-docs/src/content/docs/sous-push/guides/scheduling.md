@@ -46,7 +46,7 @@ curl https://push.example.com/v1/apps/shop/messages \
 ```
 
 - For a **direct message** to named users, sous-push resolves the local time in the **user's time zone** (the time zone of the user's most recently registered active device) and stores a whole-user wait until that UTC moment.
-- For a **campaign**, sous-push groups all IANA time zones that share the same UTC moment into about 40 passes per provider, and matches each device against its own registered time zone.
+- For a **campaign**, sous-push groups all IANA time zones that share the same UTC moment into about 40 [parts](../campaigns/#speed) per provider, and matches each device against its own registered time zone.
 
 ### Unknown or missing time zones
 
@@ -70,7 +70,7 @@ When `send_at_local` is evaluated and the target moment has already passed in a 
 
 ### Travellers during a local-time campaign
 
-In a local-time campaign, each pass filters devices by the time zone currently registered on the device when that pass runs. If a user travels across time zones and their app re-registers a new time zone while the campaign is in progress, that user can receive the campaign **twice** (once in the earlier zone, then again in the later zone) or **not at all** (if they move from a zone whose pass has not run yet into one whose pass already finished).
+In a local-time campaign, each part filters devices by the time zone currently registered on the device when that part runs. If a user travels across time zones and their app re-registers a new time zone while the campaign is in progress, that user can receive the campaign **twice** (once in the earlier zone, then again in the later zone) or **not at all** (if they move from a zone whose part has not run yet into one whose part already finished).
 
 ## Cancelling and replacing scheduled messages
 

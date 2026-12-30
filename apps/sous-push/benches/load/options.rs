@@ -11,6 +11,7 @@ use crate::{devices::Provider, target::Target};
 pub enum Command {
     Prepare,
     Run,
+    Campaign,
 }
 
 #[derive(Clone, Debug)]
@@ -32,6 +33,8 @@ pub struct Options {
     pub warm_up: u64,
     pub window: u64,
     pub urgent_rate: u64,
+    /// Of a campaign, in devices for each minute.
+    pub speed: Option<u32>,
     pub has_keys: bool,
     pub behaviour: Option<Value>,
     pub later_behaviours: Vec<(Duration, Value)>,
@@ -44,7 +47,8 @@ impl Options {
         let command = match arguments.next().as_deref() {
             Some("prepare") => Command::Prepare,
             Some("run") => Command::Run,
-            _ => bail!("the first argument is `prepare` or `run`"),
+            Some("campaign") => Command::Campaign,
+            _ => bail!("the first argument is `prepare`, `run` or `campaign`"),
         };
         let mut options = Self {
             command,
@@ -61,7 +65,8 @@ impl Options {
             total: 100_000,
             warm_up: 0,
             window: 16_000,
-            urgent_rate: 0,
+            urgent_rate: if command == Command::Campaign { 100 } else { 0 },
+            speed: None,
             has_keys: false,
             behaviour: None,
             later_behaviours: Vec::new(),
@@ -81,6 +86,9 @@ impl Options {
         }
         if options.devices < options.deliveries_of_request() {
             bail!("there are more recipients in a request than devices");
+        }
+        if options.command == Command::Campaign && options.target != Target::SousPush {
+            bail!("only sous-push has campaigns");
         }
         if options.window < options.deliveries_of_request() {
             bail!("--window is smaller than one request");
@@ -107,6 +115,7 @@ impl Options {
             "--warm-up" => self.warm_up = number(name, &value)?,
             "--window" => self.window = number(name, &value)?,
             "--urgent-rate" => self.urgent_rate = number(name, &value)?,
+            "--speed" => self.speed = Some(number(name, &value)?),
             "--behaviour" => self.behaviour = Some(json(name, &value)?),
             "--later" => {
                 let (seconds, value) = value.split_once('=').context("--later needs 30=<JSON>")?;
@@ -176,6 +185,15 @@ mod tests {
     }
 
     #[test]
+    fn a_campaign_has_urgent_messages_next_to_it() {
+        let options = parse(&["campaign", "--speed", "600000"]).unwrap();
+        assert_eq!(options.command, Command::Campaign);
+        assert_eq!(options.speed, Some(600_000));
+        assert_eq!((options.devices, options.urgent_rate), (1_000_000, 100));
+        assert_eq!(parse(&["run"]).unwrap().urgent_rate, 0);
+    }
+
+    #[test]
     fn refuses_what_cannot_work() {
         for arguments in [
             &[][..],
@@ -187,6 +205,8 @@ mod tests {
             &["run", "--recipients", "20", "--devices", "10"],
             &["run", "--recipients", "20", "--window", "10"],
             &["run", "--target", "other"],
+            &["campaign", "--target", "gorush"],
+            &["campaign", "--speed", "fast"],
             &["run", "--behaviour", "{"],
             &["run", "--later", "{}"],
         ] {

@@ -1,4 +1,4 @@
-//! Campaign batch feeder loop (Phase 2B).
+//! Campaign batch feeder loop.
 //!
 //! One loop runs per node, woken by `NextDue.campaigns` and campaign creation/resume. For each due
 //! active part it checks provider-scoped backpressure before reading a 5,000-row audience page
@@ -12,17 +12,20 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-use super::{MAX_BATCH_RECIPIENTS, effective_speed, split_batches};
+use super::{
+    MAX_BATCH_RECIPIENTS, effective_speed,
+    progress::{SWEEP_INTERVAL, look_after_running},
+    split_batches,
+};
 use crate::{
     config::Apps,
     dispatch::Dispatcher,
-    message::{Content, InCampaign, Message, Positions},
+    message::InCampaign,
     model::{AppName, Lane, MessageId, Millis, now},
     outage::OutageLog,
     reason::Reason,
     shutdown::Shutdown,
     store::{DuePart, FeedBatch, FeedOutcome, FeedPart, PageOf, Store},
-    story::Story,
 };
 
 /// Maximum queued lane-2 batches buffered per `(app, provider)` before backpressure pauses feeding.
@@ -33,9 +36,6 @@ const DUE_PARTS_LIMIT: u32 = 64;
 
 /// Re-check interval while a due part is paused by backpressure.
 const BACKPRESSURE_POLL: Duration = Duration::from_millis(100);
-
-/// Periodic completion-detection sweep interval.
-const FINISH_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Backoff after a transient database error.
 const ERROR_POLL: Duration = Duration::from_secs(1);
@@ -68,15 +68,15 @@ impl Feeder {
 
     pub async fn run(self, shutdown: Shutdown) {
         let app_names: Vec<AppName> = self.apps.keys().cloned().collect();
-        let mut last_finish_check = Instant::now();
+        let mut next_sweep = Instant::now() + SWEEP_INTERVAL;
 
         while !shutdown.stop.is_cancelled() {
-            if last_finish_check.elapsed() >= FINISH_CHECK_INTERVAL {
-                match self.store.finish_running_campaigns(&app_names).await {
-                    Ok(_) => self.outages.record_success(),
+            if Instant::now() >= next_sweep {
+                match look_after_running(&self.store, &app_names).await {
+                    Ok(()) => self.outages.record_success(),
                     Err(error) => self.outages.record_failure(&error),
                 }
-                last_finish_check = Instant::now();
+                next_sweep = Instant::now() + SWEEP_INTERVAL;
             }
 
             let parts = match self.store.due_campaign_parts(now(), DUE_PARTS_LIMIT).await {
@@ -121,7 +121,7 @@ impl Feeder {
                 continue;
             }
 
-            let mut deadline = last_finish_check + FINISH_CHECK_INTERVAL;
+            let mut deadline = next_sweep;
             if had_backpressure {
                 deadline = deadline.min(Instant::now() + BACKPRESSURE_POLL);
             }
@@ -141,7 +141,7 @@ impl Feeder {
         // target state so a downed/throttled provider stops only its own part.
         if let Some(reason) =
             self.dispatcher
-                .campaign_backpressure(&part.app, part.provider, MAX_QUEUED_BATCHES)
+                .campaign_backpressure(&part.send.app, part.provider, MAX_QUEUED_BATCHES)
         {
             if part.reason.as_deref() != Some(reason.code())
                 && let Err(error) = self
@@ -156,7 +156,7 @@ impl Feeder {
 
         // Read a page of up to 5,000 rows OUTSIDE of any transaction.
         let page_of = PageOf {
-            app: &part.app,
+            app: &part.send.app,
             audience: &part.audience,
             provider: Some(part.provider),
             zones: part.zones.as_ref(),
@@ -176,45 +176,31 @@ impl Feeder {
         let chunks = split_batches(page.recipients, MAX_BATCH_RECIPIENTS);
         let node = self.store.lease().node();
         let base_id = MessageId::new();
-        let expires_at = part.starts_at.saturating_add(part.lifetime);
 
         let mut messages = Vec::with_capacity(chunks.len());
         for (index, recipients) in chunks.into_iter().enumerate() {
             let batch_no = part.batches.saturating_add(index as u32);
-            let mut options = part.options.clone().unwrap_or_default();
-            options.part = Some(part.number);
-            options.batch = Some(batch_no);
-            messages.push(Arc::new(Message {
-                id: base_id.nth(index as u32),
-                app: part.app.clone(),
-                lane: Lane::Campaign,
-                urgency: part.urgency,
-                category: part.category.clone(),
-                replace_id: part.replace_id,
-                expires_at,
-                recipients,
-                content: clone_content(&part.content),
-                is_partial: false,
-                story: Story::default(),
-                traceparent: None,
-                campaign: Some(InCampaign {
-                    id: part.campaign_id,
-                    part: part.number,
-                    batch: batch_no,
-                }),
-                options: Some(Box::new(options)),
-                done: Positions::default(),
-            }));
+            let place = InCampaign {
+                id: part.campaign_id,
+                part: part.number,
+                batch: batch_no,
+            };
+            let id = base_id.nth(index as u32);
+            let message = part.send.message(id, place, part.starts_at, recipients);
+            messages.push(Arc::new(message));
         }
 
         let reservation = if messages.is_empty() {
             None
         } else {
             let bytes: usize = messages.iter().map(|m| m.memory()).sum();
-            Some(
-                self.dispatcher
-                    .reserve(node, &part.app, Lane::Campaign, messages.len(), bytes),
-            )
+            Some(self.dispatcher.reserve(
+                node,
+                &part.send.app,
+                Lane::Campaign,
+                messages.len(),
+                bytes,
+            ))
         };
         let waits_reason = reservation
             .as_ref()
@@ -230,7 +216,7 @@ impl Feeder {
         let at = now();
         let speed = effective_speed(
             part.speed,
-            self.apps.get(&part.app).map(Arc::as_ref),
+            self.apps.get(&part.send.app).map(Arc::as_ref),
             part.provider,
         );
         let part_done = page.last.is_none();
@@ -238,7 +224,7 @@ impl Feeder {
 
         let feed = FeedPart {
             campaign_id: part.campaign_id,
-            app: part.app.clone(),
+            app: part.send.app.clone(),
             name: part.name.clone(),
             campaign_status: part.status,
             part: part.number,
@@ -326,17 +312,6 @@ pub fn next_part_due(
     let next_due = base.saturating_add(delay_ms);
     let reason = (next_due > at).then_some(Reason::CampaignSpeed);
     (next_due, reason)
-}
-
-fn clone_content(content: &Content) -> Content {
-    Content {
-        title: content.title.clone(),
-        subtitle: content.subtitle.clone(),
-        text: content.text.clone(),
-        data: content.data.clone(),
-        link: content.link.clone(),
-        extras: content.extras.clone(),
-    }
 }
 
 #[cfg(test)]

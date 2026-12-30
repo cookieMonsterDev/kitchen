@@ -25,6 +25,12 @@ Requests and answers are JSON. A body needs `Content-Type: application/json`. An
 | `GET /v1/apps/{app}/users/{user}/devices/{device}` | `users:read` | [Read one device](#read-a-user-and-their-devices) |
 | `DELETE /v1/apps/{app}/users/{user}` | `users:erase` | [Erase a user](#erase-a-user) |
 | `GET /v1/apps/{app}/providers` | `providers:read` | [Look at the providers](#look-at-the-providers) |
+| `POST /v1/apps/{app}/campaigns` | `campaigns:write` | [Start a campaign](#start-a-campaign) |
+| `POST /v1/apps/{app}/campaigns/preview` | `campaigns:read` or `campaigns:write` | [Preview a campaign](#preview-a-campaign) |
+| `GET /v1/apps/{app}/campaigns` | `campaigns:read` | [List campaigns](#list-campaigns) |
+| `GET /v1/apps/{app}/campaigns/{id}` | `campaigns:read` | [Read a campaign](#read-a-campaign) |
+| `GET /v1/apps/{app}/campaigns/{id}/users/{user}` | `campaigns:read` | [Ask why a user got nothing in a campaign](#ask-why-a-user-got-nothing-from-a-campaign) |
+| `POST /v1/apps/{app}/campaigns/{id}/{pause,resume,cancel}` | `campaigns:write` | [Pause, resume or cancel a campaign](#pause-resume-and-cancel) |
 | `GET /v1/event-batches` | `events:read` | [List events that were not delivered](#send-events-again) |
 | `POST /v1/event-batches/{id}/redeliver` | `events:write` | [Send events again](#send-events-again) |
 | `POST /v1/client/devices` | [client token](#client-tokens) | [Register a device](#register-a-device-from-the-app) from the app |
@@ -366,7 +372,7 @@ Go on until `next_cursor` is `null`. One request looks at a limited number of me
 
 - **`deliveries`** has those of the user, as in [the message](#read-a-message).
 - **`status` and `reason`** are those of the device for which it went best. When one device got the message, `status` is `accepted`, although another one failed.
-- **`certainty`** is `recorded` when the answer is from the records, `derived` when inferred from campaign state, and `unknown` with the reason `records_deleted` when the ID is from a time whose records are deleted. A younger ID that does not exist gets `404 not_found`.
+- **`certainty`** is `recorded` when the answer is from the records, and `unknown` with the reason `records_deleted` when the ID is from a time whose records are deleted. A younger ID that does not exist gets `404 not_found`.
 - **A user that the message does not name** gets the reason `not_a_recipient`, with `status` `null`. An [erased](#erase-a-user) user gets the same answer.
 
 `accepted` is all that sous-push can know. If the user saw nothing after that, look at the settings of the device. [Stories and preview](../../guides/stories-and-preview/) has more examples.
@@ -630,7 +636,6 @@ Decide by `code`; the text of `message` may change. It names the field, but neve
 | `409` | `idempotency_conflict` | The `Idempotency-Key` was used for another request | with another key |
 | `409` | `already_sending` | Nothing could be [cancelled](#cancel-a-message), because it is being sent | no |
 | `409` | `already_finished` | The message is finished, so nothing can be cancelled | no |
-| `409` | `campaign_running` | The campaign is running and cannot be modified in this state | no |
 | `413` | `body_too_large` | The body has more bytes than the endpoint takes | no |
 | `415` | `unsupported_media_type` | The body needs `Content-Type: application/json` | no |
 | `422` | `invalid_request` | A field is missing, unknown or wrong, or the request has more messages for one user than [`messages_per_user_per_minute`](#limits) | no |
@@ -691,7 +696,125 @@ Segment names have 1 to 64 bytes without U+0000. Filters allow a nesting depth o
 
 ## Campaigns
 
-Send, preview, pause, resume, cancel and inspect large-audience campaigns (`POST`/`GET /v1/apps/{app}/campaigns`, `POST /v1/apps/{app}/campaigns/preview`, `GET /v1/apps/{app}/campaigns/{id}`, `POST /v1/apps/{app}/campaigns/{id}/{pause,resume,cancel}`, `GET /v1/apps/{app}/campaigns/{id}/users/{user}`).
+A campaign sends one message to an audience. [Campaigns](../../guides/campaigns/) explains it with examples.
+
+### Start a campaign
+
+`POST /v1/apps/{app}/campaigns` answers `202` when the campaign is stored:
+
+```json
+{ "id": "cmp_01a2c2f022a773149e024342e89e9fa4" }
+```
+
+An [`Idempotency-Key`](#repeat-a-request-safely) works as with messages.
+
+| Field | Rule |
+| --- | --- |
+| `audience` | Required. `"everyone"`, or an object with exactly one of `topic`, `segment` and `filter`, such as `{ "topic": "news" }`. An unknown segment gets `404` |
+| `name` | Optional. A name for people, 1 to 128 bytes |
+| `speed` | Optional. Devices for each minute and provider, at least 1. The default is that of the [app](../configuration/#campaigns), else 200,000 with Firebase and no limit with the others |
+| `send_at`, `send_at_local` | Optional. As with [a message](#send-a-message). A local time is that of each device |
+| `expires_in` | Optional. As with a message, but it counts from the start of each part |
+| `group`, `only_when_needed`, `fallback_after` | Only for messages. A campaign with one of them gets `422` |
+
+All other fields of [a message](#send-a-message) except `to` are the same, and so is the limit for the size.
+
+### Preview a campaign
+
+`POST /v1/apps/{app}/campaigns/preview` takes the same body, counts for at most 5 seconds, and sends nothing. It needs `campaigns:read` or `campaigns:write`.
+
+```json
+{
+  "counts": { "send": 1420, "wait": 0, "fail": 12, "expire": 0, "reasons": { "category_off": 12 } },
+  "payloads": [{ "provider": "apns", "size": 248, "limit": 4096, "headers": { "…": "…" }, "body": { "…": "…" } }],
+  "parts": [{ "provider": "apns", "starts_at": "2027-01-05T09:00:00Z", "devices": 1432 }],
+  "assumptions": [{ "code": "provider_decides", "sentence": "The provider can still refuse a message." }],
+  "is_complete": true
+}
+```
+
+- **`counts`, `payloads` and `assumptions`** are as in the [preview of a message](#preview-a-message). They count devices at the time when the campaign comes to them.
+- **`parts`** has the devices of each provider and start. A part without devices is only there when the campaign has one start for all.
+- **`is_complete`** is `false` when there was no time to count all.
+
+### Read a campaign
+
+`GET /v1/apps/{app}/campaigns/{id}`:
+
+```json
+{
+  "id": "cmp_01a2c2f022a773149e024342e89e9fa4",
+  "name": "Spring sale",
+  "status": "running",
+  "story": [{ "at": "2027-01-05T09:00:00.12Z", "step": "queued" }],
+  "counts": {
+    "scanned": 600000,
+    "devices": 598200,
+    "accepted": 590000,
+    "failed": 1200,
+    "stopped": 0,
+    "delivered": null,
+    "opened": null
+  },
+  "reasons": { "device_gone": 1200 },
+  "per_minute": 197066,
+  "parts": [
+    {
+      "provider": "fcm",
+      "starts_at": "2027-01-05T09:00:00Z",
+      "state": "active",
+      "reason": {
+        "code": "campaign_speed",
+        "sentence": "The campaign sends at its own speed.",
+        "remedy": "Raise `speed`."
+      }
+    }
+  ],
+  "started_at": "2027-01-05T09:00:00Z",
+  "finished_at": null
+}
+```
+
+- **`status`** is `scheduled`, `running`, `paused`, `finished` or `cancelled`.
+- **`counts`** has the devices that were looked at (`scanned`), those of the audience (`devices`), and what became of them. `delivered` and `opened` are `null` when they are not known.
+- **`per_minute`** is the average of deliveries that ended since the start.
+- **`state`** of a part is `active`, `paused` or `done`. `reason` says why it waits.
+
+### List campaigns
+
+`GET /v1/apps/{app}/campaigns` answers `{ "campaigns": […], "next_cursor": null }` with the newest first, each as above. `status`, `limit` and `cursor` in the query work as in the [list of messages](#list-messages).
+
+### Pause, resume and cancel
+
+`POST /v1/apps/{app}/campaigns/{id}/pause`, `/resume` and `/cancel` have no body. They answer with the campaign as above, or with `409 already_finished` after its end.
+
+### Ask why a user got nothing from a campaign
+
+`GET /v1/apps/{app}/campaigns/{id}/users/{user}`:
+
+```json
+{
+  "campaign": "cmp_01a2c2f022a773149e024342e89e9fa4",
+  "user": "ann",
+  "certainty": "derived",
+  "status": null,
+  "reason": { "code": "not_in_audience", "sentence": "The campaign was not for this user." },
+  "counts": { "scanned": 600000, "…": "…" },
+  "devices": [
+    {
+      "device": "ann-phone",
+      "provider": "apns",
+      "certainty": "derived",
+      "status": null,
+      "reason": { "code": "not_in_audience", "…": "…" }
+    }
+  ]
+}
+```
+
+- **`certainty`** is `recorded`, `derived` or `unknown`. The [guide](../../guides/campaigns/#ask-why-a-user-got-nothing) explains them.
+- **`status`** is `null` when it is not known, or when the campaign sent nothing to the user.
+- **`counts`** are those of the whole campaign, and `null` when its records are deleted.
 
 ## Import devices
 

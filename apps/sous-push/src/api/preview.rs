@@ -21,7 +21,7 @@ use super::{
 use crate::{
     config::Permission,
     decision::{End, Verdict},
-    dispatch::{Preview, PreviewDevice, PreviewPayload},
+    dispatch::{Assumption, Preview, PreviewCounts, PreviewDevice, PreviewPayload},
     model::{ProviderKind, timestamp},
     reason::{Explanation, Reason},
 };
@@ -54,7 +54,7 @@ struct DeviceView<'a> {
 }
 
 #[derive(Serialize)]
-struct CountsView {
+pub struct CountsView {
     send: u32,
     wait: u32,
     fail: u32,
@@ -70,8 +70,25 @@ fn is_zero(count: &u32) -> bool {
     *count == 0
 }
 
+impl From<&PreviewCounts> for CountsView {
+    fn from(counts: &PreviewCounts) -> Self {
+        let reasons = counts.reasons.iter();
+        Self {
+            send: counts.send,
+            wait: counts.wait,
+            fail: counts.fail,
+            expire: counts.expire,
+            skip: counts.skip,
+            replace: counts.replace,
+            reasons: reasons
+                .map(|(reason, count)| (reason.code(), *count))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Serialize)]
-struct PayloadView<'a> {
+pub struct PayloadView<'a> {
     provider: ProviderKind,
     size: usize,
     limit: usize,
@@ -79,10 +96,35 @@ struct PayloadView<'a> {
     body: &'a Value,
 }
 
+impl<'a> From<&'a PreviewPayload> for PayloadView<'a> {
+    fn from(payload: &'a PreviewPayload) -> Self {
+        let headers = payload.headers.iter().map(|(name, value)| {
+            let value = String::from_utf8_lossy(value.as_bytes());
+            (name.as_str(), value.into_owned())
+        });
+        Self {
+            provider: payload.provider,
+            size: payload.size,
+            limit: payload.limit,
+            headers: headers.collect(),
+            body: &payload.body,
+        }
+    }
+}
+
 #[derive(Serialize)]
-struct AssumptionView {
+pub struct AssumptionView {
     code: &'static str,
     sentence: &'static str,
+}
+
+impl From<&Assumption> for AssumptionView {
+    fn from(assumption: &Assumption) -> Self {
+        Self {
+            code: assumption.code(),
+            sentence: assumption.sentence(),
+        }
+    }
 }
 
 /// Takes the body of `POST /messages`.
@@ -107,28 +149,12 @@ pub async fn preview(
 }
 
 fn view(preview: &Preview) -> PreviewView<'_> {
-    let counts = &preview.counts;
-    let reasons = counts.reasons.iter();
-    let assumptions = preview.assumptions.iter().map(|assumption| AssumptionView {
-        code: assumption.code(),
-        sentence: assumption.sentence(),
-    });
     PreviewView {
         devices: preview.devices.iter().map(device).collect(),
         more: preview.more,
-        counts: CountsView {
-            send: counts.send,
-            wait: counts.wait,
-            fail: counts.fail,
-            expire: counts.expire,
-            skip: counts.skip,
-            replace: counts.replace,
-            reasons: reasons
-                .map(|(reason, count)| (reason.code(), *count))
-                .collect(),
-        },
-        payloads: preview.payloads.iter().map(payload).collect(),
-        assumptions: assumptions.collect(),
+        counts: (&preview.counts).into(),
+        payloads: preview.payloads.iter().map(Into::into).collect(),
+        assumptions: preview.assumptions.iter().map(Into::into).collect(),
     }
 }
 
@@ -160,31 +186,13 @@ const fn word(end: End) -> &'static str {
     }
 }
 
-fn payload(payload: &PreviewPayload) -> PayloadView<'_> {
-    let headers = payload.headers.iter().map(|(name, value)| {
-        let value = String::from_utf8_lossy(value.as_bytes());
-        (name.as_str(), value.into_owned())
-    });
-    PayloadView {
-        provider: payload.provider,
-        size: payload.size,
-        limit: payload.limit,
-        headers: headers.collect(),
-        body: &payload.body,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use axum::http::{HeaderMap, HeaderValue, StatusCode};
     use serde_json::json;
 
     use super::*;
-    use crate::{
-        api::testing::TestApi,
-        dispatch::{Assumption, PreviewCounts},
-        reason::StoredReason,
-    };
+    use crate::{api::testing::TestApi, reason::StoredReason};
 
     const PATH: &str = "/v1/apps/shop/messages/preview";
 

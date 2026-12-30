@@ -16,7 +16,7 @@ All providers were simulated. These numbers say what sous-push can do, and not w
 | Less than 150 MB of memory | **Reached.** The most in any run was 87 MB with SQLite and 77 MB with PostgreSQL. The PostgreSQL server itself needed up to 41 MB more |
 | 99% of the urgent messages wait for less than a second while many others are sent | **Reached** with 16 ms on SQLite and 12 ms on PostgreSQL, next to normal messages to 500 users each |
 | 2 times as many messages as Gorush for the same CPU time | **Missed** in 5 of 8 cases, reached in 3 |
-| A campaign to 1 million devices in less than 2 minutes | Not measured. sous-push has no campaigns yet |
+| A campaign to 1 million devices in less than 2 minutes | Not measured yet |
 
 In all tables, a number is the median of 5 runs, with the lowest and the highest one in brackets. There are no brackets when all runs had the same. A message to 500 users counts as 500, because it goes to 500 devices.
 
@@ -167,7 +167,7 @@ The directory that it prints gets the raw results of each run as JSON, and all m
 
 These were not measured:
 
-- Campaigns, because sous-push has none yet
+- Campaigns
 - Web Push, whose messages are encrypted for each browser
 - Providers that fail or ask to slow down
 - The memory of a node that has nothing to do

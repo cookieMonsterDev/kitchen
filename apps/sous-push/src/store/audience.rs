@@ -146,16 +146,26 @@ pub(super) const PLANS: &[(super::sql::PlanKind, Sql)] = &[
     (super::sql::PlanKind::Reader, FILTER_PAGE),
 ];
 
-struct EntryPage {
-    entries: Vec<(Recipient, ProviderKind)>,
-    last: Option<Key>,
+/// One page of [`Store::tagged_page`].
+pub struct TaggedPage<T> {
+    pub entries: Vec<(Recipient, T)>,
+    /// `None` when the scan has reached the end.
+    pub last: Option<Key>,
     scanned: u32,
 }
 
 impl Store {
     /// Reads one page of up to [`PAGE_SIZE`] rows of an audience by primary key.
     pub async fn page(&self, of: &PageOf<'_>, after: Option<&Key>) -> Result<Page, StoreError> {
-        let page = self.page_entries(of, after, PAGE_SIZE).await?;
+        let is_wanted = |provider, zone: Option<&str>| {
+            let is_wanted = of.provider.is_none_or(|wanted| wanted == provider)
+                && of.zones.is_none_or(|zones| zones.matches(zone));
+            is_wanted.then_some(())
+        };
+        let (app, audience) = (of.app, of.audience);
+        let page = self
+            .page_entries(app, audience, after, PAGE_SIZE, is_wanted)
+            .await?;
         Ok(Page {
             recipients: page
                 .entries
@@ -165,6 +175,19 @@ impl Store {
             last: page.last,
             scanned: page.scanned,
         })
+    }
+
+    /// Like [`Self::page`], but `tag` tells for the provider and the time zone of a device whether it is
+    /// on the page, and what to call it there.
+    pub async fn tagged_page<T: Send>(
+        &self,
+        app: &AppName,
+        audience: &Audience,
+        after: Option<&Key>,
+        tag: impl FnMut(ProviderKind, Option<&str>) -> Option<T> + Send,
+    ) -> Result<TaggedPage<T>, StoreError> {
+        self.page_entries(app, audience, after, PAGE_SIZE, tag)
+            .await
     }
 
     /// Walks pages of an audience for at most [`PREVIEW_BUDGET`] (5 s), counting devices, unique
@@ -186,19 +209,16 @@ impl Store {
         budget: Duration,
     ) -> Result<AudiencePreview, StoreError> {
         let started = Instant::now();
-        let of = PageOf {
-            app,
-            audience,
-            provider: None,
-            zones: None,
-        };
         let mut preview = AudiencePreview::default();
         let mut after: Option<Key> = None;
         // Every audience scan returns rows ordered by `user_id`, so counting unique users needs
         // only the last seen user ID (O(1) memory even for millions of users).
         let mut last_user: Option<Box<str>> = None;
         loop {
-            let page = self.page_entries(&of, after.as_ref(), PAGE_SIZE).await?;
+            let by_provider = |provider, _: Option<&str>| Some(provider);
+            let page = self
+                .tagged_page(app, audience, after.as_ref(), by_provider)
+                .await?;
             for (recipient, provider) in page.entries {
                 preview.devices += 1;
                 *preview.by_provider.entry(provider).or_default() += 1;
@@ -224,29 +244,32 @@ impl Store {
         Ok(preview)
     }
 
-    async fn page_entries(
+    async fn page_entries<T>(
         &self,
-        of: &PageOf<'_>,
+        app: &AppName,
+        audience: &Audience,
         after: Option<&Key>,
         limit: usize,
-    ) -> Result<EntryPage, StoreError> {
-        match of.audience {
-            Audience::Everyone => self.page_everyone(of, after, limit).await,
-            Audience::Topic(topic) => self.page_topic(of, topic, after, limit).await,
-            Audience::Filter(filter) => self.page_filter(of, filter, after, limit).await,
+        tag: impl FnMut(ProviderKind, Option<&str>) -> Option<T>,
+    ) -> Result<TaggedPage<T>, StoreError> {
+        match audience {
+            Audience::Everyone => self.page_everyone(app, after, limit, tag).await,
+            Audience::Topic(topic) => self.page_topic(app, topic, after, limit, tag).await,
+            Audience::Filter(filter) => self.page_filter(app, filter, after, limit, tag).await,
         }
     }
 
-    async fn page_everyone(
+    async fn page_everyone<T>(
         &self,
-        of: &PageOf<'_>,
+        app: &AppName,
         after: Option<&Key>,
         limit: usize,
-    ) -> Result<EntryPage, StoreError> {
+        mut tag: impl FnMut(ProviderKind, Option<&str>) -> Option<T>,
+    ) -> Result<TaggedPage<T>, StoreError> {
         let after_user = after.map_or("", |key| &*key.user);
         let after_device = after.map_or("", |key| &*key.device);
         let query = sqlx::query(self.text(EVERYONE_PAGE))
-            .bind(&**of.app)
+            .bind(&**app)
             .bind(after_user)
             .bind(after_device)
             .bind(limit as i64);
@@ -278,17 +301,12 @@ impl Store {
             let Ok(provider) = row::number::<ProviderKind>(item, 2) else {
                 continue;
             };
-            if of.provider.is_some_and(|wanted| provider != wanted) {
+            let time_zone: Option<&str> = item
+                .try_get(3)
+                .map_err(|error| self.engine.failure(error))?;
+            let Some(tag) = tag(provider, time_zone) else {
                 continue;
-            }
-            if let Some(zones) = of.zones {
-                let time_zone: Option<&str> = item
-                    .try_get(3)
-                    .map_err(|error| self.engine.failure(error))?;
-                if !zones.matches(time_zone) {
-                    continue;
-                }
-            }
+            };
             let user = row::text(item, 0).map_err(|error| self.engine.failure(error))?;
             let device = row::text(item, 1).map_err(|error| self.engine.failure(error))?;
             entries.push((
@@ -296,27 +314,28 @@ impl Store {
                     user,
                     device: Some(device),
                 },
-                provider,
+                tag,
             ));
         }
-        Ok(EntryPage {
+        Ok(TaggedPage {
             entries,
             last,
             scanned,
         })
     }
 
-    async fn page_topic(
+    async fn page_topic<T>(
         &self,
-        of: &PageOf<'_>,
+        app: &AppName,
         topic: &str,
         after: Option<&Key>,
         limit: usize,
-    ) -> Result<EntryPage, StoreError> {
+        mut tag: impl FnMut(ProviderKind, Option<&str>) -> Option<T>,
+    ) -> Result<TaggedPage<T>, StoreError> {
         let after_user = after.map_or("", |key| &*key.user);
         let after_device = after.map_or("", |key| &*key.device);
         let query = sqlx::query(self.text(TOPIC_PAGE))
-            .bind(&**of.app)
+            .bind(&**app)
             .bind(topic)
             .bind(after_user)
             .bind(after_device)
@@ -363,23 +382,18 @@ impl Store {
             let Ok(Some(provider)) = row::optional_number::<ProviderKind>(item, 4) else {
                 continue;
             };
-            if of.provider.is_some_and(|wanted| provider != wanted) {
+            let time_zone: Option<&str> = item
+                .try_get(5)
+                .map_err(|error| self.engine.failure(error))?;
+            let Some(tag) = tag(provider, time_zone) else {
                 continue;
-            }
-            if let Some(zones) = of.zones {
-                let time_zone: Option<&str> = item
-                    .try_get(5)
-                    .map_err(|error| self.engine.failure(error))?;
-                if !zones.matches(time_zone) {
-                    continue;
-                }
-            }
+            };
             entries.push((
                 Recipient {
                     user: sub_user.into(),
                     device: Some(device_id),
                 },
-                provider,
+                tag,
             ));
         }
 
@@ -388,24 +402,25 @@ impl Store {
             .flatten()
             .map(|(user, device)| Key { user, device });
 
-        Ok(EntryPage {
+        Ok(TaggedPage {
             entries,
             last,
             scanned,
         })
     }
 
-    async fn page_filter(
+    async fn page_filter<T>(
         &self,
-        of: &PageOf<'_>,
+        app: &AppName,
         filter: &Filter,
         after: Option<&Key>,
         limit: usize,
-    ) -> Result<EntryPage, StoreError> {
+        mut tag: impl FnMut(ProviderKind, Option<&str>) -> Option<T>,
+    ) -> Result<TaggedPage<T>, StoreError> {
         let after_user = after.map_or("", |key| &*key.user);
         let after_device = after.map_or("", |key| &*key.device);
         let query = sqlx::query(self.text(FILTER_PAGE))
-            .bind(&**of.app)
+            .bind(&**app)
             .bind(after_user)
             .bind(after_device)
             .bind(limit as i64);
@@ -443,17 +458,12 @@ impl Store {
             let Ok(provider) = row::number::<ProviderKind>(item, 3) else {
                 continue;
             };
-            if of.provider.is_some_and(|wanted| provider != wanted) {
-                continue;
-            }
             let time_zone: Option<&str> = item
                 .try_get(5)
                 .map_err(|error| self.engine.failure(error))?;
-            if let Some(zones) = of.zones
-                && !zones.matches(time_zone)
-            {
+            let Some(tag) = tag(provider, time_zone) else {
                 continue;
-            }
+            };
             let language: Option<&str> = item
                 .try_get(4)
                 .map_err(|error| self.engine.failure(error))?;
@@ -492,11 +502,11 @@ impl Store {
                     user,
                     device: Some(device),
                 },
-                provider,
+                tag,
             ));
         }
 
-        Ok(EntryPage {
+        Ok(TaggedPage {
             entries,
             last,
             scanned,
@@ -576,19 +586,14 @@ mod tests {
             .unwrap();
 
         let audience = Audience::Topic("news".into());
-        let of = PageOf {
-            app: &app,
-            audience: &audience,
-            provider: None,
-            zones: None,
-        };
-
         // Page with limit 1 so `("ann", "")` and `("ann", "phone")` land on DIFFERENT pages.
         let mut collected = Vec::new();
         let mut cursor = None;
         let mut pages = 0;
         loop {
-            let page = store.page_entries(&of, cursor.as_ref(), 1).await.unwrap();
+            let by_provider = |provider, _: Option<&str>| Some(provider);
+            let page = store.page_entries(&app, &audience, cursor.as_ref(), 1, by_provider);
+            let page = page.await.unwrap();
             pages += 1;
             collected.extend(
                 page.entries

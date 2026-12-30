@@ -125,9 +125,17 @@ impl Filter {
         Self::parse(&value)
     }
 
-    /// Returns whether any condition in the filter inspects custom device attributes.
+    /// Whether a condition reads the attributes of a device.
     pub fn uses_attributes(&self) -> bool {
-        node_uses_attributes(&self.root)
+        self.root
+            .has(&|node| matches!(node, Node::Attribute { .. }))
+    }
+
+    /// Whether a condition reads when a device registered last.
+    pub fn uses_activity(&self) -> bool {
+        let is_about_it =
+            |node: &Node| matches!(node, Node::ActiveWithinDays(_) | Node::InactiveForDays(_));
+        self.root.has(&is_about_it)
     }
 
     /// Evaluates the filter on one registered device at wall-clock time `now`.
@@ -154,16 +162,16 @@ impl<'de> Deserialize<'de> for Filter {
     }
 }
 
-fn node_uses_attributes(node: &Node) -> bool {
-    match node {
-        Node::All(children) | Node::Any(children) => children.iter().any(node_uses_attributes),
-        Node::Not(child) => node_uses_attributes(child),
-        Node::Attribute { .. } => true,
-        Node::Platform(_)
-        | Node::Language(_)
-        | Node::AppVersion(_)
-        | Node::ActiveWithinDays(_)
-        | Node::InactiveForDays(_) => false,
+impl Node {
+    /// Whether this is about a condition of the tree.
+    fn has(&self, is_it: &impl Fn(&Self) -> bool) -> bool {
+        match self {
+            Self::All(children) | Self::Any(children) => {
+                children.iter().any(|child| child.has(is_it))
+            }
+            Self::Not(child) => child.has(is_it),
+            condition => is_it(condition),
+        }
     }
 }
 

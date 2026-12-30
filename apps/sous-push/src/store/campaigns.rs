@@ -1,12 +1,12 @@
-//! Campaign persistence, feeding, lifecycle transitions, counts and completion detection
-//! (Phases 2B, 2D).
+//! Campaign persistence, feeding, lifecycle transitions, counts and completion detection.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
-use sqlx::{AnyConnection, Row};
+use sqlx::{AnyConnection, Row, any::AnyRow};
+use tracing::error;
 
 use super::{
     Audience, AudienceKey, IdempotencyKey, Queue, Store, StoreError,
@@ -18,26 +18,26 @@ use super::{
 };
 use crate::{
     audience::Zones,
-    campaigns::{Part, compact_positions},
-    message::{Content, Message, Options, Positions, Recipient},
+    campaigns::{BatchContent, Part, compact_positions, view::per_minute},
+    message::{Address, Content, Device, Message, Options, Positions, Recipient},
     model::{
         AppName, CampaignId, CampaignStatus, Hex, MessageId, Millis, NodeId, ProviderKind,
         ReplaceId, Status, Unknown, Urgency, now,
     },
     reason::{Reason, StoredReason},
     story::{Entry, Step, Story},
-    webhooks::{CampaignEventCounts, CampaignStateEvent, EventKind, batches},
+    webhooks::{
+        CampaignEventCounts, CampaignProgressEvent, CampaignStateEvent, Event, EventBuilder,
+        EventKind, batches,
+    },
 };
 
 /// Interval between `campaign.progress` events (10 s).
 pub const PROGRESS_INTERVAL_MS: Millis = 10_000;
 
-/// Lookback window when sweeping for running campaigns (365 days scheduling + 28 days max life +
-/// buffer).
-const RUNNING_SWEEP_WINDOW_MS: Millis = 400 * 24 * 60 * 60 * 1_000;
-
-/// Maximum campaigns checked per app in one periodic sweep.
-const RUNNING_SWEEP_LIMIT: i64 = 200;
+/// Running campaigns that one sweep looks at. Those whose progress is due first come first, so each of
+/// more has its turn.
+const RUNNING_LIMIT: i64 = 1_000;
 
 /// State of one `campaign_parts` row (`0` active, `1` paused, `2` done).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +109,10 @@ pub struct CampaignCounts {
 }
 
 impl CampaignCounts {
+    fn sum(self) -> u64 {
+        self.scanned + self.devices + self.accepted + self.failed + self.stopped
+    }
+
     pub fn to_event_counts(self) -> CampaignEventCounts {
         CampaignEventCounts {
             scanned: self.scanned,
@@ -125,6 +129,7 @@ impl CampaignCounts {
 pub struct CampaignPartRecord {
     pub number: u16,
     pub provider: ProviderKind,
+    pub zones: Option<Zones>,
     pub starts_at: Millis,
     pub due_at: Millis,
     pub state: PartState,
@@ -157,6 +162,45 @@ pub struct CampaignRecord {
     pub reasons: BTreeMap<Box<str>, u64>,
 }
 
+/// Paginated list of campaigns for one app.
+#[derive(Clone, Debug, Default)]
+pub struct CampaignPage {
+    pub campaigns: Vec<CampaignRecord>,
+    pub next: Option<CampaignId>,
+}
+
+/// A device of a user with what the audience of a campaign and the times of its changes need.
+#[derive(Clone, Debug)]
+pub struct WhyDevice {
+    pub device: Device,
+    pub provider: ProviderKind,
+    pub app_version: Option<Box<str>>,
+    pub version_number: Option<i64>,
+    pub attributes: Option<serde_json::Map<String, serde_json::Value>>,
+    pub created_at: Millis,
+    pub changed_at: Millis,
+}
+
+/// What is known about a user and a campaign, to answer why the user got nothing.
+#[derive(Debug)]
+pub struct CampaignWhyRecord {
+    pub campaign: CampaignRecord,
+    /// `None` after the end of the campaign.
+    pub content: Option<Content>,
+    pub devices: Vec<WhyDevice>,
+    /// Those of the user to the topic of the campaign.
+    pub subscriptions: Vec<super::SubscriptionRecord>,
+}
+
+/// A campaign that runs, for the periodic sweep.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunningCampaign {
+    pub id: CampaignId,
+    pub app: AppName,
+    /// When its next `campaign.progress` is due.
+    pub progress_at: Millis,
+}
+
 /// One active `campaign_parts` row that is due for feeding, joined with its campaign fields.
 #[derive(Debug)]
 pub struct DuePart {
@@ -169,16 +213,10 @@ pub struct DuePart {
     pub reason: Option<Box<str>>,
     pub cursor: Option<AudienceKey>,
     pub batches: u32,
-    pub app: AppName,
+    pub send: BatchContent,
     pub name: Option<Box<str>>,
     pub audience: Audience,
-    pub content: Content,
-    pub category: Option<Box<str>>,
-    pub urgency: Urgency,
-    pub options: Option<Options>,
-    pub replace_id: Option<ReplaceId>,
     pub speed: Option<u32>,
-    pub lifetime: Millis,
     pub status: CampaignStatus,
 }
 
@@ -246,7 +284,7 @@ pub(super) const DUE_PARTS: Sql = Sql {
     sqlite: "
         SELECT lower(hex(p.campaign_id)), p.number, p.provider, p.zones, p.starts_at, p.due_at,
             p.reason, p.cursor_user, p.cursor_device, p.batches,
-            c.app, c.name, c.audience, c.content, c.category, c.urgency, c.options,
+            c.app, c.name, c.audience, c.content, c.category, c.urgency,
             lower(hex(c.replace_id)), c.speed, c.lifetime, c.status
         FROM campaign_parts p
         JOIN campaigns c ON c.id = p.campaign_id
@@ -256,7 +294,7 @@ pub(super) const DUE_PARTS: Sql = Sql {
     postgres: "
         SELECT encode(p.campaign_id, 'hex'), p.number, p.provider, p.zones, p.starts_at, p.due_at,
             p.reason, p.cursor_user, p.cursor_device, p.batches,
-            c.app, c.name, c.audience, c.content, c.category, c.urgency, c.options,
+            c.app, c.name, c.audience, c.content, c.category, c.urgency,
             encode(c.replace_id, 'hex'), c.speed, c.lifetime, c.status
         FROM campaign_parts p
         JOIN campaigns c ON c.id = p.campaign_id
@@ -372,18 +410,18 @@ pub(super) const FINISH_CAMPAIGNS: Sql = Sql {
         RETURNING encode(id, 'hex'), app, name",
 };
 
-/// Recent running campaigns of an app, using `campaigns_app (app, id)`.
-pub(super) const FIND_RUNNING_CAMPAIGNS: Sql = Sql {
+/// The running campaigns of all apps. Only they have a `progress_at`.
+pub(super) const RUNNING_CAMPAIGNS: Sql = Sql {
     sqlite: "
-        SELECT lower(hex(id)) FROM campaigns
-        WHERE app = $1 AND id >= $2 AND status = 1
-        ORDER BY id DESC
-        LIMIT $3",
+        SELECT lower(hex(id)), app, progress_at FROM campaigns
+        WHERE progress_at > 0
+        ORDER BY progress_at
+        LIMIT $1",
     postgres: "
-        SELECT encode(id, 'hex') FROM campaigns
-        WHERE app = $1 AND id >= $2 AND status = 1
-        ORDER BY id DESC
-        LIMIT $3",
+        SELECT encode(id, 'hex'), app, progress_at FROM campaigns
+        WHERE progress_at > 0
+        ORDER BY progress_at
+        LIMIT $1",
 };
 
 pub(super) const GET_CAMPAIGN: Sql = Sql::same(
@@ -406,11 +444,81 @@ pub(super) const LOCK_CAMPAIGN: Sql = Sql {
 
 pub(super) const GET_PARTS: Sql = Sql::same(
     "
-        SELECT number, provider, starts_at, due_at, state, reason, cursor_user, cursor_device,
-            batches, scanned, devices
+        SELECT number, provider, zones, starts_at, due_at, state, reason, cursor_user,
+            cursor_device, batches, scanned, devices
         FROM campaign_parts
         WHERE campaign_id = $1
         ORDER BY number",
+);
+
+pub(super) const LIST_CAMPAIGNS: Sql = Sql {
+    sqlite: "
+        SELECT lower(hex(id)), app, name, audience, CASE WHEN content IS NOT NULL THEN 1 ELSE 0 END,
+            category, urgency, speed, lifetime, status, started_at, finished_at, story
+        FROM campaigns
+        WHERE app = $1 AND id < $2 AND (CAST($3 AS BIGINT) IS NULL OR status = $3)
+        ORDER BY id DESC
+        LIMIT $4",
+    postgres: "
+        SELECT encode(id, 'hex'), app, name, audience,
+            CASE WHEN content IS NOT NULL THEN 1 ELSE 0 END,
+            category, urgency, speed, lifetime, status, started_at, finished_at, story
+        FROM campaigns
+        WHERE app = $1 AND id < $2 AND (CAST($3 AS BIGINT) IS NULL OR status = $3)
+        ORDER BY id DESC
+        LIMIT $4",
+};
+
+pub(super) const GET_PARTS_BATCH: Sql = Sql {
+    sqlite: "
+        SELECT lower(hex(campaign_id)), number, provider, zones, starts_at, due_at, state, reason,
+            cursor_user, cursor_device, batches, scanned, devices
+        FROM campaign_parts
+        WHERE campaign_id IN (SELECT unhex(value) FROM jsonb_each($1))
+        ORDER BY campaign_id, number",
+    postgres: "
+        SELECT encode(campaign_id, 'hex'), number, provider, zones, starts_at, due_at, state,
+            reason, cursor_user, cursor_device, batches, scanned, devices
+        FROM campaign_parts
+        WHERE campaign_id = ANY(ARRAY(SELECT decode(x, 'hex')
+            FROM jsonb_array_elements_text($1::jsonb) r(x)))
+        ORDER BY campaign_id, number",
+};
+
+pub(super) const GET_COUNTS_BATCH: Sql = Sql {
+    sqlite: "
+        SELECT lower(hex(campaign_id)), status, reason, count
+        FROM campaign_counts
+        WHERE campaign_id IN (SELECT unhex(value) FROM jsonb_each($1))",
+    postgres: "
+        SELECT encode(campaign_id, 'hex'), status, reason, count
+        FROM campaign_counts
+        WHERE campaign_id = ANY(ARRAY(SELECT decode(x, 'hex')
+            FROM jsonb_array_elements_text($1::jsonb) r(x)))",
+};
+
+/// One node gets the row, and the others find that it is not due any more. `$2`: when the next one is
+/// due, `$3`: now.
+pub(super) const CLAIM_PROGRESS: Sql = Sql::same(
+    "
+        UPDATE campaigns
+        SET progress_at = $2
+        WHERE id = $1 AND progress_at <= $3
+        RETURNING app, name, started_at, progress",
+);
+
+pub(super) const SET_PROGRESS: Sql = Sql::same("UPDATE campaigns SET progress = $2 WHERE id = $1");
+
+pub(super) const GET_CONTENT: Sql = Sql::same("SELECT content FROM campaigns WHERE id = $1");
+
+pub(super) const USER_DEVICES_FOR_WHY: Sql = Sql::same(
+    "
+        SELECT device_id, platform, provider, address, CAST(details AS TEXT), language, time_zone,
+            app_version, version_number, CAST(attributes AS TEXT), created_at, registered_at,
+            changed_at, removed_at, removed_reason, confirm_hash
+        FROM devices
+        WHERE app = $1 AND user_id = $2
+        ORDER BY device_id",
 );
 
 pub(super) const GET_COUNTS: Sql = Sql::same(
@@ -441,17 +549,21 @@ pub(super) const PAUSE_PARTS: Sql = Sql::same(
         WHERE campaign_id = $1 AND state = 0",
 );
 
+/// One that did not start yet is scheduled again, so that the feeder starts it and tells so. `$2`: when
+/// the next progress of the others is due.
 pub(super) const RESUME_CAMPAIGN: Sql = Sql::same(
     "
         UPDATE campaigns
-        SET status = 1, started_at = COALESCE(started_at, $2), progress_at = $3
+        SET status = CASE WHEN started_at IS NULL THEN 0 ELSE 1 END,
+            progress_at = CASE WHEN started_at IS NULL THEN NULL ELSE CAST($2 AS BIGINT) END
         WHERE id = $1 AND status = 2",
 );
 
 pub(super) const RESUME_PARTS: Sql = Sql::same(
     "
         UPDATE campaign_parts
-        SET state = 0, due_at = CASE WHEN starts_at > $2 THEN starts_at ELSE $2 END, reason = NULL
+        SET state = 0, due_at = CASE WHEN starts_at > $2 THEN starts_at ELSE $2 END,
+            reason = CASE WHEN starts_at > $2 THEN 'scheduled' END
         WHERE campaign_id = $1 AND state = 1",
 );
 
@@ -525,11 +637,18 @@ pub(super) const PLANS: &[(super::sql::PlanKind, Sql)] = &[
     (super::sql::PlanKind::Batch, MARK_BATCH_CANCELLED),
     (super::sql::PlanKind::Batch, ADJUST_BATCH_WAITING),
     (super::sql::PlanKind::Batch, DELETE_BATCH),
+    (super::sql::PlanKind::Batch, CLAIM_PROGRESS),
+    (super::sql::PlanKind::Batch, SET_PROGRESS),
     (super::sql::PlanKind::Reader, DUE_PARTS),
-    (super::sql::PlanKind::Reader, FIND_RUNNING_CAMPAIGNS),
+    (super::sql::PlanKind::Reader, RUNNING_CAMPAIGNS),
     (super::sql::PlanKind::Reader, GET_CAMPAIGN),
+    (super::sql::PlanKind::Reader, GET_CONTENT),
+    (super::sql::PlanKind::Reader, LIST_CAMPAIGNS),
     (super::sql::PlanKind::Reader, GET_PARTS),
+    (super::sql::PlanKind::Reader, GET_PARTS_BATCH),
     (super::sql::PlanKind::Reader, GET_COUNTS),
+    (super::sql::PlanKind::Reader, GET_COUNTS_BATCH),
+    (super::sql::PlanKind::Reader, USER_DEVICES_FOR_WHY),
 ];
 
 /// Upserts pre-aggregated `(campaign_id, status, reason) -> count` increments into
@@ -717,10 +836,7 @@ impl Store {
                                 at: *at,
                             }));
                         }
-                        if !emitted.is_empty() {
-                            let event_batches = batches(emitted, *at);
-                            insert_events(connection, engine, &event_batches, None, *at).await?;
-                        }
+                        store_events(connection, engine, emitted, *at).await?;
 
                         Ok(CreatedCampaign::Stored)
                     })
@@ -741,6 +857,256 @@ impl Store {
             .await
     }
 
+    /// Lists campaigns of an app, newest first, optionally filtered by `status`.
+    pub async fn campaigns(
+        &self,
+        app: &AppName,
+        status: Option<CampaignStatus>,
+        page: super::Page<CampaignId>,
+    ) -> Result<CampaignPage, StoreError> {
+        let engine = self.engine;
+        let app = app.clone();
+        let before = page.after.unwrap_or(CampaignId([0xff; 16]));
+        let fetch = i64::from(page.limit) + 1;
+        let status_num = status.map(CampaignStatus::number);
+        self.read(async move |connection| {
+            let mut rows = sqlx::query(LIST_CAMPAIGNS.text(engine))
+                .bind(&*app)
+                .bind(before.0.to_vec())
+                .bind(status_num)
+                .bind(fetch)
+                .fetch_all(&mut *connection)
+                .await?;
+            let has_more = rows.len() > page.limit as usize;
+            if has_more {
+                rows.truncate(page.limit as usize);
+            }
+            if rows.is_empty() {
+                return Ok(CampaignPage::default());
+            }
+
+            let mut records = Vec::with_capacity(rows.len());
+            let mut id_rows = Rows::default();
+            for item in &rows {
+                let id = CampaignId::from_hex(item.try_get(0)?).map_err(row::wrong(0))?;
+                id_rows.push(&id.hex());
+                records.push(CampaignRecord {
+                    id,
+                    app: item.try_get::<&str, _>(1)?.into(),
+                    name: row::optional_text(item, 2)?,
+                    audience: row::json(item, 3)?,
+                    has_content: row::number::<i64>(item, 4)? == 1,
+                    category: row::optional_text(item, 5)?,
+                    urgency: row::number(item, 6)?,
+                    speed: row::optional_number(item, 7)?,
+                    lifetime: row::number(item, 8)?,
+                    status: row::number(item, 9)?,
+                    started_at: row::optional_number(item, 10)?,
+                    finished_at: row::optional_number(item, 11)?,
+                    story: row::story(item, 12, MessageId(id.0)),
+                    parts: Vec::new(),
+                    counts: CampaignCounts::default(),
+                    reasons: BTreeMap::new(),
+                });
+            }
+
+            let mut parts_by_id: BTreeMap<CampaignId, Vec<CampaignPartRecord>> = BTreeMap::new();
+            let part_rows = sqlx::query(GET_PARTS_BATCH.text(engine))
+                .bind(id_rows.text())
+                .fetch_all(&mut *connection)
+                .await?;
+            for p in &part_rows {
+                let cid = CampaignId::from_hex(p.try_get(0)?).map_err(row::wrong(0))?;
+                let part = read_part_row(p, 1)?;
+                parts_by_id.entry(cid).or_default().push(part);
+            }
+
+            let mut counts_by_id: BTreeMap<CampaignId, (CampaignCounts, BTreeMap<Box<str>, u64>)> =
+                BTreeMap::new();
+            let count_rows = sqlx::query(GET_COUNTS_BATCH.text(engine))
+                .bind(id_rows.text())
+                .fetch_all(&mut *connection)
+                .await?;
+            for item in &count_rows {
+                let cid = CampaignId::from_hex(item.try_get(0)?).map_err(row::wrong(0))?;
+                let status: Status = row::number(item, 1)?;
+                let reason_text: &str = item.try_get(2)?;
+                let count: u64 = row::number(item, 3)?;
+                let (counts, reasons) = counts_by_id.entry(cid).or_default();
+                match status {
+                    Status::Accepted => counts.accepted += count,
+                    Status::Failed => counts.failed += count,
+                    _ => counts.stopped += count,
+                }
+                if !reason_text.is_empty() {
+                    *reasons.entry(Box::from(reason_text)).or_default() += count;
+                }
+            }
+
+            for record in &mut records {
+                if let Some(parts) = parts_by_id.remove(&record.id) {
+                    for part in &parts {
+                        record.counts.scanned += part.scanned;
+                        record.counts.devices += part.devices;
+                    }
+                    record.parts = parts;
+                }
+                if let Some((delivery_counts, reasons)) = counts_by_id.remove(&record.id) {
+                    record.counts.accepted = delivery_counts.accepted;
+                    record.counts.failed = delivery_counts.failed;
+                    record.counts.stopped = delivery_counts.stopped;
+                    record.reasons = reasons;
+                }
+            }
+
+            let next = has_more
+                .then(|| records.last().map(|last| last.id))
+                .flatten();
+            Ok(CampaignPage {
+                campaigns: records,
+                next,
+            })
+        })
+        .await
+    }
+
+    /// Reads what tells why a user got nothing from a campaign.
+    pub async fn campaign_why_data(
+        &self,
+        app: &AppName,
+        id: CampaignId,
+        user: &str,
+    ) -> Result<Option<CampaignWhyRecord>, StoreError> {
+        let engine = self.engine;
+        let app = app.clone();
+        let user: Box<str> = user.into();
+        self.read(async move |connection| {
+            let Some(campaign) = read_campaign(connection, engine, &app, id, false).await? else {
+                return Ok(None);
+            };
+            let content = sqlx::query(GET_CONTENT.text(engine))
+                .bind(id.0.to_vec())
+                .fetch_optional(&mut *connection)
+                .await?;
+            let content = content.map(|row| row::optional_json(&row, 0));
+            let device_rows = sqlx::query(USER_DEVICES_FOR_WHY.text(engine))
+                .bind(&*app)
+                .bind(&*user)
+                .fetch_all(&mut *connection)
+                .await?;
+            let mut devices = Vec::with_capacity(device_rows.len());
+            for device in &device_rows {
+                match row::read(|| read_why_device(device, &user)) {
+                    Ok(device) => devices.push(device),
+                    // One of a newer version hides no other.
+                    Err(error) => error!(campaign_id = %id, %error, "cannot read a device"),
+                }
+            }
+            let mut subscriptions = Vec::new();
+            if let Audience::Topic(topic) = &campaign.audience {
+                let found = sqlx::query(super::subscriptions::LIST_USER_TOPICS.text(engine))
+                    .bind(&*app)
+                    .bind(&*user)
+                    .fetch_all(&mut *connection)
+                    .await?;
+                for row in &found {
+                    let record = super::subscriptions::read_record(row)?;
+                    if record.topic == *topic {
+                        subscriptions.push(record);
+                    }
+                }
+            }
+            Ok(Some(CampaignWhyRecord {
+                campaign,
+                content: content.transpose()?.flatten(),
+                devices,
+                subscriptions,
+            }))
+        })
+        .await
+    }
+
+    /// The running campaigns of all apps, those with the earliest progress first. The metrics get the
+    /// number of each of `apps`.
+    pub async fn running_campaigns(
+        &self,
+        apps: &[AppName],
+    ) -> Result<Vec<RunningCampaign>, StoreError> {
+        let query = sqlx::query(self.text(RUNNING_CAMPAIGNS)).bind(RUNNING_LIMIT);
+        let read = |row: &AnyRow| {
+            Ok(RunningCampaign {
+                id: CampaignId::from_hex(row.try_get(0)?).map_err(row::wrong(0))?,
+                app: row.try_get::<&str, _>(1)?.into(),
+                progress_at: row.try_get(2)?,
+            })
+        };
+        let running: Vec<RunningCampaign> = self
+            .read(async |connection| {
+                let rows = query.fetch_all(connection).await?;
+                rows.iter().map(read).collect()
+            })
+            .await?;
+        for app in apps {
+            let of_app = running.iter().filter(|campaign| campaign.app == *app);
+            self.metrics.campaign_running(app, of_app.count() as u64);
+        }
+        Ok(running)
+    }
+
+    /// Stores the event `campaign.progress` when it is due and the counts changed since the last one.
+    /// Of several nodes, one gets it. Returns whether it was this one.
+    pub async fn tell_campaign_progress(
+        &self,
+        id: CampaignId,
+        at: Millis,
+    ) -> Result<bool, StoreError> {
+        let engine = self.engine;
+        let events = self.events.clone();
+        self.writer
+            .run(Queue::Other, (id, at), move |(id, at), connection| {
+                let events = events.clone();
+                Box::pin(async move {
+                    // Not from before the wait for the database: another event can be stored since.
+                    let at = now().max(*at);
+                    let claimed = sqlx::query(CLAIM_PROGRESS.text(engine))
+                        .bind(id.0.to_vec())
+                        .bind(at + PROGRESS_INTERVAL_MS)
+                        .bind(at)
+                        .fetch_optional(&mut *connection)
+                        .await?;
+                    let Some(claimed) = claimed else {
+                        return Ok(false);
+                    };
+                    let app = row::text(&claimed, 0)?;
+                    let name = row::optional_text(&claimed, 1)?;
+                    let started_at: Option<Millis> = claimed.try_get(2)?;
+                    let last: u64 = row::number(&claimed, 3)?;
+                    let (counts, _) = read_campaign_totals(connection, engine, *id).await?;
+                    // They only grow, so their sum tells whether one of them changed.
+                    let sum = counts.sum();
+                    if sum == last {
+                        return Ok(true);
+                    }
+                    sqlx::query(SET_PROGRESS.text(engine))
+                        .bind(id.0.to_vec())
+                        .bind(sum as i64)
+                        .execute(&mut *connection)
+                        .await?;
+                    let event = events.campaign_progress(&CampaignProgressEvent {
+                        app: &app,
+                        id: *id,
+                        name: name.as_deref(),
+                        counts: counts.to_event_counts(),
+                        per_minute: per_minute(counts, started_at, None, at),
+                        at,
+                    });
+                    store_events(connection, engine, event, at).await?;
+                    Ok(true)
+                })
+            })
+            .await
+    }
+
     /// Pauses a `Scheduled` or `Running` campaign. Active parts stop feeding; already-queued
     /// batches finish naturally.
     pub async fn pause_campaign(
@@ -750,9 +1116,9 @@ impl Store {
     ) -> Result<CampaignChange, StoreError> {
         let engine = self.engine;
         let events = self.events.clone();
-        let input = (app.clone(), id, now());
+        let input = (app.clone(), id);
         self.writer
-            .run(Queue::Other, input, move |(app, id, at), connection| {
+            .run(Queue::Other, input, move |(app, id), connection| {
                 let events = events.clone();
                 Box::pin(async move {
                     let Some(mut record) =
@@ -760,6 +1126,8 @@ impl Store {
                     else {
                         return Ok(CampaignChange::NotFound);
                     };
+                    // Now that no other change can come before it.
+                    let at = now();
                     if matches!(
                         record.status,
                         CampaignStatus::Finished | CampaignStatus::Cancelled
@@ -769,7 +1137,7 @@ impl Store {
                     if record.status == CampaignStatus::Paused {
                         return Ok(CampaignChange::Changed(Box::new(record)));
                     }
-                    let entry = Entry::waiting(*at, Reason::CampaignPaused, None).compact();
+                    let entry = Entry::waiting(at, Reason::CampaignPaused, None).compact();
                     sqlx::query(PAUSE_CAMPAIGN.text(engine))
                         .bind(id.0.to_vec())
                         .bind(&entry)
@@ -782,32 +1150,21 @@ impl Store {
                     record = read_campaign(connection, engine, app, *id, false)
                         .await?
                         .expect("campaign exists");
-                    let known_reasons = known_reason_counts(&record.reasons);
-                    let emitted: Vec<_> = events
-                        .campaign_state(&CampaignStateEvent {
-                            kind: EventKind::CampaignPaused,
-                            app: &record.app,
-                            id: record.id,
-                            name: record.name.as_deref(),
-                            reason: Some(Reason::CampaignPaused),
-                            counts: record.counts.to_event_counts(),
-                            reasons: &known_reasons,
-                            at: *at,
-                        })
-                        .into_iter()
-                        .collect();
-                    if !emitted.is_empty() {
-                        insert_events(connection, engine, &batches(emitted, *at), None, *at)
-                            .await?;
-                    }
+                    let event = event_of(
+                        &events,
+                        EventKind::CampaignPaused,
+                        &record,
+                        Some(Reason::CampaignPaused),
+                        at,
+                    );
+                    store_events(connection, engine, event, at).await?;
                     Ok(CampaignChange::Changed(Box::new(record)))
                 })
             })
             .await
     }
 
-    /// Resumes a `Paused` campaign. Paused parts become active with `due_at = max(starts_at, now)`
-    /// and `reason = NULL`.
+    /// Resumes a `Paused` campaign. Its paused parts go on now, or at their start when that is later.
     pub async fn resume_campaign(
         &self,
         app: &AppName,
@@ -815,9 +1172,9 @@ impl Store {
     ) -> Result<CampaignChange, StoreError> {
         let engine = self.engine;
         let events = self.events.clone();
-        let input = (app.clone(), id, now());
+        let input = (app.clone(), id);
         self.writer
-            .run(Queue::Other, input, move |(app, id, at), connection| {
+            .run(Queue::Other, input, move |(app, id), connection| {
                 let events = events.clone();
                 Box::pin(async move {
                     let Some(mut record) =
@@ -825,6 +1182,8 @@ impl Store {
                     else {
                         return Ok(CampaignChange::NotFound);
                     };
+                    // Now that no other change can come before it.
+                    let at = now();
                     if matches!(
                         record.status,
                         CampaignStatus::Finished | CampaignStatus::Cancelled
@@ -834,39 +1193,21 @@ impl Store {
                     if record.status != CampaignStatus::Paused {
                         return Ok(CampaignChange::Changed(Box::new(record)));
                     }
-                    let progress_at = at.saturating_add(PROGRESS_INTERVAL_MS);
                     sqlx::query(RESUME_CAMPAIGN.text(engine))
                         .bind(id.0.to_vec())
-                        .bind(*at)
-                        .bind(progress_at)
+                        .bind(at + PROGRESS_INTERVAL_MS)
                         .execute(&mut *connection)
                         .await?;
                     sqlx::query(RESUME_PARTS.text(engine))
                         .bind(id.0.to_vec())
-                        .bind(*at)
+                        .bind(at)
                         .execute(&mut *connection)
                         .await?;
                     record = read_campaign(connection, engine, app, *id, false)
                         .await?
                         .expect("campaign exists");
-                    let known_reasons = known_reason_counts(&record.reasons);
-                    let emitted: Vec<_> = events
-                        .campaign_state(&CampaignStateEvent {
-                            kind: EventKind::CampaignResumed,
-                            app: &record.app,
-                            id: record.id,
-                            name: record.name.as_deref(),
-                            reason: None,
-                            counts: record.counts.to_event_counts(),
-                            reasons: &known_reasons,
-                            at: *at,
-                        })
-                        .into_iter()
-                        .collect();
-                    if !emitted.is_empty() {
-                        insert_events(connection, engine, &batches(emitted, *at), None, *at)
-                            .await?;
-                    }
+                    let event = event_of(&events, EventKind::CampaignResumed, &record, None, at);
+                    store_events(connection, engine, event, at).await?;
                     Ok(CampaignChange::Changed(Box::new(record)))
                 })
             })
@@ -883,27 +1224,28 @@ impl Store {
     ) -> Result<CampaignChange, StoreError> {
         let engine = self.engine;
         let events = self.events.clone();
-        let input = (app.clone(), id, now());
+        let input = (app.clone(), id);
         let (change, cancelled_deliveries) = self
             .writer
-            .run(Queue::Other, input, move |(app, id, at), connection| {
+            .run(Queue::Other, input, move |(app, id), connection| {
                 let events = events.clone();
                 Box::pin(async move {
                     let Some(record) = read_campaign(connection, engine, app, *id, true).await?
                     else {
                         return Ok((CampaignChange::NotFound, 0_u64));
                     };
+                    let at = now();
                     if matches!(
                         record.status,
                         CampaignStatus::Finished | CampaignStatus::Cancelled
                     ) {
                         return Ok((CampaignChange::AlreadyFinished(record.status), 0_u64));
                     }
-                    let mut entry = Entry::new(Step::Cancelled, *at);
+                    let mut entry = Entry::new(Step::Cancelled, at);
                     entry.reason = Some(Reason::CampaignCancelled.into());
                     sqlx::query(CANCEL_CAMPAIGN.text(engine))
                         .bind(id.0.to_vec())
-                        .bind(*at)
+                        .bind(at)
                         .bind(entry.compact())
                         .execute(&mut *connection)
                         .await?;
@@ -984,24 +1326,14 @@ impl Store {
                     let record = read_campaign(connection, engine, app, *id, false)
                         .await?
                         .expect("campaign exists");
-                    let known_reasons = known_reason_counts(&record.reasons);
-                    let emitted: Vec<_> = events
-                        .campaign_state(&CampaignStateEvent {
-                            kind: EventKind::CampaignCancelled,
-                            app: &record.app,
-                            id: record.id,
-                            name: record.name.as_deref(),
-                            reason: Some(Reason::CampaignCancelled),
-                            counts: record.counts.to_event_counts(),
-                            reasons: &known_reasons,
-                            at: *at,
-                        })
-                        .into_iter()
-                        .collect();
-                    if !emitted.is_empty() {
-                        insert_events(connection, engine, &batches(emitted, *at), None, *at)
-                            .await?;
-                    }
+                    let event = event_of(
+                        &events,
+                        EventKind::CampaignCancelled,
+                        &record,
+                        Some(Reason::CampaignCancelled),
+                        at,
+                    );
+                    store_events(connection, engine, event, at).await?;
                     Ok((CampaignChange::Changed(Box::new(record)), total_cancelled))
                 })
             })
@@ -1138,23 +1470,17 @@ impl Store {
                             .rows_affected();
                         if started > 0 {
                             let empty_reasons = BTreeMap::new();
-                            let emitted: Vec<_> = events
-                                .campaign_state(&CampaignStateEvent {
-                                    kind: EventKind::CampaignStarted,
-                                    app: &feed.app,
-                                    id: feed.campaign_id,
-                                    name: feed.name.as_deref(),
-                                    reason: None,
-                                    counts: CampaignEventCounts::default(),
-                                    reasons: &empty_reasons,
-                                    at,
-                                })
-                                .into_iter()
-                                .collect();
-                            if !emitted.is_empty() {
-                                insert_events(connection, engine, &batches(emitted, at), None, at)
-                                    .await?;
-                            }
+                            let event = events.campaign_state(&CampaignStateEvent {
+                                kind: EventKind::CampaignStarted,
+                                app: &feed.app,
+                                id: feed.campaign_id,
+                                name: feed.name.as_deref(),
+                                reason: None,
+                                counts: CampaignEventCounts::default(),
+                                reasons: &empty_reasons,
+                                at,
+                            });
+                            store_events(connection, engine, event, at).await?;
                         }
                     }
 
@@ -1223,97 +1549,78 @@ impl Store {
         let id_rows = Rows::of(unique.into_iter().map(CampaignId::hex));
         let engine = self.engine;
         let events = self.events.clone();
-        let at = now();
-        let entry = Entry::new(Step::Accepted, at).compact();
         self.writer
-            .run(
-                Queue::Other,
-                (id_rows, entry),
-                move |(id_rows, entry), connection| {
-                    let events = events.clone();
-                    Box::pin(async move {
-                        let finished = sqlx::query(FINISH_CAMPAIGNS.text(engine))
-                            .bind(id_rows.text())
-                            .bind(at)
-                            .bind(entry)
-                            .fetch_all(&mut *connection)
-                            .await?;
-                        if finished.is_empty() {
-                            return Ok(0_u64);
-                        }
-                        let mut emitted = Vec::new();
-                        for item in &finished {
-                            let cid =
-                                CampaignId::from_hex(item.try_get(0)?).map_err(row::wrong(0))?;
-                            let app = row::text(item, 1)?;
-                            let name = row::optional_text(item, 2)?;
-                            let (counts, reasons) =
-                                read_campaign_totals(connection, engine, cid).await?;
-                            let known_reasons = known_reason_counts(&reasons);
-                            emitted.extend(events.campaign_state(&CampaignStateEvent {
-                                kind: EventKind::CampaignFinished,
-                                app: &app,
-                                id: cid,
-                                name: name.as_deref(),
-                                reason: None,
-                                counts: counts.to_event_counts(),
-                                reasons: &known_reasons,
-                                at,
-                            }));
-                        }
-                        if !emitted.is_empty() {
-                            insert_events(connection, engine, &batches(emitted, at), None, at)
-                                .await?;
-                        }
-                        Ok(finished.len() as u64)
-                    })
-                },
-            )
+            .run(Queue::Other, id_rows, move |id_rows, connection| {
+                let events = events.clone();
+                Box::pin(async move {
+                    let at = now();
+                    let entry = Entry::new(Step::Accepted, at).compact();
+                    let finished = sqlx::query(FINISH_CAMPAIGNS.text(engine))
+                        .bind(id_rows.text())
+                        .bind(at)
+                        .bind(entry)
+                        .fetch_all(&mut *connection)
+                        .await?;
+                    if finished.is_empty() {
+                        return Ok(0_u64);
+                    }
+                    // The update can have waited for the last progress.
+                    let at = now();
+                    let mut emitted = Vec::new();
+                    for item in &finished {
+                        let cid = CampaignId::from_hex(item.try_get(0)?).map_err(row::wrong(0))?;
+                        let app = row::text(item, 1)?;
+                        let name = row::optional_text(item, 2)?;
+                        let (counts, reasons) =
+                            read_campaign_totals(connection, engine, cid).await?;
+                        let known_reasons = known_reason_counts(&reasons);
+                        emitted.extend(events.campaign_state(&CampaignStateEvent {
+                            kind: EventKind::CampaignFinished,
+                            app: &app,
+                            id: cid,
+                            name: name.as_deref(),
+                            reason: None,
+                            counts: counts.to_event_counts(),
+                            reasons: &known_reasons,
+                            at,
+                        }));
+                    }
+                    store_events(connection, engine, emitted, at).await?;
+                    Ok(finished.len() as u64)
+                })
+            })
             .await
     }
+}
 
-    /// Periodic sweep (called every ~10 s by the feeder) that checks running campaigns of the given
-    /// apps and finishes any whose parts and batches are all complete. Also updates the
-    /// `campaign_running` gauge per app.
-    pub async fn finish_running_campaigns(&self, apps: &[AppName]) -> Result<u64, StoreError> {
-        let since = CampaignId::first_at(now().saturating_sub(RUNNING_SWEEP_WINDOW_MS));
-        let mut candidates = Vec::new();
-        let mut per_app: Vec<(&AppName, u64)> = Vec::with_capacity(apps.len());
-        for app in apps {
-            let query = sqlx::query(self.text(FIND_RUNNING_CAMPAIGNS))
-                .bind(&**app)
-                .bind(since.0.to_vec())
-                .bind(RUNNING_SWEEP_LIMIT);
-            let rows = self
-                .read(async |connection| query.fetch_all(connection).await)
-                .await?;
-            let count = rows.len() as u64;
-            per_app.push((app, count));
-            for item in &rows {
-                let digits: &str = item
-                    .try_get(0)
-                    .map_err(|error| self.engine.failure(error))?;
-                if let Ok(cid) = CampaignId::from_hex(digits) {
-                    candidates.push((app, cid));
-                }
-            }
-        }
-        let ids: Vec<CampaignId> = candidates.iter().map(|(_, id)| *id).collect();
-        let finished = if ids.is_empty() {
-            0
-        } else {
-            self.finish_campaigns_of(&ids).await?
-        };
-        for (app, count) in per_app {
-            let remaining = if finished > 0 {
-                count.saturating_sub(finished)
-            } else {
-                count
-            };
-            self.metrics.campaign_running(app, remaining);
-        }
-        Ok(finished)
-    }
+/// The event about a change of a campaign, when a webhook wants it.
+fn event_of(
+    events: &EventBuilder,
+    kind: EventKind,
+    campaign: &CampaignRecord,
+    reason: Option<Reason>,
+    at: Millis,
+) -> Option<Event> {
+    events.campaign_state(&CampaignStateEvent {
+        kind,
+        app: &campaign.app,
+        id: campaign.id,
+        name: campaign.name.as_deref(),
+        reason,
+        counts: campaign.counts.to_event_counts(),
+        reasons: &known_reason_counts(&campaign.reasons),
+        at,
+    })
+}
+
+async fn store_events(
+    connection: &mut AnyConnection,
+    engine: Engine,
+    events: impl IntoIterator<Item = Event>,
+    at: Millis,
+) -> sqlx::Result<()> {
+    let batches = batches(events.into_iter().collect(), at);
+    insert_events(connection, engine, &batches, None, at).await
 }
 
 fn known_reason_counts(reasons: &BTreeMap<Box<str>, u64>) -> BTreeMap<Reason, u64> {
@@ -1326,7 +1633,7 @@ fn known_reason_counts(reasons: &BTreeMap<Box<str>, u64>) -> BTreeMap<Reason, u6
         .collect()
 }
 
-fn read_due_part(item: &sqlx::any::AnyRow) -> sqlx::Result<DuePart> {
+fn read_due_part(item: &AnyRow) -> sqlx::Result<DuePart> {
     let campaign_id = CampaignId::from_hex(item.try_get(0)?).map_err(row::wrong(0))?;
     let number: u16 = row::number(item, 1)?;
     let provider: ProviderKind = row::number(item, 2)?;
@@ -1340,22 +1647,12 @@ fn read_due_part(item: &sqlx::any::AnyRow) -> sqlx::Result<DuePart> {
         .zip(cursor_device)
         .map(|(user, device)| AudienceKey { user, device });
     let batches: u32 = row::number(item, 9)?;
-    let app: AppName = item.try_get::<&str, _>(10)?.into();
-    let name = row::optional_text(item, 11)?;
-    let audience: Audience = row::json(item, 12)?;
-    let content: Content = row::json(item, 13)?;
-    let category = row::optional_text(item, 14)?;
-    let urgency: Urgency = row::number(item, 15)?;
-    let options: Option<Options> = row::optional_json(item, 16)?;
-    let replace_digits: Option<&str> = item.try_get(17)?;
+    let replace_digits: Option<&str> = item.try_get(16)?;
     let replace_id = replace_digits
         .filter(|digits| !digits.is_empty())
         .map(|digits| MessageId::from_hex(digits).map(|id| ReplaceId(id.0)))
         .transpose()
-        .map_err(row::wrong(17))?;
-    let speed: Option<u32> = row::optional_number(item, 18)?;
-    let lifetime: Millis = row::number(item, 19)?;
-    let status: CampaignStatus = row::number(item, 20)?;
+        .map_err(row::wrong(16))?;
     Ok(DuePart {
         campaign_id,
         number,
@@ -1366,17 +1663,18 @@ fn read_due_part(item: &sqlx::any::AnyRow) -> sqlx::Result<DuePart> {
         reason,
         cursor,
         batches,
-        app,
-        name,
-        audience,
-        content,
-        category,
-        urgency,
-        options,
-        replace_id,
-        speed,
-        lifetime,
-        status,
+        send: BatchContent {
+            app: item.try_get::<&str, _>(10)?.into(),
+            content: row::json(item, 13)?,
+            category: row::optional_text(item, 14)?,
+            urgency: row::number(item, 15)?,
+            replace_id,
+            lifetime: row::number(item, 18)?,
+        },
+        name: row::optional_text(item, 11)?,
+        audience: row::json(item, 12)?,
+        speed: row::optional_number(item, 17)?,
+        status: row::number(item, 19)?,
     })
 }
 
@@ -1420,23 +1718,10 @@ async fn read_campaign(
     let mut parts = Vec::with_capacity(part_rows.len());
     let mut counts = CampaignCounts::default();
     for p in &part_rows {
-        let scanned: u64 = row::number(p, 9)?;
-        let devices: u64 = row::number(p, 10)?;
-        counts.scanned += scanned;
-        counts.devices += devices;
-        parts.push(CampaignPartRecord {
-            number: row::number(p, 0)?,
-            provider: row::number(p, 1)?,
-            starts_at: row::number(p, 2)?,
-            due_at: row::number(p, 3)?,
-            state: row::number(p, 4)?,
-            reason: row::reason(p, 5)?,
-            cursor_user: row::optional_text(p, 6)?,
-            cursor_device: row::optional_text(p, 7)?,
-            batches: row::number(p, 8)?,
-            scanned,
-            devices,
-        });
+        let part = read_part_row(p, 0)?;
+        counts.scanned += part.scanned;
+        counts.devices += part.devices;
+        parts.push(part);
     }
 
     let (delivery_counts, reasons) = read_delivery_counts(connection, engine, id).await?;
@@ -1475,10 +1760,57 @@ async fn read_campaign_totals(
         .await?;
     let (mut counts, reasons) = read_delivery_counts(connection, engine, id).await?;
     for p in &part_rows {
-        counts.scanned += row::number::<u64>(p, 9)?;
-        counts.devices += row::number::<u64>(p, 10)?;
+        counts.scanned += row::number::<u64>(p, 10)?;
+        counts.devices += row::number::<u64>(p, 11)?;
     }
     Ok((counts, reasons))
+}
+
+fn read_why_device(row: &AnyRow, user: &str) -> sqlx::Result<WhyDevice> {
+    let provider: ProviderKind = row::number(row, 2)?;
+    let address: Option<&str> = row.try_get(3)?;
+    let details: Option<&str> = row.try_get(4)?;
+    let details = details.unwrap_or("{}");
+    let attributes: Option<&str> = row.try_get(9)?;
+    let removed_at: Option<Millis> = row.try_get(13)?;
+    let confirm_hash: Option<Vec<u8>> = row.try_get(15)?;
+    Ok(WhyDevice {
+        device: Device {
+            user: user.into(),
+            id: row::text(row, 0)?,
+            platform: row::number(row, 1)?,
+            address: address.and_then(|address| Address::read(provider, address, details).ok()),
+            removed: removed_at.zip(row::reason(row, 14)?),
+            language: row::optional_text(row, 5)?,
+            time_zone: row::optional_text(row, 6)?,
+            registered_at: row.try_get(11)?,
+            encryption: Address::read_encryption(details),
+            is_confirmed: confirm_hash.is_none(),
+        },
+        provider,
+        app_version: row::optional_text(row, 7)?,
+        version_number: row.try_get(8)?,
+        attributes: attributes.and_then(|text| serde_json::from_str(text).ok()),
+        created_at: row.try_get(10)?,
+        changed_at: row.try_get(12)?,
+    })
+}
+
+fn read_part_row(p: &AnyRow, offset: usize) -> sqlx::Result<CampaignPartRecord> {
+    Ok(CampaignPartRecord {
+        number: row::number(p, offset)?,
+        provider: row::number(p, offset + 1)?,
+        zones: row::optional_json(p, offset + 2)?,
+        starts_at: row::number(p, offset + 3)?,
+        due_at: row::number(p, offset + 4)?,
+        state: row::number(p, offset + 5)?,
+        reason: row::reason(p, offset + 6)?,
+        cursor_user: row::optional_text(p, offset + 7)?,
+        cursor_device: row::optional_text(p, offset + 8)?,
+        batches: row::number(p, offset + 9)?,
+        scanned: row::number(p, offset + 10)?,
+        devices: row::number(p, offset + 11)?,
+    })
 }
 
 async fn read_delivery_counts(

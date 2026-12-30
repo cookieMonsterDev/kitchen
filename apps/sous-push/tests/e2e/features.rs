@@ -6,11 +6,19 @@ use serde_json::json;
 use crate::{
     sim::behaviour::Service,
     support::{
-        ALL_EVENTS, ANN, Database, Feature, Providers, ServerConfig, WebhookReceiver, eventually,
-        ipad, message_path, message_to, story,
+        ANN, CONTENT_MARKER, Database, Feature, Providers, ServerConfig, WebhookReceiver,
+        eventually, ipad, message_path, message_to, story, text,
     },
     tour::{self, TourContext},
 };
+
+const TOUR_EVENTS: &[&str] = &[
+    "message.*",
+    "device.*",
+    "provider.*",
+    "user.*",
+    "campaign.*",
+];
 
 /// Returns all 19 configurations: all off, each of the 17 features alone, and all on.
 fn configurations() -> Vec<(&'static str, Vec<Feature>)> {
@@ -27,7 +35,7 @@ async fn run_tour(name: &str, enabled: &[Feature], providers: &Providers) {
     let database = Database::new();
     let receiver = WebhookReceiver::start().await;
     let mut config =
-        ServerConfig::new(&database, providers, &receiver).webhook("main", &receiver, ALL_EVENTS);
+        ServerConfig::new(&database, providers, &receiver).webhook("main", &receiver, TOUR_EVENTS);
     for &feature in enabled {
         config = config.turn_on(feature);
     }
@@ -61,6 +69,43 @@ async fn run_tour(name: &str, enabled: &[Feature], providers: &Providers) {
             .events("message.accepted")
             .into_iter()
             .find(|event| event["data"]["id"] == id)
+    })
+    .await;
+
+    // Campaign step: register 9 more devices (10 total), start a campaign, receive events.
+    for index in 2..=10 {
+        api.register(&format!("tour-u{index}"), "tour-ipad", &ipad(index))
+            .await;
+    }
+    let before_campaign = providers.accepted(Service::Apns).len();
+    let cmp_created = api
+        .post(
+            "/v1/apps/shop/campaigns",
+            &json!({
+                "name": "Tour campaign",
+                "audience": "everyone",
+                "title": format!("Campaign {CONTENT_MARKER}"),
+                "text": format!("Body {CONTENT_MARKER}"),
+            }),
+        )
+        .await
+        .expect(202);
+    let cmp_id = text(&cmp_created["id"]).to_owned();
+    providers
+        .wait_for(Service::Apns, before_campaign + 10)
+        .await;
+    let cmp_path = format!("/v1/apps/shop/campaigns/{cmp_id}");
+    let cmp_finished = eventually("tour campaign finished", async || {
+        let body = api.get(&cmp_path).await.expect(200);
+        (body["status"] == "finished").then_some(body)
+    })
+    .await;
+    assert_eq!(cmp_finished["counts"]["accepted"], json!(10), "{name}");
+    eventually("tour campaign.finished webhook", async || {
+        receiver
+            .events("campaign.finished")
+            .into_iter()
+            .find(|event| event["data"]["id"] == cmp_id)
     })
     .await;
 

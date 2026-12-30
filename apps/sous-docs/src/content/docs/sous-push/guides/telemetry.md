@@ -41,7 +41,7 @@ With many requests, export only a share of the traces, for example 5% with `OTEL
 
 ## Metrics
 
-No attribute names a user, a device, an address or the host of a push service. `app` is the name in your [configuration](../../reference/configuration/#apps), `provider` is `apns`, `fcm` or `web_push`, and `reason` is the code of a [reason](../../reference/reasons/). `lane` is `urgent` for [urgent](../sending/) messages and `direct` for the others.
+No attribute names a user, a device, an address or the host of a push service. `app` is the name in your [configuration](../../reference/configuration/#apps), `provider` is `apns`, `fcm` or `web_push`, and `reason` is the code of a [reason](../../reference/reasons/). `lane` is `urgent` for [urgent](../sending/) messages, `campaign` for campaigns, and `direct` for the others.
 
 **What happens to messages:**
 
@@ -50,6 +50,8 @@ No attribute names a user, a device, an address or the host of a push service. `
 | `sous_push.message.accepted` | counter | `app`, `lane` | Messages that your backend sent and that were stored. It does not say that a provider took them |
 | `sous_push.delivery.finished` | counter | `app`, `provider`, `status`, `reason` | Deliveries that have ended. One without a device has no `provider`, and an accepted one has no `reason` |
 | `sous_push.delivery.queue.duration` | histogram, s | `lane` | Time from when a delivery was due until its first request to a provider |
+| `sous_push.campaign.devices` | counter | `app` | Devices to which campaigns have begun to send |
+| `sous_push.campaign.running` | gauge | `app` | Campaigns that are running. All nodes count the same ones, so take the highest value and not the sum |
 | `sous_push.device.registered` | counter | `app`, `provider` | Registrations of devices |
 | `sous_push.device.removed` | counter | `app`, `provider`, `reason` | Devices that were removed |
 
@@ -84,7 +86,7 @@ No attribute names a user, a device, an address or the host of a push service. `
 | `sous_push.lease.lost` | counter | | How often the node could not renew its [lease](../hosting/#when-a-node-crashes) in time |
 | `sous_push.clock.difference` | gauge, s | | Difference to the clock of PostgreSQL. Not there with SQLite |
 
-`queue` is `open` for messages that no node has begun, `waiting` for deliveries that wait for a new try, and `events` for batches of events. A long `waiting` queue with the age `0` is normal while a provider has a problem. An age that grows is not: then the nodes do not keep up. The series with the lane `campaign` are always `0`.
+`queue` is `open` for messages that no node has begun, `waiting` for deliveries that wait for a new try, and `events` for batches of events. A long `waiting` queue with the age `0` is normal while a provider has a problem. An age that grows is not: then the nodes do not keep up. With the lane `campaign`, a row is a batch of up to 1,000 devices.
 
 **Take the highest value of all nodes for `sous_push.queue`, not the sum.** All nodes measure the same tables. In Prometheus, for example:
 

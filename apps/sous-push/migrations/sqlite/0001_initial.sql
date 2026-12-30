@@ -235,12 +235,15 @@ CREATE TABLE campaigns (
     status              INTEGER NOT NULL,
     started_at          INTEGER,
     finished_at         INTEGER,
-    -- When the next campaign.progress event is due.
+    -- When the next campaign.progress event is due. Only a running campaign has it.
     progress_at         INTEGER,
+    -- The sum of the counts in the last one, which tells whether something changed.
+    progress            INTEGER NOT NULL DEFAULT 0,
     story               TEXT
 ) STRICT, WITHOUT ROWID;
 
 CREATE INDEX campaigns_app ON campaigns (app, id);
+CREATE INDEX campaigns_running ON campaigns (progress_at) WHERE progress_at IS NOT NULL;
 
 -- One part for each provider and local-time moment of a campaign.
 CREATE TABLE campaign_parts (

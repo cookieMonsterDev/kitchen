@@ -2,6 +2,7 @@
 
 mod activities;
 mod admission;
+mod audience_request;
 mod campaigns;
 mod client_tokens;
 mod confirm;

@@ -4,10 +4,12 @@
 //! ```sh
 //! load prepare --target sous-push --server server:8080 --control simulator:8081 --devices 100000
 //! load run --target sous-push --server server:8080 --control simulator:8081 --rate 10000
+//! load campaign --server server:8080 --control simulator:8081
 //! ```
 //!
 //! `prepare` registers the devices with sous-push and checks nothing else. `run` sends messages to
-//! them, and waits until the simulated providers have seen all.
+//! them, and waits until the simulated providers have seen all. `campaign` sends one campaign to all
+//! devices with urgent messages next to it, and says which of its aims it missed.
 //!
 //! | Option | Meaning |
 //! | --- | --- |
@@ -23,7 +25,8 @@
 //! | `--total 600000` | Deliveries of the measured part |
 //! | `--warm-up 50000` | Deliveries before it, which count for nothing |
 //! | `--window 16000` | Without `--rate`: how many deliveries may be on their way |
-//! | `--urgent-rate 20` | Also sends so many urgent messages for each second |
+//! | `--urgent-rate 20` | Also sends so many urgent messages for each second. 100 with `campaign` |
+//! | `--speed 600000` | Devices for each minute of the campaign. This number is the default with `fcm` |
 //! | `--keys` | Gives each request an `Idempotency-Key` |
 //! | `--behaviour <JSON>` | How the simulator behaves from the start |
 //! | `--later 30=<JSON>` | How it behaves from so many seconds after the start of the measured part |
@@ -37,6 +40,7 @@
 // `unit_tests.rs` runs them.
 #![cfg_attr(test, allow(dead_code, unused_imports))]
 
+mod campaign;
 mod client;
 mod devices;
 mod options;
@@ -58,6 +62,10 @@ async fn main() -> anyhow::Result<()> {
         Command::Prepare => prepare::register_devices(&options).await,
         Command::Run => {
             println!("{:#}", run::run(options).await?);
+            Ok(())
+        }
+        Command::Campaign => {
+            println!("{:#}", campaign::run(options).await?);
             Ok(())
         }
     }

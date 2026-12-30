@@ -156,8 +156,9 @@ pub(super) const FORGET_ADDRESSES: Sql = Sql {
 /// `$1`: `[[app, user_id, device_id, address_hash, platform, provider, address, details, language,
 /// time_zone, app_version, version_number, attributes, removed_reason], ...]`, `$2`: now.
 ///
-/// `changed_at` is `registered_at` when something changed that a rule or a segment reads. A device that
-/// existed is never registered at the time of its creation, so that the answer tells it from a new one.
+/// `changed_at` is `registered_at` when something changed that a rule, a segment or a campaign reads. A
+/// device that existed is never registered at the time of its creation, so that the answer tells it from
+/// a new one.
 pub(super) const REGISTER: Sql = Sql {
     sqlite: "
         INSERT INTO devices (app, user_id, device_id, address_hash, platform, provider, address,
@@ -176,9 +177,10 @@ pub(super) const REGISTER: Sql = Sql {
             removed_reason = excluded.removed_reason,
             registered_at = max(excluded.registered_at, devices.created_at + 1),
             changed_at = CASE WHEN devices.removed_at IS NULL
-                AND (devices.platform, devices.language, devices.time_zone, devices.app_version,
-                    devices.attributes) IS NOT DISTINCT FROM (excluded.platform, excluded.language,
-                    excluded.time_zone, excluded.app_version, excluded.attributes)
+                AND (devices.platform, devices.provider, devices.language, devices.time_zone,
+                    devices.app_version, devices.attributes) IS NOT DISTINCT FROM (excluded.platform,
+                    excluded.provider, excluded.language, excluded.time_zone, excluded.app_version,
+                    excluded.attributes)
                 THEN devices.changed_at ELSE max(excluded.registered_at, devices.created_at + 1) END
         RETURNING app, user_id, device_id, created_at, registered_at, changed_at",
     postgres: "
@@ -197,9 +199,10 @@ pub(super) const REGISTER: Sql = Sql {
             removed_reason = excluded.removed_reason,
             registered_at = greatest(excluded.registered_at, devices.created_at + 1),
             changed_at = CASE WHEN devices.removed_at IS NULL
-                AND (devices.platform, devices.language, devices.time_zone, devices.app_version,
-                    devices.attributes) IS NOT DISTINCT FROM (excluded.platform, excluded.language,
-                    excluded.time_zone, excluded.app_version, excluded.attributes)
+                AND (devices.platform, devices.provider, devices.language, devices.time_zone,
+                    devices.app_version, devices.attributes) IS NOT DISTINCT FROM (excluded.platform,
+                    excluded.provider, excluded.language, excluded.time_zone, excluded.app_version,
+                    excluded.attributes)
                 THEN devices.changed_at
                 ELSE greatest(excluded.registered_at, devices.created_at + 1) END
         RETURNING app, user_id, device_id, created_at, registered_at, changed_at",

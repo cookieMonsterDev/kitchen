@@ -70,6 +70,22 @@ Choices that are not obvious from the code, with the reason for each and what it
 
 **A message can have at most 1,000 users.** Each device gets a story, so a message has to stay small enough to be stored and read in one piece. More users are more messages, which one request can carry.
 
+## Campaigns
+
+**A campaign keeps counts, and no row for each device.** A million rows would cost more than sending does, and nobody reads them. The price is that the question about one user often has no certain answer.
+
+**"Why not" of a campaign says when it does not know.** How far a campaign came is stored. The rest comes from the rules of sending, which run again with the facts of now, and it only counts when no fact changed after the start. A likely answer without this limit would be wrong just when support needs it, because somebody has just changed something. The price is that the answer is "unknown" after each change of a device.
+
+**Each provider has a part of a campaign for itself.** The part has its own place in the audience, its own speed and its own reason to wait. So a provider that is down does not hold up the others. The price is that the devices are read once for each provider.
+
+**The place of a part is stored together with its batches.** One transaction does both, and only for a node that has seen the last place. Two nodes can then read the same page, but only one of them sends it, and no node has to be in charge.
+
+**The preview of a campaign makes real batches.** They go through the same decision as when they are sent, at the time when their part would come to them. The preview stops after 5 seconds and says so. An estimate from a sample would be faster, and wrong for filters that match few devices.
+
+**One node tells the progress.** Each node looks every 5 seconds for campaigns whose time has come, and moves this time on in the transaction that stores the event. The last counts are in the row of the campaign, so a node that did not tell them also knows whether something changed.
+
+**A pause lets about a second of sending go on.** Batches that a node has in memory are not taken back. That would need a way through every connection, for a second that nobody notices.
+
 ## Providers
 
 **After an error, Apple gets 15 minutes.** Apple asks for this when it answers with `500` or `503`. A setting for each app shortens it. A request that Apple did not look at, because the connection was closing, is repeated at once.

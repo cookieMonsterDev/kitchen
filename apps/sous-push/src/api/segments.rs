@@ -1,4 +1,4 @@
-//! Segments and audience preview endpoints (Phase 2A).
+//! Segments and the preview of audiences.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -16,16 +16,16 @@ use serde_json::value::RawValue;
 use super::{
     Api,
     admission::Caller,
+    audience_request::read_audience,
     error::ApiError,
     id::Names,
-    request::{Text, UnreadRequest, check_name},
-    topics::MAX_TOPIC_BYTES,
+    request::{UnreadRequest, check_name},
 };
 use crate::{
     audience::Filter,
     config::Permission,
     model::{ProviderKind, timestamp},
-    store::{Audience, AudiencePreview, SegmentRecord},
+    store::{AudiencePreview, SegmentRecord},
 };
 
 /// Maximum segment name length in bytes.
@@ -34,33 +34,13 @@ pub const MAX_SEGMENT_NAME_BYTES: usize = 64;
 /// Maximum JSON body size for segment definitions and audience previews.
 const MAX_BODY_BYTES: usize = 32 * 1024;
 
-const UNKNOWN_SEGMENT: &str = "there is no such segment";
+pub const UNKNOWN_SEGMENT: &str = "there is no such segment";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SegmentRequest<'a> {
     #[serde(borrow)]
     filter: &'a RawValue,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum AudienceRequest<'a> {
-    #[serde(borrow)]
-    Word(Text<'a>),
-    #[serde(borrow)]
-    Object(AudienceObject<'a>),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AudienceObject<'a> {
-    #[serde(borrow)]
-    topic: Option<Text<'a>>,
-    #[serde(borrow)]
-    segment: Option<Text<'a>>,
-    #[serde(borrow)]
-    filter: Option<&'a RawValue>,
 }
 
 #[derive(Serialize)]
@@ -186,41 +166,7 @@ async fn preview(
     caller.require(&app, Permission::ContentRead)?;
     let app = &api.app(&app)?.name;
     let body = request.read(MAX_BODY_BYTES).await?;
-    let input: AudienceRequest = body.parse().map_err(|_| {
-        ApiError::invalid_request(
-            "audience must be \"everyone\", or an object with one of `topic`, `segment` and `filter`",
-        )
-    })?;
-    let audience = match input {
-        AudienceRequest::Word(word) if &*word == "everyone" => Audience::Everyone,
-        AudienceRequest::Word(_) => {
-            return Err(ApiError::invalid_request(
-                "audience must be \"everyone\", or an object with one of `topic`, `segment` and `filter`",
-            ));
-        }
-        AudienceRequest::Object(obj) => match (obj.topic, obj.segment, obj.filter) {
-            (Some(topic), None, None) => {
-                check_name("topic", &topic, MAX_TOPIC_BYTES)?;
-                Audience::Topic(topic.into())
-            }
-            (None, Some(segment), None) => {
-                check_name("segment", &segment, MAX_SEGMENT_NAME_BYTES)?;
-                let found = api.node.ask(api.node.store.segment(app, &segment)).await?;
-                let record = found.ok_or_else(|| ApiError::not_found(UNKNOWN_SEGMENT))?;
-                Audience::Filter(Box::new(record.filter))
-            }
-            (None, None, Some(raw)) => {
-                let filter = Filter::from_json(raw.get())
-                    .map_err(|error| ApiError::invalid_request(error.to_string()))?;
-                Audience::Filter(Box::new(filter))
-            }
-            _ => {
-                return Err(ApiError::invalid_request(
-                    "audience must have exactly one of `topic`, `segment` and `filter`",
-                ));
-            }
-        },
-    };
+    let audience = read_audience(&api, app, body.parse()?).await?;
     drop(body);
     let counts = api
         .node

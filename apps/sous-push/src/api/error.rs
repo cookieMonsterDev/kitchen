@@ -103,13 +103,8 @@ impl ApiError {
     }
 
     pub fn already_finished() -> Self {
-        let message = "this message is finished";
+        let message = "it has already ended";
         Self::new(StatusCode::CONFLICT, "already_finished", message)
-    }
-
-    pub fn campaign_running() -> Self {
-        let message = "this resource is used by a running campaign";
-        Self::new(StatusCode::CONFLICT, "campaign_running", message)
     }
 
     pub fn missing_variable(message: impl Into<Message>) -> Self {

@@ -20,20 +20,10 @@ use crate::{
     config::Permission,
     message::end_of,
     model::{MessageId, Status, millis, now},
-    reason::{Explanation, Reason, StoredReason},
+    reason::{Certainty, Explanation, Reason, StoredReason},
     store::WhyRecord,
     story::EntryView,
 };
-
-/// How much the answer can be trusted. Those to questions about messages are always read from records,
-/// as long as there are some. Campaigns derive answers from current facts when nothing changed.
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Certainty {
-    Recorded,
-    Derived,
-    Unknown,
-}
 
 #[derive(Serialize)]
 struct WhyView<'a> {

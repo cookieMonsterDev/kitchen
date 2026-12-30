@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use http::HeaderMap;
@@ -11,18 +12,23 @@ use serde_json::Value;
 use super::{
     Dispatcher, Records,
     clock::Time,
-    loader::{Devices, Look, MAX_RECIPIENTS, Way},
+    loader::{Decided, Devices, Look, MAX_RECIPIENTS, Way},
     outbox::Rehearsal,
 };
 use crate::{
+    campaigns::{BatchContent, Part, effective_speed},
+    config::App,
     decision::{End, MessageFacts, Verdict},
-    message::{Device, Message},
-    model::{AppName, Lane, Millis, ProviderKind},
+    message::{Device, InCampaign, Message, Recipient},
+    model::{CampaignId, Lane, MessageId, Millis, Platform, ProviderKind},
     providers::{Prepared, Provider, TargetKey},
     reason::Reason,
     rules::UserCounters,
-    store::{Asked, StoreError, UserRow},
+    store::{Asked, Audience, LoadedUsers, Store, StoreError},
 };
+
+/// What a preview keeps about the targets of its devices.
+type Rehearsals = HashMap<TargetKey, Rehearsal>;
 
 #[derive(Debug, Default)]
 pub struct Preview {
@@ -71,6 +77,8 @@ pub struct PreviewPayload {
 pub enum Assumption {
     ProviderDecides,
     TargetStateOfThisNode,
+    LaterFacts,
+    CountedUntil,
 }
 
 impl Assumption {
@@ -78,6 +86,8 @@ impl Assumption {
         match self {
             Self::ProviderDecides => "provider_decides",
             Self::TargetStateOfThisNode => "target_state_of_this_node",
+            Self::LaterFacts => "later_facts",
+            Self::CountedUntil => "counted_until",
         }
     }
 
@@ -87,26 +97,59 @@ impl Assumption {
             Self::TargetStateOfThisNode => {
                 "A provider is paused or slow on this node, other messages are in front, or the message has too many devices to send all at once. So it may wait, or wait for another time than shown. Other nodes may see it differently."
             }
+            Self::LaterFacts => {
+                "The campaign or a part of it starts later, and devices, subscriptions and preferences can change until then."
+            }
+            Self::CountedUntil => {
+                "The preview stopped after 5 seconds, so the campaign has more devices than the counts show."
+            }
         }
     }
 }
 
-impl Preview {
-    fn count(&mut self, verdict: Verdict) {
-        let counts = &mut self.counts;
+/// A campaign that is not stored.
+pub struct CampaignPlan<'a> {
+    pub app: &'a App,
+    pub audience: &'a Audience,
+    pub send: BatchContent,
+    pub speed: Option<u32>,
+    pub parts: Vec<Part>,
+}
+
+/// The part of a campaign for a provider and a time, with the devices that were counted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CampaignPartPreview {
+    pub provider: ProviderKind,
+    pub starts_at: Millis,
+    pub devices: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct CampaignPreview {
+    pub counts: PreviewCounts,
+    /// One for each provider and platform.
+    pub payloads: Vec<PreviewPayload>,
+    pub parts: Vec<CampaignPartPreview>,
+    pub assumptions: Vec<Assumption>,
+    /// Whether the counts have the whole audience.
+    pub is_complete: bool,
+}
+
+impl PreviewCounts {
+    fn record(&mut self, verdict: Verdict) {
         let (count, reason) = match verdict {
-            Verdict::Send => (&mut counts.send, None),
-            Verdict::Wait { reason, .. } => (&mut counts.wait, Some(reason)),
+            Verdict::Send => (&mut self.send, None),
+            Verdict::Wait { reason, .. } => (&mut self.wait, Some(reason)),
             Verdict::End { end, reason } => match end {
-                End::Failed => (&mut counts.fail, Some(reason)),
-                End::Expired => (&mut counts.expire, Some(reason)),
-                End::Skipped => (&mut counts.skip, Some(reason)),
-                End::Replaced => (&mut counts.replace, Some(reason)),
+                End::Failed => (&mut self.fail, Some(reason)),
+                End::Expired => (&mut self.expire, Some(reason)),
+                End::Skipped => (&mut self.skip, Some(reason)),
+                End::Replaced => (&mut self.replace, Some(reason)),
             },
         };
         *count += 1;
         if let Some(reason) = reason {
-            *counts.reasons.entry(reason).or_default() += 1;
+            *self.reasons.entry(reason).or_default() += 1;
         }
     }
 }
@@ -130,45 +173,90 @@ impl<R: Records> Dispatcher<R> {
     /// in the answer.
     pub async fn preview(&self, message: &Message, limit: usize) -> Result<Preview, StoreError> {
         let mut preview = Preview::default();
-        let app_rules = self.hub.rules.of(&message.app);
-        let needs = app_rules.needs(message);
-        let mut look = Look::new(
-            message,
-            self.hub.providers_of(&message.app),
-            app_rules,
-            false,
-        );
         let mut payloads = Vec::<Arc<Prepared>>::new();
-        let mut rehearsals = HashMap::<TargetKey, Rehearsal>::new();
+        let mut rehearsals = Rehearsals::new();
+        let add = |recipient: &Recipient, decided: Decided<'_>, now: Time| {
+            preview.counts.record(decided.verdict);
+            let payload = to_send(&decided).map(|way| {
+                let is_it = |other: &Arc<Prepared>| Arc::ptr_eq(other, &way.prepared);
+                payloads.iter().position(is_it).unwrap_or_else(|| {
+                    let payload = PreviewPayload::of(&**way.provider, &way.prepared, now.millis);
+                    preview.payloads.push(payload);
+                    payloads.push(Arc::clone(&way.prepared));
+                    payloads.len() - 1
+                })
+            });
+            if preview.devices.len() == limit {
+                preview.more += 1;
+                return;
+            }
+            let provider = decided.device.as_ref().and_then(Device::provider);
+            let device = decided.device.map(|device| device.id);
+            preview.devices.push(PreviewDevice {
+                user: recipient.user.clone(),
+                provider,
+                device: device.or_else(|| recipient.device.clone()),
+                verdict: decided.verdict,
+                payload,
+            });
+        };
+        self.rehearse(message, Time::now, &mut rehearsals, add)
+            .await?;
+        let goes_out = preview.counts.send + preview.counts.wait > 0;
+        // Those that wait to be loaded can be for any target. Without room, this message waits in the
+        // table, behind those of all apps.
+        let (app, lane) = (&message.app, message.lane);
+        let free = self.intake.budget.free(lane);
+        let is_loader_busy = self.targets.holds(app, lane).is_some()
+            || self.intake.queue(lane).has(app)
+            || free.count == 0
+            || free.bytes < message.memory();
+        let is_uncertain = self.is_uncertain(&rehearsals) || (is_loader_busy && goes_out);
+        preview.assumptions = those_that_hold([
+            (Assumption::ProviderDecides, goes_out),
+            (Assumption::TargetStateOfThisNode, is_uncertain),
+        ]);
+        Ok(preview)
+    }
+
+    /// Asks for the decision about each recipient of a message as if it was sent at `time`, and passes
+    /// each on to `add`.
+    async fn rehearse<'a>(
+        &'a self,
+        message: &'a Message,
+        time: impl Fn() -> Time + Send,
+        rehearsals: &mut Rehearsals,
+        mut add: impl FnMut(&Recipient, Decided<'a>, Time) + Send,
+    ) -> Result<(), StoreError> {
+        let app = &message.app;
+        let app_rules = self.hub.rules.of(app);
+        let needs = app_rules.needs(message);
+        let mut look = Look::new(message, self.hub.providers_of(app), app_rules, false);
         let empty_counters = UserCounters::new();
         for recipients in message.recipients.chunks(MAX_RECIPIENTS) {
             let asked = recipients.iter().map(|recipient| Asked {
-                app: &message.app,
+                app,
                 user: &recipient.user,
                 device: recipient.device.as_deref(),
             });
             let asked: Vec<_> = asked.collect();
             // Urgent messages do not wait for a preview.
+            let lane = Lane::Direct;
             let mut devices =
-                Devices::read(&self.records, Lane::Direct, &asked, needs.zone_and_language).await?;
-            let users: HashMap<(AppName, Box<str>), UserRow> = if needs.users {
-                let mut pairs: Vec<(&AppName, &str)> =
-                    asked.iter().map(|asked| (asked.app, asked.user)).collect();
-                pairs.sort_unstable();
-                pairs.dedup();
-                self.records.load_users(Lane::Direct, &pairs).await?
-            } else {
-                HashMap::new()
-            };
-            if needs.activities {
-                let _ = self.records.load_activities(Lane::Direct, &[]).await?;
+                Devices::read(&self.records, lane, &asked, needs.zone_and_language).await?;
+            let mut users = LoadedUsers::default();
+            if needs.users {
+                let mut names: Vec<_> = asked.iter().map(|asked| (asked.app, asked.user)).collect();
+                names.sort_unstable();
+                names.dedup();
+                users = self.records.load_users(lane, &names).await?;
             }
-            let now = Time::now();
+            if needs.activities {
+                let _ = self.records.load_activities(lane, &[]).await?;
+            }
+            let now = time();
             if needs.counters {
-                let _ = self
-                    .records
-                    .count_users(Lane::Direct, &[], now.millis)
-                    .await?;
+                let _ = self.records.count_users(lane, &[], now.millis).await?;
             }
             let mut state_of = |way: &Way<'_>, device: &Device, facts: &MessageFacts| {
                 let new = || {
@@ -182,11 +270,9 @@ impl<R: Records> Dispatcher<R> {
             let (mut of_user, mut decided) = (Vec::new(), Vec::new());
             for (position, recipient) in recipients.iter().enumerate() {
                 devices.take(position, &mut of_user);
-                let user_row = if users.is_empty() {
-                    None
-                } else {
-                    users.get(&(message.app.clone(), recipient.user.clone()))
-                };
+                let user_row = (!users.is_empty())
+                    .then(|| users.get(&(app.clone(), recipient.user.clone())))
+                    .flatten();
                 look.decide(
                     recipient,
                     &mut of_user,
@@ -197,52 +283,165 @@ impl<R: Records> Dispatcher<R> {
                     &mut decided,
                 );
                 for decided in decided.drain(..) {
-                    preview.count(decided.verdict);
-                    let is_end = matches!(decided.verdict, Verdict::End { .. });
-                    let payload = decided.way.filter(|_| !is_end).map(|way| {
-                        let is_it = |other: &Arc<Prepared>| Arc::ptr_eq(other, &way.prepared);
-                        payloads.iter().position(is_it).unwrap_or_else(|| {
-                            let payload =
-                                PreviewPayload::of(&**way.provider, &way.prepared, now.millis);
-                            preview.payloads.push(payload);
-                            payloads.push(way.prepared);
-                            payloads.len() - 1
-                        })
-                    });
-                    if preview.devices.len() == limit {
-                        preview.more += 1;
-                        continue;
-                    }
-                    let provider = decided.device.as_ref().and_then(Device::provider);
-                    let device = decided.device.map(|device| device.id);
-                    preview.devices.push(PreviewDevice {
-                        user: recipient.user.clone(),
-                        provider,
-                        device: device.or_else(|| recipient.device.clone()),
-                        verdict: decided.verdict,
-                        payload,
-                    });
+                    add(recipient, decided, now);
                 }
             }
         }
-        let goes_out = preview.counts.send + preview.counts.wait > 0;
-        // Those that wait to be loaded can be for any target. Without room, this message waits in the
-        // table, behind those of all apps.
-        let (app, lane) = (&message.app, message.lane);
-        let free = self.intake.budget.free(lane);
-        let is_loader_busy = self.targets.holds(app, lane).is_some()
-            || self.intake.queue(lane).has(app)
-            || free.count == 0
-            || free.bytes < message.memory();
-        let is_uncertain = rehearsals.values().any(Rehearsal::is_uncertain)
+        Ok(())
+    }
+
+    fn is_uncertain(&self, rehearsals: &Rehearsals) -> bool {
+        rehearsals.values().any(Rehearsal::is_uncertain)
             || !self.targets.have_room_for(rehearsals.keys())
-            || (is_loader_busy && goes_out);
-        let assumptions = [
+    }
+}
+
+/// How the message gets to the device, now or after a wait.
+fn to_send<'a, 'b>(decided: &'b Decided<'a>) -> Option<&'b Way<'a>> {
+    let is_end = matches!(decided.verdict, Verdict::End { .. });
+    decided.way.as_ref().filter(|_| !is_end)
+}
+
+fn those_that_hold<const N: usize>(assumptions: [(Assumption, bool); N]) -> Vec<Assumption> {
+    let assumptions = assumptions.into_iter().filter(|(_, holds)| *holds);
+    assumptions.map(|(assumption, _)| assumption).collect()
+}
+
+impl Dispatcher<Store> {
+    /// Does what a campaign would do, page after page, without storing or sending anything. After
+    /// `budget`, it stops with what it has counted until then.
+    pub async fn preview_campaign(
+        &self,
+        plan: &CampaignPlan<'_>,
+        budget: Duration,
+    ) -> Result<CampaignPreview, StoreError> {
+        let began_at = Instant::now();
+        let now = Time::now().millis;
+        let id = CampaignId::first_at(now);
+        let app = &plan.send.app;
+        let mut preview = CampaignPreview {
+            parts: plan
+                .parts
+                .iter()
+                .map(|part| CampaignPartPreview {
+                    provider: part.provider,
+                    starts_at: part.starts_at,
+                    devices: 0,
+                })
+                .collect(),
+            ..CampaignPreview::default()
+        };
+        let mut shown = Vec::<(ProviderKind, Platform)>::new();
+        let mut is_uncertain = false;
+        let mut parts = PartFinder::new(&plan.parts);
+        let mut after = None;
+        'pages: loop {
+            let part_of = |provider, zone: Option<&str>| parts.find(provider, zone);
+            let page = self
+                .records
+                .tagged_page(app, plan.audience, after.as_ref(), part_of)
+                .await?;
+            let mut of_parts = BTreeMap::<usize, Vec<Recipient>>::new();
+            for (recipient, part) in page.entries {
+                of_parts.entry(part).or_default().push(recipient);
+            }
+            let mut of_parts = of_parts.into_iter().peekable();
+            while let Some((index, recipients)) = of_parts.next() {
+                let part = &plan.parts[index];
+                let counted = &mut preview.parts[index].devices;
+                // The speed of the campaign lets later pages go out later.
+                let speed = effective_speed(plan.speed, Some(plan.app), part.provider);
+                let ahead = *counted * 60_000;
+                let delay = speed.map_or(0, |speed| ahead / u64::from(speed));
+                let at = part.starts_at.max(now) + delay as Millis;
+                *counted += recipients.len() as u64;
+                let place = InCampaign {
+                    id,
+                    part: part.number,
+                    batch: 0,
+                };
+                let batch_id = MessageId::first_at(at);
+                let message = plan
+                    .send
+                    .message(batch_id, place, part.starts_at, recipients);
+                // Batches go out one after the other, so each page has the targets for itself.
+                let mut rehearsals = Rehearsals::new();
+                let add = |_: &Recipient, decided: Decided<'_>, now: Time| {
+                    preview.counts.record(decided.verdict);
+                    let Some((way, device)) = to_send(&decided).zip(decided.device.as_ref()) else {
+                        return;
+                    };
+                    let kind = (way.provider.kind(), device.platform);
+                    if !shown.contains(&kind) {
+                        shown.push(kind);
+                        let payload =
+                            PreviewPayload::of(&**way.provider, &way.prepared, now.millis);
+                        preview.payloads.push(payload);
+                    }
+                };
+                let time = || Time::now().not_before(at);
+                self.rehearse(&message, time, &mut rehearsals, add).await?;
+                is_uncertain |= self.is_uncertain(&rehearsals)
+                    || (at <= now && self.targets.holds_campaign(app, part.provider).is_some());
+                if of_parts.peek().is_some() && began_at.elapsed() >= budget {
+                    break 'pages;
+                }
+            }
+            after = page.last;
+            preview.is_complete = after.is_none();
+            if preview.is_complete || began_at.elapsed() >= budget {
+                break;
+            }
+        }
+
+        // Most of the world's time zones have no device of the audience.
+        let mut parts = plan.parts.iter();
+        preview.parts.retain(|counted| {
+            let has_zones = parts.next().is_some_and(|part| part.zones.is_some());
+            !has_zones || counted.devices > 0
+        });
+        let goes_out = preview.counts.send + preview.counts.wait > 0;
+        let starts_later = preview.parts.iter().any(|part| part.starts_at > now);
+        preview.assumptions = those_that_hold([
             (Assumption::ProviderDecides, goes_out),
             (Assumption::TargetStateOfThisNode, is_uncertain),
-        ];
-        let assumptions = assumptions.into_iter().filter(|(_, holds)| *holds);
-        preview.assumptions = assumptions.map(|(assumption, _)| assumption).collect();
+            (Assumption::LaterFacts, starts_later),
+            (Assumption::CountedUntil, !preview.is_complete),
+        ]);
         Ok(preview)
+    }
+}
+
+/// Finds the part of a campaign for a device. It remembers the time zones, because a campaign can have
+/// parts for all of the world, and an audience has the same few again and again.
+struct PartFinder<'a> {
+    parts: &'a [Part],
+    known: HashMap<(ProviderKind, Option<Box<str>>), Option<usize>>,
+}
+
+/// Devices can name any time zone, so there is no end to them.
+const MAX_KNOWN_ZONES: usize = 2_000;
+
+impl<'a> PartFinder<'a> {
+    fn new(parts: &'a [Part]) -> Self {
+        Self {
+            parts,
+            known: HashMap::new(),
+        }
+    }
+
+    fn find(&mut self, provider: ProviderKind, zone: Option<&str>) -> Option<usize> {
+        let key = (provider, zone.map(Into::into));
+        if let Some(found) = self.known.get(&key) {
+            return *found;
+        }
+        let found = self.parts.iter().position(|part| {
+            let zones = part.zones.as_ref();
+            part.provider == provider && zones.is_none_or(|zones| zones.matches(zone))
+        });
+        if self.known.len() < MAX_KNOWN_ZONES {
+            self.known.insert(key, found);
+        }
+        found
     }
 }

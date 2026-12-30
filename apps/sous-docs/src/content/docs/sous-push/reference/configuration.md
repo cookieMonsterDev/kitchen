@@ -117,12 +117,12 @@ Once an app lists a category, a message with any other is refused with `unknown_
 
 ```toml
 [shop.campaigns]
-speed = 500
+speed = 300000
 ```
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `speed` | none | Default maximum devices per second for campaigns of this app |
+| `speed` | none | How many devices a [campaign](../../guides/campaigns/#speed) of this app reaches in a minute with each provider. The `speed` of a campaign goes first. Without both, it is 200,000 with Firebase, and there is no limit with the others |
 
 ### Apple
 
@@ -461,12 +461,12 @@ A key can do nothing that its list does not name:
 | --- | --- |
 | `messages:send` | Send, preview and cancel messages |
 | `messages:read` | Read messages, their stories and "why not" |
-| `campaigns:write` | Create, pause, resume and cancel campaigns, manage topics and segments, and import devices |
-| `campaigns:read` | Read campaigns, their counts, topics and segments |
-| `content:write` | Create, update and delete templates |
-| `content:read` | Read templates |
-| `users:read` | Read users, their devices and preferences |
-| `users:write` | Register and remove devices, update preferences, report status, mark read and send Live Activities |
+| `campaigns:write` | Start, preview, pause, resume and cancel campaigns |
+| `campaigns:read` | Read and preview campaigns, and ask why a user got nothing |
+| `content:write` | Create, update and delete templates and segments |
+| `content:read` | Read templates and segments, and count an audience |
+| `users:read` | Read users, their devices, topics and preferences |
+| `users:write` | Register, import and remove devices, change topics, update preferences, report status, mark read and send Live Activities |
 | `users:erase` | Delete everything about a user |
 | `events:read` | List the batches of events that were not delivered |
 | `events:write` | Send such a batch again |

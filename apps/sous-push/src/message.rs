@@ -25,7 +25,7 @@ use crate::{
 };
 
 /// What the user sees, and the data for the app. Only `open_messages` stores it.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Content {
     #[serde(skip_serializing_if = "Option::is_none")]

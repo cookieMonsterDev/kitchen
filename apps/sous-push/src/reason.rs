@@ -10,6 +10,16 @@ use serde::Serialize;
 
 use crate::model::Unknown;
 
+/// How much the answer to "why not" can be trusted. That about a message is read from its records. That
+/// about a campaign can also come from the facts of now, when none of them changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Certainty {
+    Recorded,
+    Derived,
+    Unknown,
+}
+
 /// Defines each reason with its code, its sentence and, where there is something to do, its remedy.
 /// Codes are in the database and in the programs of callers, so they never change.
 macro_rules! reasons {

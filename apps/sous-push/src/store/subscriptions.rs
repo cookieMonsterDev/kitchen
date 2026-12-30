@@ -1,8 +1,8 @@
-//! Topic subscription persistence (Phase 2A).
+//! Topic subscription persistence.
 
 use std::collections::BTreeSet;
 
-use sqlx::Row;
+use sqlx::{Row, any::AnyRow};
 
 use super::{Queue, Store, StoreError, row, rows::Rows, sql::Sql};
 use crate::model::{AppName, Millis, now};
@@ -200,21 +200,20 @@ impl Store {
             .bind(user);
         self.read(async |connection| {
             let rows = query.fetch_all(connection).await?;
-            rows.iter()
-                .map(|item| {
-                    let topic = row::text(item, 0)?;
-                    let device = row::text(item, 1)?;
-                    let created_at: Millis = item.try_get(2)?;
-                    Ok(SubscriptionRecord {
-                        topic,
-                        device: (!device.is_empty()).then_some(device),
-                        created_at,
-                    })
-                })
-                .collect()
+            rows.iter().map(read_record).collect()
         })
         .await
     }
+}
+
+/// Reads a row of [`LIST_USER_TOPICS`].
+pub(super) fn read_record(row: &AnyRow) -> sqlx::Result<SubscriptionRecord> {
+    let device = row::text(row, 1)?;
+    Ok(SubscriptionRecord {
+        topic: row::text(row, 0)?,
+        device: (!device.is_empty()).then_some(device),
+        created_at: row.try_get(2)?,
+    })
 }
 
 #[cfg(test)]

@@ -389,6 +389,35 @@ async fn down_provider_stops_only_its_own_part_while_other_providers_finish() {
     node.stop().await;
 }
 
+/// A part can be held up for longer than its messages are worth sending.
+#[tokio::test]
+async fn a_batch_after_the_lifetime_expires() {
+    let database = TestDatabase::new();
+    let apps = test_apps();
+    let network = Network::new(200, Duration::ZERO);
+    let node = CampaignNode::start(&database, &network, apps.clone()).await;
+    bulk_insert_devices(&database, ProviderKind::Apns, "apns", 10, 0).await;
+    let providers = Some(&[ProviderKind::Apns][..]);
+    let late = |lifetime| {
+        let mut campaign = build_campaign(CampaignId::new(), &apps, None, providers);
+        campaign.lifetime = lifetime;
+        campaign.parts[0].starts_at -= 120_000;
+        campaign
+    };
+    for (campaign, accepted) in [(late(60_000), 0), (late(3_600_000), 10), (late(0), 10)] {
+        let (id, lifetime) = (campaign.id, campaign.lifetime);
+        let created = node.store.create_campaign(campaign, None, now());
+        created.await.unwrap();
+        node.dispatcher.wake_campaigns();
+        let ended = wait_campaign(&node.store, id, Duration::from_secs(15), |record| {
+            record.status == CampaignStatus::Finished
+        })
+        .await;
+        assert_eq!(ended.counts.accepted, accepted, "{lifetime} ms");
+    }
+    node.stop().await;
+}
+
 #[tokio::test]
 async fn urgent_and_direct_messages_pass_running_campaign_without_delay() {
     let database = TestDatabase::new();
@@ -544,8 +573,7 @@ async fn campaign_speed_pause_resume_cancel_and_erasure() {
         pass = step.next;
     }
 
-    // Resume and let it finish (with faster speed override? No, 5,999 devices with speed 60,000 ->
-    // wait: page 1 has 5,000 devices which would delay page 2 by 5s — let's use cancel on page 2!).
+    // The second page would come 5 s after the first, so there is time to cancel between them.
     let CampaignChange::Changed(resumed) =
         node.store.resume_campaign(&app, pause_id).await.unwrap()
     else {

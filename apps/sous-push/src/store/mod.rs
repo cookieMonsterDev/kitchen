@@ -79,8 +79,9 @@ pub use audience::{Audience, AudiencePreview};
 pub use audience::{Key as AudienceKey, Page as AudiencePage, PageOf};
 #[allow(unused_imports)]
 pub use campaigns::{
-    CampaignChange, CampaignCounts, CampaignPartRecord, CampaignRecord, CreatedCampaign, DuePart,
-    FeedBatch, FeedOutcome, FeedPart, NewCampaign, PartState,
+    CampaignChange, CampaignCounts, CampaignPage, CampaignPartRecord, CampaignRecord,
+    CampaignWhyRecord, CreatedCampaign, DuePart, FeedBatch, FeedOutcome, FeedPart, NewCampaign,
+    PartState, RunningCampaign, WhyDevice,
 };
 pub use chores::{Chore, ChoreGuard};
 pub use counters::{Counter, CounterAsk, LoadedCounters};

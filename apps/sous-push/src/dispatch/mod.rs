@@ -67,10 +67,12 @@ use tracker::{DELIVERY_BYTES, Note, What};
 #[cfg(test)]
 pub(crate) use delivery::facts_of_for_tests;
 pub use intake::Reservation;
+pub use loader::Look;
 pub use outbox::TargetWork;
-#[cfg(test)]
-pub use preview::{Assumption, PreviewCounts};
-pub use preview::{Preview, PreviewDevice, PreviewPayload};
+pub use preview::{
+    Assumption, CampaignPartPreview, CampaignPlan, CampaignPreview, Preview, PreviewCounts,
+    PreviewDevice, PreviewPayload,
+};
 
 /// What the dispatcher needs of the store. Tests have one in memory, which also counts the calls.
 pub trait Records: Clone + Send + Sync + 'static {

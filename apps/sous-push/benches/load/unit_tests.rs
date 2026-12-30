@@ -3,6 +3,7 @@
 // `main.rs` uses what the tests do not.
 #![allow(dead_code)]
 
+mod campaign;
 mod client;
 mod devices;
 mod options;
