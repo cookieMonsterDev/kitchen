@@ -16,9 +16,16 @@ use serde::{Deserialize, Serialize};
 pub enum Service {
     Apns,
     ApnsSandbox,
+    ApnsChannels,
     Fcm,
     GoogleLogin,
     WebPush,
+    Hms,
+    HmsLogin,
+    Harmonyos,
+    UbuntuTouch,
+    Wns,
+    WnsLogin,
 }
 
 impl Service {
@@ -27,17 +34,29 @@ impl Service {
         match host {
             Some("api.push.apple.com") => Self::Apns,
             Some("api.sandbox.push.apple.com") => Self::ApnsSandbox,
+            Some(
+                "api-manage-broadcast.push.apple.com"
+                | "api-manage-broadcast.sandbox.push.apple.com",
+            ) => Self::ApnsChannels,
             Some("fcm.googleapis.com") => Self::Fcm,
             Some("oauth2.googleapis.com") => Self::GoogleLogin,
+            Some("push-api.cloud.huawei.com") => Self::Hms,
+            Some("oauth-login.cloud.huawei.com") => Self::HmsLogin,
+            Some("push.ubports.com") => Self::UbuntuTouch,
+            Some("login.microsoftonline.com") => Self::WnsLogin,
+            Some(host) if host.ends_with(".notify.windows.com") => Self::Wns,
             _ => Self::WebPush,
         }
     }
 
-    /// Google has several services behind one name.
+    /// Some providers share one host across push delivery and OAuth login or versions.
     pub(super) fn of_path(self, path: &str) -> Self {
         match self {
             Self::Fcm if path == "/token" => Self::GoogleLogin,
             Self::Fcm if path.starts_with("/wp/") => Self::WebPush,
+            Self::Hms if path.starts_with("/oauth2/") => Self::HmsLogin,
+            Self::Hms if path.starts_with("/v3/") => Self::Harmonyos,
+            Self::Wns if path.contains("/oauth2/") => Self::WnsLogin,
             service => service,
         }
     }

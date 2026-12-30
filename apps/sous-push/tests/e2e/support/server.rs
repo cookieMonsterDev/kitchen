@@ -20,7 +20,7 @@ use tokio::time::sleep;
 use super::{
     Api, CLIENT_SECRET, CONTENT_MARKER, Database, PATIENCE, Providers, USER_MARKER,
     WebhookReceiver, devices::TOKEN_MARKER, host, image, is_image_tested,
-    webhook_receiver::secret_marker,
+    providers::OptionalProviderUrls, webhook_receiver::secret_marker,
 };
 
 /// The API key that each server knows. It may do everything with the app `shop`.
@@ -28,7 +28,7 @@ const DEFAULT_API_KEY: &str = "backend";
 
 const API_KEY_SECRET_PREFIX: &str = "e2e-api-key-secret-of-";
 
-const PERMISSIONS: [&str; 8] = [
+const PERMISSIONS: [&str; 12] = [
     "messages:send",
     "messages:read",
     "users:read",
@@ -37,7 +37,78 @@ const PERMISSIONS: [&str; 8] = [
     "events:read",
     "events:write",
     "providers:read",
+    "campaigns:write",
+    "campaigns:read",
+    "content:write",
+    "content:read",
 ];
+
+/// Optional per-app features matching `Feature::ALL` in the server configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Feature {
+    Templates,
+    QuietHours,
+    Limits,
+    Grouping,
+    LiveActivities,
+    OnlyWhenNeeded,
+    ClearEverywhere,
+    Fallback,
+    Tracking,
+    Encryption,
+    UnifiedPush,
+    Kaios,
+    Direct,
+    Hms,
+    Harmonyos,
+    UbuntuTouch,
+    Wns,
+}
+
+impl Feature {
+    pub const ALL: &[Self] = &[
+        Self::Templates,
+        Self::QuietHours,
+        Self::Limits,
+        Self::Grouping,
+        Self::LiveActivities,
+        Self::OnlyWhenNeeded,
+        Self::ClearEverywhere,
+        Self::Fallback,
+        Self::Tracking,
+        Self::Encryption,
+        Self::UnifiedPush,
+        Self::Kaios,
+        Self::Direct,
+        Self::Hms,
+        Self::Harmonyos,
+        Self::UbuntuTouch,
+        Self::Wns,
+    ];
+
+    /// The TOML setting name under `[<app>.<setting>]`.
+    pub const fn setting(self) -> &'static str {
+        match self {
+            Self::Templates => "templates",
+            Self::QuietHours => "quiet_hours",
+            Self::Limits => "limits",
+            Self::Grouping => "grouping",
+            Self::LiveActivities => "live_activities",
+            Self::OnlyWhenNeeded => "only_when_needed",
+            Self::ClearEverywhere => "clear_everywhere",
+            Self::Fallback => "fallback",
+            Self::Tracking => "tracking",
+            Self::Encryption => "encryption",
+            Self::UnifiedPush => "unified_push",
+            Self::Kaios => "kaios",
+            Self::Direct => "direct",
+            Self::Hms => "hms",
+            Self::Harmonyos => "harmonyos",
+            Self::UbuntuTouch => "ubuntu_touch",
+            Self::Wns => "wns",
+        }
+    }
+}
 
 /// Of the PostgreSQL server in `compose.test.yaml`.
 const DATABASE_PASSWORD: &str = "test-database-password";
@@ -62,6 +133,12 @@ fn start_patience() -> Duration {
 pub struct App(BTreeMap<String, BTreeMap<String, Value>>);
 
 impl App {
+    /// Ensures a sub-table exists even when it has no keys (such as `[shop.fallback]`).
+    pub fn table(mut self, table: &str) -> Self {
+        self.0.entry(table.to_owned()).or_default();
+        self
+    }
+
     /// The value is written in TOML.
     pub fn set(mut self, table: &str, name: &str, value: impl Into<Value>) -> Self {
         let table = self.0.entry(table.to_owned()).or_default();
@@ -122,6 +199,7 @@ pub struct ServerConfig {
     /// Names of real push services that lead to this machine. Only for a tested image.
     names: Vec<&'static str>,
     ca_pem: Option<String>,
+    optional_providers: OptionalProviderUrls,
 }
 
 impl ServerConfig {
@@ -140,6 +218,7 @@ impl ServerConfig {
             webhooks: BTreeMap::new(),
             names: Vec::new(),
             ca_pem: Some(providers.ca_pem().to_owned()),
+            optional_providers: providers.optional_urls(),
         }
         .set(variable, value)
         // The most detailed level, because the output is searched for secrets.
@@ -171,6 +250,47 @@ impl ServerConfig {
     pub fn shop(mut self, change: impl FnOnce(App) -> App) -> Self {
         let app = self.apps.remove("shop").unwrap();
         self.app("shop", change(app))
+    }
+
+    /// Enables an optional feature or optional provider on the `shop` app, wiring simulator URLs
+    /// and credentials automatically for optional providers.
+    pub fn turn_on(self, feature: Feature) -> Self {
+        let urls = self.optional_providers.clone();
+        self.shop(|app| match feature {
+            Feature::Templates => app.set("templates", "fallback_language", "en"),
+            Feature::QuietHours => {
+                app.set("quiet_hours", "from", "22:00")
+                    .set("quiet_hours", "to", "07:00")
+            }
+            Feature::Limits => app.set(
+                "",
+                "limits",
+                json!([{ "name": "all", "messages": 100, "per": "hour" }]),
+            ),
+            Feature::Grouping => app.set("grouping", "window", 30).set(
+                "grouping",
+                "text",
+                json!({ "en": "{{ count }} new messages" }),
+            ),
+            Feature::LiveActivities => app.table("live_activities"),
+            Feature::OnlyWhenNeeded => {
+                app.set("only_when_needed", "wait", 2)
+                    .set("only_when_needed", "online_for", 60)
+            }
+            Feature::ClearEverywhere => app.set("clear_everywhere", "silent_updates", true),
+            Feature::Fallback => app.table("fallback"),
+            Feature::Tracking => app.set("tracking", "key", "e2e-tracking-key-0123456789abcdef"),
+            Feature::Encryption => {
+                app.set("encryption", "neutral_text", json!({ "en": "New message" }))
+            }
+            Feature::UnifiedPush => app.set("unified_push", "confirm", false),
+            Feature::Kaios => app.table("kaios"),
+            Feature::Direct => app.set("direct", "ping", 30),
+            Feature::Hms => urls.apply_hms(app),
+            Feature::Harmonyos => urls.apply_harmonyos(app),
+            Feature::UbuntuTouch => urls.apply_ubuntu_touch(app),
+            Feature::Wns => urls.apply_wns(app),
+        })
     }
 
     /// Adds or replaces an API key. `options` are further lines of TOML.
@@ -479,6 +599,7 @@ pub fn run_to_exit(variables: &[(&str, &str)]) -> Output {
         webhooks: BTreeMap::new(),
         names: Vec::new(),
         ca_pem: None,
+        optional_providers: OptionalProviderUrls::default(),
     };
     for (name, value) in variables {
         config = config.set(name, value);

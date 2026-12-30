@@ -4,6 +4,8 @@
 // The end-to-end tests use more of what they share with this.
 #![allow(dead_code, unused_imports)]
 
+#[path = "costs/mod.rs"]
+mod features;
 #[path = "../simulator/sim/mod.rs"]
 mod sim;
 #[path = "../tests/e2e/support/mod.rs"]
@@ -15,8 +17,8 @@ use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use support::{
-    ALL_EVENTS, ANN, Database, Providers, Server, ServerConfig, WebhookReceiver, eventually, ipad,
-    message_to, with,
+    ALL_EVENTS, ANN, Database, Feature, Providers, Server, ServerConfig, WebhookReceiver,
+    eventually, ipad, message_to, with,
 };
 
 /// One to accept a message, one to load its devices, four to record the result, and one for the end
@@ -25,14 +27,24 @@ const STATEMENTS_OF_ONE_MESSAGE: usize = 7;
 
 const MANY: usize = 1000;
 
-/// The tables that a message can change or read. The others are the housekeeping of a node.
-const TABLES: [&str; 6] = [
+/// The tables that a message or optional feature can change or read. The others are the
+/// housekeeping of a node.
+const TABLES: [&str; 15] = [
     "open_messages",
     "waiting",
     "deliveries",
     "idempotency_keys",
     "event_batches",
     "devices",
+    "subscriptions",
+    "segments",
+    "campaigns",
+    "campaign_parts",
+    "campaign_counts",
+    "campaign_tracking",
+    "users",
+    "user_counters",
+    "activities",
 ];
 
 /// All statements so far that found or changed something for a message.
@@ -99,6 +111,28 @@ async fn cost_of_request(
         }
         after = now;
     }
+}
+
+/// Starts a server with `feature` turned on, registers one device for `ANN`, runs a warmup
+/// message, and returns the SQL statements executed while `request` runs until `count` messages
+/// end. Used by per-feature cost checks under `benches/costs/`.
+pub async fn cost_of_feature<F, Fut>(feature: Feature, count: usize, request: F) -> Vec<String>
+where
+    F: FnOnce(support::Api) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let database = Database::new();
+    let providers = Providers::start().await;
+    let receiver = WebhookReceiver::start().await;
+    let server = ServerConfig::new(&database, &providers, &receiver)
+        .webhook("main", &receiver, ALL_EVENTS)
+        .turn_on(feature)
+        .start()
+        .await;
+    let api = server.api();
+    api.register(ANN, "phone", &ipad(1)).await;
+    cost_of(1, &server, &receiver).await;
+    cost_of_request(request(api), count, &server, &receiver).await
 }
 
 fn kinds(statements: &[String]) -> BTreeSet<&str> {

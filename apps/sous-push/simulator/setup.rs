@@ -10,7 +10,9 @@ use rcgen::KeyPair;
 
 use crate::sim::{
     credentials::{
-        Credentials, PRODUCTION_KEY_ID, SANDBOX_KEY_ID, TEAM_ID, TOPICS, application_server_key,
+        Credentials, HMS_CLIENT_ID, HMS_CLIENT_SECRET, PRODUCTION_KEY_ID, SANDBOX_KEY_ID, TEAM_ID,
+        TOPICS, UBUNTU_TOUCH_APP_ID, WNS_CLIENT_ID, WNS_CLIENT_SECRET, WNS_TENANT_ID,
+        application_server_key,
     },
     local::Local,
 };
@@ -38,6 +40,12 @@ pub fn write_credentials(credentials: &Credentials, directory: &Path) -> io::Res
         ("firebase.json", credentials.service_account_file()),
         (VAPID_KEY, credentials.vapid_key.serialize_pem()),
         ("vapid.pub", application_server_key(&credentials.vapid_key)),
+        ("hms-secret.txt", HMS_CLIENT_SECRET.to_owned()),
+        (
+            "harmonyos.json",
+            credentials.harmonyos_service_account_file(),
+        ),
+        ("wns-secret.txt", WNS_CLIENT_SECRET.to_owned()),
     ];
     for (name, content) in files {
         fs::write(directory.join(name), content)?;
@@ -73,6 +81,26 @@ token_url = "{}/token"
 subject = "mailto:push@shop.example"
 private_key_file = {:?}
 default_link = "https://shop.example"
+
+[shop.hms]
+client_id = "{HMS_CLIENT_ID}"
+client_secret_file = {:?}
+url = "{}"
+token_url = "{}/oauth2/v3/token"
+
+[shop.harmonyos]
+service_account_file = {:?}
+url = "{}"
+
+[shop.ubuntu_touch]
+app_id = "{UBUNTU_TOUCH_APP_ID}"
+url = "{}"
+
+[shop.wns]
+tenant_id = "{WNS_TENANT_ID}"
+client_id = "{WNS_CLIENT_ID}"
+client_secret_file = {:?}
+token_url = "{}/{WNS_TENANT_ID}/oauth2/v2.0/token"
 "#,
         file("apns.p8"),
         file("apns-sandbox.p8"),
@@ -82,6 +110,14 @@ default_link = "https://shop.example"
         local.fcm,
         local.fcm,
         file(VAPID_KEY),
+        file("hms-secret.txt"),
+        local.hms,
+        local.hms_login,
+        file("harmonyos.json"),
+        local.harmonyos,
+        local.ubuntu_touch,
+        file("wns-secret.txt"),
+        local.wns_login,
     );
     fs::write(directory.join("apps.toml"), app)?;
     Ok(format!(

@@ -4,16 +4,21 @@
 //! The end-to-end tests include this module by its path.
 
 pub mod apns;
+mod apns_channels;
 pub mod behaviour;
 mod connection;
 pub mod credentials;
 mod fcm;
 mod frames;
+mod harmonyos;
+mod hms;
 mod jwt;
 pub mod local;
 pub mod record;
 pub mod subscription;
+mod ubuntu_touch;
 pub mod web_push;
+mod wns;
 
 use std::{
     io,
@@ -96,7 +101,7 @@ impl Simulator {
 
     pub async fn listen(&mut self, address: SocketAddr, place: Place) -> io::Result<SocketAddr> {
         let protocols: &[&[u8]] = match place {
-            Place::One(Service::Apns | Service::ApnsSandbox) => &[b"h2"],
+            Place::One(Service::Apns | Service::ApnsSandbox | Service::ApnsChannels) => &[b"h2"],
             Place::All | Place::One(_) => &[b"h2", b"http/1.1"],
             Place::Http1(_) => &[b"http/1.1"],
         };
@@ -172,9 +177,16 @@ impl Shared {
             Service::Apns | Service::ApnsSandbox => {
                 apns::check(self, behaviour, connection, &request)
             }
+            Service::ApnsChannels => apns_channels::check(self, &request),
             Service::Fcm => fcm::check(self, behaviour, &request),
             Service::GoogleLogin => fcm::log_in(self, &request),
             Service::WebPush => web_push::check(self, &request),
+            Service::Hms => hms::check(self, &request),
+            Service::HmsLogin => hms::log_in(self, &request),
+            Service::Harmonyos => harmonyos::check(self, &request),
+            Service::UbuntuTouch => ubuntu_touch::check(self, &request),
+            Service::Wns => wns::check(self, &request),
+            Service::WnsLogin => wns::log_in(self, &request),
         };
         for note in std::mem::take(&mut checked.notes) {
             self.records.note(request.service, note);
@@ -205,6 +217,13 @@ impl Shared {
             Service::GoogleLogin => fcm::logged_in(self, &current.behaviour),
             Service::WebPush if is_gone => web_push::gone(request),
             Service::WebPush => web_push::accepted(request),
+            Service::ApnsChannels
+            | Service::Hms
+            | Service::HmsLogin
+            | Service::Harmonyos
+            | Service::UbuntuTouch
+            | Service::Wns
+            | Service::WnsLogin => Answer::new(501),
         })
     }
 
@@ -303,7 +322,16 @@ fn ours(service: Service, content: &Value) -> Ours<'_> {
         // Apple devices get the common data too, so it may be in either.
         Service::Fcm if apple["sous_push"].is_object() || apple["bench"].is_string() => apple,
         Service::Fcm => &message["data"],
-        Service::Apns | Service::ApnsSandbox | Service::GoogleLogin => content,
+        Service::Apns
+        | Service::ApnsSandbox
+        | Service::ApnsChannels
+        | Service::GoogleLogin
+        | Service::Hms
+        | Service::HmsLogin
+        | Service::Harmonyos
+        | Service::UbuntuTouch
+        | Service::Wns
+        | Service::WnsLogin => content,
     };
     let id = match &data["sous_push"] {
         // The data of FCM has only texts.

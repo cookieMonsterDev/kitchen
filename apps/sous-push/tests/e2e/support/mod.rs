@@ -25,7 +25,7 @@ pub use database::Database;
 pub use devices::{android, apns_token, fcm_token, ipad, iphone, on_apple_through_fcm, sandbox};
 pub use gate::Gate;
 pub use providers::Providers;
-pub use server::{App, Server, ServerConfig, Signal, run_to_exit};
+pub use server::{App, Feature, Server, ServerConfig, Signal, run_to_exit};
 pub use tokens::{CLIENT_SECRET, client_token, es256_client_token};
 pub use webhook_receiver::{ALL_EVENTS, Reply, WebhookReceiver, serve, url_of};
 

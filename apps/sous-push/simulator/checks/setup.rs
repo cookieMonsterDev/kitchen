@@ -23,11 +23,20 @@ async fn an_app_for_the_server_names_files_and_services_that_exist() {
     let keys = app.lines().filter(|line| line.contains("_file = "));
     let keys = keys.map(|line| value(line).trim_matches('"').to_owned());
     let keys: Vec<_> = keys.collect();
-    assert_eq!(keys.len(), 4);
+    assert_eq!(keys.len(), 7);
     for file in files.iter().chain(&keys) {
         assert!(!fs::read(file).unwrap().is_empty(), "{file}");
     }
-    for url in [&local.apns, &local.apns_sandbox, &local.fcm] {
+    for url in [
+        &local.apns,
+        &local.apns_sandbox,
+        &local.fcm,
+        &local.hms,
+        &local.hms_login,
+        &local.harmonyos,
+        &local.ubuntu_touch,
+        &local.wns_login,
+    ] {
         assert!(app.contains(url.as_str()), "{app}");
     }
 }

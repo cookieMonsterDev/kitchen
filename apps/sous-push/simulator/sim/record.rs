@@ -145,7 +145,10 @@ impl Records {
             Outcome::NotProcessed => counts.not_processed += 1,
             Outcome::NoAnswer => counts.no_answer += 1,
         }
-        if pushed.service != Service::GoogleLogin {
+        if !matches!(
+            pushed.service,
+            Service::GoogleLogin | Service::HmsLogin | Service::WnsLogin
+        ) {
             counts.first_at.get_or_insert(pushed.arrived_us);
             counts.last_at = Some(now);
             if pushed.outcome.is_accepted() {

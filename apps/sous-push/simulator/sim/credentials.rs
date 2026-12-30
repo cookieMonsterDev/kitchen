@@ -30,13 +30,32 @@ pub const SERVICE_ACCOUNT_KEY_ID: &str = "0123456789abcdef0123456789abcdef012345
 /// The audience of every assertion, also when the simulated login has another address.
 pub const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
+pub const HMS_CLIENT_ID: &str = "100200300";
+pub const HMS_CLIENT_SECRET: &str = "hms-sim-secret-0123456789abcdef";
+
+pub const HARMONYOS_PROJECT_ID: &str = "harmony-shop-example";
+pub const HARMONYOS_KEY_ID: &str = "harmony-key-01";
+pub const HARMONYOS_SUB_ACCOUNT: &str = "100200300400";
+
+pub const UBUNTU_TOUCH_APP_ID: &str = "shop.example_shop";
+
+pub const WNS_TENANT_ID: &str = "00000000-0000-0000-0000-000000000001";
+pub const WNS_CLIENT_ID: &str = "00000000-0000-0000-0000-000000000002";
+pub const WNS_CLIENT_SECRET: &str = "wns-sim-secret-0123456789abcdef";
+
 /// The names of the real services, which a private network can point to the simulated ones, and names
 /// of this machine.
-const HOSTS: [&str; 13] = [
+const HOSTS: [&str; 19] = [
     "api.push.apple.com",
     "api.sandbox.push.apple.com",
+    "api-manage-broadcast.push.apple.com",
+    "api-manage-broadcast.sandbox.push.apple.com",
     "fcm.googleapis.com",
     "oauth2.googleapis.com",
+    "push-api.cloud.huawei.com",
+    "oauth-login.cloud.huawei.com",
+    "push.ubports.com",
+    "login.microsoftonline.com",
     "updates.push.services.mozilla.com",
     "web.push.apple.com",
     "wns2-db5p.notify.windows.com",
@@ -54,6 +73,7 @@ pub struct Credentials {
     pub production_key: KeyPair,
     pub sandbox_key: KeyPair,
     pub service_account_key: KeyPair,
+    pub harmonyos_key: KeyPair,
     pub vapid_key: KeyPair,
     /// The one that the site used before.
     pub old_vapid_key: KeyPair,
@@ -91,6 +111,7 @@ impl Credentials {
             sandbox_key: p256(),
             service_account_key: KeyPair::generate_for(&PKCS_RSA_SHA256)
                 .expect("an RSA key can be made"),
+            harmonyos_key: KeyPair::generate_for(&PKCS_RSA_SHA256).expect("an RSA key can be made"),
             vapid_key: p256(),
             old_vapid_key: p256(),
             ca_pem: ca_certificate.pem(),
@@ -110,6 +131,17 @@ impl Credentials {
             "client_id": "100000000000000000001",
             "auth_uri": "https://accounts.google.com/o/oauth2/auth",
             "token_uri": TOKEN_URL,
+        });
+        format!("{file:#}")
+    }
+
+    /// The service account JSON key for Huawei HarmonyOS Push Kit v3.
+    pub fn harmonyos_service_account_file(&self) -> String {
+        let file = json!({
+            "project_id": HARMONYOS_PROJECT_ID,
+            "key_id": HARMONYOS_KEY_ID,
+            "private_key": self.harmonyos_key.serialize_pem(),
+            "sub_account": HARMONYOS_SUB_ACCOUNT,
         });
         format!("{file:#}")
     }

@@ -260,9 +260,13 @@ async fn sending_does_what_the_preview_said() {
         for payload in list(&preview["payloads"]) {
             let is_same = |push: &&Recorded| {
                 let provider = match push.service {
-                    Service::Apns | Service::ApnsSandbox => "apns",
+                    Service::Apns | Service::ApnsSandbox | Service::ApnsChannels => "apns",
                     Service::Fcm => "fcm",
                     Service::WebPush | Service::GoogleLogin => "web_push",
+                    Service::Hms | Service::HmsLogin => "hms",
+                    Service::Harmonyos => "harmonyos",
+                    Service::UbuntuTouch => "ubuntu_touch",
+                    Service::Wns | Service::WnsLogin => "wns",
                 };
                 let is_for_apple = |body: &Value| !body["message"]["apns"].is_null();
                 payload["provider"] == provider

@@ -10,11 +10,64 @@ use crate::sim::{
     Simulator,
     behaviour::{Behaviour, Rule, Service},
     credentials::{
-        Credentials, PRODUCTION_KEY_ID, SANDBOX_KEY_ID, TEAM_ID, TOPICS, application_server_key,
+        Credentials, HMS_CLIENT_ID, HMS_CLIENT_SECRET, PRODUCTION_KEY_ID, SANDBOX_KEY_ID, TEAM_ID,
+        TOPICS, UBUNTU_TOUCH_APP_ID, WNS_CLIENT_ID, WNS_CLIENT_SECRET, WNS_TENANT_ID,
+        application_server_key,
     },
     record::{Keep, Note, Recorded},
     subscription::Subscription,
 };
+
+/// Simulator URLs and credentials for optional Phase 5 providers, captured by [`ServerConfig`].
+#[derive(Clone, Default)]
+pub struct OptionalProviderUrls {
+    pub hms: String,
+    pub hms_login: String,
+    pub harmonyos: String,
+    pub ubuntu_touch: String,
+    pub wns_login: String,
+}
+
+impl OptionalProviderUrls {
+    pub fn apply_hms(&self, app: App) -> App {
+        app.set("hms", "client_id", HMS_CLIENT_ID)
+            .set("hms", "client_secret", HMS_CLIENT_SECRET)
+            .set("hms", "url", self.hms.as_str())
+            .set(
+                "hms",
+                "token_url",
+                format!("{}/oauth2/v3/token", self.hms_login),
+            )
+    }
+
+    pub fn apply_harmonyos(&self, app: App) -> App {
+        app.set(
+            "harmonyos",
+            "service_account",
+            CREDENTIALS.harmonyos_service_account_file(),
+        )
+        .set("harmonyos", "url", self.harmonyos.as_str())
+    }
+
+    pub fn apply_ubuntu_touch(&self, app: App) -> App {
+        app.set("ubuntu_touch", "app_id", UBUNTU_TOUCH_APP_ID).set(
+            "ubuntu_touch",
+            "url",
+            self.ubuntu_touch.as_str(),
+        )
+    }
+
+    pub fn apply_wns(&self, app: App) -> App {
+        app.set("wns", "tenant_id", WNS_TENANT_ID)
+            .set("wns", "client_id", WNS_CLIENT_ID)
+            .set("wns", "client_secret", WNS_CLIENT_SECRET)
+            .set(
+                "wns",
+                "token_url",
+                format!("{}/{WNS_TENANT_ID}/oauth2/v2.0/token", self.wns_login),
+            )
+    }
+}
 
 /// Making the RSA key takes long.
 static CREDENTIALS: LazyLock<Arc<Credentials>> =
@@ -25,11 +78,18 @@ pub struct Providers {
     simulator: Simulator,
     pub apns: Gate,
     pub apns_sandbox: Gate,
+    pub apns_channels: Gate,
     /// Also has the login of Google.
     pub fcm: Gate,
     pub web_push: Gate,
     /// Has only HTTP/1.1.
     pub small_push_server: Gate,
+    pub hms: Gate,
+    pub hms_login: Gate,
+    pub harmonyos: Gate,
+    pub ubuntu_touch: Gate,
+    pub wns: Gate,
+    pub wns_login: Gate,
 }
 
 impl Providers {
@@ -44,14 +104,32 @@ impl Providers {
         Self {
             apns: gate(&local.apns).await,
             apns_sandbox: gate(&local.apns_sandbox).await,
+            apns_channels: gate(&local.apns_channels).await,
             fcm: gate(&local.fcm).await,
             web_push: gate(&local.web_push).await,
             small_push_server: gate(&local.small_push_server).await,
+            hms: gate(&local.hms).await,
+            hms_login: gate(&local.hms_login).await,
+            harmonyos: gate(&local.harmonyos).await,
+            ubuntu_touch: gate(&local.ubuntu_touch).await,
+            wns: gate(&local.wns).await,
+            wns_login: gate(&local.wns_login).await,
             simulator,
         }
     }
 
-    /// The configuration of an app that uses all of them.
+    pub fn optional_urls(&self) -> OptionalProviderUrls {
+        OptionalProviderUrls {
+            hms: url(&self.hms),
+            hms_login: url(&self.hms_login),
+            harmonyos: url(&self.harmonyos),
+            ubuntu_touch: url(&self.ubuntu_touch),
+            wns_login: url(&self.wns_login),
+        }
+    }
+
+    /// The configuration of an app with the three Phase 1 providers (APNs, FCM, Web Push).
+    /// Optional providers are enabled through `ServerConfig::turn_on`.
     pub fn app(&self) -> App {
         let fcm = url(&self.fcm);
         App::default()
