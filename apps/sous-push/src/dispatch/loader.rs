@@ -1,0 +1,847 @@
+//! Reads the devices of many recipients at once, asks for the decision about each, and prepares every
+//! message once for all its devices of the same kind.
+
+use std::{
+    collections::HashMap,
+    iter::Peekable,
+    mem,
+    ops::Range,
+    panic::AssertUnwindSafe,
+    slice,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+    vec,
+};
+
+use futures_util::FutureExt;
+use opentelemetry::{
+    KeyValue,
+    trace::{SpanKind, TraceContextExt},
+};
+use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    Dispatcher, Hub, Records, Unanswered,
+    budget::{Portion, Size},
+    clock::Time,
+    delivery::{Delivery, History, after, facts_of},
+    guard::{guarded, log_mistake},
+    intake::Item,
+    outbox::TargetWork,
+    targets::Targets,
+    tracker::{DELIVERY_BYTES, Note, Tracked},
+};
+use crate::{
+    decision::{
+        DeviceFacts, End, MessageFacts, TargetState, UserFacts, Verdict, decide_device,
+        decide_message, decide_user, is_registered,
+    },
+    locks::lock,
+    message::{Device, Ended, Message, Recipient},
+    model::{Lane, MessageId, Millis, NodeId, ProviderKind, Status},
+    providers::{About, Prepared, Provider, TargetKey, Variant},
+    reason::{Reason, Refusal},
+    store::{Asked, HandledBefore, NewWait, Obsolete, StoreError},
+    story::Entry,
+};
+
+/// The recipients of one read.
+pub const MAX_RECIPIENTS: usize = 1_000;
+
+/// About as many devices should be in memory at once.
+const MAX_DEVICES: usize = 4_096;
+
+/// The memory for deliveries that is taken at once for the recipients of a message.
+const PLACES_AT_ONCE: usize = 256;
+
+/// How soon the messages of an app are looked at again whose targets have all that they can have.
+const HOLD_TIME: Duration = Duration::from_millis(100);
+
+/// How long a message waits when there are too many targets.
+const ROOM_WAIT: Duration = Duration::from_secs(5);
+
+/// Decides about the recipients of one message. Sending and the preview both use it.
+pub struct Look<'a> {
+    message: &'a Message,
+    facts: MessageFacts,
+    /// Those of the app.
+    providers: &'a [Arc<dyn Provider>],
+    prepared: Vec<(ProviderKind, Variant, Result<Arc<Prepared>, Refusal>)>,
+}
+
+/// The verdict about a device, or about a user as a whole.
+pub struct Decided<'a> {
+    pub verdict: Verdict,
+    pub device: Option<Device>,
+    /// How the message gets to the device. `None` for an end, and when the device cannot be read.
+    pub way: Option<Way<'a>>,
+}
+
+pub struct Way<'a> {
+    pub provider: &'a Arc<dyn Provider>,
+    pub target: TargetKey,
+    pub prepared: Arc<Prepared>,
+}
+
+impl<'a> Look<'a> {
+    /// `providers` is `None` for an app that is not in the configuration any more.
+    pub fn new(message: &'a Message, providers: Option<&'a [Arc<dyn Provider>]>) -> Self {
+        Self {
+            facts: facts_of(message, providers.is_some()),
+            message,
+            providers: providers.unwrap_or_default(),
+            prepared: Vec::new(),
+        }
+    }
+
+    /// Adds the verdict about a recipient with these devices to `decided`, or one for each device that
+    /// it can reach. `state_of` tells about the target of a device.
+    pub fn decide(
+        &mut self,
+        recipient: &Recipient,
+        devices: &mut Vec<Device>,
+        now: Millis,
+        mut state_of: impl FnMut(&Way<'a>, &Device, &MessageFacts) -> TargetState,
+        decided: &mut Vec<Decided<'a>>,
+    ) {
+        let mut verdict = decide_message(&self.facts, now);
+        if verdict == Verdict::Send {
+            let user = UserFacts {
+                devices,
+                asked_device: recipient.device.as_deref(),
+            };
+            verdict = decide_user(&self.facts, &user, now);
+        }
+        if verdict == Verdict::Send {
+            let devices = devices.drain(..).filter(is_registered);
+            decided.extend(devices.map(|device| self.decide_device(device, now, &mut state_of)));
+        } else {
+            decided.push(Decided {
+                verdict,
+                device: None,
+                way: None,
+            });
+        }
+    }
+
+    /// Decides about a device that is registered.
+    fn decide_device(
+        &mut self,
+        device: Device,
+        now: Millis,
+        mut state_of: impl FnMut(&Way<'a>, &Device, &MessageFacts) -> TargetState,
+    ) -> Decided<'a> {
+        let mut providers = self.providers.iter();
+        let provider = providers.find(|provider| Some(provider.kind()) == device.provider());
+        let id = self.message.id;
+        let found = provider.map(|provider| {
+            guarded(id, || {
+                let way = self.way_to(&device, provider)?;
+                let state = state_of(&way, &device, &self.facts);
+                Ok((way, state))
+            })
+        });
+        let (found, refusal) = match found.transpose() {
+            Ok(found) => (found, None),
+            Err(refusal) => (None, Some(refusal)),
+        };
+        let (way, state) = found.unzip();
+        let facts = DeviceFacts {
+            device: &device,
+            is_configured: provider.is_some(),
+            refusal: refusal.as_ref(),
+        };
+        let verdict = decide_device(&self.facts, &facts, &state.unwrap_or_default(), now);
+        Decided {
+            verdict,
+            device: Some(device),
+            way,
+        }
+    }
+
+    fn way_to(
+        &mut self,
+        device: &Device,
+        provider: &'a Arc<dyn Provider>,
+    ) -> Result<Way<'a>, Refusal> {
+        Ok(Way {
+            provider,
+            target: provider.target(device)?,
+            prepared: self.prepare(provider, device)?,
+        })
+    }
+
+    fn prepare(
+        &mut self,
+        provider: &Arc<dyn Provider>,
+        device: &Device,
+    ) -> Result<Arc<Prepared>, Refusal> {
+        let kind = provider.kind();
+        let variant = Variant {
+            platform: device.platform,
+        };
+        let is_it = |other: &&(ProviderKind, Variant, _)| (other.0, other.1) == (kind, variant);
+        if let Some((_, _, prepared)) = self.prepared.iter().find(is_it) {
+            return prepared.clone();
+        }
+        let about = About::from(self.message);
+        let prepare = || provider.prepare(&self.message.content, &about, variant);
+        // Here, so that a panic is not repeated for each device.
+        let prepared = guarded(self.message.id, prepare).map(Arc::new);
+        self.prepared.push((kind, variant, prepared.clone()));
+        prepared
+    }
+}
+
+/// The devices of recipients in their order.
+pub struct Devices(Peekable<vec::IntoIter<(u32, Device)>>);
+
+impl Default for Devices {
+    fn default() -> Self {
+        Self(Vec::new().into_iter().peekable())
+    }
+}
+
+impl Devices {
+    /// Reads them, for at most [`MAX_RECIPIENTS`].
+    pub async fn read<R: Records>(
+        records: &R,
+        lane: Lane,
+        asked: &[Asked<'_>],
+    ) -> Result<Self, StoreError> {
+        let mut devices = records.load(lane, asked).await?;
+        if !devices.is_sorted_by_key(|(position, _)| *position) {
+            devices.sort_by_key(|(position, _)| *position);
+        }
+        Ok(Self(devices.into_iter().peekable()))
+    }
+
+    /// Moves those of a recipient into `devices`. Called for one recipient after the other.
+    pub fn take(&mut self, position: usize, devices: &mut Vec<Device>) {
+        devices.clear();
+        let is_of_it = |(other, _): &(u32, Device)| *other as usize == position;
+        while let Some((_, device)) = self.0.next_if(is_of_it) {
+            devices.push(device);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// The messages with a replace key that this node has begun with. A message is in memory until its last
+/// result is stored, so the tables know about those that are not here any more.
+#[derive(Default)]
+pub struct Begun(Mutex<Vec<Weak<Message>>>);
+
+impl Begun {
+    /// Adds messages. Returns those that a newer one with the same key replaces.
+    fn add(&self, messages: &[Arc<Message>]) -> Obsolete {
+        let mut begun = lock(&self.0);
+        begun.extend(messages.iter().map(Arc::downgrade));
+        let oldest = messages.iter().map(|message| message.id).min();
+        let newer = begun.iter().filter_map(Weak::upgrade);
+        let newer: Vec<_> = newer.filter(|message| Some(message.id) > oldest).collect();
+        drop(begun);
+        let mut asked: HashMap<_, Vec<MessageId>> = HashMap::new();
+        for message in messages.iter().filter(|_| !newer.is_empty()) {
+            for recipient in &message.recipients {
+                let key = (message.replace_id, &recipient.user);
+                asked.entry(key).or_default().push(message.id);
+            }
+        }
+        let mut obsolete = Obsolete::new();
+        for message in &newer {
+            for Recipient { user, device } in &message.recipients {
+                let older = asked.get(&(message.replace_id, user)).into_iter().flatten();
+                let older = older.filter(|id| **id < message.id);
+                let device = device.as_deref().unwrap_or_default();
+                obsolete.extend(older.map(|id| (*id, user.clone(), device.into())));
+            }
+        }
+        obsolete
+    }
+
+    /// Forgets the messages whose results are stored.
+    pub fn clean_up(&self) {
+        lock(&self.0).retain(|message| message.strong_count() > 0);
+    }
+
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        lock(&self.0).len()
+    }
+}
+
+/// What a loader reads for a batch of messages.
+struct Reader<'a> {
+    lane: Lane,
+    node: NodeId,
+    stop: &'a CancellationToken,
+    asked: Vec<Asked<'a>>,
+    /// The recipients of one read. It changes with the number of their devices.
+    size: &'a mut usize,
+    devices: Devices,
+    /// Those of the current recipient.
+    of_recipient: Vec<Device>,
+    /// The positions of the recipients of the last read.
+    read: Range<usize>,
+    /// The position of the next recipient.
+    next: usize,
+    /// What ended or waits already, of messages that a node had before.
+    handled: HandledBefore,
+    /// What newer messages replace.
+    obsolete: Obsolete,
+    /// Whether each message looks back alone, to find the one for which that can never succeed.
+    looks_back_alone: bool,
+}
+
+impl Reader<'_> {
+    /// Goes on with the recipient at this position.
+    fn skip_to(&mut self, position: usize) {
+        self.next = position;
+        self.read = position..position;
+        self.devices = Devices::default();
+    }
+
+    /// Goes on with the next recipient, which was read.
+    fn go_on(&mut self) {
+        let position = self.next - self.read.start;
+        self.devices.take(position, &mut self.of_recipient);
+        self.next += 1;
+    }
+
+    /// Not for a delivery that waited. Its row is one of `handled`, but it goes on now.
+    fn has(&self, item: &Item, user: &str, device: &str) -> bool {
+        let name = || (item.message.id, user.into(), device.into());
+        !self.handled.is_empty() && item.wait.is_none() && self.handled.contains(&name())
+    }
+
+    /// Whether a newer message with the same key replaces the message for this device.
+    fn is_replaced(&self, item: &Item, recipient: &Recipient, device: Option<&Device>) -> bool {
+        let has = |device: &str| {
+            let name = (item.message.id, recipient.user.clone(), device.into());
+            self.obsolete.contains(&name)
+        };
+        !self.obsolete.is_empty() && (has("") || device.is_some_and(|device| has(&device.id)))
+    }
+
+    /// Whether nothing is left to do for the current recipient.
+    fn has_all(&self, item: &Item, recipient: &Recipient) -> bool {
+        let devices = &self.of_recipient;
+        let has = |device: &str| self.has(item, &recipient.user, device);
+        let mut registered = devices.iter().filter(|device| is_registered(device));
+        has(recipient.device.as_deref().unwrap_or_default())
+            || devices.iter().any(|device| has(&device.id))
+                && registered.all(|device| has(&device.id))
+    }
+}
+
+/// Deliveries on their way to the outboxes, and results on their way to the recorder.
+struct Ready {
+    now: Time,
+    targets: Vec<(Arc<TargetWork>, Vec<Delivery>)>,
+    /// The position of the target that was used last.
+    last: usize,
+    notes: Vec<Note>,
+}
+
+impl Ready {
+    fn new() -> Self {
+        Self {
+            now: Time::now(),
+            targets: Vec::new(),
+            last: 0,
+            notes: Vec::new(),
+        }
+    }
+
+    /// The position of a target.
+    fn find(&mut self, key: &TargetKey) -> Option<usize> {
+        let is_it = |(target, _): &(Arc<TargetWork>, _)| target.key() == key;
+        if !self.targets.get(self.last).is_some_and(is_it) {
+            self.last = self.targets.iter().position(is_it)?;
+        }
+        Some(self.last)
+    }
+
+    fn state_of(
+        &mut self,
+        targets: &Targets,
+        way: &Way<'_>,
+        device: &Device,
+        facts: &MessageFacts,
+    ) -> TargetState {
+        let now = self.now;
+        if let Some(position) = self.find(&way.target) {
+            let (target, _) = &self.targets[position];
+            return target.state_for(device, facts, now, None);
+        }
+        let Some(target) = targets.open(&way.target, way.provider) else {
+            return without_room(now);
+        };
+        let state = target.state_for(device, facts, now, None);
+        self.targets.push((target, Vec::new()));
+        state
+    }
+
+    /// Follows a verdict that is not an end.
+    fn follow(&mut self, hub: &Hub, verdict: Verdict, key: &TargetKey, delivery: Delivery) {
+        let delivery = match verdict {
+            Verdict::Wait { until, reason } => {
+                delivery.wait(until, reason, None, self.now, hub, &mut self.notes)
+            }
+            _ => Some(delivery),
+        };
+        let Some(delivery) = delivery else { return };
+        let position = self.find(key).expect("its state was asked");
+        let (target, deliveries) = &mut self.targets[position];
+        deliveries.push(delivery);
+        // The connections can begin with them, and the state of the target counts them from now on.
+        if deliveries.len() >= target.chunk() {
+            target.push(deliveries, self.now, &mut self.notes);
+        }
+    }
+
+    fn hand_over(&mut self, hub: &Hub) {
+        for (target, deliveries) in &mut self.targets {
+            if !deliveries.is_empty() {
+                target.push(deliveries, self.now, &mut self.notes);
+            }
+        }
+        hub.inbox.add(&mut self.notes);
+    }
+}
+
+impl<R: Records> Dispatcher<R> {
+    /// Loads the messages of the intake: urgent ones, or all others. After `stop`, it gives back what
+    /// it has.
+    pub(super) async fn load_messages(&self, lane: Lane, stop: CancellationToken) {
+        let queue = self.intake.queue(lane);
+        let mut batch = Vec::new();
+        let mut size = MAX_RECIPIENTS;
+        loop {
+            let added = queue.added();
+            let has_room = self.hub.room.notified();
+            let hold = |message: &Message| self.targets.holds(&message.app, message.lane);
+            queue.take(MAX_RECIPIENTS, hold, &mut batch);
+            if batch.is_empty() {
+                let is_held = !queue.is_empty();
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return,
+                    () = added => {}
+                    () = has_room, if is_held => {}
+                    () = sleep(HOLD_TIME), if is_held => {}
+                }
+                continue;
+            }
+            let node = self.hub.lease.node();
+            // The rows of the others belong to another node.
+            batch.retain(|item| item.node == node);
+            let span = self.hub.metrics.span("load", SpanKind::Internal);
+            let done = self.load_batch(lane, node, &batch, &mut size, &stop).await;
+            let messages = KeyValue::new("messages", done as i64);
+            span.span().set_attribute(messages);
+            drop(span);
+            let rest = batch.split_off(done);
+            self.give_back(rest);
+            batch.clear();
+        }
+    }
+
+    /// Returns the number of messages that it is done with. The others go back to the table.
+    async fn load_batch(
+        &self,
+        lane: Lane,
+        node: NodeId,
+        batch: &[Item],
+        size: &mut usize,
+        stop: &CancellationToken,
+    ) -> usize {
+        let asked = batch.iter().flat_map(|item| {
+            let recipients = item.message.recipients.iter();
+            recipients.map(|recipient| Asked {
+                app: &item.message.app,
+                user: &recipient.user,
+                device: recipient.device.as_deref(),
+            })
+        });
+        let mut reader = Reader {
+            lane,
+            node,
+            stop,
+            asked: asked.collect(),
+            size,
+            devices: Devices::default(),
+            of_recipient: Vec::new(),
+            read: 0..0,
+            next: 0,
+            handled: HandledBefore::default(),
+            obsolete: Obsolete::default(),
+            looks_back_alone: false,
+        };
+        match self.look_back(batch, &mut reader).await {
+            Ok(()) => {}
+            Err(Unanswered::GaveUp) => return 0,
+            Err(Unanswered::Hopeless) => reader.looks_back_alone = true,
+        }
+        let mut ready = Ready::new();
+        let mut done = 0;
+        for item in batch {
+            done += 1;
+            let tracked = Tracked::new(item, item.message.is_partial, &self.hub.inbox);
+            let end = reader.next + item.message.recipients.len();
+            let load = self.load(item, &tracked, &mut reader, &mut ready);
+            let loaded = AssertUnwindSafe(load).catch_unwind().await;
+            match loaded.unwrap_or(Err(Unanswered::Hopeless)) {
+                Ok(()) => tracked.loaded(&mut ready.notes),
+                Err(Unanswered::GaveUp) => {
+                    tracked.give_back();
+                    break;
+                }
+                Err(Unanswered::Hopeless) => {
+                    log_mistake(item.message.id);
+                    tracked.put_off(item.story());
+                    reader.skip_to(end);
+                }
+            }
+        }
+        ready.hand_over(&self.hub);
+        done
+    }
+
+    /// Reads what another node did with messages before, ends older ones that these replace, and finds out
+    /// which of these are replaced themselves.
+    async fn look_back(&self, batch: &[Item], reader: &mut Reader<'_>) -> Result<(), Unanswered> {
+        let is_partial = |item: &&Item| item.wait.is_none() && item.message.is_partial;
+        let partial = batch.iter().filter(is_partial);
+        let partial: Vec<_> = partial.map(|item| item.message.id).collect();
+        let (node, stop) = (reader.node, reader.stop);
+        if !partial.is_empty() {
+            let read = || self.records.handled_before(&partial);
+            reader.handled.extend(self.insist(node, stop, read).await?);
+        }
+        let messages = batch.iter().map(|item| &item.message);
+        let with_key = messages.filter(|message| message.replace_id.is_some());
+        let with_key: Vec<_> = with_key.cloned().collect();
+        if !with_key.is_empty() {
+            // Before the tables are asked, because its results may be stored in the meantime.
+            reader.obsolete.extend(self.begun.add(&with_key));
+            let replace = || self.records.replace_older(&with_key);
+            let obsolete = self.insist(node, stop, replace).await?;
+            reader.obsolete.extend(obsolete);
+        }
+        Ok(())
+    }
+
+    /// Reads the recipients of a message, decides about each, and puts its deliveries on their way.
+    async fn load(
+        &self,
+        item: &Item,
+        tracked: &Arc<Tracked>,
+        reader: &mut Reader<'_>,
+        ready: &mut Ready,
+    ) -> Result<(), Unanswered> {
+        let hub = &*self.hub;
+        let message = &*item.message;
+        if reader.looks_back_alone {
+            self.look_back(slice::from_ref(item), reader).await?;
+        }
+        let mut look = Look::new(message, hub.providers_of(&message.app));
+        let queue = self.intake.queue(message.lane);
+        let loaded_late = queue.reason_since(&message.app, item.due_at);
+        let mut history = item.history(loaded_late);
+        let mut places = 0;
+        // The message comes with its first deliveries, and its request is about as large.
+        let mut shared_memory = 2 * message.memory();
+        let mut decided = Vec::new();
+        let mut loaded = Ok(());
+        for (index, recipient) in message.recipients.iter().enumerate() {
+            if reader.next == reader.read.end {
+                match self.read_more(reader, ready).await {
+                    Err(Unanswered::Hopeless) => {
+                        // It waits with the message, and the others go on.
+                        reader.skip_to(reader.next + 1);
+                        loaded = Err(Unanswered::Hopeless);
+                        continue;
+                    }
+                    read => read?,
+                }
+            }
+            reader.go_on();
+            if reader.has_all(item, recipient) {
+                continue;
+            }
+            let devices = reader.of_recipient.iter();
+            let registered = devices.filter(|device| is_registered(device));
+            let needed = registered.count().max(1);
+            if places < needed {
+                let rest = message.recipients.len() - index;
+                let free = hub.places.free(message.lane).count;
+                let count = rest.min(PLACES_AT_ONCE).min(free).max(needed);
+                let size = Size {
+                    count,
+                    bytes: count * DELIVERY_BYTES + mem::take(&mut shared_memory),
+                };
+                tracked.hold(self.take_places(message.lane, size, reader, ready).await?);
+                places += count;
+            }
+            history.explain_delay(ready.now, || loaded_late);
+            self.decide(&mut look, item, recipient, reader, ready, &mut decided);
+            // What a recipient does not need is for the next one.
+            places -= decided.len();
+            tracked.add(decided.len());
+            for decided in decided.drain(..) {
+                let is_replaced = reader.is_replaced(item, recipient, decided.device.as_ref());
+                self.put(
+                    decided,
+                    is_replaced,
+                    recipient,
+                    history.clone(),
+                    tracked,
+                    ready,
+                );
+            }
+        }
+        loaded
+    }
+
+    /// Adds the verdicts about the devices of the current recipient that nothing happened to yet.
+    fn decide<'a>(
+        &self,
+        look: &mut Look<'a>,
+        item: &Item,
+        recipient: &Recipient,
+        reader: &mut Reader<'_>,
+        ready: &mut Ready,
+        decided: &mut Vec<Decided<'a>>,
+    ) {
+        let now = ready.now.millis;
+        let state_of = |way: &Way<'_>, device: &Device, facts: &MessageFacts| {
+            ready.state_of(&self.targets, way, device, facts)
+        };
+        let devices = &mut reader.of_recipient;
+        let decide = || {
+            look.decide(recipient, devices, now, state_of, decided);
+            Ok(())
+        };
+        if guarded(item.message.id, decide).is_err() {
+            decided.clear();
+            decided.push(MISTAKE);
+        }
+        decided.retain(|decided| match &decided.device {
+            Some(device) => !reader.has(item, &device.user, &device.id),
+            None => true,
+        });
+    }
+
+    /// Ends a delivery, stores it until later, or puts it into the outbox of its target.
+    fn put(
+        &self,
+        decided: Decided<'_>,
+        is_replaced: bool,
+        recipient: &Recipient,
+        history: History,
+        tracked: &Arc<Tracked>,
+        ready: &mut Ready,
+    ) {
+        let Decided {
+            verdict,
+            device,
+            way,
+        } = decided;
+        let now = ready.now;
+        let end = match verdict {
+            Verdict::End { end, reason } => Some((end.into(), reason)),
+            _ if is_replaced => Some((Status::Replaced, Reason::ReplacedByNewer)),
+            _ => None,
+        };
+        if let Some(end) = end {
+            let ended = end_of(history, recipient, device, end, now);
+            return tracked.end(ended, &mut ready.notes);
+        }
+        let device = device.expect(WITHOUT_DEVICE);
+        let Some(way) = way else {
+            return store_unreadable_wait(tracked, device, history, verdict, ready);
+        };
+        let delivery = Delivery {
+            tracked: Arc::clone(tracked),
+            device,
+            prepared: way.prepared,
+            history,
+            queued_at: now,
+            sent_at: None,
+            returns: 0,
+            has_new_address: false,
+            lacks_access: false,
+        };
+        ready.follow(&self.hub, verdict, &way.target, delivery);
+    }
+
+    /// Reads the devices of the next recipients. When that can never succeed, it reads fewer and fewer,
+    /// until only the recipient is left that is the cause.
+    async fn read_more(
+        &self,
+        reader: &mut Reader<'_>,
+        ready: &mut Ready,
+    ) -> Result<(), Unanswered> {
+        // It can take a while.
+        ready.hand_over(&self.hub);
+        let begin = reader.read.end;
+        let mut count = (reader.asked.len() - begin).min(*reader.size);
+        let devices = loop {
+            let asked = &reader.asked[begin..begin + count];
+            let read = || Devices::read(&self.records, reader.lane, asked);
+            match self.insist(reader.node, reader.stop, read).await {
+                Ok(devices) => break devices,
+                Err(Unanswered::Hopeless) if count > 1 => count /= 2,
+                Err(unanswered) => {
+                    // The next ones can have the same problem.
+                    *reader.size = 1;
+                    return Err(unanswered);
+                }
+            }
+        };
+        reader.read = begin..begin + count;
+        reader.devices = devices;
+        let devices = reader.devices.len().max(1);
+        *reader.size = (count * MAX_DEVICES / devices).clamp(1, MAX_RECIPIENTS);
+        ready.now = Time::now();
+        Ok(())
+    }
+
+    /// Memory for deliveries. While there is none, others can only get it back when those that are
+    /// ready go out.
+    async fn take_places(
+        &self,
+        lane: Lane,
+        size: Size,
+        reader: &Reader<'_>,
+        ready: &mut Ready,
+    ) -> Result<Portion, Unanswered> {
+        let places = &self.hub.places;
+        if let Some(portion) = places.try_take(lane, size) {
+            return Ok(portion);
+        }
+        ready.hand_over(&self.hub);
+        let portion = tokio::select! {
+            portion = places.take(lane, size) => portion,
+            () = reader.stop.cancelled() => return Err(Unanswered::GaveUp),
+            () = self.hub.lease.lost(reader.node) => return Err(Unanswered::GaveUp),
+        };
+        ready.now = Time::now();
+        Ok(portion)
+    }
+
+    /// Goes on with a delivery whose device has another address by now.
+    pub(super) fn send_to_new_address(
+        &self,
+        mut delivery: Delivery,
+        device: Device,
+        notes: &mut Vec<Note>,
+    ) {
+        let message = Arc::clone(&delivery.tracked.message);
+        let mut look = Look::new(&message, self.hub.providers_of(&message.app));
+        let mut ready = Ready::new();
+        let now = ready.now;
+        let state_of = |way: &Way<'_>, device: &Device, facts: &MessageFacts| {
+            ready.state_of(&self.targets, way, device, facts)
+        };
+        let decided = look.decide_device(device, now.millis, state_of);
+        delivery.device = decided.device.expect("it was decided about");
+        if let Verdict::End { end, reason } = decided.verdict {
+            return delivery.stop(end, reason, None, now, notes);
+        }
+        if let Some(way) = decided.way {
+            delivery.prepared = way.prepared;
+            delivery.queued_at = now;
+            ready.follow(&self.hub, decided.verdict, &way.target, delivery);
+        } else {
+            let Delivery {
+                tracked,
+                device,
+                history,
+                ..
+            } = delivery;
+            store_unreadable_wait(&tracked, device, history, decided.verdict, &mut ready);
+        }
+        ready.hand_over(&self.hub);
+    }
+}
+
+/// About a recipient as a whole, because nobody knows which of its devices the panic was about.
+const MISTAKE: Decided<'static> = Decided {
+    verdict: Verdict::End {
+        end: End::Failed,
+        reason: Reason::InternalError,
+    },
+    device: None,
+    way: None,
+};
+
+const WITHOUT_DEVICE: &str = "only an end can be about a whole user";
+
+/// Stores a delivery to a device that this version cannot read. Its story says that only once.
+fn store_unreadable_wait(
+    tracked: &Tracked,
+    device: Device,
+    mut history: History,
+    verdict: Verdict,
+    ready: &mut Ready,
+) {
+    let Verdict::Wait { until, reason } = verdict else {
+        unreachable!("nothing is sent without a way");
+    };
+    let entry = Entry::waiting(ready.now.millis, reason, None);
+    let last = history.story.entries().last();
+    if last.is_none_or(|last| last.reason != entry.reason) {
+        history.story.push(entry);
+    }
+    let wait = NewWait {
+        message: Arc::clone(&tracked.message),
+        user: device.user,
+        device: device.id,
+        provider: None,
+        due_at: until,
+        reason,
+        tries: history.tries,
+        story: history.story,
+        was_waiting: tracked.was_waiting(),
+    };
+    tracked.store_wait(wait, None, &mut ready.notes);
+}
+
+/// The end of a delivery that never went out.
+fn end_of(
+    history: History,
+    recipient: &Recipient,
+    device: Option<Device>,
+    (status, reason): (Status, Reason),
+    now: Time,
+) -> Ended {
+    let provider = device.as_ref().and_then(Device::provider);
+    let device = device.map(|device| device.id);
+    let device = device.or_else(|| recipient.device.clone());
+    Ended {
+        user: recipient.user.clone(),
+        device: device.unwrap_or_default(),
+        provider,
+        status,
+        reason: Some(reason),
+        tries: history.tries,
+        finished_at: now.millis,
+        took: None,
+        provider_id: None,
+        story: history.story,
+    }
+}
+
+/// The state of a target that cannot be opened, because there are too many.
+fn without_room(now: Time) -> TargetState {
+    TargetState {
+        paused: Some((after(now, ROOM_WAIT), Reason::ProviderBusy)),
+    }
+}

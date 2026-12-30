@@ -1,0 +1,942 @@
+//! What each provider needs in a request, and what its answers mean. No module here opens a connection
+//! or reads the database.
+
+mod access;
+mod alerts;
+mod apns;
+mod fcm;
+mod json;
+mod web_push;
+
+use std::{
+    borrow::Cow, collections::HashMap, fmt::Debug, num::NonZeroU32, sync::Arc, time::Duration,
+};
+
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue, header::RETRY_AFTER, uri::Authority};
+use kitchen_webhooks::parse_retry_after;
+use reqwest::Url;
+
+use crate::{
+    config::{App, Apps},
+    message::{Address, Content, Device, MAX_LIFE, Message, Origin},
+    model::{AppName, MessageId, Millis, Platform, ProviderKind, ReplaceId, Urgency, timestamp},
+    reason::{Reason, Refusal},
+    shutdown::Shutdown,
+    story::Words,
+    telemetry::Metrics,
+    transport::{Answer, PushRequest, SendError, Target},
+};
+
+use json::push_field;
+
+pub use access::{Access, AccessState, AccessTokens};
+pub use alerts::{AlertChange, AlertWindow, AnswerCounts};
+pub use web_push::{has_fixed_host, is_known_service};
+
+/// No wait for a provider is longer, apart from the random part, unless the provider asks for it.
+const MAX_BACKOFF: Duration = Duration::from_hours(1);
+
+/// Every provider takes texts and data of this size, with room for all that is added to them.
+const ALWAYS_FITS: usize = 2500;
+
+/// One provider with one set of credentials of one app.
+pub trait Provider: Send + Sync + 'static {
+    fn kind(&self) -> ProviderKind;
+
+    /// Everything that devices of the same variant share. Called once for each message and variant.
+    fn prepare(
+        &self,
+        content: &Content,
+        about: &About<'_>,
+        variant: Variant,
+    ) -> Result<Prepared, Refusal>;
+
+    /// The headers and the body of the requests that go out at this time, without what only one device
+    /// has, and before the body is encrypted. A preview shows it.
+    fn shared(&self, prepared: &Prepared, _now: Millis) -> (HeaderMap, Bytes) {
+        (prepared.headers.clone(), prepared.body.clone())
+    }
+
+    /// The request for one device. It adds what [`Self::shared`] leaves out. It joins prepared parts and never waits. Called on the task of the
+    /// connection.
+    fn request(
+        &self,
+        prepared: &Prepared,
+        device: &Device,
+        access: &Access,
+        now: Millis,
+    ) -> Result<PushRequest, Refusal>;
+
+    /// What an answer means. `last_accepted` is when the target accepted a message last on this node.
+    /// It is pure, so that a table can test it.
+    fn outcome(
+        &self,
+        answer: &Answer,
+        device: &Device,
+        last_accepted: Option<Millis>,
+        now: Millis,
+    ) -> Outcome;
+
+    /// Where the requests for a device go: a fixed host, or the origin of its endpoint.
+    fn target(&self, device: &Device) -> Result<TargetKey, Refusal>;
+
+    /// How to connect to a target that [`Self::target`] named.
+    fn connection_to(&self, key: &TargetKey) -> Target;
+
+    /// The messages that the configuration allows in this time, for the whole target. `None` is no
+    /// limit.
+    fn limit(&self) -> Option<(NonZeroU32, Duration)> {
+        None
+    }
+}
+
+/// What a request needs to know of its message besides the content.
+#[derive(Clone, Copy, Debug)]
+pub struct About<'a> {
+    pub id: MessageId,
+    pub replace_id: ReplaceId,
+    pub urgency: Urgency,
+    pub category: Option<&'a str>,
+    pub expires_at: Millis,
+}
+
+impl<'a> From<&'a Message> for About<'a> {
+    fn from(message: &'a Message) -> Self {
+        Self {
+            id: message.id,
+            replace_id: message.replaces(),
+            urgency: message.urgency,
+            category: message.category.as_deref(),
+            expires_at: message.expires_at,
+        }
+    }
+}
+
+/// What makes the prepared parts of two devices differ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Variant {
+    pub platform: Platform,
+}
+
+/// The shared part of the requests for one message, provider and variant.
+#[derive(Clone)]
+pub struct Prepared {
+    pub id: MessageId,
+    pub expires_at: Millis,
+    /// The whole body, or the part of it that is the same for all devices.
+    pub body: Bytes,
+    /// Those that are the same for all devices.
+    pub headers: HeaderMap,
+    /// In bytes, as the provider counts them.
+    pub size: usize,
+    pub limit: usize,
+}
+
+/// One provider with one set of credentials and one host. Connections, limits and pauses belong to it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TargetKey {
+    pub app: AppName,
+    pub provider: ProviderKind,
+    /// `production` or `sandbox` for Apple, the origin of a push service, and empty for the others.
+    pub scope: Arc<str>,
+}
+
+/// What an answer, or the lack of one, means for a delivery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Accepted {
+        provider_id: Option<Box<str>>,
+    },
+    /// The provider did not look at it, so it goes out again at once and is not a try.
+    Again {
+        reason: Reason,
+    },
+    Later {
+        wait: Backoff,
+        reason: Reason,
+        scope: Scope,
+        answer: Option<Words>,
+    },
+    /// The address does not exist any more. `valid_until` is the time of Apple, after which a
+    /// registration counts as newer.
+    DeviceGone {
+        valid_until: Option<Millis>,
+        answer: Words,
+    },
+    Failed {
+        reason: Reason,
+        answer: Option<Words>,
+        /// Whether it is a sign of wrong credentials or a wrong environment. See [`AlertWindow`].
+        counts_as_invalid: bool,
+    },
+    /// The credentials of the target have a problem, so it is paused.
+    Refused {
+        reason: Reason,
+        answer: Words,
+        /// Whether a new access token may help.
+        needs_new_token: bool,
+    },
+}
+
+/// Short forms for the tables of answers.
+impl Outcome {
+    fn failed(reason: Reason, answer: Words) -> Self {
+        Self::Failed {
+            reason,
+            answer: Some(answer),
+            counts_as_invalid: false,
+        }
+    }
+
+    /// Failed with a sign of wrong credentials or a wrong environment.
+    fn invalid(reason: Reason, answer: Words) -> Self {
+        Self::Failed {
+            reason,
+            answer: Some(answer),
+            counts_as_invalid: true,
+        }
+    }
+
+    fn gone(answer: Words) -> Self {
+        Self::DeviceGone {
+            valid_until: None,
+            answer,
+        }
+    }
+
+    fn refused(reason: Reason, answer: Words) -> Self {
+        Self::Refused {
+            reason,
+            answer,
+            needs_new_token: false,
+        }
+    }
+
+    fn later(wait: Backoff, reason: Reason, scope: Scope, answer: Words) -> Self {
+        Self::Later {
+            wait,
+            reason,
+            scope,
+            answer: Some(answer),
+        }
+    }
+
+    /// For a provider that is not available. The time that it names is for all requests. Without one,
+    /// others may still get through.
+    fn unavailable(answer: &Answer, words: Words, now: Millis) -> Self {
+        let asked = retry_after(&answer.headers, now).filter(|asked| !asked.is_zero());
+        let (first, scope) = match asked {
+            Some(asked) => (asked, Scope::Target),
+            None => (Duration::from_secs(10), Scope::Delivery),
+        };
+        let wait = Backoff {
+            at_least: asked,
+            ..Backoff::doubling(first)
+        };
+        Self::later(wait, Reason::ProviderUnavailable, scope, words)
+    }
+}
+
+/// Who has to wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Delivery,
+    /// Everything for this device.
+    Device,
+    /// Everything for the target.
+    Target,
+}
+
+/// How long to wait before the next try.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Backoff {
+    pub first: Duration,
+    pub is_doubling: bool,
+    /// The wait that the provider asked for.
+    pub at_least: Option<Duration>,
+}
+
+impl Backoff {
+    pub const fn doubling(first: Duration) -> Self {
+        Self {
+            first,
+            is_doubling: true,
+            at_least: None,
+        }
+    }
+
+    const fn fixed(first: Duration) -> Self {
+        Self {
+            is_doubling: false,
+            ..Self::doubling(first)
+        }
+    }
+
+    /// Waits as long as `Retry-After` of the answer asks, when that is longer.
+    fn as_asked(self, answer: &Answer, now: Millis) -> Self {
+        Self {
+            at_least: retry_after(&answer.headers, now),
+            ..self
+        }
+    }
+
+    /// The wait after this many tries that failed.
+    pub fn after(self, tries: u32) -> Duration {
+        let doubled = if self.is_doubling {
+            let factor = 1_u32.checked_shl(tries.saturating_sub(1));
+            self.first.saturating_mul(factor.unwrap_or(u32::MAX))
+        } else {
+            self.first
+        };
+        // A time that varies, so that those who failed together do not try again together. It is only
+        // added, because the first wait can be the minimum of the provider.
+        let wait = doubled
+            .min(MAX_BACKOFF)
+            .mul_f64(1.0 + 0.2 * fastrand::f64());
+        wait.max(self.at_least.unwrap_or_default())
+    }
+}
+
+/// What it means that a request has no answer.
+pub fn outcome_of_error(error: SendError) -> Outcome {
+    let later = |first, reason, scope| Outcome::Later {
+        wait: Backoff::doubling(Duration::from_secs(first)),
+        reason,
+        scope,
+        answer: None,
+    };
+    let failed = |reason| Outcome::Failed {
+        reason,
+        answer: None,
+        counts_as_invalid: false,
+    };
+    match error {
+        SendError::Refused(refusal) => failed(refusal.reason),
+        SendError::NotProcessed => Outcome::Again {
+            reason: Reason::ConnectionClosed,
+        },
+        SendError::NoAnswer => later(10, Reason::NoAnswer, Scope::Delivery),
+        SendError::Unreachable(_) => later(1, Reason::ProviderUnreachable, Scope::Target),
+        SendError::Blocked => failed(Reason::EndpointBlocked),
+    }
+}
+
+/// A message that a provider would not take. The API answers with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLarge {
+    pub provider: ProviderKind,
+    pub size: usize,
+    pub limit: usize,
+}
+
+/// The providers of all apps, and their access tokens.
+pub struct Providers {
+    apps: HashMap<AppName, Vec<Arc<dyn Provider>>>,
+    access: AccessTokens,
+}
+
+impl Providers {
+    pub fn new(apps: &Apps, http: reqwest::Client, metrics: Metrics) -> Self {
+        let providers = apps.iter().map(|(name, app)| (name.clone(), all_of(app)));
+        Self {
+            apps: providers.collect(),
+            access: AccessTokens::new(apps, http, metrics),
+        }
+    }
+
+    /// Fails for an app or a provider that is not in the configuration.
+    pub fn get(&self, app: &AppName, kind: ProviderKind) -> Result<&Arc<dyn Provider>, Reason> {
+        let providers = self.apps.get(app).ok_or(Reason::AppNotConfigured)?;
+        let provider = providers.iter().find(|provider| provider.kind() == kind);
+        provider.ok_or(Reason::ProviderNotConfigured)
+    }
+
+    /// Those that an app has. Empty for an app that is not in the configuration.
+    pub fn enabled(&self, app: &AppName) -> &[Arc<dyn Provider>] {
+        self.apps.get(app).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether every provider of the app takes this message. Small messages are not prepared for that.
+    pub fn check_size(&self, message: &Message) -> Result<(), TooLarge> {
+        if largest_size(message) <= ALWAYS_FITS {
+            return Ok(());
+        }
+        let about = About::from(message);
+        for provider in self.enabled(&message.app) {
+            let platforms: &[Platform] = match provider.kind() {
+                ProviderKind::Apns => &[Platform::Ios],
+                ProviderKind::Fcm => &[Platform::Android, Platform::Ios],
+                ProviderKind::WebPush => &[Platform::Web],
+            };
+            for &platform in platforms {
+                let prepared = provider.prepare(&message.content, &about, Variant { platform });
+                let size = prepared.err().and_then(|refusal| refusal.size);
+                if let Some((size, limit)) = size {
+                    return Err(TooLarge {
+                        provider: provider.kind(),
+                        size,
+                        limit,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn access(&self) -> &AccessTokens {
+        &self.access
+    }
+
+    /// Renews the access tokens that are used, until `shutdown.stop`.
+    pub async fn run(self: Arc<Self>, shutdown: Shutdown) {
+        self.access.renew(&shutdown).await;
+    }
+}
+
+fn all_of(app: &App) -> Vec<Arc<dyn Provider>> {
+    let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
+    if let Some(config) = &app.apns {
+        providers.push(Arc::new(apns::Apns::new(app, config)));
+    }
+    if let Some(config) = &app.fcm {
+        providers.push(Arc::new(fcm::Fcm::new(app, config)));
+    }
+    if let Some(config) = &app.web_push {
+        providers.push(Arc::new(web_push::WebPush::new(app, config)));
+    }
+    providers
+}
+
+/// The texts and the data of a message, with the escapes that JSON may need.
+fn largest_size(message: &Message) -> usize {
+    let content = &message.content;
+    let texts = [
+        &content.title,
+        &content.subtitle,
+        &content.text,
+        &content.link,
+        &message.category,
+    ];
+    let escaped = texts.into_iter().flatten().map(|text| {
+        let needs_escape = |byte: &u8| matches!(byte, ..0x20 | b'"' | b'\\');
+        let escapes = text.bytes().filter(needs_escape).count();
+        text.len() + escapes * r"\u0000".len()
+    });
+    let data = content.data.as_ref().map_or(0, |data| data.get().len());
+    data + escaped.sum::<usize>()
+}
+
+fn address_of(device: &Device) -> Result<&Address, Refusal> {
+    device.address.as_ref().ok_or(Reason::DeviceRemoved.into())
+}
+
+fn check_limit(size: usize, limit: usize) -> Result<(), Refusal> {
+    if size > limit {
+        return Err(Refusal {
+            reason: Reason::PayloadTooLarge,
+            size: Some((size, limit)),
+        });
+    }
+    Ok(())
+}
+
+/// The text below the title, for platforms that show no subtitle.
+fn text_with_subtitle(content: &Content) -> Option<Cow<'_, str>> {
+    match (content.subtitle.as_deref(), content.text.as_deref()) {
+        (Some(subtitle), Some(text)) => Some(Cow::Owned(format!("{subtitle}\n{text}"))),
+        (subtitle, text) => subtitle.or(text).map(Cow::Borrowed),
+    }
+}
+
+/// Appends what the app learns about a message besides its content.
+fn push_reference(buffer: &mut Vec<u8>, id: MessageId, link: Option<&str>) {
+    buffer.push(b'{');
+    push_field(buffer, "id", &id.to_string());
+    if let Some(link) = link {
+        push_field(buffer, "link", link);
+    }
+    buffer.push(b'}');
+}
+
+/// How long a provider may keep a message, in whole seconds.
+fn seconds_left(expires_at: Millis, now: Millis) -> i64 {
+    ((expires_at - now) / 1000).clamp(0, MAX_LIFE.as_secs().cast_signed())
+}
+
+/// Text that is known to have only characters which a header may have.
+fn header(text: &str) -> HeaderValue {
+    HeaderValue::from_str(text).expect("plain ASCII")
+}
+
+/// Keeps a value that few requests share out of the header table of the connection, where it would
+/// push out those that all requests share. Such a value also stays out of the logs.
+fn unshared(mut value: HeaderValue) -> HeaderValue {
+    value.set_sensitive(true);
+    value
+}
+
+/// Host and port of a provider in the configuration.
+fn authority(url: &Url) -> Authority {
+    let authority = Origin::of(url.as_str()).and_then(|origin| origin.authority());
+    authority.expect("the configuration refuses the others")
+}
+
+/// The wait that an answer asks for. No message lives longer than the longest one, and a time without
+/// a limit could not be added to the current one.
+fn retry_after(headers: &HeaderMap, now: Millis) -> Option<Duration> {
+    let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
+    let wait = parse_retry_after(value, timestamp(now))?;
+    Some(wait.min(MAX_LIFE))
+}
+
+/// The word of the documentation that an answer has. Never other text of it.
+fn documented(words: &[&'static str], text: &str) -> Option<&'static str> {
+    words.iter().copied().find(|word| *word == text)
+}
+
+/// The word when Apple documents it.
+pub fn word_of_apple(text: &str) -> Option<&'static str> {
+    documented(apns::WORDS, text)
+}
+
+/// A documented word, or the status of an answer without one.
+fn words_of(word: Option<&'static str>, answer: &Answer) -> Words {
+    word.map_or_else(|| status_words(answer), Cow::Borrowed)
+}
+
+/// `status 507`, for an answer without a word of the documentation.
+pub fn status_words(answer: &Answer) -> Words {
+    Cow::Owned(format!("status {}", answer.status.as_u16()))
+}
+
+#[cfg(test)]
+pub mod testing {
+    //! A provider for the tests of the dispatcher, which needs neither keys nor a network, and what the
+    //! tests of the real providers share.
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::{
+        message::decode_key,
+        testing::VAPID_KEY,
+        transport::{Alpn, ConnectionLimits},
+    };
+
+    impl Providers {
+        /// These providers for one app. Every target has access.
+        pub fn fake(app: &str, providers: Vec<Arc<dyn Provider>>) -> Self {
+            Self {
+                apps: [(app.into(), providers)].into(),
+                access: AccessTokens::always_ready(),
+            }
+        }
+
+        pub fn and(mut self, app: &str, providers: Vec<Arc<dyn Provider>>) -> Self {
+            self.apps.insert(app.into(), providers);
+            self
+        }
+    }
+
+    /// Checks that a preview shows all of a request but what only one device has. `body` is what the
+    /// device reads.
+    pub fn assert_previewed(
+        provider: &impl Provider,
+        prepared: &Prepared,
+        now: Millis,
+        request: &PushRequest,
+        body: &[u8],
+    ) {
+        let (headers, shared) = provider.shared(prepared, now);
+        let mut expected = request.headers.clone();
+        for name in ["authorization", "content-length", "apns-id"] {
+            expected.remove(name);
+        }
+        assert_eq!(headers, expected);
+        let read = |body: &[u8]| serde_json::from_slice::<Value>(body).unwrap();
+        let mut expected = read(body);
+        if let Some(Value::Object(message)) = expected.get_mut("message") {
+            message.retain(|name, _| !["token", "fid"].contains(&&**name));
+        }
+        assert_eq!(read(&shared), expected);
+    }
+
+    /// Sends to `/<address>`. The status of an answer decides the outcome: 200 accepted, 410 gone, 400
+    /// failed, 403 refused, 429 later for the target, and everything else later: for the delivery, or for
+    /// the target when the answer names a time.
+    pub struct FakeProvider {
+        pub app: AppName,
+        pub kind: ProviderKind,
+        pub limit: Option<(NonZeroU32, Duration)>,
+        /// Larger content is refused.
+        pub max_size: usize,
+    }
+
+    impl FakeProvider {
+        pub fn new(app: &str, kind: ProviderKind) -> Self {
+            Self {
+                app: app.into(),
+                kind,
+                limit: None,
+                max_size: 4096,
+            }
+        }
+    }
+
+    impl Provider for FakeProvider {
+        fn kind(&self) -> ProviderKind {
+            self.kind
+        }
+
+        fn prepare(
+            &self,
+            content: &Content,
+            about: &About<'_>,
+            variant: Variant,
+        ) -> Result<Prepared, Refusal> {
+            let size = content.size();
+            if size > self.max_size {
+                return Err(Refusal {
+                    reason: Reason::PayloadTooLarge,
+                    size: Some((size, self.max_size)),
+                });
+            }
+            let body = json!({ "id": about.id, "platform": variant.platform, "content": content });
+            Ok(Prepared {
+                id: about.id,
+                expires_at: about.expires_at,
+                body: body.to_string().into(),
+                headers: HeaderMap::new(),
+                size,
+                limit: self.max_size,
+            })
+        }
+
+        fn request(
+            &self,
+            prepared: &Prepared,
+            device: &Device,
+            access: &Access,
+            _: Millis,
+        ) -> Result<PushRequest, Refusal> {
+            let address = device.address.as_ref().ok_or(Reason::DeviceRemoved)?;
+            let mut headers = prepared.headers.clone();
+            headers.insert(http::header::AUTHORIZATION, access.authorization.clone());
+            let address = address.text().trim_start_matches("https://");
+            Ok(PushRequest {
+                path: format!("/{address}").parse().unwrap(),
+                headers,
+                body: prepared.body.clone(),
+            })
+        }
+
+        fn outcome(&self, answer: &Answer, _: &Device, _: Option<Millis>, now: Millis) -> Outcome {
+            let words = status_words(answer);
+            match answer.status.as_u16() {
+                200 => Outcome::Accepted { provider_id: None },
+                400 => Outcome::Failed {
+                    reason: Reason::AddressInvalid,
+                    answer: Some(words),
+                    counts_as_invalid: true,
+                },
+                403 => Outcome::Refused {
+                    reason: Reason::CredentialsRefused,
+                    answer: words,
+                    needs_new_token: false,
+                },
+                410 => Outcome::DeviceGone {
+                    valid_until: None,
+                    answer: words,
+                },
+                429 => {
+                    let wait = Backoff::doubling(Duration::from_secs(10));
+                    Outcome::later(wait, Reason::ProviderThrottled, Scope::Target, words)
+                }
+                _ => Outcome::unavailable(answer, words, now),
+            }
+        }
+
+        fn target(&self, _: &Device) -> Result<TargetKey, Refusal> {
+            Ok(TargetKey {
+                app: self.app.clone(),
+                provider: self.kind,
+                scope: "".into(),
+            })
+        }
+
+        fn connection_to(&self, key: &TargetKey) -> Target {
+            Target {
+                key: key.clone(),
+                authority: "push.example".parse().unwrap(),
+                alpn: Alpn::H2,
+                is_from_device: false,
+                limits: ConnectionLimits {
+                    max_connections: 1,
+                    starts_with_one: false,
+                },
+            }
+        }
+
+        fn limit(&self) -> Option<(NonZeroU32, Duration)> {
+            self.limit
+        }
+    }
+
+    pub fn access() -> Access {
+        Access {
+            authorization: HeaderValue::from_static("Bearer fake"),
+            of_vapid_keys: vec![(
+                decode_key(Some(VAPID_KEY.1)).unwrap(),
+                HeaderValue::from_static("vapid fake"),
+            )],
+            valid_until: Millis::MAX,
+        }
+    }
+
+    /// The start of 2027, when the message of [`about`] was created.
+    pub const CREATED_AT: Millis = 1_798_761_600_000;
+
+    /// An urgent message with a category and a replace key, which lives for an hour.
+    pub fn about() -> About<'static> {
+        About {
+            id: "msg_01a2ce8bd40070008000000000000001".parse().unwrap(),
+            replace_id: ReplaceId::of(&"shop".into(), "order-1042"),
+            urgency: Urgency::Urgent,
+            category: Some("orders"),
+            expires_at: CREATED_AT + 3_600_000,
+        }
+    }
+
+    pub fn content(content: Value) -> Content {
+        serde_json::from_str(&content.to_string()).unwrap()
+    }
+
+    pub fn answer(
+        status: u16,
+        headers: &[(&'static str, &str)],
+        body: impl Into<String>,
+    ) -> Answer {
+        let headers = headers.iter().map(|(name, value)| {
+            let value = HeaderValue::from_str(value).unwrap();
+            (http::HeaderName::from_static(name), value)
+        });
+        Answer {
+            status: status.try_into().unwrap(),
+            headers: headers.collect(),
+            body: body.into().into(),
+        }
+    }
+
+    /// The path and the headers of a request in one line each, with the headers in alphabetical order.
+    pub fn head_of(request: &PushRequest) -> Vec<String> {
+        let headers = request.headers.iter().map(|(name, value)| {
+            let value = String::from_utf8_lossy(value.as_bytes());
+            format!("{name}: {value}")
+        });
+        let mut lines: Vec<_> = headers.collect();
+        lines.sort();
+        lines.insert(0, format!("POST {}", request.path));
+        lines
+    }
+
+    /// Checks that no word of these bodies gets into an outcome, whatever the status is.
+    pub fn assert_hides(provider: &dyn Provider, device: &Device, secret: &str, bodies: &[String]) {
+        for status in 200..=599 {
+            for body in bodies {
+                assert!(body.contains(secret));
+                let headers = [("retry-after", secret), ("x-wns-error-description", secret)];
+                let answer = answer(status, &headers, body);
+                let outcome = provider.outcome(&answer, device, None, CREATED_AT);
+                assert!(!format!("{outcome:?}").contains(secret), "{status} {body}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::testing::APP;
+
+    #[test]
+    fn a_wait_doubles_until_an_hour() {
+        let backoff = Backoff::doubling(Duration::from_secs(10));
+        for (tries, seconds) in [(0, 10), (1, 10), (2, 20), (5, 160), (10, 3600), (99, 3600)] {
+            let wait = backoff.after(tries).as_secs_f64() / f64::from(seconds);
+            assert!((1.0..=1.2).contains(&wait), "{tries}: {wait}");
+        }
+    }
+
+    #[test]
+    fn a_random_wait_is_never_shorter_than_the_minimum_of_a_provider() {
+        let minimum = Duration::from_mins(15);
+        let waits: Vec<_> = (0..1_000)
+            .map(|_| Backoff::fixed(minimum).after(9))
+            .collect();
+        assert!(waits.iter().all(|wait| *wait >= minimum));
+        assert!(waits.iter().all(|wait| *wait <= Duration::from_mins(18)));
+        assert!(waits.iter().any(|wait| *wait >= Duration::from_mins(16)));
+    }
+
+    #[test]
+    fn a_provider_can_only_make_a_wait_longer() {
+        let asked = |seconds| Backoff {
+            at_least: Some(Duration::from_secs(seconds)),
+            ..Backoff::doubling(Duration::from_secs(10))
+        };
+        assert_eq!(asked(7200).after(1), Duration::from_hours(2));
+        assert!(asked(1).after(1) >= Duration::from_secs(9));
+    }
+
+    #[test]
+    fn reads_how_long_a_provider_asks_to_wait() {
+        let day = Duration::from_hours(24);
+        for (value, expected) in [
+            ("120", Some(Duration::from_mins(2))),
+            ("Sat, 02 Jan 2027 00:00:00 GMT", Some(day)),
+            ("18446744073709551615", Some(28 * day)),
+            ("Thu, 31 Dec 2026 00:00:00 GMT", None),
+            ("soon", None),
+        ] {
+            let answer = testing::answer(503, &[("retry-after", value)], "");
+            let wait = Backoff::fixed(day).as_asked(&answer, testing::CREATED_AT);
+            assert_eq!(wait.at_least, expected, "{value}");
+        }
+    }
+
+    #[test]
+    fn only_a_request_that_nobody_saw_goes_out_again_at_once() {
+        let again = Outcome::Again {
+            reason: Reason::ConnectionClosed,
+        };
+        assert_eq!(outcome_of_error(SendError::NotProcessed), again);
+        for (error, expected_reason, expected_scope) in [
+            (SendError::NoAnswer, Reason::NoAnswer, Scope::Delivery),
+            (
+                SendError::Unreachable("dns"),
+                Reason::ProviderUnreachable,
+                Scope::Target,
+            ),
+        ] {
+            let outcome = outcome_of_error(error);
+            assert!(
+                matches!(outcome, Outcome::Later { reason, scope, .. }
+                    if reason == expected_reason && scope == expected_scope),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    fn message(content: Content) -> Message {
+        Message {
+            content,
+            ..crate::testing::message([])
+        }
+    }
+
+    fn providers(app: App) -> Providers {
+        let apps = [(app.name.clone(), Arc::new(app))].into();
+        Providers::new(&apps, reqwest::Client::new(), Metrics::default())
+    }
+
+    #[test]
+    fn finds_the_providers_of_an_app() {
+        let app = App::for_tests(APP);
+        let apps = [app, App::bare("bare")].map(|app| (app.name.clone(), Arc::new(app)));
+        let providers = Providers::new(&apps.into(), reqwest::Client::new(), Metrics::default());
+        for kind in ProviderKind::ALL {
+            let get = |app: &str| providers.get(&app.into(), *kind);
+            assert_eq!(get(APP).unwrap().kind(), *kind);
+            assert_eq!(get("bare").err(), Some(Reason::ProviderNotConfigured));
+            assert_eq!(get("other").err(), Some(Reason::AppNotConfigured));
+        }
+        assert_eq!(providers.enabled(&APP.into()).len(), 3);
+        assert!(providers.enabled(&"other".into()).is_empty());
+    }
+
+    #[test]
+    fn names_the_provider_for_which_a_message_is_too_large() {
+        let check = |providers: &Providers, length| {
+            let content = testing::content(json!({ "text": "x".repeat(length) }));
+            providers.check_size(&message(content))
+        };
+        let all = providers(App::for_tests(APP));
+        let only_fcm = providers(App {
+            apns: None,
+            web_push: None,
+            ..App::for_tests(APP)
+        });
+        assert_eq!(check(&all, 3600), Ok(()));
+        let too_large = check(&all, 5000).unwrap_err();
+        assert_eq!(
+            (too_large.provider, too_large.limit),
+            (ProviderKind::Apns, 4096)
+        );
+        assert!(too_large.size > 5000);
+        let too_large = check(&only_fcm, 5000).unwrap_err();
+        assert_eq!(too_large.provider, ProviderKind::Fcm);
+        // The limit of Web Push is lower.
+        let frame = check(&all, 5000).unwrap_err().size - 5000;
+        let too_large = check(&all, 4096 - frame).unwrap_err();
+        assert_eq!(
+            (too_large.provider, too_large.limit),
+            (ProviderKind::WebPush, 3993)
+        );
+        assert_eq!(check(&providers(App::bare(APP)), 5000), Ok(()));
+    }
+
+    /// Firebase passes the message on to Apple, whose limit is for the whole payload.
+    #[test]
+    fn a_message_of_firebase_is_also_checked_for_apple() {
+        let providers = providers(App {
+            apns: None,
+            web_push: None,
+            ..App::for_tests(APP)
+        });
+        let message = message(testing::content(json!({ "text": "\n".repeat(2500) })));
+        let variant = Variant {
+            platform: Platform::Ios,
+        };
+        let provider = &providers.enabled(&APP.into())[0];
+        let prepared = provider.prepare(&message.content, &About::from(&message), variant);
+        assert_eq!(prepared.err().unwrap().reason, Reason::PayloadTooLarge);
+        assert!(providers.check_size(&message).is_err());
+    }
+
+    /// The check skips small messages, so this is about the largest of them.
+    #[test]
+    fn every_provider_takes_a_message_that_is_not_checked() {
+        let mut app = App::for_tests(APP);
+        // The longest one that the configuration takes.
+        let link = "x".repeat(1000);
+        app.web_push.as_mut().unwrap().default_link = Some(link.into());
+        let providers = providers(app);
+        for text in ["x", "\u{fc}", "\"", "\u{1}"] {
+            let mut message = message(Content::default());
+            message.category = Some("a".repeat(32).into());
+            while largest_size(&message) <= ALWAYS_FITS {
+                let count = message
+                    .content
+                    .title
+                    .map_or(0, |title| title.chars().count());
+                message.content.title = Some(text.repeat(count + 1).into());
+            }
+            let count = message.content.title.unwrap().chars().count();
+            let texts = json!({ "title": text.repeat(count - 1) });
+            message.content = testing::content(texts);
+            for provider in providers.enabled(&APP.into()) {
+                for platform in Platform::ALL {
+                    let variant = Variant {
+                        platform: *platform,
+                    };
+                    let about = About::from(&message);
+                    let prepared = provider.prepare(&message.content, &about, variant);
+                    assert!(prepared.is_ok(), "{platform:?} {text:?}");
+                }
+            }
+        }
+    }
+}
