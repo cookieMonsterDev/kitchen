@@ -2,7 +2,7 @@
 
 JSON logs on standard output, and the optional export of traces, metrics and logs with OpenTelemetry. The spans and metrics of an app itself are in the app.
 
-Part of the [packages](../../CONTRIBUTING.md#packages) of this repository: it is not published and has no releases of its own. The apps that use it are [`sous-files`](../../apps/sous-files) and [`sous-realtime`](../../apps/sous-realtime).
+Part of the [packages](../../CONTRIBUTING.md#packages) of this repository: it is not published and has no releases of its own. The apps that use it are [`sous-files`](../../apps/sous-files), [`sous-realtime`](../../apps/sous-realtime) and [`sous-push`](../../apps/sous-push).
 
 ## What is in it
 

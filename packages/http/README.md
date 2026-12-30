@@ -2,7 +2,7 @@
 
 What the apps share around HTTP and their process. Their servers, limits and error bodies are in the apps, because they differ on purpose.
 
-Part of the [packages](../../CONTRIBUTING.md#packages) of this repository: it is not published and has no releases of its own. The apps that use it are [`sous-files`](../../apps/sous-files) and [`sous-realtime`](../../apps/sous-realtime).
+Part of the [packages](../../CONTRIBUTING.md#packages) of this repository: it is not published and has no releases of its own. The apps that use it are [`sous-files`](../../apps/sous-files), [`sous-realtime`](../../apps/sous-realtime) and [`sous-push`](../../apps/sous-push).
 
 ## What is in it
 

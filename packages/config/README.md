@@ -2,7 +2,7 @@
 
 How the apps read their configuration from environment variables. The settings themselves are in the apps.
 
-Part of the [packages](../../CONTRIBUTING.md#packages) of this repository: it is not published and has no releases of its own. The apps that use it are [`sous-files`](../../apps/sous-files) and [`sous-realtime`](../../apps/sous-realtime).
+Part of the [packages](../../CONTRIBUTING.md#packages) of this repository: it is not published and has no releases of its own. The apps that use it are [`sous-files`](../../apps/sous-files), [`sous-realtime`](../../apps/sous-realtime) and [`sous-push`](../../apps/sous-push).
 
 ## What is in it
 
