@@ -74,8 +74,9 @@ use writer::Writer;
 pub use accept::{Accepted, NewMessage};
 pub use activities::{ActivityToken, AskedActivity};
 pub use alerts::{Alert, AlertRecord};
+pub use audience::{Audience, AudiencePreview};
 #[allow(unused_imports)]
-pub use audience::{Audience, Key as AudienceKey, Page as AudiencePage, PageOf};
+pub use audience::{Key as AudienceKey, Page as AudiencePage, PageOf};
 pub use chores::{Chore, ChoreGuard};
 pub use counters::{Counter, CounterAsk, LoadedCounters};
 pub use devices::{DeviceRecord, GoneDevice, GoneOutcome, Registered, Registration};
@@ -89,7 +90,10 @@ pub use messages::{
     DeliveryCursor, DeliveryRecord, MessageFilter, MessageSummary, Page, WhyRecord,
 };
 pub use record::{DueWait, Finished, NewWait, Partial, Recorded, Results};
+pub use segments::SegmentRecord;
 pub use stop::{Cancelled, Obsolete};
+#[allow(unused_imports)]
+pub use subscriptions::{SubscriptionCounts, SubscriptionRecord};
 pub use take::{Held, NextDue};
 pub use unreadable::Stuck;
 pub use users::{LoadedUsers, UserRow};

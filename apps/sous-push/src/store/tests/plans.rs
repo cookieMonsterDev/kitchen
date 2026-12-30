@@ -221,6 +221,10 @@ async fn fill(store: &Store) {
         "INSERT INTO event_batches (id, webhook, lane, due_at, event_count, body) \
          SELECT ID, 'main', 1, i, 1, '{}' FROM n",
         "INSERT INTO provider_alerts SELECT 'shop', 3, 's' || i, 'no_answer', 1, 1, 1 FROM n",
+        "INSERT INTO subscriptions (app, topic, user_id, device_id, created_at) \
+         SELECT CASE WHEN i % 2 = 0 THEN 'shop' ELSE 'blog' END, 'topic-' || (i % 5), 'u' || i, 'd', 1 FROM n",
+        "INSERT INTO segments (app, name, filter, updated_at) \
+         SELECT CASE WHEN i % 2 = 0 THEN 'shop' ELSE 'blog' END, 'seg-' || i, '{\"platform\":[\"ios\"]}', 1 FROM n",
     ] {
         insert(store, 10_000, rows).await;
     }

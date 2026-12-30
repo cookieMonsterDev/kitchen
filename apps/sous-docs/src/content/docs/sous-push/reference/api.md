@@ -666,11 +666,28 @@ These limits are [settings of an API key](../configuration/#api-keys), and are o
 
 ## Topics
 
-Manage topic subscriptions from the backend (`PUT`/`DELETE /v1/apps/{app}/topics/{topic}/users/{user}`, `GET /v1/apps/{app}/topics`, `GET /v1/apps/{app}/users/{user}/topics`) or from the app with a client token having the `topics` scope (`PUT`/`DELETE /v1/client/topics/{topic}`, `GET /v1/client/topics`).
+| Method and path | Permission / scope | Body / answer |
+| --- | --- | --- |
+| `POST /v1/apps/{app}/topics/{topic}/subscriptions` | `users:write` | `{ "add": [{ "user", "device"? }], "remove": [...] }` (at most 1,000 entries total). Answers `200 { "added", "removed" }` |
+| `GET /v1/apps/{app}/users/{user}/topics` | `users:read` | `200 { "topics": [{ "topic", "device"? }] }` |
+| `PUT /v1/apps/{app}/users/{user}/topics/{topic}` | `users:write` | Subscribes all devices of the user. `204` |
+| `DELETE /v1/apps/{app}/users/{user}/topics/{topic}` | `users:write` | Removes all subscriptions of the user for this topic. `204` |
+| `PUT /v1/client/topics/{topic}` | Client token `topics` | Subscribes the device in the token, or the whole user if no `device` claim is present. `204` |
+| `DELETE /v1/client/topics/{topic}` | Client token `topics` | Unsubscribes the device in the token, or the whole user. `204` |
+
+Topic names have 1 to 64 bytes without U+0000. See [Topics and segments](../../guides/topics-and-segments/).
 
 ## Segments and audiences
 
-Define reusable user/device filter segments (`PUT`/`GET`/`DELETE /v1/apps/{app}/segments/{name}`, `GET /v1/apps/{app}/segments`) and estimate audience size (`POST /v1/apps/{app}/audiences/count`).
+| Method and path | Permission | Body / answer |
+| --- | --- | --- |
+| `GET /v1/apps/{app}/segments` | `content:read` | `200 { "segments": [{ "name", "filter", "updated_at" }] }` |
+| `PUT /v1/apps/{app}/segments/{name}` | `content:write` | `{ "filter": ... }`. Answers `200 { "name", "filter", "updated_at" }` |
+| `GET /v1/apps/{app}/segments/{name}` | `content:read` | `200 { "name", "filter", "updated_at" }` or `404 not_found` |
+| `DELETE /v1/apps/{app}/segments/{name}` | `content:write` | `204` or `404 not_found` |
+| `POST /v1/apps/{app}/audiences/preview` | `content:read` | `"everyone"`, `{ "topic" }`, `{ "segment" }`, or `{ "filter" }`. Answers `200 { "devices", "users", "by_provider", "is_complete" }` |
+
+Segment names have 1 to 64 bytes without U+0000. Filters allow a nesting depth of at most 5 and at most 50 leaf conditions. `POST /audiences/preview` scans pages for up to 5 seconds and sets `is_complete` to `false` if the budget expires. See [Topics and segments](../../guides/topics-and-segments/).
 
 ## Campaigns
 
