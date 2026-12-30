@@ -13,6 +13,7 @@
 //! | --- | --- |
 //! | `--target` | `sous-push`, `gorush` or `gorush-grpc` |
 //! | `--server`, `--control` | Where the server and the control API of the simulator listen |
+//! | `--app bench` | The app in the configuration of sous-push |
 //! | `--provider apns` | `apns`, `fcm` or `web-push` |
 //! | `--devices 1000000` | How many devices there are. Each belongs to a user of its own |
 //! | `--connections 64` | Connections to the server, each with one request at a time |

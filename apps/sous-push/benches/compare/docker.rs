@@ -38,13 +38,12 @@ pub struct Volume {
 }
 
 impl Container {
-    /// `arguments` are those of `docker create`. The other containers of the network find this one by
-    /// its role.
+    /// `arguments` are those of `docker create`.
     pub fn create(role: &str, arguments: &[String]) -> anyhow::Result<Self> {
         let _guard = lock();
         let name = name(role);
         let labels = labels();
-        let mut all = vec!["create", "--name", &name, "--network-alias", role];
+        let mut all = vec!["create", "--name", &name];
         all.extend(labels.iter().map(String::as_str));
         all.extend(arguments.iter().map(String::as_str));
         let id = docker(&all)?;
@@ -68,6 +67,13 @@ impl Container {
     /// Lets it end by itself, so that its files are complete.
     pub fn stop(&self) -> anyhow::Result<()> {
         docker(&["stop", "-t", "60", &self.name]).map(drop)
+    }
+
+    /// Whether it still runs, and how it ended.
+    pub fn state(&self) -> String {
+        let format = "{{.State.Status}} (exit code {{.State.ExitCode}}, out of memory: {{.State.OOMKilled}})";
+        let state = docker(&["inspect", "--format", format, &self.name]);
+        state.unwrap_or_else(|error| error.to_string())
     }
 
     /// The last lines of its output.

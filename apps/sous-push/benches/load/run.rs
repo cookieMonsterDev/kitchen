@@ -38,8 +38,8 @@ const URGENT_CONNECTIONS: usize = 4;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 /// What has not arrived after so much time without any arrival is lost. Longer than the time after
-/// which the servers repeat a request.
-const PATIENCE: Duration = Duration::from_secs(45);
+/// which the servers repeat a request, which is up to 72 seconds after Firebase has asked to wait.
+const PATIENCE: Duration = Duration::from_secs(100);
 
 /// For the server to store the last results, which it does after the provider has answered.
 const SETTLE_TIME: Duration = Duration::from_secs(1);

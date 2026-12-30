@@ -28,11 +28,15 @@ const DOCKERFILE: &str = "apps/sous-push/Dockerfile";
 
 const CONTROL_PORT: u16 = 8081;
 
-/// So that a peak is measured and not hidden. It is far more than the target.
-const SERVER_MEMORY_MB: u64 = 512;
+/// So that a peak is measured and not hidden. It is far more than the target. With 512 MB, Gorush is
+/// killed when it gets single messages for FCM from many connections.
+const SERVER_MEMORY_MB: u64 = 2048;
 
 /// More than the number of connections.
 const OPEN_FILES: &str = "nofile=65536:65536";
+
+/// Where a search for the highest rate begins.
+const FIRST_RATE: u64 = 4 * TARGET_RATE;
 
 const START_PATIENCE: Duration = Duration::from_secs(60);
 
@@ -76,6 +80,9 @@ pub struct Runner {
     /// Databases with registered devices, by the image and kind of the server and the provider.
     prepared: BTreeMap<(String, Kind, Provider), Volume>,
     network: String,
+    /// Of the simulated accounts. Each start of the simulator writes new ones, except for the VAPID key,
+    /// because the devices of the web are registered with it.
+    keys: Volume,
     results: Results,
     has_failed_runs: bool,
 }
@@ -85,8 +92,6 @@ struct Started {
     server: Container,
     database: Option<Container>,
     simulator: Container,
-    /// The keys and the data. They go after the containers that use them.
-    _volumes: Vec<Volume>,
 }
 
 impl Runner {
@@ -149,6 +154,7 @@ impl Runner {
             image_ids,
             prepared: BTreeMap::new(),
             network: docker::create_network()?,
+            keys: Volume::create("keys")?,
             results,
             has_failed_runs: false,
         })
@@ -241,7 +247,7 @@ impl Runner {
         if scenario.load != Load::Highest {
             return self.run_once(server, scenario);
         }
-        limit::find(TARGET_RATE, |rate| {
+        limit::find(FIRST_RATE, |rate| {
             let run = self.run_once(server, &scenario.at_rate(rate))?;
             eprintln!("    {rate}: {}", run["deliveries"]["per_second"]);
             Ok(run)
@@ -278,7 +284,7 @@ impl Runner {
     /// The generator with these last arguments. The options of Docker come before the image.
     fn load(&self, server: &Server, arguments: Vec<String>) -> anyhow::Result<Container> {
         let (target, port) = server.target();
-        let mut all = self.options_of(Cpus::of(server).generator);
+        let mut all = self.options_of("load", Cpus::of(server).generator);
         all.extend(arguments);
         all.extend(strings(&[
             "--target",
@@ -301,13 +307,12 @@ impl Runner {
         data: Option<&Volume>,
     ) -> anyhow::Result<Started> {
         let cpus = Cpus::of(server);
-        let keys = Volume::create("keys")?;
-        let mut arguments = self.options_of(cpus.simulator);
+        let mut arguments = self.options_of("simulator", cpus.simulator);
         for name in PROVIDER_NAMES {
             arguments.extend(strings(&["--network-alias", name]));
         }
         arguments.extend(strings(&[
-            &format!("--volume={}:{KEYS_DIRECTORY}", keys.name),
+            &format!("--volume={}:{KEYS_DIRECTORY}", self.keys.name),
             &self.image_ids[SIMULATOR_IMAGE],
             "--credentials",
             KEYS_DIRECTORY,
@@ -326,7 +331,7 @@ impl Runner {
         let mut database = None;
         let mut settings = server.settings(scenario);
         if let Some(data) = data.filter(|_| server.has_postgres()) {
-            let mut arguments = self.options_of(cpus.database.unwrap_or_default());
+            let mut arguments = self.options_of("database", cpus.database.unwrap_or_default());
             arguments.extend(strings(&[
                 &format!("--volume={}:/var/lib/postgresql", data.name),
                 "--shm-size=256m",
@@ -344,12 +349,12 @@ impl Runner {
             database = Some(container);
         }
 
-        let mut arguments = self.options_of(cpus.server);
+        let mut arguments = self.options_of("server", cpus.server);
         let memory = format!("{SERVER_MEMORY_MB}m");
         arguments.extend(strings(&["--memory", &memory, "--memory-swap", &memory]));
         // It would run in the same cgroup.
         arguments.push("--no-healthcheck".to_owned());
-        arguments.push(format!("--volume={}:{KEYS_DIRECTORY}:ro", keys.name));
+        arguments.push(format!("--volume={}:{KEYS_DIRECTORY}:ro", self.keys.name));
         if let Some(data) = data.filter(|_| !server.has_postgres()) {
             arguments.push(format!("--volume={}:/data", data.name));
         }
@@ -363,14 +368,16 @@ impl Runner {
             server: container,
             database,
             simulator,
-            _volumes: vec![keys],
         })
     }
 
-    fn options_of(&self, cpus: &str) -> Vec<String> {
+    /// The other containers of the network find this one by its role.
+    fn options_of(&self, role: &str, cpus: &str) -> Vec<String> {
         strings(&[
             "--network",
             &self.network,
+            "--network-alias",
+            role,
             "--cpuset-cpus",
             cpus,
             "--ulimit",
@@ -392,6 +399,8 @@ impl Runner {
                 "prepare",
                 "--provider",
                 provider.name(),
+                "--connections",
+                "256",
             ]);
             let registered = self.load(server, arguments)?.run();
             registered.with_context(|| started.logs())?;
@@ -425,7 +434,8 @@ impl Started {
             Some(("simulator", &self.simulator)),
         ];
         let logs = containers.into_iter().flatten().map(|(role, container)| {
-            format!("the end of the log of the {role}:\n{}", container.logs())
+            let (state, log) = (container.state(), container.logs());
+            format!("the {role} is {state}, and its log ends with:\n{log}")
         });
         logs.collect::<Vec<_>>().join("\n")
     }

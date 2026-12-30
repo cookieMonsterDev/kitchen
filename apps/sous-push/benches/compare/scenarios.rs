@@ -8,6 +8,13 @@ const MANY: u64 = 500;
 /// The aim of sous-push for deliveries in a second.
 pub const TARGET_RATE: u64 = 10_000;
 
+/// Of the generator. Each has one request at a time. The servers answer a request after some
+/// milliseconds, so with 64 connections it could not send 10,000 in a second.
+const CONNECTIONS: u64 = 512;
+
+/// With more, Gorush needs more CPU time and memory for a message. sous-push needs less.
+const GORUSH_CONNECTIONS: u64 = 64;
+
 /// Apple allows this many concurrent requests on a connection.
 const APNS_STREAMS: u64 = 1000;
 
@@ -16,6 +23,9 @@ const OTHER_STREAMS: u64 = 100;
 
 /// Of the simulated providers for each answer, in milliseconds.
 const DELAY_MS: (u64, u64) = (20, 80);
+
+/// How long the provider asks to wait in [`Faults::Usual`].
+const THROTTLED_SECONDS: u64 = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Provider {
@@ -58,6 +68,7 @@ pub struct Scenario {
     pub name: &'static str,
     pub description: &'static str,
     pub provider: Provider,
+    pub connections: u64,
     /// In a request.
     pub messages: u64,
     /// Of a message.
@@ -79,6 +90,7 @@ impl Scenario {
             name: "single",
             description: "One message in a request, 10,000 each second",
             provider: Provider::Apns,
+            connections: CONNECTIONS,
             messages: 1,
             recipients: 1,
             load: Load::Rate(TARGET_RATE),
@@ -110,14 +122,34 @@ impl Scenario {
                 ..target.clone()
             },
             Self {
+                name: "single-fcm",
+                description: "The same with FCM",
+                provider: Provider::Fcm,
+                ..target.clone()
+            },
+            Self {
                 name: "many",
                 description: "One message to 500 users in a request, 10,000 deliveries each second",
                 recipients: MANY,
                 ..target.clone()
             },
             Self {
+                name: "many-fcm",
+                description: "The same with FCM",
+                provider: Provider::Fcm,
+                recipients: MANY,
+                ..target.clone()
+            },
+            Self {
                 name: "batch",
                 description: "100 messages in a request, 10,000 each second",
+                messages: 100,
+                ..target.clone()
+            },
+            Self {
+                name: "batch-fcm",
+                description: "The same with FCM",
+                provider: Provider::Fcm,
                 messages: 100,
                 ..target.clone()
             },
@@ -133,7 +165,7 @@ impl Scenario {
                 description: "As many normal messages as possible, and 20 urgent ones each second",
                 recipients: MANY,
                 load: Load::Full { window: 100_000 },
-                total: 2_000_000,
+                total: 4_000_000,
                 urgent_rate: 20,
                 ..target.clone()
             },
@@ -188,6 +220,23 @@ impl Scenario {
                 provider: Provider::Fcm,
                 total: 300_000,
                 warm_up: 30_000,
+                ..gorush.clone()
+            },
+            Self {
+                name: "gorush-apns-single-64",
+                description: "The same with APNs from 64 connections, with which Gorush does best",
+                connections: GORUSH_CONNECTIONS,
+                total: 300_000,
+                warm_up: 30_000,
+                ..gorush.clone()
+            },
+            Self {
+                name: "gorush-fcm-single-64",
+                description: "The same with FCM from 64 connections, with which Gorush does best",
+                provider: Provider::Fcm,
+                connections: GORUSH_CONNECTIONS,
+                total: 300_000,
+                warm_up: 30_000,
                 ..gorush
             },
         ];
@@ -203,6 +252,15 @@ impl Scenario {
         all
     }
 
+    /// The same with one of so many parts of the measured deliveries, in whole requests.
+    pub fn shortened(self, parts: u64) -> Self {
+        let of_request = self.messages * self.recipients;
+        Self {
+            total: (self.total / parts / of_request).max(1) * of_request,
+            ..self
+        }
+    }
+
     /// The same with a fixed rate.
     pub fn at_rate(&self, rate: u64) -> Self {
         Self {
@@ -216,6 +274,7 @@ impl Scenario {
     pub fn arguments(&self) -> Vec<String> {
         let mut arguments = vec![
             ("--provider", self.provider.name().to_owned()),
+            ("--connections", self.connections.to_string()),
             ("--messages", self.messages.to_string()),
             ("--recipients", self.recipients.to_string()),
             ("--total", self.total.to_string()),
@@ -287,7 +346,6 @@ impl Scenario {
         let throttled = json!({
             "service": "fcm",
             "matching": "any",
-            "times": 1000,
             "ending": refusal(
                 429, "RESOURCE_EXHAUSTED", "QUOTA_EXCEEDED", vec![json, ["retry-after", "2"]],
             ),
@@ -298,9 +356,13 @@ impl Scenario {
             behaviour["rules"] = json!(rules);
             behaviour
         };
+        // It ends after a time and not after a number of answers, because sous-push sends only one
+        // request until it knows that the provider works again.
+        let middle = self.total / rate / 2;
         vec![
             (0, with(vec![unavailable.clone()])),
-            (self.total / rate / 2, with(vec![throttled, unavailable])),
+            (middle, with(vec![throttled])),
+            (middle + THROTTLED_SECONDS, with(vec![unavailable])),
         ]
     }
 }
@@ -336,12 +398,26 @@ mod tests {
         assert_eq!(behaviours[1].0, 30);
         let first = &behaviours[1].1["rules"][0]["ending"]["answer"];
         assert_eq!(first["status"], 429);
+        assert_eq!(behaviours[2].0, 33);
+        assert_eq!(behaviours[2].1, behaviours[0].1);
         let others = all.iter().filter(|one| one.name != "errors");
         assert!(
             others
                 .into_iter()
                 .all(|one| one.later_behaviours().is_empty())
         );
+    }
+
+    #[test]
+    fn a_shorter_run_has_whole_requests() {
+        for scenario in Scenario::all(false) {
+            let deliveries = scenario.messages * scenario.recipients;
+            let (total, name) = (scenario.total, scenario.name);
+            let shorter = scenario.clone().shortened(3);
+            assert_eq!(shorter.total % deliveries, 0, "{name}");
+            assert!((total / 3 - deliveries..=total / 3).contains(&shorter.total));
+            assert_eq!(scenario.clone().shortened(1), scenario);
+        }
     }
 
     #[test]

@@ -12,8 +12,7 @@ use crate::{
     protobuf::Notification,
 };
 
-/// The app, the topic and the secret in the configuration that the comparison gives sous-push.
-pub const APP: &str = "bench";
+/// The topic and the secret in the configuration that the comparison gives sous-push.
 const TOPIC: &str = "com.example.shop";
 pub const API_KEY: &str = "bench-key";
 
@@ -64,6 +63,7 @@ pub struct Requests {
     target: Target,
     provider: Provider,
     server: String,
+    app: String,
     devices: u64,
     has_keys: bool,
     text: String,
@@ -76,6 +76,7 @@ impl Requests {
             target: options.target,
             provider: options.provider,
             server: options.server.clone(),
+            app: options.app.clone(),
             devices: options.devices,
             has_keys: options.has_keys,
             text: words.chars().cycle().take(TEXT_CHARACTERS).collect(),
@@ -111,7 +112,7 @@ impl Requests {
             let messages: Vec<_> = (0..batch.messages).map(message).collect();
             ("messages/batch", json!({ "messages": messages }))
         };
-        let request = self.request(&format!("/v1/apps/{APP}/{path}"));
+        let request = self.request(&format!("/v1/apps/{}/{path}", self.app));
         let mut request = request.header(header::AUTHORIZATION, format!("Bearer {API_KEY}"));
         if self.has_keys {
             let key = format!("{}-{}-{}", batch.group, batch.due_us, batch.number);
@@ -259,11 +260,12 @@ mod tests {
         assert_eq!(body(&many)["to"], users);
         assert_eq!(body(&many)["urgency"], "urgent");
 
+        let requests = self::requests("run --devices 10 --app other");
         let batch = requests.of(&Batch {
             messages: 2,
             ..BATCH
         });
-        assert_eq!(batch.uri(), "/v1/apps/bench/messages/batch");
+        assert_eq!(batch.uri(), "/v1/apps/other/messages/batch");
         let second = &body(&batch)["messages"][1];
         assert_eq!(second["to"], json!({ "user": "user-9" }));
         assert_eq!(second["data"]["bench"], "main.12.7");

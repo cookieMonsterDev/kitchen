@@ -12,6 +12,8 @@
 //! | `--servers sous-push,gorush` | By default `sous-push`, `sous-push-postgres`, `gorush` and `gorush-grpc`. `+NAME=value` after one adds an environment variable, and `sous-push@before` is the image `sous-push-bench:before` |
 //! | `--scenarios single,many` | Only these [scenarios](scenarios.rs) |
 //! | `--runs 5` | How often each server runs in each scenario |
+//! | `--shorten 3` | Each run sends only a third of the messages |
+//! | `--connections 512` | Connections of the generator to the server |
 //! | `--devices 1000000` | How many devices are registered |
 //! | `--output <directory>` | Where the results go, by default a new directory in `target/sous-push-benchmark` |
 //!

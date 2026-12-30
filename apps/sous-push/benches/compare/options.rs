@@ -26,6 +26,7 @@ impl Options {
         let arguments: Vec<_> = arguments.filter(|name| name != "--bench").collect();
         let is_quick = arguments.iter().any(|name| name == "--quick");
         let mut servers = DEFAULT_SERVERS.to_owned();
+        let mut shorten = 1;
         let mut options = Self {
             servers: Vec::new(),
             scenarios: Scenario::all(is_quick),
@@ -45,6 +46,13 @@ impl Options {
                 "--servers" => servers = value,
                 "--scenarios" => options.keep_scenarios(&value)?,
                 "--runs" => options.runs = number()? as usize,
+                "--shorten" => shorten = number()?,
+                "--connections" => {
+                    let connections = number()?;
+                    for scenario in &mut options.scenarios {
+                        scenario.connections = connections;
+                    }
+                }
                 "--devices" => options.devices = number()?,
                 // Cargo runs this in the directory of the app.
                 "--output" => options.output = Some(workspace.join(value)),
@@ -57,9 +65,11 @@ impl Options {
         options
             .scenarios
             .retain(|scenario| servers.iter().any(|server| server.can_run(scenario)));
-        if options.runs == 0 || options.scenarios.is_empty() {
+        if options.runs == 0 || shorten == 0 || options.scenarios.is_empty() {
             bail!("there is nothing to run");
         }
+        let scenarios = options.scenarios.into_iter();
+        options.scenarios = scenarios.map(|one| one.shortened(shorten)).collect();
         Ok(options)
     }
 
@@ -101,6 +111,9 @@ mod tests {
         let names: Vec<_> = options.scenarios.iter().map(|one| one.name).collect();
         assert_eq!(names, ["single", "errors"]);
         assert_eq!(options.output, Some("/workspace/new".into()));
+        let options = parse("--scenarios single --shorten 3 --connections 64").unwrap();
+        let scenario = &options.scenarios[0];
+        assert_eq!((scenario.total, scenario.connections), (200_000, 64));
         let options = parse("--servers gorush --runs 2").unwrap();
         assert!(options.scenarios.iter().all(|one| one.is_for_gorush));
         assert_eq!(options.runs, 2);
@@ -115,6 +128,7 @@ mod tests {
             "--servers other",
             "--servers gorush --scenarios single",
             "--runs 0",
+            "--shorten 0",
             "--runs",
         ] {
             assert!(parse(line).is_err(), "{line}");

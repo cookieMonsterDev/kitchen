@@ -18,7 +18,7 @@ use crate::{
     devices::{Provider, registration, user},
     options::Options,
     simulator::{MAX_SUBSCRIPTIONS, Simulator},
-    target::{API_KEY, APP},
+    target::API_KEY,
 };
 
 /// Where the browsers of a benchmark have subscribed.
@@ -69,7 +69,7 @@ async fn register(options: &Options, registrations: Vec<(u64, Value)>) -> anyhow
     let mut workers = JoinSet::new();
     for _ in 0..options.connections {
         let (registrations, next) = (Arc::clone(&registrations), Arc::clone(&next));
-        let server = options.server.clone();
+        let (server, app) = (options.server.clone(), options.app.clone());
         workers.spawn(async move {
             let mut client = Client::new(&server, Protocol::Http1);
             loop {
@@ -79,7 +79,7 @@ async fn register(options: &Options, registrations: Vec<(u64, Value)>) -> anyhow
                 };
                 let body = registration.to_string().into_bytes();
                 let user = user(*number);
-                let request = Request::put(format!("/v1/apps/{APP}/users/{user}/devices/phone"))
+                let request = Request::put(format!("/v1/apps/{app}/users/{user}/devices/phone"))
                     .header(header::HOST, &server)
                     .header(header::AUTHORIZATION, format!("Bearer {API_KEY}"))
                     .header(header::CONTENT_TYPE, "application/json")
