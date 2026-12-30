@@ -455,6 +455,8 @@ pub struct OfMessage {
     content: Box<str>,
     replace_id: Option<Box<str>>,
     traceparent: Option<Box<str>>,
+    #[serde(default)]
+    options: Option<Box<str>>,
 }
 
 /// `None` when the message is gone.
@@ -467,6 +469,11 @@ fn read_wait(
         return Ok(None);
     }
     let of_message: OfMessage = row::json(row, 5)?;
+    let options: Option<Options> = of_message
+        .options
+        .as_deref()
+        .map(|text| row::from_json(text, 5))
+        .transpose()?;
     let recipient = Recipient {
         user: user.clone(),
         device: (!device.is_empty()).then(|| device.clone()),
@@ -485,13 +492,14 @@ fn read_wait(
         story: Story::default(),
         traceparent: of_message.traceparent,
         campaign: None,
-        options: None,
+        options: options.map(Box::new),
         done: Positions::default(),
     };
     Ok(Some(DueWait {
         message: Arc::new(message),
         user: user.clone(),
         device: device.clone(),
+        provider: row::optional_number(row, 6)?,
         tries: row::number(row, 3)?,
         story: row::story(row, 4, *id),
     }))

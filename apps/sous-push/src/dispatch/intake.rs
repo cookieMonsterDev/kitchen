@@ -16,7 +16,7 @@ use super::{
 use crate::{
     locks,
     message::Message,
-    model::{AppName, Lane, Millis, NodeId},
+    model::{AppName, Lane, Millis, NodeId, ProviderKind},
     reason::Reason,
     store::Held,
     story::Story,
@@ -59,6 +59,8 @@ pub struct Item {
 pub struct Wait {
     pub user: Box<str>,
     pub device: Box<str>,
+    /// `Some` for a device-level wait (passed user rules 4–10); `None` for a whole-user wait.
+    pub provider: Option<ProviderKind>,
     pub tries: u32,
     pub story: Story,
 }

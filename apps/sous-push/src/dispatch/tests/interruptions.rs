@@ -638,6 +638,7 @@ async fn what_cannot_be_loaded_comes_back_once_a_minute_until_it_expires() {
         tables.open.get_mut(&waits.id).unwrap().due_at = None;
         let row = records::WaitingRow {
             lease: None,
+            provider: Some(ProviderKind::Apns),
             due_at: Time::now().millis,
             reason: Reason::SpeedLimit,
             tries: 1,
@@ -799,6 +800,7 @@ impl StoreNode {
         let dispatcher = Dispatcher::new(Parts {
             records: store.clone(),
             providers: Arc::new(Providers::fake(APP, vec![provider])),
+            rules: Arc::new(Rules::default()),
             connect: network.connect(),
             events: EventBuilder::default(),
             event_sender,

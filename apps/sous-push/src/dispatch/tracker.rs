@@ -92,6 +92,8 @@ struct Progress {
     ended: Vec<Ended>,
     /// Whether something of the message ended or waits already, in the table.
     is_partial: bool,
+    /// For a row from `waiting`: whether a replacement wait with the same key already deleted it.
+    wait_released: bool,
     is_given_back: bool,
     /// Set when the loader made a mistake: whether the story of the row tells that already.
     is_told: Option<bool>,
@@ -157,10 +159,20 @@ impl Tracked {
     }
 
     /// A delivery waits in the table from now on.
-    pub fn store_wait(&self, wait: NewWait, event: Option<Event>, notes: &mut Vec<Note>) {
+    pub fn store_wait(&self, mut wait: NewWait, event: Option<Event>, notes: &mut Vec<Note>) {
         let mut progress = self.lock();
         progress.open -= 1;
         progress.is_partial = true;
+        if let Some((_, row_device)) = &self.row {
+            if wait.device == *row_device {
+                wait.was_waiting = true;
+                progress.wait_released = true;
+            } else {
+                // Whole-user wait fanning out to a device wait: keep the user wait row leased
+                // until all devices of this user have settled in `conclude_if_over`.
+                wait.was_waiting = false;
+            }
+        }
         let portion = split(&mut progress, 1);
         let wait = self.note(What::Wait(wait, event), portion);
         self.inbox.add(&mut vec![wait]);
@@ -199,7 +211,7 @@ impl Tracked {
         progress.is_partial = true;
         let deliveries = std::mem::take(&mut progress.ended);
         let portion = split(progress, deliveries.len());
-        Some(self.partial(deliveries, false, portion))
+        Some(self.partial(deliveries, false, false, portion))
     }
 
     fn conclude_if_over(&self, progress: &mut Progress, notes: &mut Vec<Note>) {
@@ -210,12 +222,13 @@ impl Tracked {
         let deliveries = std::mem::take(&mut progress.ended);
         let portion = progress.portion.take();
         if self.row.is_some() {
-            // Without a result it waits again, and its row says so.
-            if !deliveries.is_empty() {
-                notes.push(self.partial(deliveries, false, portion));
+            // Without a replacement wait of the same key, delete the waiting row now (even when
+            // `deliveries` is empty because every fanned-out device became a device wait).
+            if !deliveries.is_empty() || !progress.wait_released {
+                notes.push(self.partial(deliveries, true, false, portion));
             }
         } else if progress.is_partial {
-            notes.push(self.partial(deliveries, true, portion));
+            notes.push(self.partial(deliveries, false, true, portion));
         } else {
             let ends = deliveries.iter().map(|ended| ended.finished_at);
             let finished = Finished {
@@ -230,13 +243,14 @@ impl Tracked {
     fn partial(
         &self,
         deliveries: Vec<Ended>,
+        were_waiting: bool,
         gives_up_lease: bool,
         portion: Option<Portion>,
     ) -> Note {
         let partial = Partial {
             message: Arc::clone(&self.message),
             deliveries,
-            were_waiting: self.row.is_some(),
+            were_waiting,
             gives_up_lease,
         };
         self.note(What::Partial(partial), portion)
@@ -359,6 +373,7 @@ mod tests {
         Some(Wait {
             user: "0".into(),
             device: "phone".into(),
+            provider: Some(crate::model::ProviderKind::Apns),
             tries: 1,
             story: Story::default(),
         })

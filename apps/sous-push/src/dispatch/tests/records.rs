@@ -13,11 +13,12 @@ use tokio::{sync::watch, time::timeout};
 use crate::{
     dispatch::{Records, clock::Time},
     message::{Address, Content, Device, Ended, Message, Recipient},
-    model::{Lane, MessageId, Millis, NodeId, ProviderKind, ReplaceId, Status},
+    model::{AppName, Lane, MessageId, Millis, NodeId, ProviderKind, ReplaceId, Status},
     reason::Reason,
     store::{
-        Alert, Asked, DueWait, GoneDevice, GoneOutcome, HandledBefore, Held, Lease, NewWait,
-        NextDue, Obsolete, Partial, Recorded, Results, StoreError, Stuck,
+        ActivityToken, Alert, Asked, AskedActivity, Counter, CounterAsk, DueWait, GoneDevice,
+        GoneOutcome, HandledBefore, Held, Lease, LoadedCounters, LoadedUsers, NewWait, NextDue,
+        Obsolete, Partial, Recorded, Results, StoreError, Stuck, UserRow,
     },
     story::{Entry, Story},
     testing::ended,
@@ -44,6 +45,9 @@ pub struct Tables {
     pub devices: BTreeMap<(Box<str>, Box<str>), Device>,
     /// When devices registered, if that matters.
     pub registered: BTreeMap<(Box<str>, Box<str>), Millis>,
+    pub users: BTreeMap<(AppName, Box<str>), UserRow>,
+    pub activities: Vec<ActivityToken>,
+    pub counters: BTreeMap<(AppName, Box<str>, Box<str>), Counter>,
     pub open: BTreeMap<MessageId, OpenMessage>,
     pub waiting: BTreeMap<Name, WaitingRow>,
     pub deliveries: BTreeMap<Name, Ended>,
@@ -91,6 +95,7 @@ pub struct OpenMessage {
 #[derive(Clone)]
 pub struct WaitingRow {
     pub lease: Option<NodeId>,
+    pub provider: Option<ProviderKind>,
     pub due_at: Millis,
     pub reason: Reason,
     pub tries: u32,
@@ -320,11 +325,14 @@ impl Tables {
 
     fn end_parts(&mut self, partial: &Partial) {
         let id = partial.message.id;
-        for ended in &partial.deliveries {
-            if partial.were_waiting {
-                let name = (id, ended.user.clone(), ended.device.clone());
+        if partial.were_waiting {
+            for recipient in &partial.message.recipients {
+                let device = recipient.device.clone().unwrap_or_default();
+                let name = (id, recipient.user.clone(), device);
                 assert!(self.waiting.remove(&name).is_some(), "{name:?} is no row");
             }
+        }
+        for ended in &partial.deliveries {
             self.end(id, ended);
         }
         if partial.gives_up_lease {
@@ -339,6 +347,7 @@ impl Tables {
         assert!(!self.deliveries.contains_key(&name), "{name:?} has ended");
         let row = WaitingRow {
             lease: None,
+            provider: wait.provider,
             due_at: wait.due_at,
             reason: wait.reason,
             tries: wait.tries,
@@ -435,6 +444,7 @@ impl Records for FakeRecords {
         &self,
         lane: Lane,
         asked: &[Asked<'_>],
+        with_locale: bool,
     ) -> Result<Vec<(u32, Device)>, StoreError> {
         let name = match lane {
             Lane::Urgent => "load urgent",
@@ -450,11 +460,82 @@ impl Records for FakeRecords {
                 let of_user = devices.take_while(|((user, _), _)| **user == *asked.user);
                 let asked = of_user
                     .filter(|((_, device), _)| asked.device.is_none_or(|asked| **device == *asked));
-                asked.map(move |(_, device)| (position, device.clone()))
+                asked.map(move |(_, device)| {
+                    let mut device = device.clone();
+                    if !with_locale {
+                        device.language = None;
+                        device.time_zone = None;
+                    }
+                    (position, device)
+                })
             });
             found.collect()
         };
         self.call(name, read).await
+    }
+
+    async fn load_users(
+        &self,
+        _lane: Lane,
+        asked: &[(&AppName, &str)],
+    ) -> Result<LoadedUsers, StoreError> {
+        let read = |tables: &mut Tables, _| {
+            let mut found = HashMap::new();
+            for &(app, user) in asked {
+                let key = (app.clone(), Box::from(user));
+                if let Some(row) = tables.users.get(&key) {
+                    found.insert(key, row.clone());
+                }
+            }
+            found
+        };
+        self.call("load_users", read).await
+    }
+
+    async fn load_activities(
+        &self,
+        _lane: Lane,
+        asked: &[AskedActivity<'_>],
+    ) -> Result<Vec<ActivityToken>, StoreError> {
+        let read = |tables: &mut Tables, _| {
+            tables
+                .activities
+                .iter()
+                .filter(|token| {
+                    asked.iter().any(|asked| {
+                        token.app == *asked.app
+                            && &*token.user == asked.user
+                            && asked.device.is_none_or(|device| &*token.device == device)
+                            && &*token.kind == asked.kind
+                            && &*token.name == asked.name
+                    })
+                })
+                .cloned()
+                .collect()
+        };
+        self.call("load_activities", read).await
+    }
+
+    async fn count_users(
+        &self,
+        _lane: Lane,
+        asks: &[CounterAsk],
+        now: Millis,
+    ) -> Result<LoadedCounters, StoreError> {
+        let update = |tables: &mut Tables, _| {
+            let mut found = HashMap::new();
+            for ask in asks {
+                let key = (ask.app.clone(), ask.user.clone(), ask.name.clone());
+                let current = tables.counters.get(&key).copied();
+                let next = Counter::after(current, ask.period_ms, ask.add, ask.source, now);
+                if ask.add > 0 {
+                    tables.counters.insert(key.clone(), next);
+                }
+                found.insert(key, next);
+            }
+            found
+        };
+        self.call("count_users", update).await
     }
 
     async fn handled_before(&self, ids: &[MessageId]) -> Result<HandledBefore, StoreError> {
@@ -535,9 +616,11 @@ impl Records for FakeRecords {
             }
             for partial in &results.partial {
                 let id = partial.message.id;
-                let mut rows = partial.deliveries.iter();
                 let is_held = if partial.were_waiting {
-                    rows.all(|ended| tables.holds_row(id, &ended.user, &ended.device, node))
+                    partial.message.recipients.iter().all(|recipient| {
+                        let device = recipient.device.as_deref().unwrap_or_default();
+                        tables.holds_row(id, &recipient.user, device, node)
+                    })
                 } else {
                     tables.holds(id, node)
                 };
@@ -635,16 +718,17 @@ impl Records for FakeRecords {
             let waits = due.into_iter().map(|(_, name)| {
                 let row = tables.waiting.get_mut(&name).expect("it is due");
                 row.lease = Some(node);
-                let (tries, story) = (row.tries, row.story.clone());
+                let (provider, tries, story) = (row.provider, row.tries, row.story.clone());
                 let (id, user, device) = name;
                 let recipient = Recipient {
                     user: user.clone(),
-                    device: Some(device.clone()),
+                    device: (!device.is_empty()).then(|| device.clone()),
                 };
                 DueWait {
                     message: Arc::new(tables.read(id, Some(vec![recipient]))),
                     user,
                     device,
+                    provider,
                     tries,
                     story,
                 }

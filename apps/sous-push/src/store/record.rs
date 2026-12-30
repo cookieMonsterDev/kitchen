@@ -105,6 +105,9 @@ pub struct DueWait {
     pub message: Arc<Message>,
     pub user: Box<str>,
     pub device: Box<str>,
+    /// `Some` when a specific device waited (it has already passed user rules 4–10); `None` when
+    /// the whole user waited (or the device was unreadable).
+    pub provider: Option<ProviderKind>,
     /// The tries so far.
     pub tries: u32,
     pub story: Story,

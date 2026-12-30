@@ -25,6 +25,7 @@ use crate::{
     outage::OutageLog,
     providers::Providers,
     reason::Reason,
+    rules::Rules,
     store::{MessageFilter, MessageSummary, NewMessage, Page, Store, testing::TestDatabase},
     telemetry::{Metrics, Telemetry},
     testing::APP,
@@ -70,6 +71,7 @@ fn node(store: Store, config: &Config) -> Node {
     let dispatcher = Dispatcher::new(Parts {
         records: store.clone(),
         providers: Arc::clone(&providers),
+        rules: Arc::new(Rules::new(&config.apps)),
         connect: Box::new(|_, _| TargetHandle::default()),
         events: EventBuilder::new(&config.apps, &config.webhooks),
         event_sender: handoff().0,

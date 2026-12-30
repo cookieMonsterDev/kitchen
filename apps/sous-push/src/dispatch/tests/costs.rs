@@ -111,6 +111,7 @@ fn cost(messages: Vec<Message>) -> AllocationInfo {
     let dispatcher = Dispatcher::new(Parts {
         records: records.clone(),
         providers: Arc::new(Providers::fake(APP, vec![Arc::new(provider)])),
+        rules: Arc::new(Rules::default()),
         connect: Box::new(|work, _| {
             tokio::spawn(accept_all(work));
             TargetHandle::default()

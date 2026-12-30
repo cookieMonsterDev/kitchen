@@ -286,7 +286,7 @@ async fn steps(count: usize, events: &EventFilter) -> Vec<Vec<String>> {
         count
     ];
     let load = async {
-        store.load(Lane::Direct, &asked).await.unwrap();
+        store.load(Lane::Direct, &asked, false).await.unwrap();
         store.handled_before(&ids).await.unwrap();
         store.replace_older(&messages).await.unwrap();
     };

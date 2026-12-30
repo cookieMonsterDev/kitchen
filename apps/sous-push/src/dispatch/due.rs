@@ -164,6 +164,7 @@ impl<R: Records> Dispatcher<R> {
                 wait: Some(Wait {
                     user: wait.user,
                     device: wait.device,
+                    provider: wait.provider,
                     tries: wait.tries,
                     story: wait.story,
                 }),

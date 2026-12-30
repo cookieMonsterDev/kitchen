@@ -45,10 +45,12 @@ use crate::{
     outage::OutageLog,
     providers::{Provider, Providers, TargetKey},
     reason::Reason,
+    rules::Rules,
     shutdown::Shutdown,
     store::{
-        Alert, Asked, DueWait, GoneDevice, GoneOutcome, HandledBefore, Held, Lease, NextDue,
-        Obsolete, Recorded, Results, Store, StoreError, Stuck,
+        ActivityToken, Alert, Asked, AskedActivity, CounterAsk, DueWait, GoneDevice, GoneOutcome,
+        HandledBefore, Held, Lease, LoadedCounters, LoadedUsers, NextDue, Obsolete, Recorded,
+        Results, Store, StoreError, Stuck,
     },
     telemetry::{Buffer, Metrics},
     transport::{ConnectionState, Target, TargetHandle},
@@ -76,7 +78,27 @@ pub trait Records: Clone + Send + Sync + 'static {
         &self,
         lane: Lane,
         asked: &[Asked<'_>],
+        with_locale: bool,
     ) -> impl Future<Output = Result<Vec<(u32, Device)>, StoreError>> + Send;
+
+    fn load_users(
+        &self,
+        lane: Lane,
+        asked: &[(&AppName, &str)],
+    ) -> impl Future<Output = Result<LoadedUsers, StoreError>> + Send;
+
+    fn load_activities(
+        &self,
+        lane: Lane,
+        asked: &[AskedActivity<'_>],
+    ) -> impl Future<Output = Result<Vec<ActivityToken>, StoreError>> + Send;
+
+    fn count_users(
+        &self,
+        lane: Lane,
+        asks: &[CounterAsk],
+        now: Millis,
+    ) -> impl Future<Output = Result<LoadedCounters, StoreError>> + Send;
 
     fn handled_before(
         &self,
@@ -147,8 +169,34 @@ impl Records for Store {
         &self,
         lane: Lane,
         asked: &[Asked<'_>],
+        with_locale: bool,
     ) -> Result<Vec<(u32, Device)>, StoreError> {
-        self.load(lane, asked).await
+        self.load(lane, asked, with_locale).await
+    }
+
+    async fn load_users(
+        &self,
+        lane: Lane,
+        asked: &[(&AppName, &str)],
+    ) -> Result<LoadedUsers, StoreError> {
+        self.load_users(lane, asked).await
+    }
+
+    async fn load_activities(
+        &self,
+        lane: Lane,
+        asked: &[AskedActivity<'_>],
+    ) -> Result<Vec<ActivityToken>, StoreError> {
+        self.load_activities(lane, asked).await
+    }
+
+    async fn count_users(
+        &self,
+        lane: Lane,
+        asks: &[CounterAsk],
+        now: Millis,
+    ) -> Result<LoadedCounters, StoreError> {
+        self.count_users(lane, asks, now).await
     }
 
     async fn handled_before(&self, ids: &[MessageId]) -> Result<HandledBefore, StoreError> {
@@ -214,6 +262,7 @@ pub type Connect = Box<dyn Fn(Arc<TargetWork>, Target) -> TargetHandle + Send + 
 pub struct Parts<R = Store> {
     pub records: R,
     pub providers: Arc<Providers>,
+    pub rules: Arc<Rules>,
     pub connect: Connect,
     /// For `message.delayed`. The store adds the events of messages that end.
     pub events: EventBuilder,
@@ -242,6 +291,7 @@ pub struct Dispatcher<R = Store> {
 struct Hub {
     lease: Lease,
     providers: Arc<Providers>,
+    rules: Arc<Rules>,
     is_stopping: AtomicBool,
     /// Memory for deliveries, from the loader until their results are stored.
     places: Arc<Budget>,
@@ -307,6 +357,7 @@ impl<R: Records> Dispatcher<R> {
         let hub = Arc::new(Hub {
             lease: parts.records.lease().clone(),
             providers: parts.providers,
+            rules: parts.rules,
             is_stopping: AtomicBool::new(false),
             places: Budget::new(PLACES),
             inbox: Arc::default(),

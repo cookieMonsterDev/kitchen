@@ -104,21 +104,31 @@ pub const FIND_KEYS: Sql = Sql {
         JOIN idempotency_keys k ON k.key_hash = ANY(ARRAY[decode(r.x, 'hex')])",
 };
 
-/// `$1`: `[[app, user, device or null], ...]`. The answer is one text, because rows cost three times as
-/// much: `[[position in $1, device_id, platform, provider, address, details, removed_at,
-/// removed_reason], ...]`. PostgreSQL answers `NULL` when there is none. SQLite would fail for all of
-/// them when the details of one are not JSON.
+/// `$1`: `[[app, user, device or null], ...]`, `$2`: `1` to include `language` and `time_zone`,
+/// `0` to return `NULL` for them so plain messages stay as cheap as Phase 1. The answer is one text,
+/// because rows cost three times as much: `[[position in $1, device_id, platform, provider, address,
+/// details, removed_at, removed_reason, language, time_zone, registered_at, is_confirmed], ...]`.
+/// PostgreSQL answers `NULL` when there is none. SQLite would fail for all of them when the details
+/// of one are not JSON.
 pub const LOAD: Sql = Sql {
     sqlite: "
         SELECT json_group_array(json_array(r.key, d.device_id, d.platform, d.provider, d.address,
             json(CASE WHEN json_valid(d.details) THEN d.details WHEN d.details IS NOT NULL THEN '{}' END),
-            d.removed_at, d.removed_reason))
+            d.removed_at, d.removed_reason,
+            CASE WHEN $2 = 1 THEN d.language END,
+            CASE WHEN $2 = 1 THEN d.time_zone END,
+            d.registered_at,
+            CASE WHEN d.confirm_hash IS NULL THEN 1 ELSE 0 END))
         FROM jsonb_each($1) r
         CROSS JOIN devices d ON d.app = r.value->>0 AND d.user_id = r.value->>1
         WHERE r.value->>2 IS NULL OR d.device_id = r.value->>2",
     postgres: "
         SELECT json_agg(json_build_array(r.i - 1, d.device_id, d.platform, d.provider, d.address,
-            d.details, d.removed_at, d.removed_reason))::text
+            d.details, d.removed_at, d.removed_reason,
+            CASE WHEN $2::int = 1 THEN d.language END,
+            CASE WHEN $2::int = 1 THEN d.time_zone END,
+            d.registered_at,
+            CASE WHEN d.confirm_hash IS NULL THEN 1 ELSE 0 END))::text
         FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY r(v, i)
         JOIN devices d ON d.app = ANY(ARRAY[r.v->>0]) AND d.user_id = r.v->>1
         WHERE r.v->>2 IS NULL OR d.device_id = r.v->>2",
@@ -325,9 +335,10 @@ macro_rules! take_messages {
 pub const TAKE_URGENT_MESSAGES: Sql = take_messages!(0);
 pub const TAKE_DIRECT_MESSAGES: Sql = take_messages!(1);
 
-/// `$1`: the lease of this node, `$2`: now, `$3`: the limit. The last column is `[app, category,
-/// urgency, expires_at, content, replace_id, traceparent]` of the message. The content is a text there,
-/// so that one that is not JSON fails no other row.
+/// `$1`: the lease of this node, `$2`: now, `$3`: the limit. Column 5 is `[app, category, urgency,
+/// expires_at, content, replace_id, traceparent, options]` of the message (content as text so that
+/// one that is not JSON fails no other row), and column 6 is `provider` (`NULL` for a whole-user
+/// wait).
 macro_rules! take_waiting {
     ($lane:literal) => {
         Sql {
@@ -342,8 +353,9 @@ macro_rules! take_waiting {
             AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND lease_until > 0)
         RETURNING lower(hex(message_id)), user_id, device_id, tries, story,
             (SELECT json_array(o.app, o.category, o.urgency, o.expires_at, o.content,
-                lower(hex(o.replace_id)), o.traceparent)
-            FROM open_messages o WHERE o.id = waiting.message_id)"
+                lower(hex(o.replace_id)), o.traceparent, o.options)
+            FROM open_messages o WHERE o.id = waiting.message_id),
+            provider"
             ),
             postgres: concat!(
                 "
@@ -356,8 +368,9 @@ macro_rules! take_waiting {
             AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND lease_until > 0 FOR KEY SHARE)
         RETURNING encode(message_id, 'hex'), user_id, device_id, tries, story,
             (SELECT json_build_array(o.app, o.category, o.urgency, o.expires_at, o.content,
-                encode(o.replace_id, 'hex'), o.traceparent)::text
-            FROM open_messages o WHERE o.id = waiting.message_id)"
+                encode(o.replace_id, 'hex'), o.traceparent, o.options)::text
+            FROM open_messages o WHERE o.id = waiting.message_id),
+            provider"
             ),
         }
     };

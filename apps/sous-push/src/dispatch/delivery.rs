@@ -10,7 +10,7 @@ use super::{
 use crate::{
     decision::{End, MessageFacts, Verdict, decide_message, decide_wait, is_from_provider},
     message::{Device, Ended, Message},
-    model::{Lane, Millis, NodeId, Status, millis},
+    model::{Lane, Millis, NodeId, ReplaceId, Status, millis},
     providers::Prepared,
     reason::{Reason, StoredReason},
     store::NewWait,
@@ -31,6 +31,8 @@ pub struct Delivery {
     pub(super) tracked: Arc<Tracked>,
     pub(super) device: Device,
     pub(super) prepared: Arc<Prepared>,
+    /// Pending clear-everywhere IDs for this user, or `None` when empty (zero allocation).
+    pub(super) clears: Option<Arc<[ReplaceId]>>,
     pub(super) history: History,
     /// When it came to the outbox.
     pub(super) queued_at: Time,
@@ -70,6 +72,7 @@ pub fn facts_of(message: &Message, is_app_known: bool) -> MessageFacts {
     MessageFacts {
         is_app_known,
         lane: message.lane,
+        urgency: message.urgency,
         due_at: message.due_at(),
         expires_at: message.expires_at,
         was_tried: false,

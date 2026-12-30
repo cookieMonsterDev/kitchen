@@ -1,8 +1,9 @@
 //! Rules that hold in every world. A failed test shows the seed of its world, and `SEED` repeats it.
 //! `WORLDS` changes the number of worlds.
 
-use std::env;
+use std::{collections::BTreeMap, env, num::NonZeroU32};
 
+use jiff::{civil::Time as CivilTime, tz::TimeZone};
 use serde_json::Value;
 use tokio::runtime::Builder;
 
@@ -11,10 +12,15 @@ use super::{
     *,
 };
 use crate::{
+    config::{
+        CategoryConfig, ClearEverywhereConfig, GroupingConfig, LimitConfig, LimitPeriod,
+        OnlyWhenNeededConfig, QuietAction, QuietHoursConfig, TrackingConfig,
+    },
     decision::{End, Verdict, is_registered},
     dispatch::{Assumption, Records, delivery::SILENT_DELAY},
     message::Recipient,
     model::{Millis, ReplaceId},
+    rules::{AppRules, Rules},
     story::{Entry, Story},
 };
 
@@ -123,12 +129,76 @@ fn random_reply() -> Reply {
     .unwrap()
 }
 
+fn random_rules() -> Rules {
+    let mut app = AppRules::default();
+    if is_one_of(3) {
+        let zone =
+            fastrand::choice(["UTC", "Europe/Berlin", "America/New_York", "Asia/Tokyo"]).unwrap();
+        app.time_zone = TimeZone::get(zone).unwrap();
+    }
+    if is_one_of(3) {
+        app.categories.insert(
+            "orders".into(),
+            CategoryConfig {
+                name: Some("Orders".into()),
+                is_required: is_one_of(2),
+                default_on: true,
+            },
+        );
+    }
+    if is_one_of(4) {
+        app.quiet_hours = Some(QuietHoursConfig {
+            from: CivilTime::constant(22, 0, 0, 0),
+            to: CivilTime::constant(7, 0, 0, 0),
+            then: if is_one_of(2) {
+                QuietAction::Postpone
+            } else {
+                QuietAction::Drop
+            },
+            categories: None,
+        });
+    }
+    if is_one_of(4) {
+        app.limits.push(LimitConfig {
+            name: "hourly".into(),
+            category: None,
+            messages: NonZeroU32::new(5).unwrap(),
+            per: LimitPeriod::Hour,
+        });
+    }
+    if is_one_of(4) {
+        app.grouping = Some(GroupingConfig {
+            window: Duration::from_secs(30),
+            text: BTreeMap::from([("en".into(), "{{ count }} updates".into())]),
+        });
+    }
+    if is_one_of(4) {
+        app.only_when_needed = Some(OnlyWhenNeededConfig {
+            wait: Duration::from_secs(5),
+            online_for: Duration::from_secs(60),
+            realtime_secrets: None,
+        });
+    }
+    if is_one_of(4) {
+        app.clear_everywhere = Some(ClearEverywhereConfig {
+            silent_updates: is_one_of(2),
+        });
+    }
+    if is_one_of(4) {
+        app.tracking = Some(TrackingConfig {
+            key: Arc::from([0u8; 32]),
+        });
+    }
+    Rules::default().with_app(APP, app)
+}
+
 fn random_setup() -> Setup {
     Setup {
         streams: fastrand::usize(1..100),
         latency: random_wait(MAX_LATENCY),
         limit: is_one_of(3).then(|| fastrand::u32(60..6_000)),
         has_push_services: !is_one_of(4),
+        rules: random_rules(),
         ..Setup::default()
     }
 }

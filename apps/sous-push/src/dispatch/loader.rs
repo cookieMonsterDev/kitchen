@@ -8,7 +8,7 @@ use std::{
     ops::Range,
     panic::AssertUnwindSafe,
     slice,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, LazyLock, Mutex, Weak},
     time::Duration,
     vec,
 };
@@ -34,17 +34,20 @@ use super::{
 };
 use crate::{
     decision::{
-        DeviceFacts, End, MessageFacts, TargetState, UserFacts, Verdict, decide_device,
-        decide_message, decide_user, is_registered,
+        DeviceFacts, End, MessageFacts, TargetState, Verdict, decide_device, decide_message,
+        decide_user, is_registered,
     },
     locks::lock,
     message::{Device, Ended, Message, Recipient},
-    model::{Lane, MessageId, Millis, NodeId, ProviderKind, Status},
+    model::{AppName, Lane, MessageId, Millis, NodeId, ProviderKind, Status},
     providers::{About, Prepared, Provider, TargetKey, Variant},
     reason::{Reason, Refusal},
-    store::{Asked, HandledBefore, NewWait, Obsolete, StoreError},
+    rules::{AppRules, Needs, UserCounters},
+    store::{Asked, HandledBefore, NewWait, Obsolete, StoreError, UserRow},
     story::Entry,
 };
+
+static EMPTY_COUNTERS: LazyLock<UserCounters> = LazyLock::new(UserCounters::new);
 
 /// The recipients of one read.
 pub const MAX_RECIPIENTS: usize = 1_000;
@@ -65,6 +68,10 @@ const ROOM_WAIT: Duration = Duration::from_secs(5);
 pub struct Look<'a> {
     message: &'a Message,
     facts: MessageFacts,
+    rules: &'a AppRules,
+    /// True when re-evaluating a device-level wait (`waiting.provider` is set), which has already
+    /// passed user rules 4–10.
+    passed_user_rules: bool,
     /// Those of the app.
     providers: &'a [Arc<dyn Provider>],
     prepared: Vec<(ProviderKind, Variant, Result<Arc<Prepared>, Refusal>)>,
@@ -86,10 +93,17 @@ pub struct Way<'a> {
 
 impl<'a> Look<'a> {
     /// `providers` is `None` for an app that is not in the configuration any more.
-    pub fn new(message: &'a Message, providers: Option<&'a [Arc<dyn Provider>]>) -> Self {
+    pub fn new(
+        message: &'a Message,
+        providers: Option<&'a [Arc<dyn Provider>]>,
+        rules: &'a AppRules,
+        passed_user_rules: bool,
+    ) -> Self {
         Self {
             facts: facts_of(message, providers.is_some()),
             message,
+            rules,
+            passed_user_rules,
             providers: providers.unwrap_or_default(),
             prepared: Vec::new(),
         }
@@ -97,20 +111,28 @@ impl<'a> Look<'a> {
 
     /// Adds the verdict about a recipient with these devices to `decided`, or one for each device that
     /// it can reach. `state_of` tells about the target of a device.
+    #[allow(clippy::too_many_arguments)]
     pub fn decide(
         &mut self,
         recipient: &Recipient,
         devices: &mut Vec<Device>,
+        user_row: Option<&UserRow>,
+        counters: &UserCounters,
         now: Millis,
         mut state_of: impl FnMut(&Way<'a>, &Device, &MessageFacts) -> TargetState,
         decided: &mut Vec<Decided<'a>>,
     ) {
         let mut verdict = decide_message(&self.facts, now);
         if verdict == Verdict::Send {
-            let user = UserFacts {
+            let user = self.rules.facts(
+                self.message,
                 devices,
-                asked_device: recipient.device.as_deref(),
-            };
+                recipient.device.as_deref(),
+                user_row,
+                counters,
+                self.passed_user_rules,
+                now,
+            );
             verdict = decide_user(&self.facts, &user, now);
         }
         if verdict == Verdict::Send {
@@ -150,6 +172,9 @@ impl<'a> Look<'a> {
         let facts = DeviceFacts {
             device: &device,
             is_configured: provider.is_some(),
+            is_supported: true,
+            activity_unknown: false,
+            encryption_problem: None,
             refusal: refusal.as_ref(),
         };
         let verdict = decide_device(&self.facts, &facts, &state.unwrap_or_default(), now);
@@ -207,8 +232,9 @@ impl Devices {
         records: &R,
         lane: Lane,
         asked: &[Asked<'_>],
+        with_locale: bool,
     ) -> Result<Self, StoreError> {
-        let mut devices = records.load(lane, asked).await?;
+        let mut devices = records.load(lane, asked, with_locale).await?;
         if !devices.is_sorted_by_key(|(position, _)| *position) {
             devices.sort_by_key(|(position, _)| *position);
         }
@@ -279,9 +305,15 @@ struct Reader<'a> {
     node: NodeId,
     stop: &'a CancellationToken,
     asked: Vec<Asked<'a>>,
+    /// Extra reads needed by each non-plain item's recipient range. Empty for plain batches.
+    item_needs: Vec<(Range<usize>, Needs)>,
     /// The recipients of one read. It changes with the number of their devices.
     size: &'a mut usize,
     devices: Devices,
+    /// Rows from `users` for the current chunk, empty when no message in the chunk needs them.
+    users: HashMap<(AppName, Box<str>), UserRow>,
+    /// Counters for the current chunk, empty when no message in the chunk needs them.
+    counters: HashMap<(AppName, Box<str>), UserCounters>,
     /// Those of the current recipient.
     of_recipient: Vec<Device>,
     /// The positions of the recipients of the last read.
@@ -297,6 +329,33 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    /// Extra reads needed for recipients in `range`.
+    fn needs_for(&self, range: &Range<usize>) -> Needs {
+        let mut needs = Needs::default();
+        for (item_range, item_needs) in &self.item_needs {
+            if item_range.start < range.end && range.start < item_range.end {
+                needs.merge(*item_needs);
+            }
+        }
+        needs
+    }
+
+    fn user_row(&self, app: &AppName, user: &str) -> Option<&UserRow> {
+        if self.users.is_empty() {
+            return None;
+        }
+        self.users.get(&(app.clone(), Box::from(user)))
+    }
+
+    fn user_counters(&self, app: &AppName, user: &str) -> &UserCounters {
+        if self.counters.is_empty() {
+            return &EMPTY_COUNTERS;
+        }
+        self.counters
+            .get(&(app.clone(), Box::from(user)))
+            .unwrap_or(&EMPTY_COUNTERS)
+    }
+
     /// Goes on with the recipient at this position.
     fn skip_to(&mut self, position: usize) {
         self.next = position;
@@ -459,21 +518,40 @@ impl<R: Records> Dispatcher<R> {
         size: &mut usize,
         stop: &CancellationToken,
     ) -> usize {
-        let asked = batch.iter().flat_map(|item| {
-            let recipients = item.message.recipients.iter();
-            recipients.map(|recipient| Asked {
-                app: &item.message.app,
-                user: &recipient.user,
-                device: recipient.device.as_deref(),
-            })
-        });
+        let mut asked = Vec::new();
+        let mut item_needs = Vec::new();
+        for item in batch {
+            let start = asked.len();
+            for recipient in &item.message.recipients {
+                asked.push(Asked {
+                    app: &item.message.app,
+                    user: &recipient.user,
+                    device: recipient.device.as_deref(),
+                });
+            }
+            let mut needs = self.hub.rules.needs(&item.message);
+            // A device-level wait already passed user rules 4–10 and does not count again.
+            if item
+                .wait
+                .as_ref()
+                .is_some_and(|wait| wait.provider.is_some())
+            {
+                needs.counters = false;
+            }
+            if needs.any() {
+                item_needs.push((start..asked.len(), needs));
+            }
+        }
         let mut reader = Reader {
             lane,
             node,
             stop,
-            asked: asked.collect(),
+            asked,
+            item_needs,
             size,
             devices: Devices::default(),
+            users: HashMap::new(),
+            counters: HashMap::new(),
             of_recipient: Vec::new(),
             read: 0..0,
             next: 0,
@@ -548,7 +626,16 @@ impl<R: Records> Dispatcher<R> {
         if reader.looks_back_alone {
             self.look_back(slice::from_ref(item), reader).await?;
         }
-        let mut look = Look::new(message, hub.providers_of(&message.app));
+        let passed_user_rules = item
+            .wait
+            .as_ref()
+            .is_some_and(|wait| wait.provider.is_some());
+        let mut look = Look::new(
+            message,
+            hub.providers_of(&message.app),
+            hub.rules.of(&message.app),
+            passed_user_rules,
+        );
         let queue = self.intake.queue(message.lane);
         let loaded_late = queue.reason_since(&message.app, item.due_at);
         let mut history = item.history(loaded_late);
@@ -594,10 +681,12 @@ impl<R: Records> Dispatcher<R> {
             tracked.add(decided.len());
             for decided in decided.drain(..) {
                 let is_replaced = reader.is_replaced(item, recipient, decided.device.as_ref());
+                let user_row = reader.user_row(&message.app, &recipient.user);
                 self.put(
                     decided,
                     is_replaced,
                     recipient,
+                    user_row,
                     history.clone(),
                     tracked,
                     ready,
@@ -621,9 +710,18 @@ impl<R: Records> Dispatcher<R> {
         let state_of = |way: &Way<'_>, device: &Device, facts: &MessageFacts| {
             ready.state_of(&self.targets, way, device, facts)
         };
+        let key = (!reader.users.is_empty() || !reader.counters.is_empty())
+            .then(|| (item.message.app.clone(), recipient.user.clone()));
+        let user_row = key.as_ref().and_then(|key| reader.users.get(key));
+        let counters = key
+            .as_ref()
+            .and_then(|key| reader.counters.get(key))
+            .unwrap_or(&EMPTY_COUNTERS);
         let devices = &mut reader.of_recipient;
         let decide = || {
-            look.decide(recipient, devices, now, state_of, decided);
+            look.decide(
+                recipient, devices, user_row, counters, now, state_of, decided,
+            );
             Ok(())
         };
         if guarded(item.message.id, decide).is_err() {
@@ -637,11 +735,13 @@ impl<R: Records> Dispatcher<R> {
     }
 
     /// Ends a delivery, stores it until later, or puts it into the outbox of its target.
+    #[allow(clippy::too_many_arguments)]
     fn put(
         &self,
         decided: Decided<'_>,
         is_replaced: bool,
         recipient: &Recipient,
+        user_row: Option<&UserRow>,
         history: History,
         tracked: &Arc<Tracked>,
         ready: &mut Ready,
@@ -661,14 +761,24 @@ impl<R: Records> Dispatcher<R> {
             let ended = end_of(history, recipient, device, end, now);
             return tracked.end(ended, &mut ready.notes);
         }
-        let device = device.expect(WITHOUT_DEVICE);
+        let Some(device) = device else {
+            let Verdict::Wait { until, reason } = verdict else {
+                unreachable!("only a wait or an end can be about a whole user");
+            };
+            if let Some(campaign) = tracked.message.campaign {
+                crate::campaigns::postponed::postpone(campaign, &recipient.user, until, reason);
+            }
+            return store_user_wait(tracked, recipient, history, until, reason, ready);
+        };
         let Some(way) = way else {
             return store_unreadable_wait(tracked, device, history, verdict, ready);
         };
+        let clears = crate::clears::of(user_row);
         let delivery = Delivery {
             tracked: Arc::clone(tracked),
             device,
             prepared: way.prepared,
+            clears: (!clears.is_empty()).then(|| Arc::from(clears)),
             history,
             queued_at: now,
             sent_at: None,
@@ -679,8 +789,9 @@ impl<R: Records> Dispatcher<R> {
         ready.follow(&self.hub, verdict, &way.target, delivery);
     }
 
-    /// Reads the devices of the next recipients. When that can never succeed, it reads fewer and fewer,
-    /// until only the recipient is left that is the cause.
+    /// Reads the devices of the next recipients, plus optional per-user tables only when a message
+    /// in the chunk needs them. When a read can never succeed, it reads fewer and fewer until only
+    /// the recipient that is the cause is left.
     async fn read_more(
         &self,
         reader: &mut Reader<'_>,
@@ -690,11 +801,20 @@ impl<R: Records> Dispatcher<R> {
         ready.hand_over(&self.hub);
         let begin = reader.read.end;
         let mut count = (reader.asked.len() - begin).min(*reader.size);
-        let devices = loop {
-            let asked = &reader.asked[begin..begin + count];
-            let read = || Devices::read(&self.records, reader.lane, asked);
+        let (devices, chunk_needs) = loop {
+            let range = begin..begin + count;
+            let chunk_needs = reader.needs_for(&range);
+            let asked = &reader.asked[range];
+            let read = || {
+                Devices::read(
+                    &self.records,
+                    reader.lane,
+                    asked,
+                    chunk_needs.zone_and_language,
+                )
+            };
             match self.insist(reader.node, reader.stop, read).await {
-                Ok(devices) => break devices,
+                Ok(devices) => break (devices, chunk_needs),
                 Err(Unanswered::Hopeless) if count > 1 => count /= 2,
                 Err(unanswered) => {
                     // The next ones can have the same problem.
@@ -703,7 +823,30 @@ impl<R: Records> Dispatcher<R> {
                 }
             }
         };
-        reader.read = begin..begin + count;
+        let range = begin..begin + count;
+        if chunk_needs.users {
+            let asked = &reader.asked[range.clone()];
+            let mut users: Vec<(&AppName, &str)> =
+                asked.iter().map(|asked| (asked.app, asked.user)).collect();
+            users.sort_unstable();
+            users.dedup();
+            let read = || self.records.load_users(reader.lane, &users);
+            reader.users = self.insist(reader.node, reader.stop, read).await?;
+        } else if !reader.users.is_empty() {
+            reader.users.clear();
+        }
+        if chunk_needs.activities {
+            let read = || self.records.load_activities(reader.lane, &[]);
+            let _ = self.insist(reader.node, reader.stop, read).await?;
+        }
+        if chunk_needs.counters {
+            let now = ready.now.millis;
+            let read = || self.records.count_users(reader.lane, &[], now);
+            let _ = self.insist(reader.node, reader.stop, read).await?;
+        } else if !reader.counters.is_empty() {
+            reader.counters.clear();
+        }
+        reader.read = range;
         reader.devices = devices;
         let devices = reader.devices.len().max(1);
         *reader.size = (count * MAX_DEVICES / devices).clamp(1, MAX_RECIPIENTS);
@@ -742,7 +885,12 @@ impl<R: Records> Dispatcher<R> {
         notes: &mut Vec<Note>,
     ) {
         let message = Arc::clone(&delivery.tracked.message);
-        let mut look = Look::new(&message, self.hub.providers_of(&message.app));
+        let mut look = Look::new(
+            &message,
+            self.hub.providers_of(&message.app),
+            self.hub.rules.of(&message.app),
+            true,
+        );
         let mut ready = Ready::new();
         let now = ready.now;
         let state_of = |way: &Way<'_>, device: &Device, facts: &MessageFacts| {
@@ -780,7 +928,32 @@ const MISTAKE: Decided<'static> = Decided {
     way: None,
 };
 
-const WITHOUT_DEVICE: &str = "only an end can be about a whole user";
+/// Stores a whole-user wait (`device` empty unless a specific device was named, `provider: None`)
+/// and keeps the wait entry in `history.story`.
+fn store_user_wait(
+    tracked: &Tracked,
+    recipient: &Recipient,
+    mut history: History,
+    until: Millis,
+    reason: Reason,
+    ready: &mut Ready,
+) {
+    history
+        .story
+        .push(Entry::waiting(ready.now.millis, reason, Some(until)));
+    let wait = NewWait {
+        message: Arc::clone(&tracked.message),
+        user: recipient.user.clone(),
+        device: recipient.device.clone().unwrap_or_default(),
+        provider: None,
+        due_at: until,
+        reason,
+        tries: history.tries,
+        story: history.story,
+        was_waiting: tracked.was_waiting(),
+    };
+    tracked.store_wait(wait, None, &mut ready.notes);
+}
 
 /// Stores a delivery to a device that this version cannot read. Its story says that only once.
 fn store_unreadable_wait(

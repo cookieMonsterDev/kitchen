@@ -26,6 +26,7 @@ use crate::{
     model::now,
     outage::OutageLog,
     providers::Providers,
+    rules::Rules,
     shutdown::Shutdown,
     store::{Store, StoreOptions},
     telemetry::{Buffer, Metrics, Telemetry},
@@ -80,6 +81,7 @@ async fn run_until(
     let connector = Connector::new(tls, config.addresses.clone(), Arc::new(SystemDns));
     let providers = Providers::new(&config.apps, client.clone(), telemetry.metrics());
     let providers = Arc::new(providers);
+    let rules = Arc::new(Rules::new(&config.apps));
     let (event_sender, event_receiver) = handoff();
     let due_chores = Arc::new(Notify::new());
     let to_connections = shutdown.clone();
@@ -87,6 +89,7 @@ async fn run_until(
     let dispatcher = Dispatcher::new(Parts {
         records: store.clone(),
         providers: Arc::clone(&providers),
+        rules,
         connect: Box::new(move |work, target| {
             transport::connect(work, target, connector.clone(), to_connections.clone())
         }),

@@ -72,10 +72,16 @@ use unclaimed::Unclaimed;
 use writer::Writer;
 
 pub use accept::{Accepted, NewMessage};
+pub use activities::{ActivityToken, AskedActivity};
 pub use alerts::{Alert, AlertRecord};
+#[allow(unused_imports)]
+pub use audience::{Audience, Key as AudienceKey, Page as AudiencePage, PageOf};
 pub use chores::{Chore, ChoreGuard};
+pub use counters::{Counter, CounterAsk, LoadedCounters};
 pub use devices::{DeviceRecord, GoneDevice, GoneOutcome, Registered, Registration};
 pub use events::{EventBatchFilter, EventBatchRecord, EventBatchState};
+#[allow(unused_imports)]
+pub use fallback::answered as fallback_answered;
 pub use idempotency::IdempotencyKey;
 pub use lease::Lease;
 pub use load::{Asked, HandledBefore};
@@ -86,6 +92,7 @@ pub use record::{DueWait, Finished, NewWait, Partial, Recorded, Results};
 pub use stop::{Cancelled, Obsolete};
 pub use take::{Held, NextDue};
 pub use unreadable::Stuck;
+pub use users::{LoadedUsers, UserRow};
 pub use writer::Queue;
 
 /// Time for a read, or for a transaction that writes, with the wait for its turn. When the network

@@ -17,10 +17,11 @@ use super::{
 use crate::{
     decision::{End, MessageFacts, Verdict},
     message::{Device, Message},
-    model::{Lane, Millis, ProviderKind},
+    model::{AppName, Lane, Millis, ProviderKind},
     providers::{Prepared, Provider, TargetKey},
     reason::Reason,
-    store::{Asked, StoreError},
+    rules::UserCounters,
+    store::{Asked, StoreError, UserRow},
 };
 
 #[derive(Debug, Default)]
@@ -129,9 +130,17 @@ impl<R: Records> Dispatcher<R> {
     /// in the answer.
     pub async fn preview(&self, message: &Message, limit: usize) -> Result<Preview, StoreError> {
         let mut preview = Preview::default();
-        let mut look = Look::new(message, self.hub.providers_of(&message.app));
+        let app_rules = self.hub.rules.of(&message.app);
+        let needs = app_rules.needs(message);
+        let mut look = Look::new(
+            message,
+            self.hub.providers_of(&message.app),
+            app_rules,
+            false,
+        );
         let mut payloads = Vec::<Arc<Prepared>>::new();
         let mut rehearsals = HashMap::<TargetKey, Rehearsal>::new();
+        let empty_counters = UserCounters::new();
         for recipients in message.recipients.chunks(MAX_RECIPIENTS) {
             let asked = recipients.iter().map(|recipient| Asked {
                 app: &message.app,
@@ -140,8 +149,27 @@ impl<R: Records> Dispatcher<R> {
             });
             let asked: Vec<_> = asked.collect();
             // Urgent messages do not wait for a preview.
-            let mut devices = Devices::read(&self.records, Lane::Direct, &asked).await?;
+            let mut devices =
+                Devices::read(&self.records, Lane::Direct, &asked, needs.zone_and_language).await?;
+            let users: HashMap<(AppName, Box<str>), UserRow> = if needs.users {
+                let mut pairs: Vec<(&AppName, &str)> =
+                    asked.iter().map(|asked| (asked.app, asked.user)).collect();
+                pairs.sort_unstable();
+                pairs.dedup();
+                self.records.load_users(Lane::Direct, &pairs).await?
+            } else {
+                HashMap::new()
+            };
+            if needs.activities {
+                let _ = self.records.load_activities(Lane::Direct, &[]).await?;
+            }
             let now = Time::now();
+            if needs.counters {
+                let _ = self
+                    .records
+                    .count_users(Lane::Direct, &[], now.millis)
+                    .await?;
+            }
             let mut state_of = |way: &Way<'_>, device: &Device, facts: &MessageFacts| {
                 let new = || {
                     let target = way.provider.connection_to(&way.target);
@@ -154,9 +182,16 @@ impl<R: Records> Dispatcher<R> {
             let (mut of_user, mut decided) = (Vec::new(), Vec::new());
             for (position, recipient) in recipients.iter().enumerate() {
                 devices.take(position, &mut of_user);
+                let user_row = if users.is_empty() {
+                    None
+                } else {
+                    users.get(&(message.app.clone(), recipient.user.clone()))
+                };
                 look.decide(
                     recipient,
                     &mut of_user,
+                    user_row,
+                    &empty_counters,
                     now.millis,
                     &mut state_of,
                     &mut decided,

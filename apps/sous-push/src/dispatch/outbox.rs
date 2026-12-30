@@ -959,7 +959,18 @@ impl Work for TargetWork {
         };
         let request = guarded(delivery.tracked.message.id, || {
             let provider = &self.provider;
-            let personal = Personal::default();
+            let tracking = self
+                .hub
+                .rules
+                .of(&delivery.tracked.message.app)
+                .tracking
+                .as_ref();
+            let track =
+                crate::tracking::token_of(tracking, &delivery.tracked.message, &delivery.device);
+            let personal = Personal {
+                track: track.as_deref(),
+                clears: delivery.clears.as_deref().unwrap_or(&[]),
+            };
             provider.request(
                 &delivery.prepared,
                 &personal,

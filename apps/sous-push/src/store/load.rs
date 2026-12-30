@@ -40,11 +40,18 @@ struct Loaded<'a> {
     removed_at: Option<Millis>,
     #[serde(borrow)]
     removed_reason: Option<Cow<'a, str>>,
+    language: Option<Box<str>>,
+    time_zone: Option<Box<str>>,
+    registered_at: Millis,
+    is_confirmed: i64,
 }
 
 impl Loaded<'_> {
     fn device(self, asked: &Asked<'_>) -> Device {
         let address = self.address();
+        let encryption = self
+            .details
+            .and_then(|details| Address::read_encryption(details.get()));
         let mut device = Device::unreadable(asked.user.into(), self.id);
         match address {
             Ok(address) => (device.platform, device.address) = address,
@@ -52,6 +59,11 @@ impl Loaded<'_> {
         }
         let reason = self.removed_reason.unwrap_or_default();
         device.removed = self.removed_at.map(|at| (at, StoredReason::read(&reason)));
+        device.language = self.language;
+        device.time_zone = self.time_zone;
+        device.registered_at = self.registered_at;
+        device.encryption = encryption;
+        device.is_confirmed = self.is_confirmed != 0;
         device
     }
 
@@ -68,17 +80,21 @@ impl Store {
     /// Reads the devices of up to 1,000 recipients of any apps, also removed ones and those of which
     /// this version cannot read the address. Each comes with the position of its recipient in `asked`,
     /// and those of a recipient follow each other. Urgent messages have a connection of their own.
+    /// When `with_locale` is `false`, `language` and `time_zone` are returned as `None`.
     pub async fn load(
         &self,
         lane: Lane,
         asked: &[Asked<'_>],
+        with_locale: bool,
     ) -> Result<Vec<(u32, Device)>, StoreError> {
         if asked.is_empty() {
             return Ok(Vec::new());
         }
         let recipients = asked.iter();
         let recipients = Rows::of(recipients.map(|asked| (asked.app, asked.user, asked.device)));
-        let query = sqlx::query(self.text(sql::LOAD)).bind(recipients.text());
+        let query = sqlx::query(self.text(sql::LOAD))
+            .bind(recipients.text())
+            .bind(i64::from(with_locale));
         let answer = self.read_batch(lane, "devices", asked.len(), async |connection| {
             query.fetch_one(connection).await
         });

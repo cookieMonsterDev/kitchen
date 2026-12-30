@@ -85,7 +85,7 @@ async fn a_device_with_damaged_details_has_no_address() {
         user,
         device: None,
     });
-    let loaded = store.load(Lane::Direct, &asked).await.unwrap();
+    let loaded = store.load(Lane::Direct, &asked, false).await.unwrap();
     let addresses = loaded.into_iter().map(|(_, device)| device.address);
     assert_eq!(Vec::from_iter(addresses), [None, Some(apns("bob"))]);
 }
@@ -109,7 +109,7 @@ async fn only_a_read_that_the_database_refuses_is_hopeless() {
         let ids = [MessageId::new()];
         let with_key = [Arc::clone(&with_key)];
         [
-            store.load(Lane::Direct, &asked).await.map(drop),
+            store.load(Lane::Direct, &asked, false).await.map(drop),
             store.handled_before(&ids).await.map(drop),
             store.replace_older(&with_key).await.map(drop),
             store.devices(&app, "ann").await.map(drop),
@@ -185,9 +185,9 @@ async fn a_read_that_is_too_slow_for_many_is_repeated_with_fewer() {
     });
     let asked: Vec<_> = asked.collect();
     set_limit("500ms").await;
-    let result = store.load(Lane::Direct, &asked).await;
+    let result = store.load(Lane::Direct, &asked, false).await;
     assert!(matches!(result, Err(StoreError::TooSlow)), "{result:?}");
-    let loaded = store.load(Lane::Direct, &asked[..50]).await.unwrap();
+    let loaded = store.load(Lane::Direct, &asked[..50], false).await.unwrap();
     assert_eq!(loaded.len(), 50);
 
     let (logs, _guards) = Logs::collect();
@@ -204,7 +204,7 @@ async fn a_read_that_is_too_slow_for_many_is_repeated_with_fewer() {
 
     // Then the database is slow, and a repeat can help.
     set_limit("5ms").await;
-    let result = store.load(Lane::Direct, &asked[..1]).await;
+    let result = store.load(Lane::Direct, &asked[..1], false).await;
     assert!(matches!(result, Err(StoreError::Database(_))), "{result:?}");
 }
 
@@ -245,7 +245,7 @@ async fn each_device_comes_with_the_position_of_its_recipient() {
         ask(&shop, "bob", None),
     ];
     for lane in [Lane::Urgent, Lane::Direct] {
-        let mut loaded = store.load(lane, &asked).await.unwrap();
+        let mut loaded = store.load(lane, &asked, false).await.unwrap();
         let positions: Vec<u32> = loaded.iter().map(|(position, _)| *position).collect();
         assert_eq!(positions, [0, 2, 2, 2, 2, 4, 5]);
         loaded.sort_by(|a, b| (a.0, &a.1.id).cmp(&(b.0, &b.1.id)));
@@ -267,9 +267,20 @@ async fn each_device_comes_with_the_position_of_its_recipient() {
         assert_eq!((&watch.address, &watch.removed), (&None, &None));
         assert_eq!(loaded[5].1.address, Some(apns("blog")));
     }
-    assert!(store.load(Lane::Direct, &[]).await.unwrap().is_empty());
-    let nobody = store.load(Lane::Direct, &asked[1..2]).await.unwrap();
+    assert!(
+        store
+            .load(Lane::Direct, &[], false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let nobody = store.load(Lane::Direct, &asked[1..2], false).await.unwrap();
     assert!(nobody.is_empty());
+    // With `with_locale = true`, language is returned; with `false`, it is `None`.
+    let plain = store.load(Lane::Direct, &asked[0..1], false).await.unwrap();
+    assert_eq!(plain[0].1.language, None);
+    let with_locale = store.load(Lane::Direct, &asked[0..1], true).await.unwrap();
+    assert_eq!(with_locale[0].1.language.as_deref(), Some("de"));
     let nothing = store.handled_before(&[]).await.unwrap();
     assert!(nothing.is_empty());
     let nothing = store.handled_before(&[MessageId::new()]).await;

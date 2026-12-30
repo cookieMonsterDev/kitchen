@@ -34,6 +34,7 @@ use crate::{
     outage::OutageLog,
     providers::{Provider, Providers, testing::FakeProvider},
     reason::{Reason, StoredReason},
+    rules::Rules,
     shutdown::Shutdown,
     store::Lease,
     story::{Step, Story},
@@ -64,6 +65,7 @@ struct Setup {
     panics_in: &'static str,
     /// Whether the alerts are checked too, which costs calls.
     has_alerts: bool,
+    rules: Rules,
     events: EventBuilder,
     metrics: Metrics,
 }
@@ -78,6 +80,7 @@ impl Default for Setup {
             has_push_services: false,
             panics_in: "",
             has_alerts: false,
+            rules: Rules::default(),
             events: EventBuilder::default(),
             metrics: Metrics::default(),
         }
@@ -128,6 +131,7 @@ impl World {
         let dispatcher = Dispatcher::new(Parts {
             records: records.clone(),
             providers: Arc::new(providers),
+            rules: Arc::new(setup.rules.clone()),
             connect: network.connect(),
             events: setup.events.clone(),
             event_sender,
