@@ -64,6 +64,8 @@ use recorder::Inbox;
 use targets::Targets;
 use tracker::{DELIVERY_BYTES, Note, What};
 
+#[cfg(test)]
+pub(crate) use delivery::facts_of_for_tests;
 pub use intake::Reservation;
 pub use outbox::TargetWork;
 #[cfg(test)]

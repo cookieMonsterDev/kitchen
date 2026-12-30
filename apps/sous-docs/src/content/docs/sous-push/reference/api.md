@@ -77,8 +77,8 @@ curl https://push.example.com/v1/apps/shop/messages \
 | `badge` | Optional. Numeric app icon badge |
 | `silent` | Optional. `true` for a background/silent update without visible alert text |
 | `group` | Optional. Group key when [grouping](../configuration/#grouping-appgrouping) is enabled |
-| `send_at` | Optional. RFC 3339 UTC timestamp to schedule delivery in the future |
-| `send_at_local` | Optional. Wall-clock local time (`YYYY-MM-DDTHH:MM:SS`) per device time zone |
+| `send_at` | Optional. RFC 3339 timestamp with UTC offset, at most 365 days ahead. Cannot be combined with `send_at_local`. `expires_in` counts from `send_at`. See [Scheduling](../../guides/scheduling/) |
+| `send_at_local` | Optional. Wall-clock local date and time without offset (`YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`), at most 365 days ahead. Uses the user's time zone (falling back to `apps.<app>.time_zone`, then UTC) with `Disambiguation::Compatible`. See [Scheduling](../../guides/scheduling/) |
 | `only_when_needed` | Optional. Delay and skip if the user is active online (`only_when_needed` feature) |
 | `fallback_after` | Optional. Seconds before emitting `message.fallback` if not delivered/opened (`fallback` feature) |
 | `sealed` | Optional. Map of device IDs to backend-encrypted payloads (`encryption` feature) |

@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{
     config::App,
-    message::{Content, MAX_LIFE, Message, Positions, Recipient},
+    message::{Content, MAX_LIFE, Message, Options, Positions, Recipient},
     model::{MessageId, ReplaceId, Urgency, millis},
     providers::Providers,
     rich, rules, sealing,
@@ -192,9 +192,15 @@ impl MessageRequest<'_> {
         if let Some(replace_key) = &self.replace_key {
             check_name("replace_key", replace_key, MAX_REPLACE_KEY_BYTES)?;
         }
-        if self.send_at.is_some() || self.send_at_local.is_some() {
-            times::check(self.send_at.as_deref(), self.send_at_local.as_deref())?;
-        }
+        let schedule = if self.send_at.is_some() || self.send_at_local.is_some() {
+            times::check(
+                self.send_at.as_deref(),
+                self.send_at_local.as_deref(),
+                id.created_at(),
+            )?
+        } else {
+            times::Schedule::default()
+        };
         if let Some(template) = &self.template {
             templates::render(app, &template.name)?;
         }
@@ -238,6 +244,25 @@ impl MessageRequest<'_> {
             let message = format!("expires_in must be from 0 to {longest} seconds");
             return Err(ApiError::invalid_request(message));
         }
+        let expiry_ms = millis(expiry);
+        let expires_at = if let Some(send_at) = schedule.send_at {
+            send_at.saturating_add(expiry_ms)
+        } else if let Some(local) = schedule.send_at_local.as_deref() {
+            let latest = crate::campaigns::moments::latest_moment(local, id.created_at());
+            // Keep room for one try at the latest time zone when `expires_in` is 0.
+            let life = if expiry.is_zero() { 5_000 } else { expiry_ms };
+            latest.saturating_add(life)
+        } else {
+            // From the time in the ID, so that `expires_in: 0` can be seen: then both are equal.
+            id.created_at() + expiry_ms
+        };
+        let options = (schedule.send_at.is_some() || schedule.send_at_local.is_some()).then(|| {
+            Box::new(Options {
+                send_at: schedule.send_at,
+                send_at_local: schedule.send_at_local,
+                ..Options::default()
+            })
+        });
         let replace_key = self.replace_key.as_deref();
         let message = Message {
             id,
@@ -245,8 +270,7 @@ impl MessageRequest<'_> {
             lane: urgency.lane(),
             urgency,
             replace_id: replace_key.map(|key| ReplaceId::of(&app.name, key)),
-            // From the time in the ID, so that `expires_in: 0` can be seen: then both are equal.
-            expires_at: id.created_at() + millis(expiry),
+            expires_at,
             recipients,
             category: self.category.map(Into::into),
             content: check_content(
@@ -260,7 +284,7 @@ impl MessageRequest<'_> {
             story: Story::default(),
             traceparent: context.trace.as_deref().map(Into::into),
             campaign: None,
-            options: None,
+            options,
             done: Positions::default(),
         };
         let size = context.providers.check_size(&message);
@@ -782,5 +806,35 @@ mod tests {
         // The list of messages, that of recipients, the user, three parts of the content, and the
         // entries of the data while they are checked.
         assert_eq!(allocations.count_total, 7);
+    }
+
+    #[test]
+    fn reads_send_at_and_send_at_local_and_counts_expiry_from_send_at() {
+        let now = crate::model::now();
+        let future = crate::model::timestamp(now + 3_600_000).to_string();
+        let msg = read(json!({ "send_at": future, "expires_in": 60 }));
+        let opts = msg.options.as_deref().unwrap();
+        let send_at = opts.send_at.unwrap();
+        assert_eq!(msg.due_at(), send_at);
+        assert_eq!(msg.expires_at - send_at, 60_000);
+
+        let local_dt = jiff::tz::TimeZone::UTC
+            .to_datetime(crate::model::timestamp(now + 3_600_000))
+            .strftime("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        let local = read(json!({ "send_at_local": local_dt, "expires_in": 60 }));
+        let local_opts = local.options.as_deref().unwrap();
+        assert_eq!(local_opts.send_at, None);
+        assert_eq!(local_opts.send_at_local.as_deref(), Some(local_dt.as_str()));
+        assert!(local.expires_at > now + 3_600_000);
+
+        let app = App::for_tests(APP);
+        let both = refuse(
+            &app,
+            json!({ "send_at": future, "send_at_local": local_dt }),
+        );
+        assert_eq!(both.status(), 422);
+        let too_far = crate::model::timestamp(now + 366 * 86_400_000).to_string();
+        assert_eq!(refuse(&app, json!({ "send_at": too_far })).status(), 422);
     }
 }

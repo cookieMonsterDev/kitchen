@@ -14,6 +14,7 @@ use crate::{
     model::{AppName, Lane, now},
     outage::OutageLog,
     providers::Providers,
+    reason::Reason,
     store::{Accepted, IdempotencyKey, NewMessage, Registered, Registration, Store, StoreError},
     telemetry::Metrics,
 };
@@ -57,34 +58,68 @@ impl Node {
     ) -> Result<Accepted, StoreError> {
         let messages: Vec<_> = messages.into_iter().map(Arc::new).collect();
         let node = self.store.lease().node();
+        let accepted_at = now();
+        let scheduled_at = |message: &Message| {
+            message
+                .options
+                .as_deref()
+                .and_then(|options| options.send_at)
+                .filter(|&at| at > accepted_at)
+        };
         let reserve = |lane: &Lane| {
-            let messages = messages.iter().filter(|message| message.lane == *lane);
-            let messages: Vec<_> = messages.cloned().collect();
-            let bytes = messages.iter().map(|message| message.memory()).sum();
-            let first = messages.first()?;
-            let (dispatcher, count) = (&self.dispatcher, messages.len());
-            let reserved = dispatcher.reserve(node, &first.app, *lane, count, bytes);
-            Some((messages, reserved))
+            let immediate: Vec<_> = messages
+                .iter()
+                .filter(|message| message.lane == *lane && scheduled_at(message).is_none())
+                .cloned()
+                .collect();
+            let first = immediate.first()?;
+            let bytes = immediate.iter().map(|message| message.memory()).sum();
+            let reserved = self
+                .dispatcher
+                .reserve(node, &first.app, *lane, immediate.len(), bytes);
+            Some((immediate, reserved))
         };
         let lanes: Vec<_> = Lane::ALL.iter().map(reserve).collect();
-        let accepted_at = now();
-        let new_messages = messages.iter().map(|message| NewMessage {
-            message: Arc::clone(message),
-            waits_for: lanes[message.lane as usize]
-                .as_ref()
-                .and_then(|(_, reserved)| reserved.as_ref().err().copied())
-                .map(|reason| (accepted_at, reason)),
-        });
-        let accepted = self.store.accept(node, new_messages.collect(), key).await?;
+        let mut has_scheduled = false;
+        let new_messages: Vec<_> = messages
+            .iter()
+            .map(|message| {
+                let waits_for = if let Some(send_at) = scheduled_at(message) {
+                    has_scheduled = true;
+                    Some((send_at, Reason::Scheduled))
+                } else {
+                    lanes[message.lane as usize]
+                        .as_ref()
+                        .and_then(|(_, reserved)| reserved.as_ref().err().copied())
+                        .map(|reason| (accepted_at, reason))
+                };
+                NewMessage {
+                    message: Arc::clone(message),
+                    waits_for,
+                }
+            })
+            .collect();
+        let accepted = self.store.accept(node, new_messages, key).await?;
         if accepted == Accepted::Stored {
-            for (messages, reserved) in lanes.into_iter().flatten() {
-                let (first, count) = (&messages[0], messages.len() as u64);
-                self.metrics
-                    .messages_accepted(&first.app, first.lane, count);
+            for lane in Lane::ALL {
+                let mut count = 0u64;
+                let mut app = None;
+                for message in messages.iter().filter(|message| message.lane == *lane) {
+                    app.get_or_insert(&message.app);
+                    count += 1;
+                }
+                if let Some(app) = app {
+                    self.metrics.messages_accepted(app, *lane, count);
+                }
+            }
+            for (immediate, reserved) in lanes.into_iter().flatten() {
                 match reserved {
-                    Ok(reservation) => self.dispatcher.send(messages, reservation),
+                    Ok(reservation) => self.dispatcher.send(immediate, reservation),
                     Err(_) => self.dispatcher.wake(),
                 }
+            }
+            if has_scheduled {
+                self.dispatcher.wake();
             }
         }
         Ok(accepted)
@@ -207,6 +242,46 @@ mod tests {
         let taken = store.take_messages_now(Lane::Direct, 10).await.unwrap();
         let reasons = taken.iter().map(|it| &it.story.entries()[0].reason);
         assert!(reasons.eq([&Some(Reason::ServerBusy.into())]));
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_message_is_stored_without_a_lease_until_send_at() {
+        let api = TestApi::new().await;
+        let send_at = now() + 60_000;
+        let mut msg = message([user("ann")]);
+        msg.options = Some(Box::new(crate::message::Options {
+            send_at: Some(send_at),
+            ..crate::message::Options::default()
+        }));
+        msg.expires_at = send_at + 60_000;
+        let id = msg.id;
+
+        api.node.submit(vec![msg], None).await.unwrap();
+
+        // Not taken yet because `send_at` is in the future.
+        assert!(
+            api.node
+                .store
+                .take_messages_now(Lane::Direct, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let due = api.node.store.next_due().await.unwrap();
+        assert_eq!(due.messages, Some(send_at));
+        let why = api
+            .node
+            .store
+            .why(&APP.into(), id, "ann")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(why.message.status, Status::Queued);
+        assert_eq!(
+            why.story.entries()[0].reason,
+            Some(Reason::Scheduled.into())
+        );
+        assert_eq!(why.story.entries()[0].until, Some(send_at));
     }
 
     #[tokio::test]

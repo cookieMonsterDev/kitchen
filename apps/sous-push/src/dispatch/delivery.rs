@@ -79,6 +79,11 @@ pub fn facts_of(message: &Message, is_app_known: bool) -> MessageFacts {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn facts_of_for_tests(message: &Message, is_app_known: bool) -> MessageFacts {
+    facts_of(message, is_app_known)
+}
+
 impl Delivery {
     pub(super) fn lane(&self) -> Lane {
         self.tracked.message.lane
