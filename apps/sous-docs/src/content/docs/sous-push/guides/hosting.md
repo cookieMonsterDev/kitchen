@@ -4,7 +4,7 @@ description: Run sous-push with or without Docker, on one server or several, bac
 order: 5
 ---
 
-sous-push is one program with a database. The database is a SQLite file for one node, or [PostgreSQL](#run-several-nodes) for several. It needs no other service.
+sous-push is one program with a database. The database is a SQLite file for one node, or [PostgreSQL](#run-several-nodes) for several. It needs no other service. [Performance](../../reference/performance/) shows what one node with 2 CPUs can do, with each database.
 
 It must reach Apple, Google and the push services of browsers over the internet. They never connect to it. Only your backend does, and your apps if they [register devices themselves](../../reference/api/#register-a-device-from-the-app).
 

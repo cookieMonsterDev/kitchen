@@ -16,7 +16,7 @@ It is in development and has no release yet.
 - [`migrations/`](migrations): the schema of its database, for SQLite and PostgreSQL
 - [`Dockerfile`](Dockerfile): the image
 - [`simulator/`](simulator): simulated providers for tests and benchmarks
-- [`benches/`](benches): the load generator, the comparison with other servers, and the test of what a message costs
+- [`benches/`](benches): the load generator, the [comparison with Gorush](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/reference/performance/#how-it-was-measured), and the test of what a message costs
 
 The source of the documentation is in [`sous-docs`](../sous-docs/src/content/docs/sous-push).
 

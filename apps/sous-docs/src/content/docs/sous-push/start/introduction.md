@@ -52,4 +52,5 @@ All three use the same reasons. Each has a code for your program, a sentence for
 - [Getting started](../getting-started/) sends a first message on your computer, without an account at any provider.
 - [Stories and preview](../../guides/stories-and-preview/) shows how to find out what happened to a message.
 - [Hosting](../../guides/hosting/) runs it on a server.
+- [Performance](../../reference/performance/) has the rates, the times and the memory of one node, and a comparison with Gorush.
 - The [glossary](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-push/GLOSSARY.md) defines the terms used here.
