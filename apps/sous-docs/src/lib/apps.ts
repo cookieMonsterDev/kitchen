@@ -24,6 +24,12 @@ export const APPS = [
     description:
       'Real-time messaging with channels, history, presence, and status over WebSocket, HTTP streaming, and SSE.',
   },
+  {
+    id: 'sous-push',
+    name: 'Sous Push',
+    blurb: 'Push notifications',
+    description: 'Push notifications for iOS, macOS, Android and browsers, and the reason when one did not go out.',
+  },
 ] as const satisfies App[];
 
 export const DEFAULT_APP: App = APPS[0];

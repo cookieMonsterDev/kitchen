@@ -11,7 +11,8 @@ export type DocsGroup = { label: string; entries: DocsEntry[] };
 const SECTION_LABELS = new Map([
   ['start', 'Start'],
   ['guides', 'Guides'],
-  ['providers', 'Storage providers'],
+  ['providers', 'Providers'],
+  ['clients', 'App code'],
   ['reference', 'Reference'],
   ['internals', 'Internals'],
 ]);

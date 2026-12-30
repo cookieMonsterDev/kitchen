@@ -1,0 +1,645 @@
+---
+title: API
+description: Every endpoint with its permission, request, answer, errors and limits, and the tokens with which an app registers its own devices.
+order: 1
+---
+
+Requests and answers are JSON. A body needs `Content-Type: application/json`. An unknown field in a body or a query is an error, so a typing mistake does not go unnoticed. Times are RFC 3339 in UTC. The [glossary](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-push/GLOSSARY.md) explains the words.
+
+`{app}` is the name of a table in [`SOUS_PUSH_APPS`](../configuration/#apps). The IDs of users and devices are yours: any text of 1 to 255 bytes. In a path, percent-encode their special characters, such as `%2F` for `/`. The IDs of messages and of batches of events come from sous-push. They begin with `msg_` and `evt_`.
+
+| Endpoint | Permission | Purpose |
+| --- | --- | --- |
+| `POST /v1/apps/{app}/messages` | `messages:send` | [Send a message](#send-a-message) |
+| `POST /v1/apps/{app}/messages/batch` | `messages:send` | [Send several messages](#send-several-messages) |
+| `POST /v1/apps/{app}/messages/preview` | `messages:send` | [Preview a message](#preview-a-message) |
+| `GET /v1/apps/{app}/messages` | `messages:read` | [List messages](#list-messages) |
+| `GET /v1/apps/{app}/messages/{id}` | `messages:read` | [Read a message](#read-a-message) and its story |
+| `GET /v1/apps/{app}/messages/{id}/deliveries` | `messages:read` | [Read more deliveries](#read-a-message) of a message |
+| `GET /v1/apps/{app}/messages/{id}/users/{user}` | `messages:read` | [Ask why a user got nothing](#ask-why-a-user-got-nothing) |
+| `POST /v1/apps/{app}/messages/{id}/cancel` | `messages:send` | [Cancel a message](#cancel-a-message) |
+| `POST /v1/apps/{app}/users/{user}/devices` | `users:write` | [Register a device](#register-a-device) with an ID from sous-push |
+| `PUT /v1/apps/{app}/users/{user}/devices/{device}` | `users:write` | [Register a device](#register-a-device) with your own ID |
+| `DELETE /v1/apps/{app}/users/{user}/devices/{device}` | `users:write` | [Remove a device](#remove-a-device) |
+| `GET /v1/apps/{app}/users/{user}` | `users:read` | [Read a user and their devices](#read-a-user-and-their-devices) |
+| `GET /v1/apps/{app}/users/{user}/devices/{device}` | `users:read` | [Read one device](#read-a-user-and-their-devices) |
+| `DELETE /v1/apps/{app}/users/{user}` | `users:erase` | [Erase a user](#erase-a-user) |
+| `GET /v1/apps/{app}/providers` | `providers:read` | [Look at the providers](#look-at-the-providers) |
+| `GET /v1/event-batches` | `events:read` | [List events that were not delivered](#send-events-again) |
+| `POST /v1/event-batches/{id}/redeliver` | `events:write` | [Send events again](#send-events-again) |
+| `POST /v1/client/devices` | [client token](#client-tokens) | [Register a device](#register-a-device-from-the-app) from the app |
+| `PUT /v1/client/devices/{device}` | [client token](#client-tokens) | The same with your own ID |
+| `DELETE /v1/client/devices/{device}` | [client token](#client-tokens) | [Remove a device](#register-a-device-from-the-app) from the app |
+| `GET /health/live`, `GET /health/ready` | none | [Check the health](#check-the-health) |
+
+A server speaks HTTP/1.1.
+
+## Authentication
+
+Your backend sends an [API key](../configuration/#api-keys) with every request:
+
+```sh
+curl https://push.example.com/v1/apps/shop/providers \
+  --header "Authorization: Bearer $SOUS_PUSH_API_KEY"
+```
+
+An unknown key gets `401 unauthorized`. The key must also be allowed to use the app and must have the permission of the endpoint. If the app is missing, the answer is `404 unknown_app`, whether the app exists or not. If the permission is missing, it is `403 forbidden` with its name.
+
+Never put an API key into an app or a web page. Use [client tokens](#client-tokens) there.
+
+## Send a message
+
+```sh
+curl https://push.example.com/v1/apps/shop/messages \
+  --header "Authorization: Bearer $SOUS_PUSH_API_KEY" \
+  --header "Idempotency-Key: order-8812-shipped" \
+  --json '{
+    "to": { "user": "ann" },
+    "title": "Order shipped",
+    "text": "It arrives on Tuesday.",
+    "data": { "order": "8812" },
+    "link": "https://shop.example.com/orders/8812",
+    "category": "orders",
+    "replace_key": "order-8812"
+  }'
+```
+
+| Field | Rule |
+| --- | --- |
+| `to` | Required. Exactly one of the four [forms](#recipients) below |
+| `title` | Optional. The first line |
+| `subtitle` | Optional. A line below the title. Only Apple has one. Elsewhere it becomes a part of the text |
+| `text` | Optional. The text. A message needs a `title`, a `subtitle` or a `text` that is not empty |
+| `data` | Optional. An object with at most 100 texts for your app. The names `aps`, `from`, `message_type`, `gcm` and `sous_push`, and those that begin with `google` or `gcm.`, are reserved |
+| `link` | Optional. A complete URL of at most 2,000 bytes that opens after a click. Required when the app has Web Push without a [`default_link`](../configuration/#web-push) |
+| `category` | Optional. The kind of the message, such as `orders`, 1 to 64 bytes. It must be in the [configuration](../configuration/#categories) if the app lists categories |
+| `urgency` | Optional. `low`, `normal` or `urgent`. The default is `normal` |
+| `replace_key` | Optional. 1 to 255 bytes. A newer message with the same key replaces the older notification |
+| `expires_in` | Optional. For how many seconds sous-push and the provider may still try to deliver it, 0 to 2419200, which is 28 days. The default is the [`default_expiry`](../configuration/#apps) of the app. With `0` there is one try |
+
+[Sending](../../guides/sending/) explains the fields with examples, and what each provider does with them.
+
+The answer comes when the message is stored:
+
+```json
+{ "id": "msg_01a2c2ef59da75a28fe1f852a9a8f400" }
+```
+
+The status is `202`. From then on the message is not lost when a node crashes. It does not say that a provider has the message, and a `202` also comes for a user without a device. [Read the message](#read-a-message) or wait for an [event](../../guides/webhooks/) to know what happened.
+
+The size is checked before the answer, for each provider of the app, also when the user has no device there. A message that is too large for one of them gets `422 payload_too_large`:
+
+| Provider | Limit |
+| --- | --- |
+| Apple | 4,096 bytes for the whole payload |
+| Firebase | 4,096 bytes for the texts and `data`, names and values together. The payload that Firebase passes to an Apple device must also fit into 4,096 bytes |
+| Web Push | 3,993 bytes, because the encryption needs the rest of 4,096 |
+
+sous-push adds some fields of its own, such as the ID of the message, so there is a little less room for your texts. A [preview](#preview-a-message) shows the exact size.
+
+### Recipients
+
+| Form | Sends to |
+| --- | --- |
+| `{ "user": "ann" }` | All devices of the user |
+| `{ "users": ["ann", "bob"] }` | All devices of 1 to 1,000 users |
+| `{ "device": { "user": "ann", "device": "ann-phone" } }` | One device |
+| `{ "devices": [{ "user": "ann", "device": "ann-phone" }] }` | 1 to 1,000 devices |
+
+Someone who is named twice gets the message once. Unknown users do not cause an error. The message has a failed delivery with the reason `no_device` for each of them.
+
+### Repeat a request safely
+
+After a timeout or a `503`, your backend cannot know whether the message was stored. Send an `Idempotency-Key`, and repeat the same request with the same key: the message is sent only once.
+
+- The key has 1 to 255 visible ASCII characters, and is valid for 24 hours in its app.
+- A repeated request gets `200` instead of `202`, with the `id` of the first one.
+- The same key with another body or for another endpoint gets `409 idempotency_conflict`. The body is compared byte by byte, so send the same text again, and do not build the JSON again in another order.
+- A repeated request counts against the [`requests_per_second`](#limits) of the API key again. When another limit is reached, it still gets its `200`.
+
+Use something that names the reason for the message, such as `order-8812-shipped`, and not a random value that a restart of your backend loses.
+
+### Traces
+
+With a [`traceparent`](https://www.w3.org/TR/trace-context/) header, the request belongs to your trace. The [events](../../guides/webhooks/#events) about the message name this trace if it is sampled. See [Telemetry](../../guides/telemetry/#traces).
+
+## Send several messages
+
+```sh
+curl https://push.example.com/v1/apps/shop/messages/batch \
+  --header "Authorization: Bearer $SOUS_PUSH_API_KEY" \
+  --json '{
+    "messages": [
+      { "to": { "user": "ann" }, "text": "Your table is ready." },
+      { "to": { "user": "bob" }, "text": "Your table is ready in 10 minutes." }
+    ]
+  }'
+```
+
+`messages` has 1 to 1,000 messages with the same fields as [one message](#send-a-message). Together they have at most 10,000 recipients. The answer has the IDs in the same order:
+
+```json
+{ "messages": [{ "id": "msg_01a2c2ef85f776298a144ca5e09740c0" }, { "id": "msg_01a2c2ef85f776298a144ca5e09740c1" }] }
+```
+
+All messages are accepted or none. An error names the message that caused it, counted from 0: `messages[1]: category is not in …`. One `Idempotency-Key` covers the whole request.
+
+To send the same content to many users, use one message with `users` and not a batch: it needs less work.
+
+## Preview a message
+
+`POST /v1/apps/{app}/messages/preview` takes the body of [one message](#send-a-message) and answers what would happen now. It sends and stores nothing, and does not count as sent messages. This example has the message from above to `{ "users": ["ann", "bob"] }`:
+
+```json
+{
+  "devices": [
+    { "user": "ann", "device": "ann-phone", "provider": "apns", "verdict": "send", "at": "now", "payload": 0 },
+    {
+      "user": "bob",
+      "device": null,
+      "provider": null,
+      "verdict": "fail",
+      "reason": {
+        "code": "no_device",
+        "sentence": "The user has no device.",
+        "remedy": "Register a device of the user first."
+      }
+    }
+  ],
+  "more": 0,
+  "counts": { "send": 1, "wait": 0, "fail": 1, "expire": 0, "reasons": { "no_device": 1 } },
+  "payloads": [
+    {
+      "provider": "apns",
+      "size": 264,
+      "limit": 4096,
+      "headers": { "apns-topic": "com.example.shop", "apns-priority": "10", "…": "…" },
+      "body": { "aps": { "alert": { "title": "Order shipped", "body": "It arrives on Tuesday." }, "…": "…" }, "…": "…" }
+    }
+  ],
+  "assumptions": [{ "code": "provider_decides", "sentence": "The provider can still refuse a message." }]
+}
+```
+
+- **`devices`** has the first 100 devices, and one entry for a user without a device. `more` is the number of the others. `at` is `now` or the time when a wait ends. With [`messages_per_minute`](../configuration/#firebase), that time is an estimate from the messages in front. `reason` is there for all but `send`. See [Reasons](../reasons/).
+- **`counts`** has all devices, by their `verdict` and by the reason.
+- **`payloads`** has each different payload once, as the provider would get it. The number in `payload` is its position. Addresses and keys are left out. The ID of the message is an example, and the time until it expires counts from now. The content for Web Push is shown before its encryption.
+- **`assumptions`** says what sous-push cannot know in advance.
+
+| Verdict | Meaning |
+| --- | --- |
+| `send` | It would go to the provider now |
+| `wait` | It would wait until the time in `at` |
+| `fail` | It would not be sent |
+| `expire` | The message would be too late |
+
+| Assumption | Meaning |
+| --- | --- |
+| `provider_decides` | The provider can still refuse a message, for example because the app was deleted from the phone |
+| `target_state_of_this_node` | A provider is paused or slow on the node that answered, other messages are in front, or the message has too many devices to send all at once. It may wait, or wait for another time than shown. Other nodes may see it differently |
+
+An error in the body gets the same answer as if you sent it.
+
+## Read a message
+
+```sh
+curl https://push.example.com/v1/apps/shop/messages/msg_01a2c2eff7db77008f9e7c620a99d9da \
+  --header "Authorization: Bearer $SOUS_PUSH_API_KEY"
+```
+
+```json
+{
+  "id": "msg_01a2c2eff7db77008f9e7c620a99d9da",
+  "app": "shop",
+  "status": "waiting",
+  "urgency": "normal",
+  "category": "orders",
+  "created_at": "2026-12-29T17:53:56.187Z",
+  "finished_at": null,
+  "recipients": 1,
+  "accepted": 0,
+  "failed": 0,
+  "stopped": 0,
+  "story": [{ "at": "2026-12-29T17:53:56.187Z", "step": "queued" }],
+  "deliveries": [
+    {
+      "user": "ann",
+      "device": "ann-phone",
+      "provider": "apns",
+      "status": "waiting",
+      "reason": {
+        "code": "provider_unavailable",
+        "sentence": "The provider answered that it cannot take messages now.",
+        "remedy": "Nothing. Use another way for messages that cannot wait."
+      },
+      "tries": 1,
+      "story": [
+        { "at": "2026-12-29T17:53:56.189Z", "step": "sent" },
+        {
+          "at": "2026-12-29T17:53:56.19Z",
+          "step": "waiting",
+          "until": "2026-12-29T18:10:21.402Z",
+          "reason": {
+            "code": "provider_unavailable",
+            "sentence": "The provider answered that it cannot take messages now.",
+            "remedy": "Nothing. Use another way for messages that cannot wait.",
+            "answer": "ServiceUnavailable"
+          }
+        }
+      ]
+    }
+  ],
+  "next_deliveries": null
+}
+```
+
+- `recipients` is the number of users or devices that the message names. `accepted`, `failed` and `stopped` count the deliveries that ended: one for each device, and one for a user without a device. So `accepted` can be larger than `recipients`: a message to one user with three devices has 1 recipient and up to 3 accepted deliveries.
+- `reason` is there when all deliveries that led to the status have the same one.
+- `deliveries` has the first 100 of those that ended or wait. One that is being sent at this moment is missing. `device` and `provider` are `null` for a user without a device, and only `provider` for a device without an address, such as one that was removed.
+- `next_deliveries` is `null`, or the `cursor` for the next page: `GET /v1/apps/{app}/messages/{id}/deliveries?cursor=…&limit=100`. It answers `{ "deliveries": […], "next_cursor": … }`.
+- The title, text and data are not in the answer. They are deleted when the message is finished.
+
+| Status | Meaning |
+| --- | --- |
+| `queued` | Accepted. No device was tried yet |
+| `sending` | Devices are being tried |
+| `waiting` | A delivery waits. Its `story` says until when and why |
+| `accepted` | The provider took it for at least one device. That does not say that the device showed it |
+| `failed` | No provider took it, and at least one delivery failed |
+| `cancelled` | You [cancelled](#cancel-a-message) it, or [erased](#erase-a-user) its user |
+| `expired` | It could not be sent in time |
+| `replaced` | A newer message with the same `replace_key` came before a provider took it |
+| `skipped` | No provider took it and nothing failed, but its deliveries stopped in different ways: one was replaced and another cancelled, for example |
+
+The last six are final. A delivery is `waiting`, `accepted`, `failed`, `cancelled`, `expired` or `replaced`.
+
+### Stories
+
+The `story` tells what happened, in order. `at` is the time and `step` is one of `queued`, `waiting`, `sent`, `retried`, `accepted`, `failed`, `cancelled`, `expired` and `replaced`. Every wait and every end other than `accepted` has a [`reason`](../reasons/). `until` is when a wait ends, and `try` the number of a repeated try.
+
+A story has at most 40 entries. When there are more, those in the middle are replaced by one entry `{ "omitted": 12 }`.
+
+Messages are kept for [30 days](../configuration/#retention) after their end. Then they answer `404 not_found`.
+
+## List messages
+
+`GET /v1/apps/{app}/messages` lists the newest first, without stories and deliveries:
+
+| Query | Rule |
+| --- | --- |
+| `status` | Optional. One of the [statuses](#read-a-message) |
+| `category` | Optional |
+| `user` | Optional. Messages that name this user or one of their devices |
+| `from`, `to` | Optional. Messages accepted from the first time on, and before the second, such as `2026-12-29T00:00:00Z` |
+| `limit` | Optional. 1 to 100, the default is 50 |
+| `cursor` | Optional. The `next_cursor` of the page before |
+
+```json
+{
+  "messages": [
+    {
+      "id": "msg_01a2c2ef811e76248f25069f99592593",
+      "app": "shop",
+      "status": "failed",
+      "reason": {
+        "code": "no_device",
+        "sentence": "The user has no device.",
+        "remedy": "Register a device of the user first."
+      },
+      "urgency": "normal",
+      "category": null,
+      "created_at": "2026-12-29T17:53:25.79Z",
+      "finished_at": "2026-12-29T17:53:25.792Z",
+      "recipients": 1,
+      "accepted": 0,
+      "failed": 1,
+      "stopped": 0
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+Go on until `next_cursor` is `null`. One request looks at a limited number of messages, so with a filter a page can have fewer than `limit`, or none, and still a `next_cursor`. Set `from` and `to` when you look for one user among many messages.
+
+## Ask why a user got nothing
+
+`GET /v1/apps/{app}/messages/{id}/users/{user}` tells what a message did for one user. This is the question of your support: "Why did Ann not get the message?"
+
+```json
+{
+  "message": "msg_01a2c2ef811e76248f25069f99592593",
+  "user": "bob",
+  "certainty": "recorded",
+  "status": "failed",
+  "reason": {
+    "code": "no_device",
+    "sentence": "The user has no device.",
+    "remedy": "Register a device of the user first."
+  },
+  "story": [{ "at": "2026-12-29T17:53:25.79Z", "step": "queued" }],
+  "deliveries": [
+    {
+      "user": "bob",
+      "device": null,
+      "provider": null,
+      "status": "failed",
+      "reason": { "code": "no_device", "sentence": "The user has no device.", "remedy": "Register a device of the user first." },
+      "tries": 0,
+      "story": [{ "at": "2026-12-29T17:53:25.791Z", "step": "failed", "reason": { "code": "no_device", "…": "…" } }]
+    }
+  ]
+}
+```
+
+- **`deliveries`** has those of the user, as in [the message](#read-a-message).
+- **`status` and `reason`** are those of the device for which it went best. When one device got the message, `status` is `accepted`, although another one failed.
+- **`certainty`** is `recorded` when the answer is from the records. It is `unknown`, with the reason `records_deleted`, when the ID is from a time whose records are deleted. A younger ID that does not exist gets `404 not_found`.
+- **A user that the message does not name** gets the reason `not_a_recipient`, with `status` `null`. An [erased](#erase-a-user) user gets the same answer.
+
+`accepted` is all that sous-push can know. If the user saw nothing after that, look at the settings of the device. [Stories and preview](../../guides/stories-and-preview/) has more examples.
+
+## Cancel a message
+
+`POST /v1/apps/{app}/messages/{id}/cancel` has no body. It stops what waits, and cannot take back what a provider has:
+
+```json
+{ "id": "msg_01a2c2eff7db77008f9e7c620a99d9da", "status": "cancelled", "cancelled": 1, "not_cancelled": 0 }
+```
+
+`cancelled` counts the devices, or the users whose devices were not looked up yet, that do not get the message any more. `not_cancelled` counts the others. When nothing could be cancelled, the answer is `409`: `already_sending` while the message is being sent, and `already_finished` after its end. Most messages are sent within a moment, so this is for messages that wait.
+
+## Register a device
+
+Your backend can register a device, or [the app itself](#register-a-device-from-the-app) with a client token. Do it at every start of the app, because providers change addresses. The guide on [devices](../../guides/devices/) explains when and why.
+
+```sh
+curl --request PUT https://push.example.com/v1/apps/shop/users/ann/devices/ann-phone \
+  --header "Authorization: Bearer $SOUS_PUSH_API_KEY" \
+  --json '{
+    "platform": "ios",
+    "address": { "apns": { "token": "<hexadecimal digits>", "environment": "production" } },
+    "language": "de-CH",
+    "time_zone": "Europe/Zurich",
+    "app_version": "4.2.0",
+    "attributes": { "plan": "pro" }
+  }'
+```
+
+| Field | Rule |
+| --- | --- |
+| `platform` | Required. `ios`, `macos`, `android` or `web` |
+| `address` | Required. Exactly one of the [addresses](#addresses) below |
+| `language` | Optional. A language tag such as `de-CH`, at most 35 bytes |
+| `time_zone` | Optional. An IANA name such as `Europe/Zurich` |
+| `app_version` | Optional. 1 to 64 bytes |
+| `attributes` | Optional. An object with at most 50 texts, numbers and booleans of your own. A name has 1 to 64 characters, a text at most 256 |
+| `replaces` | Optional. The old address of this installation, if the app knows that it changed. The device that has it is removed |
+
+A registration replaces everything that was known of the device. A field that you leave out is empty after that, so send all of them each time. `language`, `time_zone`, `app_version` and `attributes` are stored and [shown](#read-a-user-and-their-devices), and do not change what is sent.
+
+The answer is `201` for a new device and `200` for a known one:
+
+```json
+{
+  "id": "ann-phone",
+  "user": "ann",
+  "platform": "ios",
+  "provider": "apns",
+  "registered_at": "2026-12-29T17:53:15.665Z",
+  "removed": null
+}
+```
+
+`POST /v1/apps/{app}/users/{user}/devices` does the same without your own ID. The answer has a new one, which begins with `dev_`. The app has to keep it and use `PUT` from then on.
+
+- **An address belongs to one device.** If another device or user registers it, the first one loses it, with the reason `registered_elsewhere`. So after a change of account on a phone, the new user gets the messages and the old one does not.
+- **A user has at most 100 devices.** One more removes the one that registered longest ago, with the reason `too_many_devices`.
+- **The address is never in an answer,** because it is enough to send messages in some cases.
+
+### Addresses
+
+| `address` | Rule |
+| --- | --- |
+| `{ "apns": { "token", "environment" } }` | For `ios` and `macos`. `token` has hexadecimal digits. `environment` is `production` or `sandbox`, and has no default, because a token works only in its own one |
+| `{ "fcm": { "token" } }` or `{ "fcm": { "fid" } }` | A registration token or a Firebase installation ID, at most 4,096 bytes |
+| `{ "web_push": { "endpoint", "keys", "vapid_key" } }` | For `web`. The result of `subscription.toJSON()` in the browser, whose `expirationTime` is allowed too. `vapid_key` is the public key with which the browser subscribed. It is required when the app has [several keys](../configuration/#web-push) |
+
+An address of a provider that the app does not have gets `409 feature_off`. An endpoint must have `https` and at most 1,000 bytes, and must not be in a [private network](../configuration/#private-addresses).
+
+### Register a device from the app
+
+With a [client token](#client-tokens), the app does this without your backend. The user is in the token, so the path has none:
+
+```js
+const response = await fetch("https://push.example.com/v1/client/devices/" + deviceId, {
+  method: "PUT",
+  headers: { authorization: `Bearer ${clientToken}`, "content-type": "application/json" },
+  body: JSON.stringify({ platform: "web", address: { web_push: subscription.toJSON() } }),
+});
+```
+
+`POST`, `PUT` and `DELETE` take the same bodies and give the same answers as above. A web page can do this only when its origin is in the [`client_origins`](../configuration/#apps) of the app. The app cannot read devices or messages, or send any.
+
+## Read a user and their devices
+
+`GET /v1/apps/{app}/users/{user}` answers `{ "user": "ann", "devices": […] }`, and an empty list for an unknown user. `GET /v1/apps/{app}/users/{user}/devices/{device}` answers one device, or `404`:
+
+```json
+{
+  "id": "ann-phone",
+  "user": "ann",
+  "platform": "ios",
+  "provider": "apns",
+  "registered_at": "2026-12-29T17:53:15.675Z",
+  "removed": {
+    "at": "2026-12-29T17:54:07.143Z",
+    "reason": {
+      "code": "device_gone",
+      "sentence": "The provider says that this address no longer exists, so the device was removed.",
+      "remedy": "Nothing. The app registers again when it is opened."
+    }
+  },
+  "created_at": "2026-12-29T17:53:15.665Z",
+  "language": "de-CH",
+  "time_zone": "Europe/Zurich",
+  "app_version": "4.2.0",
+  "attributes": { "plan": "pro" }
+}
+```
+
+`removed` is `null` for a device that gets messages. A removed device stays in the list until the end of the [retention](../configuration/#retention), so that you can see what happened to it. `created_at` is the first registration and `registered_at` the last one.
+
+## Remove a device
+
+`DELETE /v1/apps/{app}/users/{user}/devices/{device}` answers `204`, or `404` when the user has no such device or it is removed already. Do this when a user signs out: otherwise the phone still shows messages of the old account. The device keeps its ID and gets the reason `unregistered`. A later registration brings it back.
+
+## Erase a user
+
+`DELETE /v1/apps/{app}/users/{user}` deletes everything about a user, for example after a request under the GDPR:
+
+- **At once:** all devices with their addresses and attributes. The user gets no more messages.
+- **Later:** the user in the records of messages and in events that were not sent yet. sous-push reads all records for this, at most once in 24 hours, so it can take a day and longer. What it [cannot read](../../guides/hosting/#records-that-a-node-cannot-read) may name the user too, so it ends such messages of the app and deletes such events. Then it sends the event [`user.erased`](../../guides/webhooks/#events).
+
+The answer is `202 { "status": "erasing" }`, also for an unknown user. Copies in your backups and in the logs of your webhook are your own task, and so is what Apple, Google and the browsers' push services store.
+
+Stop signing [client tokens](#client-tokens) for the user first. A device that registers before the event is deleted with it. A token that is still valid can register a device again after the event, so keep tokens short.
+
+Wait for the event before you use the same ID again, and register the devices of a user who comes back only after it. Until then, new devices of the user are deleted too, and new messages to the user can lose their records or end with the reason `user_erased`.
+
+## Look at the providers
+
+`GET /v1/apps/{app}/providers` shows the state of the connections, and [alerts](../reasons/#reasons-for-an-alert) about problems that a person has to solve:
+
+```json
+{
+  "providers": [
+    {
+      "provider": "fcm",
+      "scope": null,
+      "status": "paused",
+      "until": "2026-12-29T17:57:18.547Z",
+      "reason": {
+        "code": "provider_throttled",
+        "sentence": "The provider asked to send more slowly for the whole app.",
+        "remedy": "Send to large audiences more slowly, or ask the provider for a higher quota."
+      },
+      "connections": 1,
+      "in_flight": 0,
+      "queued": 0,
+      "limits": { "max_connections": 16, "messages_per_minute": 600000 },
+      "alerts": []
+    }
+  ]
+}
+```
+
+- `scope` is `production` or `sandbox` for `apns`, and the origin of the push service for `web_push`.
+- `status` is `working`, `paused` until the time in `until`, or `unused` when the node has not used it yet.
+- `in_flight` has the requests without an answer, and `queued` the messages that wait in memory for a connection.
+- `alerts` has entries `{ "reason", "since", "last_at", "count" }`.
+
+The connections are those of the node that answers. The alerts are the same on all nodes.
+
+## Send events again
+
+A batch of events that your [webhook](../../guides/webhooks/) did not take is tried for [about 3 days](../../guides/webhooks/#retries), and then given up. `GET /v1/event-batches` lists the batches that are not delivered yet. `status` can be `waiting`, `sending` or `failed`, and `limit` and `cursor` work as for [messages](#list-messages):
+
+```json
+{
+  "event_batches": [
+    {
+      "id": "evt_01a2c2f022a773149e024342e89e9fa4",
+      "webhook": "main",
+      "status": "waiting",
+      "created_at": "2026-12-29T17:54:07.143Z",
+      "due_at": "2026-12-29T17:54:12.761Z",
+      "tries": 1,
+      "events": 1,
+      "last_error": "cannot connect"
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+`POST /v1/event-batches/{id}/redeliver` tries a batch again at once, and gives it all its tries again. It answers `202` with the batch. A delivered batch is deleted, so it answers `404`.
+
+`status` in the answer is `waiting`, `sending` or `failed`. `last_error` is `status 500` or another status, `timeout`, `cannot connect`, `cannot resolve the host` or `the connection failed`.
+When several apps share a webhook, a batch can have events of all of them. So a key works only with the batches of a webhook if it may use every app that names this webhook. Other batches are missing in the list, and `redeliver` answers `404` for them.
+
+## Check the health
+
+| Endpoint | `200` | `503` |
+| --- | --- | --- |
+| `GET /health/live` | The process runs | |
+| `GET /health/ready` | The node can read its database and store messages there | It cannot, or its clock [differs](../../guides/hosting/#keep-the-clocks-in-sync) from that of PostgreSQL |
+
+The `message` of a `503` says what is wrong. After the database refused a message because its disk is full, the answer is `503` for 30 seconds, unless a message is stored before. So a load balancer sends some requests again from time to time, which find out whether there is room.
+
+Both need no key. A provider or a webhook that does not work changes neither, because the node still accepts messages.
+
+## Client tokens
+
+A client token lets an app or a web page register its own device. It is a JWT that your backend signs for a user who is signed in. sous-push is not involved in making it:
+
+```js
+import { createHmac } from "node:crypto";
+
+const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+
+export function clientToken(user, secret) {
+  const now = Math.floor(Date.now() / 1000);
+  const claims = { aud: "sous-push/shop", sub: user, iat: now, exp: now + 600 };
+  const content = `${encode({ alg: "HS256", typ: "JWT" })}.${encode(claims)}`;
+  return `${content}.${createHmac("sha256", secret).update(content).digest("base64url")}`;
+}
+```
+
+Every library for JWT can do the same. `secret` is one of the [`client_secrets`](../configuration/#apps) of the app, used as text. If the service that signs the tokens should not share a secret with sous-push, sign with ES256 and put the public key into `client_public_keys`.
+
+| Claim | Rule |
+| --- | --- |
+| `aud` | Required. `sous-push/` and the name of the app |
+| `sub` | Required. The ID of the user |
+| `iat`, `exp` | Required. When the token was made and when it ends, at most 24 hours later. Minutes are enough |
+| `nbf` | Optional. When it begins to be valid |
+| `device` | Optional. The ID of the only device that the token may register or remove |
+| `can` | Optional. A list that must have `devices`. Without it, the token may register devices |
+
+The clocks of the two servers may differ by 30 seconds. A token that is not valid gets `401 unauthorized`, with the claim to look at. With `device`, only `PUT` and `DELETE` for this device work, and the rest gets `403 forbidden`.
+
+One user can make 60 requests in a minute. To change a secret, add the new one to the list, sign with it, and remove the old one when its last token has ended.
+
+## Errors
+
+```json
+{ "error": { "code": "invalid_request", "message": "urgency must be one of `low`, `normal`, `urgent`" } }
+```
+
+Decide by `code`; the text of `message` may change. It names the field, but never quotes what you sent.
+
+| Status | `code` | Meaning | Send again? |
+| --- | --- | --- | --- |
+| `400` | `malformed_json` | The body is not JSON | no |
+| `400` | `invalid_cursor` | The `cursor` is not from this list | no |
+| `401` | `unauthorized` | The API key or the client token is missing or not valid | with a valid one |
+| `403` | `forbidden` | The API key or token does not have the permission | no |
+| `404` | `unknown_app` | The API key has no such app | no |
+| `404` | `not_found` | There is no such message, device, batch or path | no |
+| `405` | `method_not_allowed` | The path does not have this method | no |
+| `409` | `feature_off` | The app has no credentials for this provider | after a change of the configuration |
+| `409` | `idempotency_conflict` | The `Idempotency-Key` was used for another request | with another key |
+| `409` | `already_sending` | Nothing could be [cancelled](#cancel-a-message), because it is being sent | no |
+| `409` | `already_finished` | The message is finished, so nothing can be cancelled | no |
+| `413` | `body_too_large` | The body has more bytes than the endpoint takes | no |
+| `415` | `unsupported_media_type` | The body needs `Content-Type: application/json` | no |
+| `422` | `invalid_request` | A field is missing, unknown or wrong, or the request has more messages for one user than [`messages_per_user_per_minute`](#limits) | no |
+| `422` | `unknown_category` | The app lists its [categories](../configuration/#categories), and this is none of them | no |
+| `422` | `too_many_recipients` | More than 1,000 recipients in a message, or 10,000 in a request | in smaller parts |
+| `422` | `payload_too_large` | The message is too large for a provider of the app | no |
+| `429` | `rate_limited` | Too many requests or recipients for this API key or user | after `Retry-After` |
+| `429` | `user_rate_limited` | Too many messages for one user or several. None of the request was accepted | after `Retry-After` |
+| `503` | `unavailable` | The database or the node cannot take the request now | after `Retry-After`, with the same [`Idempotency-Key`](#repeat-a-request-safely) |
+
+`Retry-After` has whole seconds. A reverse proxy can answer with errors of its own that have another body.
+
+## Limits
+
+These limits protect a node. Each node has its own:
+
+| Limit | Value | Above it |
+| --- | --- | --- |
+| Open requests | [`SOUS_PUSH_MAX_CONCURRENT_REQUESTS`](../configuration/), 1,024 | `503` |
+| Open requests of one API key, and of all apps with client tokens together | half of that | `429` |
+| Time for a request | 30 seconds | `503` |
+| Body when you send messages | 4 MiB | `413` |
+| Body of a registration | 128 KiB | `413` |
+| Memory for all bodies together | 16 MiB | `503` |
+
+The last quarter of the open requests and of the memory is only for bodies of at most 16 KiB. So a login code still gets through while large batches fill the node.
+
+These limits are [settings of an API key](../configuration/#api-keys), and are off by default:
+
+- **`requests_per_second` and `recipients_per_second`:** after a quiet second, all of that second can come at once. A batch counts all its recipients. A request with more recipients than the limit is accepted too, but then the next one has to wait longer.
+- **`messages_per_user_per_minute`:** after a quiet minute, a user can get all messages of a minute at once. When one user of a request is above the limit, the whole request is refused. A request that has more messages for one user than the limit can never be accepted, so it gets `422 invalid_request` and no `Retry-After`.

@@ -17,6 +17,7 @@ for (const [device, viewport] of Object.entries({ desktop: DESKTOP, mobile: MOBI
     PAGE,
     'docs/sous-files/providers/amazon-s3/',
     'docs/sous-realtime/guides/hosting/',
+    'docs/sous-push/guides/stories-and-preview/',
     'missing/',
   ]) {
     test(`/${path} is accessible on ${device}`, async ({ page }) => {
@@ -39,6 +40,10 @@ test('the home page lists each app by display name without default-app hero butt
   await expect(page.getByRole('link', { name: 'Sous Realtime', exact: true })).toHaveAttribute(
     'href',
     /\/docs\/sous-realtime\/start\/introduction\/$/,
+  );
+  await expect(page.getByRole('link', { name: 'Sous Push', exact: true })).toHaveAttribute(
+    'href',
+    /\/docs\/sous-push\/start\/introduction\/$/,
   );
 
   for (const viewport of [DESKTOP, MOBILE, { width: 320, height: 800 }]) {
@@ -216,8 +221,8 @@ test('code can be copied', async ({ page, context }) => {
 
 test('pages fit a width of 320 pixels, and what overflows scrolls with the keyboard', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 800 });
-  const references = ['sous-realtime', 'sous-files'].map((app) => `docs/${app}/reference/configuration/`);
-  for (const path of ['', 'missing/', PAGE, ...references]) {
+  const references = ['sous-realtime', 'sous-files', 'sous-push'].map((app) => `docs/${app}/reference/configuration/`);
+  for (const path of ['', 'missing/', PAGE, 'docs/sous-push/guides/stories-and-preview/', ...references]) {
     await page.goto(path);
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
   }
@@ -392,6 +397,7 @@ test('introduction pages show accessible SVG data-flow diagrams that fit 320 pix
   for (const [appId, title] of [
     ['sous-files', /sous-files upload and processing flow/i],
     ['sous-realtime', /sous-realtime data flow/i],
+    ['sous-push', /sous-push message flow/i],
   ] as const) {
     const path = `docs/${appId}/start/introduction/`;
     await page.setViewportSize(DESKTOP);
@@ -476,7 +482,7 @@ test.describe('without JavaScript', () => {
   });
 
   test('introduction data-flow diagrams render without JavaScript', async ({ page }) => {
-    for (const appId of ['sous-files', 'sous-realtime']) {
+    for (const appId of ['sous-files', 'sous-realtime', 'sous-push']) {
       await page.setViewportSize(DESKTOP);
       await page.goto(`docs/${appId}/start/introduction/`);
       await expect(page.locator('figure.intro-diagram svg[role="img"]')).toBeVisible();

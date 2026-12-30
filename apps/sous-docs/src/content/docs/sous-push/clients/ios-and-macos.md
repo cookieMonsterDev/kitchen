@@ -1,0 +1,261 @@
+---
+title: iOS and macOS apps
+description: Register an iPhone, iPad or Mac with sous-push, and show and open its messages, with Swift and no library.
+order: 1
+---
+
+An app for iOS, iPadOS or macOS asks Apple for its address, a device token, and gives it to sous-push. After that, Apple shows the messages, also while the app is closed. The code on this page needs iOS 17 or macOS 14, and no library.
+
+Before you start, [set up Apple's side](../../providers/apns/) and add `client_secrets` or `client_public_keys` to the app in sous-push.
+
+## Prepare the project
+
+In Xcode, open the target of the app, then **Signing & Capabilities**, and add **Push Notifications** ([Apple](https://developer.apple.com/documentation/usernotifications/registering-your-app-with-apns)). To let urgent messages through a Focus, add **Time Sensitive Notifications** too. Nothing else is needed: sous-push sends no silent updates, so the app needs no background mode.
+
+A Mac app does not have to come from the App Store. An app that is signed with a Developer ID gets messages in the same way.
+
+## Talk to sous-push
+
+This file does all the work. Two parts are yours: `server` is the public address of your sous-push, and `clientToken()` asks your backend for a [client token](../../guides/devices/) of the user who is signed in.
+
+```swift
+// Push.swift
+import Foundation
+import UserNotifications
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
+
+@MainActor
+enum Push {
+    static let server = URL(string: "https://push.example.com/v1/client/devices")!
+
+    /// Your backend knows who is signed in, and answers with a client token for this user.
+    static func clientToken() async throws -> String {
+        let url = URL(string: "https://shop.example/push-token")!
+        return String(decoding: try await load(URLRequest(url: url)), as: UTF8.self)
+    }
+
+    /// Asks the user for the permission. Call it from a button that says what the messages are about.
+    static func turnOn() async throws {
+        let center = UNUserNotificationCenter.current()
+        if try await center.requestAuthorization(options: [.alert, .sound]) {
+            application.registerForRemoteNotifications()
+        }
+    }
+
+    /// Call it at each start of the app and each time a user signs in.
+    static func start() async {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        if settings.authorizationStatus == .authorized {
+            application.registerForRemoteNotifications()
+        }
+    }
+
+    /// Apple answers `registerForRemoteNotifications()` with this device token.
+    static func register(_ deviceToken: Data) async throws {
+        let token = deviceToken.map { String(format: "%02x", $0) }.joined()
+        var registration: [String: Any] = [
+            "platform": platform,
+            "address": ["apns": ["token": token, "environment": environment]],
+            "time_zone": TimeZone.current.identifier,
+        ]
+        registration["language"] = Locale.preferredLanguages.first
+        registration["app_version"] = Bundle.main.infoDictionary?["CFBundleShortVersionString"]
+        try await send("PUT", JSONSerialization.data(withJSONObject: registration))
+    }
+
+    /// Call it when the user signs out, while the session with your backend still works.
+    static func signOut() async throws {
+        application.unregisterForRemoteNotifications()
+        try await send("DELETE")
+    }
+
+    private static func send(_ method: String, _ body: Data? = nil) async throws {
+        var request = URLRequest(url: server.appending(path: try deviceID()))
+        request.httpMethod = method
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(try await clientToken())", forHTTPHeaderField: "Authorization")
+        _ = try await load(request)
+    }
+
+    private static func load(_ request: URLRequest) async throws -> Data {
+        let (answer, response) = try await URLSession.shared.data(for: request)
+        guard let status = (response as? HTTPURLResponse)?.statusCode, 200..<300 ~= status else {
+            throw Failure(answer: String(decoding: answer, as: UTF8.self))
+        }
+        return answer
+    }
+
+    struct Failure: Error {
+        let answer: String
+    }
+
+    #if DEBUG
+    private static let environment = "sandbox"
+    #else
+    private static let environment = "production"
+    #endif
+
+    #if os(macOS)
+    private static let platform = "macos"
+    private static var application: NSApplication { .shared }
+
+    private static func deviceID() throws -> String {
+        let id = UserDefaults.standard.string(forKey: "push-device") ?? UUID().uuidString
+        UserDefaults.standard.set(id, forKey: "push-device")
+        return id
+    }
+    #else
+    private static let platform = "ios"
+    private static var application: UIApplication { .shared }
+
+    private static func deviceID() throws -> String {
+        guard let id = UIDevice.current.identifierForVendor else {
+            throw Failure(answer: "the phone was not unlocked since it started")
+        }
+        return id.uuidString
+    }
+    #endif
+}
+```
+
+- **The system asks only once.** After a no, `turnOn()` does nothing, and only the user can change it, in the settings of the device. So ask when the user knows what for.
+- **The device ID stays the same, the token may not.** Apple gives a new token after a restore, for example, and says not to save it. With one device ID, a new token replaces the old one, and the user does not have the same phone twice.
+- **A device ID must not move to another device.** With the same ID on two devices of a user, only the one that started last gets messages. On iOS, [`identifierForVendor`](https://developer.apple.com/documentation/uikit/uidevice/identifierforvendor) differs on each device. On macOS, the example saves an ID in the settings of the app, which Migration Assistant copies to a new Mac.
+- **`environment` follows the signature of the app, not the build.** Apple has [two environments](../../providers/apns/#sandbox-and-production) with different tokens. `#if DEBUG` is right as long as you run debug builds from Xcode and give away release builds, with TestFlight or in any other way.
+
+## Connect it to the app
+
+The delegate registers at each start, passes the token on, and handles the messages. It must be set before the app has finished its start, or the tap that started the app is lost.
+
+```swift
+// ShopApp.swift
+import SwiftUI
+import UserNotifications
+
+@main
+struct ShopApp: App {
+    #if os(macOS)
+    @NSApplicationDelegateAdaptor private var delegate: AppDelegate
+    #else
+    @UIApplicationDelegateAdaptor private var delegate: AppDelegate
+    #endif
+
+    var body: some Scene {
+        WindowGroup {
+            Button("Tell me when my order is on its way") {
+                Task { try? await Push.turnOn() }
+            }
+        }
+    }
+}
+
+final class AppDelegate: NSObject, UNUserNotificationCenterDelegate {
+    func start() {
+        UNUserNotificationCenter.current().delegate = self
+        Task { await Push.start() }
+    }
+
+    func register(_ deviceToken: Data) {
+        Task {
+            do {
+                try await Push.register(deviceToken)
+            } catch {
+                print("Not registered, the next start tries again: \(error)")
+            }
+        }
+    }
+
+    /// A message came while the app is open. Without this method, nothing is shown.
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list, .sound])
+    }
+
+    /// The user opened a message.
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        let content = response.notification.request.content.userInfo
+        let message = content["sous_push"] as? [String: Any]
+        if let link = message?["link"] as? String, let url = URL(string: link) {
+            show(url)
+        }
+        completionHandler()
+    }
+
+    func show(_ url: URL) {
+        // Go to the screen of your app that belongs to this link.
+    }
+}
+
+#if os(macOS)
+extension AppDelegate: NSApplicationDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        start()
+    }
+
+    func application(
+        _ application: NSApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        register(deviceToken)
+    }
+
+    func application(
+        _ application: NSApplication,
+        didFailToRegisterForRemoteNotificationsWithError error: Error
+    ) {
+        print("Apple gave no device token: \(error)")
+    }
+}
+#else
+extension AppDelegate: UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        start()
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        register(deviceToken)
+    }
+
+    func application(
+        _ application: UIApplication,
+        didFailToRegisterForRemoteNotificationsWithError error: Error
+    ) {
+        print("Apple gave no device token: \(error)")
+    }
+}
+#endif
+```
+
+The `data` of a message is in `userInfo` too, beside `sous_push`: with `"data": { "order": "1042" }`, it is `content["order"]`.
+
+## Sign in and sign out
+
+- **At each start**, the app registers again. This brings back a device that sous-push has [removed](../../guides/devices/), and keeps the language, the time zone and the version up to date. If nobody is signed in, your backend gives no client token, and nothing is registered.
+- **After a user signs in**, call `Push.start()`. If another user was signed in on this phone before, sous-push takes it away from that user.
+- **Before a user signs out**, call `try? await Push.signOut()`, and then end the session. If the phone is offline at this moment, sous-push keeps the device, but [`unregisterForRemoteNotifications()`](https://developer.apple.com/documentation/uikit/uiapplication/unregisterforremotenotifications()) has already told the system to stop.
+
+## When nothing arrives
+
+- **The app gets no device token.** The printed error says why. Most often the capability is missing, or the device has no network.
+- **The registration fails.** The printed answer of sous-push says what is wrong, such as an expired client token.
+- **sous-push says `address_invalid` or `address_of_other_app`.** The `environment` or the `topic` is wrong. See [the problems with Apple](../../providers/apns/#problems).
+- **sous-push says that Apple accepted the message.** Accepted means that Apple has it, not that the phone has shown it. Look at the permission and the Focus of the phone. Apple's [Push Notifications Console](https://developer.apple.com/documentation/usernotifications/testing-notifications-using-the-push-notification-console) can send a message to a device token without sous-push.

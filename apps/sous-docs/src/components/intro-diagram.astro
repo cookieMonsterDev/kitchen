@@ -655,3 +655,350 @@ const { appId } = Astro.props;
     </figcaption>
   </figure>
 )}
+
+{appId === 'sous-push' && (
+  <figure class="intro-diagram not-prose my-7 overflow-hidden rounded-xl border border-border bg-card">
+    <svg
+      viewBox="0 0 720 330"
+      width="720"
+      height="330"
+      fill="none"
+      role="img"
+      aria-labelledby="intro-diagram-sp-title intro-diagram-sp-desc"
+      class="block h-auto w-full"
+    >
+      <title id="intro-diagram-sp-title">sous-push message flow</title>
+      <desc id="intro-diagram-sp-desc">
+        Devices register their address with sous-push. Your backend sends a message to a user. sous-push finds the
+        devices of the user and hands the message over to Apple, Firebase or a Web Push service, which brings the
+        notification to the device. A webhook tells your backend about failures, and the story of the message has the
+        reason.
+      </desc>
+      <defs>
+        <pattern id="sp-dots" width="20" height="20" patternUnits="userSpaceOnUse">
+          <circle cx="2" cy="2" r="0.9" fill="var(--foreground)" fill-opacity="0.09" />
+        </pattern>
+        <radialGradient id="sp-node-glow" cx="50%" cy="50%" r="50%">
+          <stop offset="0%" stop-color="var(--primary)" stop-opacity="0.28" />
+          <stop offset="68%" stop-color="var(--primary)" stop-opacity="0.06" />
+          <stop offset="100%" stop-color="var(--primary)" stop-opacity="0" />
+        </radialGradient>
+        <marker
+          id="sp-arrow-primary"
+          viewBox="0 0 10 10"
+          refX="8"
+          refY="5"
+          markerWidth="6"
+          markerHeight="6"
+          orient="auto"
+        >
+          <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--primary)" />
+        </marker>
+        <marker id="sp-arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="var(--chart-2)" />
+        </marker>
+      </defs>
+
+      {/* Subtle dotted obsidian canvas */}
+      <rect width="720" height="330" fill="var(--background)" />
+      <rect width="720" height="330" fill="url(#sp-dots)" />
+
+      {/* Devices -> sous-push (1. register) */}
+      <path
+        d="M 196 176 L 299 176"
+        stroke="var(--chart-2)"
+        stroke-width="1.85"
+        stroke-dasharray="5 5"
+        marker-end="url(#sp-arrow-blue)"
+        class="diagram-flow diagram-flow-slow"
+      />
+      <text
+        x="248"
+        y="164"
+        text-anchor="middle"
+        fill="var(--chart-2)"
+        font-family="var(--font-mono)"
+        font-size="11"
+        font-weight="600"
+      >
+        1. register
+      </text>
+      <text
+        x="248"
+        y="194"
+        text-anchor="middle"
+        fill="var(--muted-foreground)"
+        font-family="var(--font-sans)"
+        font-size="11"
+      >
+        their address
+      </text>
+
+      {/* Backend -> sous-push (2. message) */}
+      <path
+        d="M 332 80 L 332 121"
+        stroke="var(--primary)"
+        stroke-width="2"
+        stroke-dasharray="6 5"
+        marker-end="url(#sp-arrow-primary)"
+        class="diagram-flow"
+      />
+      <text
+        x="320"
+        y="104"
+        text-anchor="end"
+        fill="var(--primary)"
+        font-family="var(--font-mono)"
+        font-size="11"
+        font-weight="600"
+      >
+        2. message
+      </text>
+
+      {/* sous-push -> Backend (5. webhook) */}
+      <path
+        d="M 388 123 L 388 82"
+        stroke="var(--chart-2)"
+        stroke-width="2"
+        stroke-dasharray="6 5"
+        marker-end="url(#sp-arrow-blue)"
+        class="diagram-flow diagram-flow-slow"
+      />
+      <text x="400" y="104" fill="var(--chart-2)" font-family="var(--font-mono)" font-size="11" font-weight="600">
+        5. webhook, story
+      </text>
+
+      {/* sous-push -> Providers (3. hand over) */}
+      <path
+        d="M 417 176 L 520 176"
+        stroke="var(--primary)"
+        stroke-width="2"
+        stroke-dasharray="6 5"
+        marker-end="url(#sp-arrow-primary)"
+        class="diagram-flow"
+      />
+      <text
+        x="469"
+        y="164"
+        text-anchor="middle"
+        fill="var(--primary)"
+        font-family="var(--font-mono)"
+        font-size="11"
+        font-weight="600"
+      >
+        3. hand over
+      </text>
+      <text
+        x="469"
+        y="194"
+        text-anchor="middle"
+        fill="var(--muted-foreground)"
+        font-family="var(--font-sans)"
+        font-size="11"
+      >
+        accepted or not
+      </text>
+
+      {/* Providers -> Devices (4. notification) */}
+      <path
+        d="M 598 216 Q 360 318 126 222"
+        stroke="var(--primary)"
+        stroke-width="2.2"
+        stroke-dasharray="7 5"
+        marker-end="url(#sp-arrow-primary)"
+        class="diagram-flow"
+      />
+      <rect x="252" y="256" width="216" height="40" rx="8" fill="var(--background)" />
+      <text
+        x="360"
+        y="273"
+        text-anchor="middle"
+        fill="var(--primary)"
+        font-family="var(--font-mono)"
+        font-size="11.5"
+        font-weight="600"
+      >
+        4. notification
+      </text>
+      <text
+        x="360"
+        y="289"
+        text-anchor="middle"
+        fill="var(--muted-foreground)"
+        font-family="var(--font-sans)"
+        font-size="11"
+      >
+        only the provider can bring it
+      </text>
+
+      {/* Your backend card */}
+      <g>
+        <rect
+          x="248"
+          y="20"
+          width="224"
+          height="58"
+          rx="12"
+          fill="var(--card)"
+          stroke="var(--border-strong)"
+          stroke-width="1.25"
+        />
+        <text
+          x="360"
+          y="45"
+          text-anchor="middle"
+          fill="var(--foreground)"
+          font-family="var(--font-sans)"
+          font-size="14"
+          font-weight="600"
+        >
+          Your backend
+        </text>
+        <text
+          x="360"
+          y="64"
+          text-anchor="middle"
+          fill="var(--muted-foreground)"
+          font-family="var(--font-sans)"
+          font-size="11.5"
+        >
+          Knows the users &amp; what to say
+        </text>
+      </g>
+
+      {/* Devices card (left) */}
+      <g>
+        <rect
+          x="32"
+          y="136"
+          width="160"
+          height="78"
+          rx="12"
+          fill="var(--card)"
+          stroke="var(--border-strong)"
+          stroke-width="1.25"
+        />
+        <g stroke="var(--foreground)" stroke-opacity="0.9" stroke-width="1.4" fill="none">
+          <rect x="96" y="149" width="18" height="13" rx="2" />
+          <line x1="96" y1="153.5" x2="114" y2="153.5" />
+          <rect x="119" y="147.5" width="10" height="16" rx="2" />
+        </g>
+        <text
+          x="112"
+          y="183"
+          text-anchor="middle"
+          fill="var(--foreground)"
+          font-family="var(--font-sans)"
+          font-size="13.5"
+          font-weight="600"
+        >
+          Devices
+        </text>
+        <text
+          x="112"
+          y="200"
+          text-anchor="middle"
+          fill="var(--muted-foreground)"
+          font-family="var(--font-sans)"
+          font-size="11"
+        >
+          Phones · Macs · Browsers
+        </text>
+      </g>
+
+      {/* sous-push glowing ember hub */}
+      <g>
+        <circle cx="360" cy="176" r="68" fill="url(#sp-node-glow)" />
+        <circle
+          cx="360"
+          cy="176"
+          r="53"
+          fill="var(--card)"
+          stroke="var(--primary)"
+          stroke-opacity="0.75"
+          stroke-width="1.5"
+        />
+        <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+          <path
+            d="M 351 161 v -5 a 9 9 0 0 1 18 0 v 5 l 2.5 3.5 h -23 z M 357.5 168 a 2.6 2.6 0 0 0 5 0"
+            stroke="var(--foreground)"
+            stroke-width="2"
+          />
+          <circle cx="368.5" cy="147.5" r="3" fill="var(--primary)" class="diagram-pulse" />
+        </g>
+        <text
+          x="360"
+          y="187"
+          text-anchor="middle"
+          fill="var(--foreground)"
+          font-family="var(--font-mono)"
+          font-size="11.5"
+          font-weight="600"
+        >
+          sous-push
+        </text>
+        <text
+          x="360"
+          y="202"
+          text-anchor="middle"
+          fill="var(--muted-foreground)"
+          font-family="var(--font-sans)"
+          font-size="10"
+        >
+          SQLite / Postgres
+        </text>
+      </g>
+
+      {/* Providers card (right) */}
+      <g>
+        <rect
+          x="528"
+          y="136"
+          width="160"
+          height="78"
+          rx="12"
+          fill="var(--card)"
+          stroke="var(--chart-2)"
+          stroke-opacity="0.6"
+          stroke-width="1.25"
+          stroke-dasharray="5 4"
+        />
+        <text
+          x="608"
+          y="163"
+          text-anchor="middle"
+          fill="var(--chart-2)"
+          font-family="var(--font-mono)"
+          font-size="11"
+          font-weight="600"
+        >
+          PROVIDERS
+        </text>
+        <text
+          x="608"
+          y="183"
+          text-anchor="middle"
+          fill="var(--foreground)"
+          font-family="var(--font-sans)"
+          font-size="12"
+        >
+          APNs · FCM
+        </text>
+        <text
+          x="608"
+          y="200"
+          text-anchor="middle"
+          fill="var(--muted-foreground)"
+          font-family="var(--font-sans)"
+          font-size="10.5"
+        >
+          Web Push services
+        </text>
+      </g>
+    </svg>
+    <figcaption class="border-border bg-card text-muted-foreground border-t px-4 py-2.5 text-xs">
+      Devices register, your backend sends a message, and Apple, Google or a push service brings it to the devices.
+      sous-push records what each of them answered, and why something waited or stopped.
+    </figcaption>
+  </figure>
+)}

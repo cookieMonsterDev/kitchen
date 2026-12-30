@@ -1,0 +1,298 @@
+---
+title: Android apps
+description: Register an Android phone with sous-push through Firebase Cloud Messaging, and show and open its messages, with Kotlin.
+order: 2
+---
+
+An Android app gets its messages through Google's Firebase Cloud Messaging, FCM. The app asks Firebase for its address and gives it to sous-push. While the app is closed or in the background, Android shows the messages without any code of yours. While it is open, the app shows them itself.
+
+FCM needs a phone with Android 7 or later and [Google Play](https://firebase.google.com/docs/cloud-messaging/android/get-started). A phone without Google Play gets nothing. The code on this page needs Android 8 (`minSdk` 26), Firebase Messaging 25.1.2 or later, and no other library.
+
+Before you start, [set up Firebase](../../providers/fcm/) and add `client_secrets` or `client_public_keys` to the app in sous-push.
+
+## Prepare the project
+
+[Add Firebase to your project](https://firebase.google.com/docs/android/setup), with the library `com.google.firebase:firebase-messaging`. Then add this to the manifest:
+
+```xml
+<!-- AndroidManifest.xml -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <application>
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".PushService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
+        <!-- The address is the Firebase installation ID. The older tokens are deprecated. -->
+        <meta-data
+            android:name="firebase_messaging_installation_id_enabled"
+            android:value="true" />
+        <!-- The app registers when a user is signed in, not on its own at the first start. -->
+        <meta-data
+            android:name="firebase_messaging_auto_init_enabled"
+            android:value="false" />
+        <!-- For the messages that Android shows itself. -->
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_icon"
+            android:resource="@drawable/ic_notification" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="general" />
+    </application>
+</manifest>
+```
+
+`ic_notification` is a white shape on a transparent background. Without it, Android shows your app icon [in white](https://firebase.google.com/docs/cloud-messaging/android/receive-messages), which is often only a square. If your app uses Google Analytics, it also needs `firebase_analytics_collection_enabled` with `false` to [stop Firebase from registering on its own](https://firebase.google.com/docs/cloud-messaging/android/get-started#prevent-auto-initialization).
+
+## Talk to sous-push
+
+Two parts are yours: `SERVER` is the public address of your sous-push, and `clientToken()` asks your backend for a [client token](../../guides/devices/) of the user who is signed in.
+
+```kotlin
+// Push.kt
+package com.example.shop
+
+import android.Manifest
+import android.app.Activity
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.os.Build
+import com.google.firebase.messaging.FirebaseMessaging
+import java.io.File
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.Locale
+import java.util.TimeZone
+import java.util.UUID
+import org.json.JSONObject
+
+object Push {
+    const val DEFAULT_CHANNEL = "general"
+    private const val SERVER = "https://push.example.com/v1/client/devices"
+
+    /** Your backend knows who is signed in, and answers with a client token for this user. */
+    private fun clientToken(): String {
+        val connection = URL("https://shop.example/push-token").openConnection() as HttpURLConnection
+        return load(connection)
+    }
+
+    /** Asks the user for the permission. Call it from a button that says what the messages are about. */
+    fun turnOn(activity: Activity) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            activity.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
+        } else {
+            start(activity)
+        }
+    }
+
+    /** Call it at each start of the app and each time a user signs in. */
+    fun start(context: Context) {
+        val manager = context.getSystemService(NotificationManager::class.java)
+        val importance = NotificationManager.IMPORTANCE_HIGH
+        manager.createNotificationChannel(NotificationChannel(DEFAULT_CHANNEL, "General", importance))
+        // One channel for each category in the settings of sous-push, with the same ID.
+        manager.createNotificationChannel(NotificationChannel("orders", "Orders", importance))
+        if (manager.areNotificationsEnabled()) {
+            FirebaseMessaging.getInstance().register()
+        }
+    }
+
+    /** Firebase answers `register()` with this installation ID. Not for the main thread. */
+    fun register(context: Context, installationId: String) {
+        val info = context.packageManager.getPackageInfo(context.packageName, 0)
+        val registration = JSONObject()
+            .put("platform", "android")
+            .put("address", JSONObject().put("fcm", JSONObject().put("fid", installationId)))
+            .put("language", Locale.getDefault().toLanguageTag())
+            .put("time_zone", TimeZone.getDefault().id)
+            .put("app_version", info.versionName)
+        send(context, "PUT", registration)
+    }
+
+    /**
+     * Call it when the user signs out, while the session with your backend still works. Not for the
+     * main thread.
+     */
+    fun signOut(context: Context) {
+        FirebaseMessaging.getInstance().unregister()
+        send(context, "DELETE", null)
+    }
+
+    private fun send(context: Context, method: String, body: JSONObject?) {
+        val url = URL("$SERVER/${deviceId(context)}")
+        val connection = url.openConnection() as HttpURLConnection
+        connection.requestMethod = method
+        connection.setRequestProperty("Authorization", "Bearer ${clientToken()}")
+        if (body != null) {
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.outputStream.use { it.write(body.toString().toByteArray()) }
+        }
+        load(connection)
+    }
+
+    private fun load(connection: HttpURLConnection): String {
+        try {
+            if (connection.responseCode !in 200..299) {
+                val answer = connection.errorStream?.bufferedReader()?.readText()
+                throw IOException("${connection.url} answered ${connection.responseCode}: $answer")
+            }
+            return connection.inputStream.bufferedReader().readText()
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /** The same at each start. It is not in the backup, which would bring it to a second phone. */
+    @Synchronized
+    private fun deviceId(context: Context): String {
+        val file = File(context.noBackupFilesDir, "push-device")
+        if (!file.exists()) {
+            file.writeText(UUID.randomUUID().toString())
+        }
+        return file.readText()
+    }
+}
+```
+
+- **Android asks at most [twice](https://developer.android.com/training/permissions/requesting#handle-denial).** After that, `turnOn()` shows nothing, and only the user can change it, in the settings of the phone. So ask when the user knows what for.
+- **The channel decides how a message looks and sounds.** Android 8 and later need a channel for each notification, and only the user can change it later. The `category` of a message is the ID of its channel. For a category without a channel, FCM takes the default channel of the manifest.
+- **The device ID stays the same, the installation ID may not.** Firebase gives a new one when the app data is deleted, for example. With one device ID, the new address replaces the old one.
+- **An app that still uses the older FCM tokens** registers with `"fcm": { "token": "..." }` instead. When it changes to installation IDs, the same device ID is all that is needed: Google refuses the old token from then on.
+
+## Receive messages
+
+Firebase starts this service when it has an address, and when a message comes while the app is open.
+
+```kotlin
+// PushService.kt
+package com.example.shop
+
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Intent
+import android.util.Log
+import com.google.firebase.messaging.FirebaseMessagingService
+import com.google.firebase.messaging.RemoteMessage
+import java.io.IOException
+
+class PushService : FirebaseMessagingService() {
+    override fun onRegistered(installationId: String) {
+        try {
+            Push.register(this, installationId)
+        } catch (error: IOException) {
+            Log.w("Push", "Not registered, the next start tries again", error)
+        }
+    }
+
+    /** A message came while the app is open. Without this method, nothing is shown. */
+    override fun onMessageReceived(message: RemoteMessage) {
+        val content = message.notification ?: return
+        val manager = getSystemService(NotificationManager::class.java)
+        val channel = content.channelId?.takeIf { manager.getNotificationChannel(it) != null }
+        val open = Intent(this, MainActivity::class.java)
+        message.data.forEach { (name, value) -> open.putExtra(name, value) }
+        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val notification = Notification.Builder(this, channel ?: Push.DEFAULT_CHANNEL)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(content.title)
+            .setContentText(content.body)
+            .setStyle(Notification.BigTextStyle().bigText(content.body))
+            .setContentIntent(PendingIntent.getActivity(this, content.tag.hashCode(), open, flags))
+            .setAutoCancel(true)
+            .build()
+        // The tag is the same when a message comes twice, so that it is shown once.
+        manager.notify(content.tag, 0, notification)
+    }
+}
+```
+
+## Open messages
+
+A tap starts the main activity, with the `data` of the message and `sous_push` as extras. `sous_push` is a text with JSON in it, since FCM carries only texts.
+
+```kotlin
+// MainActivity.kt
+package com.example.shop
+
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import org.json.JSONException
+import org.json.JSONObject
+
+class MainActivity : Activity() {
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        Push.start(this)
+        // After a rotation, the same intent comes again.
+        if (state == null) {
+            open(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        open(intent)
+    }
+
+    override fun onRequestPermissionsResult(code: Int, names: Array<String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, names, results)
+        Push.start(this)
+    }
+
+    private fun open(intent: Intent) {
+        val message = intent.getStringExtra("sous_push") ?: return
+        val link = try {
+            JSONObject(message).optString("link")
+        } catch (_: JSONException) {
+            return
+        }
+        if (link.isNotEmpty()) {
+            show(Uri.parse(link))
+        }
+    }
+
+    private fun show(link: Uri) {
+        // Go to the screen of your app that belongs to this link.
+    }
+}
+```
+
+With `"data": { "order": "1042" }`, the order is `intent.getStringExtra("order")`.
+
+**Do not trust the extras.** Every app on the phone can start your main activity and send its own. Use the link and the data to choose a screen, never to do something for the user.
+
+## Sign in and sign out
+
+- **At each start**, the app registers again, and `onRegistered` sends the address. This brings back a device that sous-push has [removed](../../guides/devices/), and keeps the language, the time zone and the version up to date. If nobody is signed in, your backend gives no client token, and nothing is registered.
+- **After a user signs in**, call `Push.start(this)`. If another user was signed in on this phone before, sous-push takes it away from that user.
+- **Before a user signs out**, call `Push.signOut(this)` on a thread of its own, and then end the session. An error in it should not stop the user. If the phone is offline at this moment, messages for this user can still arrive, until another user signs in on it or your backend removes the device.
+
+## When nothing arrives
+
+- **`onRegistered` is never called.** `register()` returns a task: add a listener to see its error. Without Google Play on the phone, there is no address.
+- **The registration fails.** The log has the answer of sous-push, which says what is wrong, such as an expired client token.
+- **Messages come only while the app is closed.** `onMessageReceived` is missing, or its channel does not exist.
+- **sous-push says that Google accepted the message.** Accepted means that Google has it, not that the phone has shown it. Look at the permission and the channel in the settings of the phone. An app that the user has [stopped in the settings](https://developer.android.com/about/versions/15/behavior-changes-all#enhanced-stop-states) gets nothing until it is opened again.
+- **sous-push names a problem.** See [the problems with Firebase](../../providers/fcm/#problems).

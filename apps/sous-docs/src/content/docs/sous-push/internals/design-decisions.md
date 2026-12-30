@@ -1,0 +1,113 @@
+---
+title: Design decisions
+description: Choices that are not obvious from the code of sous-push, with the reason and the price of each.
+order: 1
+---
+
+Choices that are not obvious from the code, with the reason for each and what it costs.
+
+## Explanations
+
+**One function decides about every delivery.** For a message, a user and a device, [`decision.rs`](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-push/src/decision.rs) says send, wait until a time, or end. Sending, retries and the preview all ask it, so they cannot disagree. It reads no clock, no database and no state of its own: what it needs is handed to it. The price is that everything must be loaded before the question, also facts that a rule then does not need.
+
+**No delay and no failure exists without a reason.** The type of the decision has no way to wait or stop without one. Reasons are a fixed list in the code. Their codes are stored and used by the programs of others, so a code never changes. The price is a list that has to be kept up: a test compares it with the [page of reasons](../../reference/reasons/).
+
+**A normal story is not stored.** That a message was queued, sent and accepted follows from the times in other columns. Only what is unusual adds entries. The story of a message that just works therefore costs no write of its own. For the same reason, there are no entries about the normal steps inside the server.
+
+**A story holds no content, no addresses and no text of a provider.** It lives longer than the message, and support teams read it. From the answer of a provider it takes only words that the provider documents, or the number of the status. The price is that an unknown answer shows up as `unexpected_answer` with nothing but its status.
+
+**A preview names what it cannot know.** The answer of a provider and the state of other nodes are only known later. A preview that kept quiet about that would be believed. The same goes for "why not": when the records were deleted, the answer is "unknown" and not a guess.
+
+**The preview does not count.** It changes nothing in the database. It is a request like any other for the limit of an API key, but takes nothing from the limits for recipients and for users. So nobody has to choose between looking and sending.
+
+## Database
+
+**SQLite is the default for one node, and PostgreSQL the choice for several.** With SQLite there is no database server to run. The price is that another node cannot share the work or take it over.
+
+**A message is stored before the answer to the backend, and sent from memory.** Many requests share one transaction, so the disk does not limit the number of messages. The node that accepted a message already holds it when it is stored, and does not have to look for it. When its memory is full, it stores the message without holding it, and takes it later. The price is that each request waits for the disk.
+
+**Open messages and finished ones have their own tables.** A message that ends is deleted from the one and written to the other, without its text. Texts can then not be forgotten in old rows, the table of open messages stays small, and nothing in the history ever changes. The price is that reading a message asks two tables.
+
+**A delivery gets its row when it ends.** One row at the start and a change at the end would double the writes. Only a delivery that has to wait gets a row before, with its reason. The price is paid after a crash: what was on the way has no record, and is [sent again](../../guides/sending/#when-a-message-can-arrive-twice).
+
+**A node has one lease for all its work.** It renews a single row, and the rows it works on name the node. A lease for each message would mean a write for each one, again and again. The price: when a node crashes, all of its messages wait until its lease ends, 30 seconds by default, and login codes wait too. A shorter lease makes this better, and makes short trouble with the database worse.
+
+**Rows travel as one JSON text for each statement.** One statement then stores or reads up to a thousand rows, with the same driver for both databases. Nothing on the way of a message runs a statement for each message. The price is that the SQL is harder to read, and that some statements exist twice, because SQLite and PostgreSQL read JSON differently.
+
+**PostgreSQL nodes write at the same time.** They take rows with `SKIP LOCKED` and need no lock for all, and each node has separate connections for urgent messages, new messages, results and everything else. So a second node adds speed. The price is that two transactions can get in each other's way. PostgreSQL then ends one of them, and sous-push repeats it.
+
+**With SQLite, a node writes through one connection.** The database allows only one writer. Queueing in the process is fair and lets urgent messages go first, while competing connections would wait without any order.
+
+**PostgreSQL may not use hash joins and full scans for the batches.** With a small or new table it planned to read all of it, and it keeps such a plan while the table grows. The settings only hold for the connections of these statements. The price is that a batch against a tiny table is a little slower than it could be.
+
+**There is no index of the users of deliveries.** Each new row would change a random page of it, which would cost more than everything else that is written for a message. The price is that the [list of messages of one user](../../guides/stories-and-preview/#find-a-message) reads backwards through all messages and can have short pages. Asking about one message and one user needs no such index.
+
+**SQLite is built with two options of its own**, in [`.cargo/config.toml`](https://github.com/cookieMonsterDev/kitchen/blob/master/.cargo/config.toml). By default it counts its memory under a lock for the whole process, for which all connections wait, and it plans a statement again whenever a bound value may change the plan. `SQLITE_DEFAULT_MEMSTATUS=0` and `SQLITE_ENABLE_QPSG` turn both off. The price is that a query must write out a value from the condition of a partial index instead of binding it.
+
+**Records are deleted after 30 days by default.** Each message leaves a row for each device, so without a limit the database would grow forever. Whoever needs the stories for longer sets [`SOUS_PUSH_RETENTION_DAYS`](../../reference/configuration/#retention).
+
+**Deleting a user can take a day and longer.** Finding all deliveries of one user means reading all of them. One pass, at most once in 24 hours, does it for all users who were deleted since the last one. The devices go at once, so nothing is sent in the meantime.
+
+## Sending
+
+**Urgent messages have their own way through everything that is shared.** Places in memory, the order of transactions, the reading of devices, the limit of a provider and the streams of a connection each keep a part for them. One place without that would be enough to hold up a login code behind a large batch. The price is capacity that other messages cannot use.
+
+**Connections fetch their work.** Each takes as many deliveries as it can send now, urgent ones first. If work were handed out in advance, an urgent message could be stuck in the queue of a slow connection.
+
+**HTTP/2 is used directly, with the crate `h2`.** In a prototype, a general HTTP client needed several times the computing time for each request, for things that a sender of many small requests to one host does not need. The price is that sous-push has to open, watch and replace its connections itself. Everything else, such as webhooks and the login at Google, uses the usual client.
+
+**A payload is built once for each message and provider.** For each device, only the address and the credentials change. With Web Push, each browser also has a key of its own, so there the encryption is work for each device.
+
+**Results wait for a moment.** The first one waits 25 milliseconds for others, and all are stored in one transaction. The price is that a webhook comes that much later, and that a few more deliveries are repeated after a crash.
+
+**All memory has a limit.** Requests, messages, deliveries and events are counted in pieces and in bytes. What does not fit waits in the database, and its story says why, or it is refused with `503`. So a large batch makes others wait and does not end the process.
+
+**A long wait is a row, a short one stays in memory.** When a delivery has to wait for more than two seconds, it goes to the database. So an outage of a provider does not fill the memory, and the reason for the wait can be read while it lasts.
+
+**A provider that fails is paused.** When more than half of its answers in ten seconds are failures, and there were at least 20, or 10 from an unknown push server, nothing more goes there for a while. Then single deliveries find out whether it works again. The price is that some messages wait although the provider might have taken them.
+
+**A wait that would end after the expiry is a failure now.** The outcome is certain, and the backend can still send an email. The price is that a message fails although the provider might have recovered earlier than it said.
+
+**A message can have at most 1,000 users.** Each device gets a story, so a message has to stay small enough to be stored and read in one piece. More users are more messages, which one request can carry.
+
+## Providers
+
+**After an error, Apple gets 15 minutes.** Apple asks for this when it answers with `500` or `503`. A setting for each app shortens it. A request that Apple did not look at, because the connection was closing, is repeated at once.
+
+**Refused credentials do not end messages.** A wrong or expired key is often repaired within minutes, and the messages then go out. An alert tells the backend at once. Only a message that would expire before the next try fails. With Web Push, a refusal can also be the fault of one browser that subscribed with another key. So that delivery fails, and only many refusals in a row count as a problem of the app.
+
+**Only a clear answer removes a device.** Providers use the same error for an address that is wrong, for one that belongs to another app, and for a mistake in the request. After such an answer the device stays, and many of them raise an alert. If sous-push removed them, a wrong key in the configuration could delete all devices of an app. The price is that some useless addresses stay and fail again.
+
+**An unknown push server has to earn trust.** With Web Push, `404` means that the subscription is gone. A broken proxy in front of a small server says the same for everything. For servers other than those of the large browsers, the device is only removed if the same server accepted another message in the last ten minutes.
+
+**A repeat has the same identifiers as the first try.** They come from the message, or from its replace key. Apple, Android and browsers then replace the first notification. Sending exactly once is not possible: when an answer is lost, nobody knows whether the message arrived.
+
+**Windows can take a message and drop it.** The push service of Windows, which Edge uses, then answers with success and says so in a header. sous-push reads that header, and the delivery does not count as accepted.
+
+**A browser's key is chosen by its registration.** A subscription only works with the key that the site used for it. While an app changes its key, it has two, so each registration has to name its own. Trying one after the other would cost requests, and a refusal would no longer say that the credentials are wrong.
+
+**Endpoints of browsers are not trusted.** Whoever registers a device names a host, and could point it at your own network. sous-push looks up the name, refuses private addresses, connects to exactly the address it checked, and follows no redirect. Servers in your own network have to be [allowed](../../reference/configuration/).
+
+**Signing and encryption use `aws-lc-rs` directly.** It is in the program for TLS anyway. The formats around it are short and come with test data in their standards, so another crate for tokens or for Web Push would add more than it saves.
+
+## Devices
+
+**The ID of a device belongs to its user.** If it were unique for the whole app, somebody who guesses the ID of another person's device could take it over, and with it their messages. The price is that an app that switches accounts registers its device again.
+
+**Users are not created.** A user is an ID that a device or a message names. The backend has a list of users already, and a second one could only differ from it. The price is that sous-push cannot say whether an ID is a typing mistake: it has no device, and that is all it knows.
+
+**A registration replaces everything.** Changing single fields would leave old values behind that nobody meant to keep. The price is that the app has to send all fields each time.
+
+**The environment of an Apple token has no default.** The token does not show it, and a wrong one is only noticed when the first message fails. So the app has to say it.
+
+**An app proves who its user is with a token of your backend.** The backend signs it and does not have to ask sous-push. The token names one user and ends soon, so a stolen one is of little use. The price is that a token cannot be called back before it ends.
+
+## API and configuration
+
+**Apps and their credentials are in the configuration.** Credentials then never touch the database, and a copy of the database contains none. The price is that a new app or a new key needs a restart of the nodes.
+
+**What is off says how to turn it on.** A request for a provider that the app does not have gets `409` with the code `feature_off` and the name of the setting. `404` would look like a wrong address. What is off starts no task and adds no query.
+
+**A batch is accepted as a whole, or not at all.** A backend would have to find out which part of a request to repeat, and the program for that usually has mistakes. The price is that one wrong message stops the others of its request, so the error names it.
+
+**Events come in batches, and success is not told by default.** At full speed, a webhook for each message would cost your backend more than sending costs sous-push. Problems are told, and that a message was accepted only if a [webhook](../../guides/webhooks/) asks for it. A message counts as accepted when a provider took it for at least one device. The price is that no event names another device for which it failed. A removed device and a provider with a problem have events of their own.
