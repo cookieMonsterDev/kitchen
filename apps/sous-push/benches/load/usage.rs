@@ -47,7 +47,8 @@ impl Meter {
     pub fn start(cgroups: &BTreeMap<String, PathBuf>) -> anyhow::Result<Self> {
         let mut directories = cgroups.clone();
         let own = Path::new(OWN_CGROUP);
-        if own.join("cpu.stat").exists() {
+        // The root cgroup of a host has no `memory.current`.
+        if own.join("memory.current").exists() {
             directories.insert("generator".to_owned(), own.to_owned());
         }
         let containers = directories.into_iter().map(|(role, directory)| {
