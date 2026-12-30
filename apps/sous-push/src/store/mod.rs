@@ -90,6 +90,7 @@ pub use events::{EventBatchFilter, EventBatchRecord, EventBatchState};
 #[allow(unused_imports)]
 pub use fallback::answered as fallback_answered;
 pub use idempotency::IdempotencyKey;
+pub use import::{ImportOutcome, NewImport};
 pub use lease::Lease;
 pub use load::{Asked, HandledBefore};
 pub use messages::{

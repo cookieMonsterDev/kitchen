@@ -179,6 +179,7 @@ impl Shared {
             }
             Service::ApnsChannels => apns_channels::check(self, &request),
             Service::Fcm => fcm::check(self, behaviour, &request),
+            Service::FcmTopics => fcm::check_topics(self, &request),
             Service::GoogleLogin => fcm::log_in(self, &request),
             Service::WebPush => web_push::check(self, &request),
             Service::Hms => hms::check(self, &request),
@@ -212,8 +213,9 @@ impl Shared {
         Ending::Answer(match request.service {
             Service::Apns | Service::ApnsSandbox if is_gone => apns::gone(),
             Service::Apns | Service::ApnsSandbox => Answer::new(200),
-            Service::Fcm if is_gone => fcm::gone(),
+            Service::Fcm | Service::FcmTopics if is_gone => fcm::gone(),
             Service::Fcm => fcm::accepted(device),
+            Service::FcmTopics => fcm::topics(&current.behaviour, request, device),
             Service::GoogleLogin => fcm::logged_in(self, &current.behaviour),
             Service::WebPush if is_gone => web_push::gone(request),
             Service::WebPush => web_push::accepted(request),
@@ -325,6 +327,7 @@ fn ours(service: Service, content: &Value) -> Ours<'_> {
         Service::Apns
         | Service::ApnsSandbox
         | Service::ApnsChannels
+        | Service::FcmTopics
         | Service::GoogleLogin
         | Service::Hms
         | Service::HmsLogin

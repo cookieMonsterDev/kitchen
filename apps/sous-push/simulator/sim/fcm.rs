@@ -35,6 +35,8 @@ const JWT_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 /// Google does not promise a length. Real tokens of service accounts have about so many characters.
 const ACCESS_TOKEN_CHARACTERS: usize = 1024;
 
+const MAX_TOPICS_PER_PAGE: u32 = 2000;
+
 const QUOTA_PERIOD: Duration = Duration::from_secs(60);
 
 const MESSAGE_FIELDS: [&str; 10] = [
@@ -130,6 +132,77 @@ pub(super) fn check(shared: &Shared, behaviour: &Behaviour, request: &Arrived) -
     let result = check_message(shared, &behaviour.limits, request, &mut checked);
     checked.refused = result.err();
     checked
+}
+
+/// Checks a request for the topics of a device. Another method or path is a mistake of sous-push.
+pub(super) fn check_topics(shared: &Shared, request: &Arrived) -> Checked {
+    let mut checked = Checked::default();
+    let mut refuse = |note: &str, answer| {
+        checked.notes.push(note.to_owned());
+        checked.refused = Some(answer);
+    };
+    let path = request.path.strip_prefix("/v1/projects/");
+    let path = path.and_then(|path| path.split_once("/registrations/"));
+    let parts = path.and_then(|(project, rest)| {
+        let (device, query) = rest.split_once("/topicSubscriptions")?;
+        let device = percent_decode_str(device).decode_utf8().ok()?;
+        Some((project, device, query))
+    });
+    if !shared.google.knows(&request.headers) {
+        let message = "Request had invalid authentication credentials.";
+        let answer = error(401, "UNAUTHENTICATED", message, None);
+        refuse("no valid access token", answer);
+    } else if let Some((project, device, query)) = parts
+        && request.method == Method::GET
+    {
+        if project != PROJECT_ID {
+            let message = "Permission 'cloudmessaging.topicSubscriptions.list' denied on resource \
+                           (or it may not exist).";
+            let answer = error(403, "PERMISSION_DENIED", message, None);
+            refuse("another project", answer);
+        }
+        let page_size = parameter(query, "pageSize").map(|size| size.parse::<u32>());
+        if !matches!(page_size, None | Some(Ok(0..=MAX_TOPICS_PER_PAGE))) {
+            refuse(
+                "a wrong size of a page",
+                bad_request("page_size", "Invalid value."),
+            );
+        }
+        checked.device = device.into_owned();
+    } else {
+        refuse("an unknown method or path", Answer::new(404));
+    }
+    checked
+}
+
+/// A page of the topics of a device. The token of the next page is its position.
+pub(super) fn topics(behaviour: &Behaviour, request: &Arrived, device: &str) -> Answer {
+    let topics = behaviour.topics.get(device).map_or(&[][..], Vec::as_slice);
+    let query = request.path.split_once('?').map_or("", |(_, query)| query);
+    let start = match parameter(query, "pageToken").map(|token| token.parse()) {
+        None => 0,
+        Some(Ok(start)) if start < topics.len() => start,
+        Some(_) => return bad_request("page_token", "Invalid value."),
+    };
+    let end = topics.len().min(start + behaviour.topics_per_page);
+    let page = topics[start..end].iter().map(|topic| {
+        let name =
+            format!("projects/{PROJECT_ID}/registrations/{device}/topicSubscriptions/{topic}");
+        json!({ "name": name, "topicName": topic, "createTime": "2026-01-15T01:30:15.01Z" })
+    });
+    let mut answer = json!({});
+    if end > start {
+        answer["topicSubscriptions"] = page.collect();
+    }
+    if end < topics.len() {
+        answer["nextPageToken"] = end.to_string().into();
+    }
+    Answer::new(200).json(&answer)
+}
+
+fn parameter<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    let mut parameters = query.trim_start_matches('?').split('&');
+    parameters.find_map(|parameter| parameter.strip_prefix(name)?.strip_prefix('='))
 }
 
 pub(super) fn accepted(device: &str) -> Answer {

@@ -326,3 +326,49 @@ async fn reads_messages_for_apple_devices() {
         ["a push of the type alert that shows nothing"]
     );
 }
+
+#[tokio::test]
+async fn lists_the_topics_of_a_device_in_pages() {
+    let topics = ["news", "sport", "weather"].map(str::to_owned);
+    let behaviour = Behaviour {
+        topics: [("device:1".to_owned(), topics.to_vec())].into(),
+        topics_per_page: 2,
+        ..Behaviour::default()
+    };
+    let (simulator, local) = simulator(behaviour).await;
+    let sender = Sender::new(&local.fcm).await;
+    let ask = async |project: &str, device: &str, query: &str| {
+        let path = format!("/v1/projects/{project}/registrations/{device}/topicSubscriptions");
+        let request = request(&local.fcm, &format!("{path}{query}"))
+            .method("GET")
+            .header("authorization", format!("Bearer {}", sender.access_token))
+            .body(Bytes::new())
+            .unwrap();
+        sender.client.send(request).await.unwrap()
+    };
+    let names = |page: &Value| {
+        let topics = page["topicSubscriptions"].as_array().unwrap();
+        let names = topics.iter().map(|topic| topic["topicName"].clone());
+        names.collect::<Vec<_>>()
+    };
+
+    let first = body_of(&ask(PROJECT_ID, "device%3A1", "?pageSize=2000").await);
+    assert_eq!(names(&first), ["news", "sport"]);
+    let second = ask(PROJECT_ID, "device%3A1", "?pageToken=2").await;
+    assert_eq!(names(&body_of(&second)), ["weather"]);
+    assert_eq!(body_of(&second)["nextPageToken"], Value::Null);
+    let nothing = ask(PROJECT_ID, "device%3A2", "").await;
+    assert_eq!(body_of(&nothing), json!({}));
+    assert_eq!(notes(&simulator), [""; 0]);
+    assert_eq!(simulator.records().counts().accepted, 0, "it is no push");
+
+    for (project, query, status) in [
+        ("other", "", 403),
+        (PROJECT_ID, "?pageSize=2001", 400),
+        (PROJECT_ID, "?pageSize=many", 400),
+    ] {
+        let answer = ask(project, "device%3A1", query).await;
+        assert_eq!(answer.status(), status, "{project} {query}");
+        assert_eq!(notes(&simulator).len(), 1, "{project} {query}");
+    }
+}

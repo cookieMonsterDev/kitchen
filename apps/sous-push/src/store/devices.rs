@@ -21,7 +21,7 @@ use crate::{
 };
 
 /// How many devices a user keeps. As many removed ones stay to explain what happened to them.
-const MAX_DEVICES: i64 = 100;
+pub(super) const MAX_DEVICES: i64 = 100;
 
 /// How often a write starts again after it met one of another node.
 const MAX_ATTEMPTS: u32 = 5;
@@ -353,9 +353,9 @@ async fn tell_removed(
 /// A row of [`FORGET_ADDRESSES`].
 type Claim<'a> = (&'a str, &'a str, &'a str, Hex);
 
-/// An element of [`REGISTER`].
+/// An element of [`REGISTER`] and of the import.
 #[derive(Serialize)]
-struct NewRow<'a>(
+pub(super) struct NewRow<'a>(
     &'a str,
     &'a str,
     &'a str,
@@ -374,7 +374,7 @@ struct NewRow<'a>(
 
 impl<'a> NewRow<'a> {
     /// `lost` is why the address belongs to a later registration of the same call already.
-    fn new(registration: &'a Registration, hash: Digest, lost: Option<Reason>) -> Self {
+    pub(super) fn new(registration: &'a Registration, hash: Digest, lost: Option<Reason>) -> Self {
         let address = lost.is_none().then_some(&registration.address);
         let details = address.map(|address| {
             let text = address.details_with_encryption(registration.encryption.as_deref());

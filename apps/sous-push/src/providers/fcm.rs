@@ -62,6 +62,15 @@ const DEVICE_LIMITS: [&str; 2] = [
 /// A longer name of a message is not kept.
 const MAX_NAME_LENGTH: usize = 255;
 
+/// The project of an app, whose access all requests to it use.
+pub fn target_key(app: &App) -> TargetKey {
+    TargetKey {
+        app: app.name.clone(),
+        provider: ProviderKind::Fcm,
+        scope: "".into(),
+    }
+}
+
 pub struct Fcm {
     path: PathAndQuery,
     messages_per_minute: NonZeroU32,
@@ -75,11 +84,7 @@ impl Fcm {
             path: path.parse().expect("a project ID fits in a path"),
             messages_per_minute: config.messages_per_minute,
             target: Target {
-                key: TargetKey {
-                    app: app.name.clone(),
-                    provider: ProviderKind::Fcm,
-                    scope: "".into(),
-                },
+                key: target_key(app),
                 authority: authority(&config.url),
                 alpn: Alpn::H2,
                 is_from_device: false,

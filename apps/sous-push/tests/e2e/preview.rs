@@ -262,7 +262,7 @@ async fn sending_does_what_the_preview_said() {
                 let provider = match push.service {
                     Service::Apns | Service::ApnsSandbox | Service::ApnsChannels => "apns",
                     Service::Fcm => "fcm",
-                    Service::WebPush | Service::GoogleLogin => "web_push",
+                    Service::WebPush | Service::FcmTopics | Service::GoogleLogin => "web_push",
                     Service::Hms | Service::HmsLogin => "hms",
                     Service::Harmonyos => "harmonyos",
                     Service::UbuntuTouch => "ubuntu_touch",

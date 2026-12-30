@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     fmt::Display,
     fs::{self, File},
+    io::Write,
     net::{TcpListener, UdpSocket},
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
@@ -438,6 +439,46 @@ impl Server {
             .env("SOUS_PUSH_LISTEN_ADDR", address)
             .status()
             .unwrap()
+    }
+
+    /// Runs `sous-push import` for the app `shop` of this server, with the file as its input.
+    pub fn import(&self, options: &[&str], file: &str) -> Output {
+        let api_key = api_key_secret(DEFAULT_API_KEY);
+        let mut command = if is_image_tested() {
+            let mut command = Command::new("docker");
+            command
+                .args(["exec", "--interactive", "--env", "SOUS_PUSH_API_KEY"])
+                .args([&self.container, "sous-push"]);
+            command
+        } else {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_sous-push"));
+            command.env_clear();
+            command
+        };
+        // On macOS, the port is another one inside of the container.
+        let url = match is_image_tested() && cfg!(target_os = "macos") {
+            true => "http://127.0.0.1:8080",
+            false => &self.url,
+        };
+        let mut import = command
+            .args(["import", "-", "--app", "shop", "--url", url])
+            .args(options)
+            .env("SOUS_PUSH_API_KEY", api_key)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // It can stop before it has read everything.
+        let _ = import.stdin.take().unwrap().write_all(file.as_bytes());
+        let output = import.wait_with_output().unwrap();
+        for text in [&output.stdout, &output.stderr] {
+            let text = String::from_utf8_lossy(text).to_lowercase();
+            for secret in [TOKEN_MARKER, USER_MARKER, API_KEY_SECRET_PREFIX] {
+                assert!(!text.contains(secret), "leaked by the import: {text}");
+            }
+        }
+        output
     }
 
     /// Ends the server at once, like a crash.

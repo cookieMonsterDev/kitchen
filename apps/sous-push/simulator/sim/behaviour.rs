@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::hash_map::DefaultHasher,
+    collections::{HashMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     ops::RangeInclusive,
     sync::{Mutex, PoisonError},
@@ -18,6 +18,8 @@ pub enum Service {
     ApnsSandbox,
     ApnsChannels,
     Fcm,
+    /// The topics of devices.
+    FcmTopics,
     GoogleLogin,
     WebPush,
     Hms,
@@ -54,6 +56,7 @@ impl Service {
         match self {
             Self::Fcm if path == "/token" => Self::GoogleLogin,
             Self::Fcm if path.starts_with("/wp/") => Self::WebPush,
+            Self::Fcm if path.contains("/registrations/") => Self::FcmTopics,
             Self::Hms if path.starts_with("/oauth2/") => Self::HmsLogin,
             Self::Hms if path.starts_with("/v3/") => Self::Harmonyos,
             Self::Wns if path.contains("/oauth2/") => Self::WnsLogin,
@@ -191,6 +194,10 @@ pub struct Behaviour {
     pub access_token_seconds: u32,
     /// APNs ends a connection sooner after bad device tokens.
     pub bad_tokens_per_connection: Option<u32>,
+    /// The topics of devices in Firebase. The others have none.
+    pub topics: HashMap<String, Vec<String>>,
+    /// FCM may answer with fewer topics than a page can have.
+    pub topics_per_page: usize,
 }
 
 /// The quotas of FCM.
@@ -214,6 +221,8 @@ impl Default for Behaviour {
             limits: Limits::default(),
             access_token_seconds: 3599,
             bad_tokens_per_connection: None,
+            topics: HashMap::new(),
+            topics_per_page: 2000,
         }
     }
 }

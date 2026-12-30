@@ -6,6 +6,7 @@ pub mod activities;
 mod alerts;
 mod apns;
 mod fcm;
+mod firebase_topics;
 mod harmonyos;
 mod hms;
 mod json;
@@ -20,7 +21,7 @@ use std::{
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, header::RETRY_AFTER, uri::Authority};
 use kitchen_webhooks::parse_retry_after;
-use reqwest::Url;
+use reqwest::{Response, Url};
 
 use crate::{
     config::{App, Apps},
@@ -37,6 +38,7 @@ use json::{push_field, push_string};
 
 pub use access::{Access, AccessState, AccessTokens};
 pub use alerts::{AlertChange, AlertWindow, AnswerCounts};
+pub use firebase_topics::{DeviceTopics, FirebaseTopics, TopicsError};
 pub use web_push::{has_fixed_host, is_known_service};
 
 /// No wait for a provider is longer, apart from the random part, unless the provider asks for it.
@@ -409,6 +411,7 @@ pub struct TooLarge {
 pub struct Providers {
     apps: HashMap<AppName, Vec<Arc<dyn Provider>>>,
     access: AccessTokens,
+    http: reqwest::Client,
 }
 
 impl Providers {
@@ -416,7 +419,8 @@ impl Providers {
         let providers = apps.iter().map(|(name, app)| (name.clone(), all_of(app)));
         Self {
             apps: providers.collect(),
-            access: AccessTokens::new(apps, http, metrics),
+            access: AccessTokens::new(apps, http.clone(), metrics),
+            http,
         }
     }
 
@@ -456,6 +460,16 @@ impl Providers {
 
     pub fn access(&self) -> &AccessTokens {
         &self.access
+    }
+
+    /// Reads topics from the Firebase project of an app. `None` when it has none.
+    pub fn firebase_topics<'a>(&'a self, app: &'a App) -> Option<FirebaseTopics<'a>> {
+        Some(FirebaseTopics {
+            http: &self.http,
+            access: &self.access,
+            config: app.fcm.as_ref()?,
+            target: fcm::target_key(app),
+        })
     }
 
     /// Renews the access tokens that are used, until `shutdown.stop`.
@@ -557,10 +571,21 @@ fn authority(url: &Url) -> Authority {
 
 /// The wait that an answer asks for. No message lives longer than the longest one, and a time without
 /// a limit could not be added to the current one.
-fn retry_after(headers: &HeaderMap, now: Millis) -> Option<Duration> {
+pub fn retry_after(headers: &HeaderMap, now: Millis) -> Option<Duration> {
     let value = headers.get(RETRY_AFTER)?.to_str().ok()?;
     let wait = parse_retry_after(value, timestamp(now))?;
     Some(wait.min(MAX_LIFE))
+}
+
+/// Reads an answer until it ends or has this many bytes.
+async fn read_start(response: &mut Response, max_bytes: usize) -> reqwest::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while body.len() < max_bytes
+        && let Some(chunk) = response.chunk().await?
+    {
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// The word of the documentation that an answer has. Never other text of it.
@@ -603,6 +628,7 @@ pub mod testing {
             Self {
                 apps: [(app.into(), providers)].into(),
                 access: AccessTokens::always_ready(),
+                http: reqwest::Client::new(),
             }
         }
 

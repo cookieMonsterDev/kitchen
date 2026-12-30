@@ -160,7 +160,9 @@ Stop signing [client tokens](../../reference/api/#client-tokens) for the user fi
 
 ## Move devices from another system
 
-Register each address that you have for its user, with an ID that you make up. There is no request for several devices: send them in parallel, and sous-push stores them together.
+For Firebase, there is an import. [Moving from Firebase](../moving-from-firebase/) shows it.
+
+From other systems, register each address that you have for its user, with an ID that you make up. Send the requests in parallel, and sous-push stores them together.
 
 The app does not know these IDs, and registers with its own ID later. If the address is still the same, it moves to that device by itself. If the address has changed since, the app names the old one in `replaces`:
 

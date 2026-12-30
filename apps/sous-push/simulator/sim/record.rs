@@ -147,7 +147,7 @@ impl Records {
         }
         if !matches!(
             pushed.service,
-            Service::GoogleLogin | Service::HmsLogin | Service::WnsLogin
+            Service::FcmTopics | Service::GoogleLogin | Service::HmsLogin | Service::WnsLogin
         ) {
             counts.first_at.get_or_insert(pushed.arrived_us);
             counts.last_at = Some(now);

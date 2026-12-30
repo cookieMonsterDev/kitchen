@@ -29,7 +29,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use super::{Backoff, TargetKey, apns, documented, retry_after, words_of};
+use super::{Backoff, TargetKey, apns, documented, read_start, retry_after, words_of};
 use crate::{
     config::{ApnsKey, Apps, FcmConfig, HarmonyosConfig, WebPushConfig},
     locks,
@@ -698,12 +698,8 @@ impl Google {
             .body(form)
             .timeout(GOOGLE_TIMEOUT);
         let mut response = request.send().await.map_err(Failure::unreachable)?;
-        let mut body = Vec::new();
-        while body.len() < MAX_GOOGLE_ANSWER_BYTES
-            && let Some(chunk) = response.chunk().await.map_err(Failure::unreachable)?
-        {
-            body.extend_from_slice(&chunk);
-        }
+        let body = read_start(&mut response, MAX_GOOGLE_ANSWER_BYTES).await;
+        let body = body.map_err(Failure::unreachable)?;
         Ok(Answer {
             status: response.status(),
             headers: mem::take(response.headers_mut()),

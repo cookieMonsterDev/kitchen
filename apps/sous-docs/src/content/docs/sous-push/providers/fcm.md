@@ -32,6 +32,10 @@ FCM knows an app on a phone by its Firebase installation ID. Older apps use regi
 
 When an app changes from tokens to installation IDs, Google refuses its old token. If the app keeps its device ID, the new address replaces the old one. If it does not, name the old token in `replaces`.
 
+## Import devices
+
+If another server sends to your Firebase project now, sous-push can take over its devices and topics. [Moving from Firebase](../../guides/moving-from-firebase/) shows how.
+
 ## iPhones through Firebase
 
 An iPhone app that already uses Firebase can register its FCM address too, with the platform `ios`. FCM then passes the message on to Apple, and needs your [Apple key](../apns/) in the Firebase console. Without Firebase in the app, register the device token of Apple instead: it is one service less on the way.

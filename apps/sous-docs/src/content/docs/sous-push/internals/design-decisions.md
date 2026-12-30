@@ -118,6 +118,16 @@ Choices that are not obvious from the code, with the reason for each and what it
 
 **An app proves who its user is with a token of your backend.** The backend signs it and does not have to ask sous-push. The token names one user and ends soon, so a stolen one is of little use. The price is that a token cannot be called back before it ends.
 
+**An import never changes what is here.** A row is stored only when neither its device nor its address is known. So an import needs no state: a repeat after an error is harmless, and an old file cannot undo what an app has registered since. The price is that a mistake in a file is not corrected by importing it again.
+
+**The ID of an imported device comes from its address.** It is a part of a hash, so it is the same in each run and does not show the address. With a random ID, a device that was removed would come back with each run.
+
+**Topics from Firebase go to the user, not to the device.** The app registers later with an ID of its own, and the topics of the imported device would then be lost. The price is that the other devices of the user get them too.
+
+**The import reads topics only with the FCM HTTP v1 API.** Google's Instance ID API gives the topics of a device too, but it is deprecated and ends on September 29, 2027. The price is one request for each device.
+
+**An import stores topics together with the device.** If the topics cannot be read, the device is not stored either. Otherwise a repeat would find the device known, and its topics would be missing forever.
+
 ## API and configuration
 
 **Apps and their credentials are in the configuration.** Credentials then never touch the database, and a copy of the database contains none. The price is that a new app or a new key needs a restart of the nodes.

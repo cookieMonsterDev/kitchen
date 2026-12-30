@@ -9,11 +9,11 @@ use axum::{
 use kitchen_config::safe_hint;
 use serde_json::json;
 
-use crate::{model::AppName, providers::TooLarge, store::StoreError};
+use crate::{model::AppName, providers::TooLarge, reason::Reason, store::StoreError};
 
 const UNAVAILABLE_RETRY_AFTER: Duration = Duration::from_secs(1);
 
-type Message = Cow<'static, str>;
+pub type Message = Cow<'static, str>;
 
 /// Every answer that is not a success. The API reference in sous-docs lists the codes.
 #[derive(Debug)]
@@ -92,6 +92,11 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "feature_off", message)
     }
 
+    /// A provider does not let the server do what the request needs.
+    pub fn credentials_refused(message: &'static str) -> Self {
+        Self::new(StatusCode::CONFLICT, "credentials_refused", message)
+    }
+
     pub fn idempotency_conflict() -> Self {
         let message = "this Idempotency-Key was used for another request";
         Self::new(StatusCode::CONFLICT, "idempotency_conflict", message)
@@ -116,6 +121,11 @@ impl ApiError {
     pub fn invalid_request(message: impl Into<Message>) -> Self {
         let status = StatusCode::UNPROCESSABLE_ENTITY;
         Self::new(status, "invalid_request", message)
+    }
+
+    /// A row of an import that has nothing wrong in itself.
+    pub fn invalid_row(reason: Reason, message: &'static str) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, reason.code(), message)
     }
 
     pub fn must_be_one_of(field: &str, names: impl Iterator<Item = &'static str>) -> Self {
@@ -188,6 +198,16 @@ impl ApiError {
             ..Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", message)
         }
     }
+
+    /// What the request did before stays, so a repeat goes on from there.
+    pub fn firebase_unavailable(wait: Option<Duration>) -> Self {
+        let message = "Firebase does not answer now; repeat the request, which goes on with the rows \
+                       that are not imported";
+        Self {
+            retry_after: Some(wait.unwrap_or(UNAVAILABLE_RETRY_AFTER)),
+            ..Self::unavailable(message)
+        }
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -208,14 +228,20 @@ impl IntoResponse for ApiError {
     }
 }
 
+impl ApiError {
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+
+    pub fn into_message(self) -> Message {
+        self.message
+    }
+}
+
 #[cfg(test)]
 impl ApiError {
     pub fn status(&self) -> u16 {
         self.status.as_u16()
-    }
-
-    pub fn code(&self) -> &str {
-        self.code
     }
 
     pub fn message(&self) -> &str {

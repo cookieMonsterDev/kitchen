@@ -46,13 +46,15 @@ use config::{Config, PREFIX};
 
 fn main() -> ExitCode {
     panics::hide_texts();
-    let command = std::env::args_os().nth(1);
+    let mut arguments = std::env::args_os().skip(1);
+    let command = arguments.next();
     let result = match command.as_deref().map(OsStr::to_str) {
         None | Some(Some("serve")) => in_runtime(serve()),
         Some(Some("healthcheck")) => in_runtime(healthcheck()),
+        Some(Some("import")) => in_runtime(import::run(arguments)),
         // Not quoted: a misplaced container option can carry a secret.
         Some(_) => Err(anyhow::anyhow!(
-            "unknown command, expected serve or healthcheck"
+            "unknown command, expected serve, healthcheck or import"
         )),
     };
     match result {

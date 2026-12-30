@@ -24,6 +24,10 @@ _Avoid_: token (which only some providers have)
 The app or the backend telling the current address and facts of a device. It repeats at each start of the app.
 _Avoid_: subscription (which is to a topic), enrolment
 
+**Import**:
+Storing the devices that another server has sent to through Firebase. It adds what is not known, and never changes a registration.
+_Avoid_: migration (which is of the database), sync
+
 **Client token**:
 A signed token with which an app or a web page registers its own devices, only for the user in it. "Client" means this installation when it calls the API itself, as in `/v1/client/devices`.
 _Avoid_: session, access token (which a provider gives to this server)

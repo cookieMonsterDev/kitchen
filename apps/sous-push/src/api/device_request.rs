@@ -24,7 +24,7 @@ use crate::{
 pub const MAX_BODY_BYTES: usize = 128 * 1024;
 
 /// FCM names no limit. Its tokens have less than 300 bytes now.
-const MAX_TOKEN_BYTES: usize = 4096;
+pub const MAX_TOKEN_BYTES: usize = 4096;
 const MAX_LANGUAGE_BYTES: usize = 35;
 const MAX_TIME_ZONE_BYTES: usize = 64;
 const MAX_VERSION_BYTES: usize = 64;
@@ -41,7 +41,7 @@ struct DeviceRequest<'a> {
     language: Option<Text<'a>>,
     time_zone: Option<Text<'a>>,
     app_version: Option<Text<'a>>,
-    attributes: Option<Entries<'a, Attribute<'a>, MAX_ATTRIBUTES>>,
+    attributes: Option<Attributes<'a>>,
     encryption: Option<WebPushKeys<'a>>,
     replaces: Option<Text<'a>>,
 }
@@ -120,13 +120,56 @@ struct WebPushKeys<'a> {
     auth: Text<'a>,
 }
 
+pub type Attributes<'a> = Entries<'a, Attribute<'a>, MAX_ATTRIBUTES>;
+
 #[derive(Deserialize, Serialize)]
 #[serde(untagged, expecting = "invalid, expected text, a number or a boolean")]
-enum Attribute<'a> {
+pub enum Attribute<'a> {
     Boolean(bool),
     Number(serde_json::Number),
     #[serde(borrow)]
     Text(Cow<'a, str>),
+}
+
+/// What a registration and a row of an import both tell about a device, next to its address.
+pub struct Facts<'a> {
+    pub language: Option<Text<'a>>,
+    pub time_zone: Option<Text<'a>>,
+    pub app_version: Option<Text<'a>>,
+    pub attributes: Option<Attributes<'a>>,
+}
+
+impl Facts<'_> {
+    /// The registration of a device with these facts.
+    pub fn check(
+        self,
+        app: &App,
+        user: Box<str>,
+        device: Box<str>,
+        platform: Platform,
+        address: Address,
+    ) -> Result<Registration, ApiError> {
+        check_name("the ID of the user", &user, MAX_ID_BYTES)?;
+        check_name("the ID of the device", &device, MAX_ID_BYTES)?;
+        let app_version = self.app_version.as_deref();
+        if let Some(version) = app_version {
+            check_name("app_version", version, MAX_VERSION_BYTES)?;
+        }
+        Ok(Registration {
+            app: app.name.clone(),
+            user,
+            device,
+            platform,
+            address,
+            language: self.language.as_deref().map(check_language).transpose()?,
+            time_zone: self.time_zone.as_deref().map(check_time_zone).transpose()?,
+            version_number: app_version.and_then(version_number),
+            app_version: app_version.map(Into::into),
+            attributes: self.attributes.map(check_attributes).transpose()?.flatten(),
+            encryption: None,
+            replaces: None,
+        })
+    }
 }
 
 /// Reads the registration of a device with this ID.
@@ -137,39 +180,16 @@ pub fn read_registration(
     user: Box<str>,
     device: Box<str>,
 ) -> Result<Registration, ApiError> {
-    check_name("the ID of the user", &user, MAX_ID_BYTES)?;
-    check_name("the ID of the device", &device, MAX_ID_BYTES)?;
     let request: DeviceRequest = body.parse()?;
-    let platform = request.platform.parse().map_err(|_| {
-        ApiError::must_be_one_of("platform", Platform::ALL.iter().map(|known| known.name()))
-    })?;
-    let app_version = request.app_version.as_deref();
-    if let Some(version) = app_version {
-        check_name("app_version", version, MAX_VERSION_BYTES)?;
-    }
+    let platform = check_platform(&request.platform)?;
+    let address = check_address(request.address, platform, app, addresses)?;
+    let facts = Facts {
+        language: request.language,
+        time_zone: request.time_zone,
+        app_version: request.app_version,
+        attributes: request.attributes,
+    };
     Ok(Registration {
-        app: app.name.clone(),
-        user,
-        device,
-        platform,
-        address: check_address(request.address, platform, app, addresses)?,
-        language: request
-            .language
-            .as_deref()
-            .map(check_language)
-            .transpose()?,
-        time_zone: request
-            .time_zone
-            .as_deref()
-            .map(check_time_zone)
-            .transpose()?,
-        version_number: app_version.and_then(version_number),
-        app_version: app_version.map(Into::into),
-        attributes: request
-            .attributes
-            .map(check_attributes)
-            .transpose()?
-            .flatten(),
         encryption: request
             .encryption
             .map(|keys| check_encryption_keys(keys, app))
@@ -179,6 +199,13 @@ pub fn read_registration(
             .as_deref()
             .map(check_replaced)
             .transpose()?,
+        ..facts.check(app, user, device, platform, address)?
+    })
+}
+
+pub fn check_platform(platform: &str) -> Result<Platform, ApiError> {
+    platform.parse().map_err(|_| {
+        ApiError::must_be_one_of("platform", Platform::ALL.iter().map(|known| known.name()))
     })
 }
 

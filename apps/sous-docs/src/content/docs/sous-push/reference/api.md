@@ -21,6 +21,7 @@ Requests and answers are JSON. A body needs `Content-Type: application/json`. An
 | `POST /v1/apps/{app}/users/{user}/devices` | `users:write` | [Register a device](#register-a-device) with an ID from sous-push |
 | `PUT /v1/apps/{app}/users/{user}/devices/{device}` | `users:write` | [Register a device](#register-a-device) with your own ID |
 | `DELETE /v1/apps/{app}/users/{user}/devices/{device}` | `users:write` | [Remove a device](#remove-a-device) |
+| `POST /v1/apps/{app}/devices/import` | `users:write` | [Import devices](#import-devices) from Firebase |
 | `GET /v1/apps/{app}/users/{user}` | `users:read` | [Read a user and their devices](#read-a-user-and-their-devices) |
 | `GET /v1/apps/{app}/users/{user}/devices/{device}` | `users:read` | [Read one device](#read-a-user-and-their-devices) |
 | `DELETE /v1/apps/{app}/users/{user}` | `users:erase` | [Erase a user](#erase-a-user) |
@@ -633,6 +634,7 @@ Decide by `code`; the text of `message` may change. It names the field, but neve
 | `404` | `not_found` | There is no such message, device, batch or path | no |
 | `405` | `method_not_allowed` | The path does not have this method | no |
 | `409` | `feature_off` | The app has no credentials for this provider | after a change of the configuration |
+| `409` | `credentials_refused` | Google does not let the service account [read topics](#import-devices) | after a change of its roles |
 | `409` | `idempotency_conflict` | The `Idempotency-Key` was used for another request | with another key |
 | `409` | `already_sending` | Nothing could be [cancelled](#cancel-a-message), because it is being sent | no |
 | `409` | `already_finished` | The message is finished, so nothing can be cancelled | no |
@@ -645,7 +647,7 @@ Decide by `code`; the text of `message` may change. It names the field, but neve
 | `422` | `payload_too_large` | The message is too large for a provider of the app | no |
 | `429` | `rate_limited` | Too many requests or recipients for this API key or user | after `Retry-After` |
 | `429` | `user_rate_limited` | Too many messages for one user or several. None of the request was accepted | after `Retry-After` |
-| `503` | `unavailable` | The database or the node cannot take the request now | after `Retry-After`, with the same [`Idempotency-Key`](#repeat-a-request-safely) |
+| `503` | `unavailable` | The database or the node cannot take the request now, or Firebase does not answer an [import](#import-devices) | after `Retry-After`, with the same [`Idempotency-Key`](#repeat-a-request-safely) |
 
 `Retry-After` has whole seconds. A reverse proxy can answer with errors of its own that have another body.
 
@@ -658,7 +660,7 @@ These limits protect a node. Each node has its own:
 | Open requests | [`SOUS_PUSH_MAX_CONCURRENT_REQUESTS`](../configuration/), 1,024 | `503` |
 | Open requests of one API key, and of all apps with client tokens together | half of that | `429` |
 | Time for a request | 30 seconds | `503` |
-| Body when you send messages | 4 MiB | `413` |
+| Body when you send messages or import devices | 4 MiB | `413` |
 | Body of a registration | 128 KiB | `413` |
 | Memory for all bodies together | 16 MiB | `503` |
 
@@ -818,7 +820,55 @@ All other fields of [a message](#send-a-message) except `to` are the same, and s
 
 ## Import devices
 
-Bulk-import devices from another push service (`POST /v1/apps/{app}/devices/import`).
+`POST /v1/apps/{app}/devices/import` stores up to 1,000 devices that another server has sent to with Firebase. The command `sous-push import` makes these requests for a whole file, and [Moving from Firebase](../../guides/moving-from-firebase/) shows it.
+
+```sh
+curl https://push.example.com/v1/apps/shop/devices/import \
+  --header "Authorization: Bearer $SOUS_PUSH_API_KEY" \
+  --json '{
+    "rows": [
+      { "user": "ann", "token": "<FCM token>", "platform": "android", "topics": ["news"] },
+      { "user": "bob", "fid": "<Firebase installation ID>", "platform": "ios" },
+      { "user": "eve", "token": "<FCM token>", "platform": "pager" }
+    ],
+    "read_topics": false
+  }'
+```
+
+| Field of a row | Rule |
+| --- | --- |
+| `token` or `fid` | Required. Exactly one of them: a registration token or a Firebase installation ID |
+| `user` | Required. 1 to 255 bytes |
+| `platform` | Required, as in a [registration](#register-a-device) |
+| `topics` | Optional. Up to 2,000 topics of the user, each with 1 to 64 bytes |
+| `language`, `time_zone`, `app_version`, `attributes` | Optional, as in a [registration](#register-a-device) |
+
+`read_topics` is optional. With `true`, sous-push also reads the topics that each new device has in Firebase. This needs the role Firebase Cloud Messaging API Admin, otherwise the answer is `409 credentials_refused`.
+
+The answer is always `200`, also when rows are not valid:
+
+```json
+{
+  "imported": 2,
+  "known": 0,
+  "invalid": [
+    { "row": 2, "code": "invalid_request", "message": "platform must be one of `ios`, `macos`, …" }
+  ]
+}
+```
+
+- **`imported`** counts the devices that are new. Their IDs begin with `fcm-`, and the same address always gets the same ID.
+- **`known`** counts the rows that changed nothing, because the device or its address is here already. A row never replaces a registration, and does not add topics to a device that is known. So the same request can be sent again.
+- **`invalid`** has the position of each wrong row, from 0. The message never quotes the row.
+
+| `code` of a row | Meaning |
+| --- | --- |
+| `invalid_request` | A field is missing, unknown or wrong, or a topic in Firebase has more than 64 bytes |
+| `too_many_devices` | The user has 100 devices already. An import removes none of them |
+| `device_gone` | With `read_topics`: Firebase does not know the address any more |
+| `address_invalid` | With `read_topics`: Firebase says that this is no address |
+
+Reading topics can take long, and ends after 20 seconds. The answer is then `503 unavailable`. The devices that were read until then are imported, so the same request goes on with the others. Send about 200 rows at a time with `read_topics`.
 
 ## Preferences
 
