@@ -59,7 +59,16 @@ tower = { workspace = true, features = ["util"] }
 name = "simulator"
 path = "simulator/main.rs"
 
+[[bench]]
+name = "load"
+path = "benches/load/main.rs"
+harness = false
+
 # Cargo does not run the unit tests of an example, nor of benchmarks without a harness.
 [[test]]
 name = "simulator-checks"
 path = "simulator/unit_tests.rs"
+
+[[test]]
+name = "load-generator"
+path = "benches/load/unit_tests.rs"
