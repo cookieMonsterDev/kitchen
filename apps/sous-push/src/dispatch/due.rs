@@ -25,6 +25,8 @@ const ROOM_INTERVAL: Duration = Duration::from_millis(50);
 /// The rows of one statement.
 const MAX_URGENT: usize = 500;
 const MAX_OTHERS: usize = 200;
+/// Each campaign batch carries up to 1,000 recipients, so take a bounded number at once.
+const MAX_CAMPAIGN_BATCHES: usize = 8;
 
 /// The memory that a row is expected to need, before any was taken.
 const TYPICAL_BYTES: usize = 4 * 1024;
@@ -50,7 +52,7 @@ impl<R: Records> Dispatcher<R> {
         let mut typical = [Typical {
             message: TYPICAL_BYTES,
             wait: TYPICAL_BYTES,
-        }; 2];
+        }; 3];
         while !stop.is_cancelled() {
             // It goes on after a stop, so that no message is taken without somebody who has it.
             let rest = self.take_turn(&mut typical).await;
@@ -71,15 +73,18 @@ impl<R: Records> Dispatcher<R> {
         }
     }
 
-    /// Takes what is due once from each table, urgent messages first. When one table fails, it goes on
-    /// with the others.
-    async fn take_turn(&self, typical: &mut [Typical; 2]) -> Result<Rest, StoreError> {
+    /// Takes what is due once from each table, urgent messages first, then direct, then campaigns.
+    /// When one table fails, it goes on with the others.
+    async fn take_turn(&self, typical: &mut [Typical; 3]) -> Result<Rest, StoreError> {
         let next = self.records.next_due().await?;
         self.database_outages.record_success();
         let now = Time::now().millis;
         let is_due = |at: Option<Millis>| at.is_some_and(|at| at <= now);
         if is_due(next.chores) || is_due(next.lease_until) {
             self.chores.notify_one();
+        }
+        if is_due(next.campaigns) {
+            self.campaigns.notify_one();
         }
         let or_nothing = |taken: Result<Rest, StoreError>| {
             taken.unwrap_or_else(|error| {
@@ -88,10 +93,11 @@ impl<R: Records> Dispatcher<R> {
             })
         };
         let mut rest = Rest::Nothing;
-        let [urgent, others] = typical;
-        for (lane, most, messages, waiting, typical) in [
+        let [urgent, others, campaigns] = typical;
+        for (lane, most_messages, most_waits, messages, waiting, typical) in [
             (
                 Lane::Urgent,
+                MAX_URGENT,
                 MAX_URGENT,
                 next.urgent_messages,
                 next.urgent_waiting,
@@ -100,17 +106,28 @@ impl<R: Records> Dispatcher<R> {
             (
                 Lane::Direct,
                 MAX_OTHERS,
+                MAX_OTHERS,
                 next.messages,
                 next.waiting,
                 others,
             ),
+            (
+                Lane::Campaign,
+                MAX_CAMPAIGN_BATCHES,
+                MAX_OTHERS,
+                next.campaign_messages,
+                next.campaign_waiting,
+                campaigns,
+            ),
         ] {
             if is_due(messages) {
-                let taken = self.take_messages(lane, most, &mut typical.message).await;
+                let taken = self
+                    .take_messages(lane, most_messages, &mut typical.message)
+                    .await;
                 rest = rest.max(or_nothing(taken));
             }
             if is_due(waiting) {
-                let taken = self.take_waiting(lane, most, &mut typical.wait).await;
+                let taken = self.take_waiting(lane, most_waits, &mut typical.wait).await;
                 rest = rest.max(or_nothing(taken));
             }
         }
@@ -133,6 +150,7 @@ impl<R: Records> Dispatcher<R> {
         let items = messages.into_iter().map(|message| Item {
             node,
             wait: None,
+            campaign_provider: None,
             due_at: now,
             portion: self.room_for(&message),
             message: Arc::new(message),
@@ -158,6 +176,7 @@ impl<R: Records> Dispatcher<R> {
             let waited_until = last.and_then(|entry| entry.until);
             Item {
                 node,
+                campaign_provider: None,
                 due_at: waited_until.map_or(now, |until| until.min(now)),
                 portion: self.room_for(&wait.message),
                 message: wait.message,

@@ -311,6 +311,7 @@ impl Stopping {
             is_done: is_last,
             is_held: false,
             unlisted: Some((Status::Failed, REASON)),
+            done_append: None,
         };
         // The deliveries would name users, so the message only counts them.
         let changes = BTreeMap::from([(id, change)]);

@@ -232,30 +232,36 @@ pub const END_WAITS: Sql = Sql {
 };
 
 /// `$1`: `[[id, more waiting, accepted, failed, stopped, 1 when nothing is left besides the rows of
-/// waiting, 1 when it must have the lease], ...]`, `$2`: the lease of this node. The row lock orders two
-/// nodes that end the last two deliveries of a message at the same time. The second column is 1 when the
-/// message is finished.
+/// waiting, 1 when it must have the lease, compressed done positions to append or null], ...]`, `$2`:
+/// the lease of this node. The row lock orders two nodes that end the last two deliveries of a message
+/// at the same time. The second column is 1 when the message is finished.
 pub const COUNT_RESULTS: Sql = Sql {
     sqlite: "
         UPDATE open_messages SET waiting = waiting + r.value->>1, accepted = accepted + r.value->>2,
             failed = failed + r.value->>3, stopped = stopped + r.value->>4,
             lease = CASE WHEN r.value->>5 THEN NULL ELSE lease END,
-            due_at = CASE WHEN r.value->>5 THEN NULL ELSE due_at END
+            due_at = CASE WHEN r.value->>5 THEN NULL ELSE due_at END,
+            done = CASE WHEN r.value->>7 IS NULL THEN done
+                ELSE COALESCE(done, '') || (r.value->>7) END
         FROM jsonb_each($1) r
         WHERE open_messages.id = unhex(r.value->>0) AND (r.value->>6 = 0 OR lease = $2)
         RETURNING lower(hex(id)),
             CASE WHEN waiting = 0 AND lease IS NULL AND due_at IS NULL THEN 1 ELSE 0 END, app, lane,
-            category, urgency, recipient_count, accepted, failed, stopped, story, traceparent",
+            category, urgency, recipient_count, accepted, failed, stopped, story, traceparent,
+            lower(hex(campaign_id))",
     postgres: "
         UPDATE open_messages SET waiting = waiting + (r.v->>1)::int, accepted = accepted + (r.v->>2)::int,
             failed = failed + (r.v->>3)::int, stopped = stopped + (r.v->>4)::int,
             lease = CASE WHEN (r.v->>5)::int = 1 THEN NULL ELSE lease END,
-            due_at = CASE WHEN (r.v->>5)::int = 1 THEN NULL ELSE due_at END
+            due_at = CASE WHEN (r.v->>5)::int = 1 THEN NULL ELSE due_at END,
+            done = CASE WHEN r.v->>7 IS NULL THEN done
+                ELSE COALESCE(done, '') || (r.v->>7) END
         FROM jsonb_array_elements($1::jsonb) r(v)
         WHERE open_messages.id = ANY(ARRAY[decode(r.v->>0, 'hex')]) AND ((r.v->>6)::int = 0 OR lease = $2)
         RETURNING encode(id, 'hex'),
             CASE WHEN waiting = 0 AND lease IS NULL AND due_at IS NULL THEN 1 ELSE 0 END, app, lane,
-            category, urgency, recipient_count, accepted, failed, stopped, story, traceparent",
+            category, urgency, recipient_count, accepted, failed, stopped, story, traceparent,
+            encode(campaign_id, 'hex')",
 };
 
 /// `$1`: `[message_id, ...]`. The different ends of the deliveries of each.
@@ -312,8 +318,8 @@ macro_rules! take_messages {
             AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND lease_until > 0)
         RETURNING lower(hex(id)), app, recipients, category, urgency, expires_at, content,
             lower(hex(replace_id)),
-            CASE WHEN waiting + accepted + failed + stopped > 0 THEN 1 ELSE 0 END, story, traceparent,
-            options"
+            CASE WHEN waiting + accepted + failed + stopped > 0 OR done IS NOT NULL THEN 1 ELSE 0 END,
+            story, traceparent, options, lower(hex(campaign_id)), done"
             ),
             postgres: concat!(
                 "
@@ -325,8 +331,8 @@ macro_rules! take_messages {
             AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND lease_until > 0 FOR KEY SHARE)
         RETURNING encode(id, 'hex'), app, recipients, category, urgency, expires_at, content,
             encode(replace_id, 'hex'),
-            CASE WHEN waiting + accepted + failed + stopped > 0 THEN 1 ELSE 0 END, story, traceparent,
-            options"
+            CASE WHEN waiting + accepted + failed + stopped > 0 OR done IS NOT NULL THEN 1 ELSE 0 END,
+            story, traceparent, options, encode(campaign_id, 'hex'), done"
             ),
         }
     };
@@ -334,11 +340,12 @@ macro_rules! take_messages {
 
 pub const TAKE_URGENT_MESSAGES: Sql = take_messages!(0);
 pub const TAKE_DIRECT_MESSAGES: Sql = take_messages!(1);
+pub const TAKE_CAMPAIGN_MESSAGES: Sql = take_messages!(2);
 
 /// `$1`: the lease of this node, `$2`: now, `$3`: the limit. Column 5 is `[app, category, urgency,
-/// expires_at, content, replace_id, traceparent, options]` of the message (content as text so that
-/// one that is not JSON fails no other row), and column 6 is `provider` (`NULL` for a whole-user
-/// wait).
+/// expires_at, content, replace_id, traceparent, options, campaign_id]` of the message (content as text
+/// so that one that is not JSON fails no other row), and column 6 is `provider` (`NULL` for a
+/// whole-user wait).
 macro_rules! take_waiting {
     ($lane:literal) => {
         Sql {
@@ -353,7 +360,7 @@ macro_rules! take_waiting {
             AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND lease_until > 0)
         RETURNING lower(hex(message_id)), user_id, device_id, tries, story,
             (SELECT json_array(o.app, o.category, o.urgency, o.expires_at, o.content,
-                lower(hex(o.replace_id)), o.traceparent, o.options)
+                lower(hex(o.replace_id)), o.traceparent, o.options, lower(hex(o.campaign_id)))
             FROM open_messages o WHERE o.id = waiting.message_id),
             provider"
             ),
@@ -368,7 +375,8 @@ macro_rules! take_waiting {
             AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND lease_until > 0 FOR KEY SHARE)
         RETURNING encode(message_id, 'hex'), user_id, device_id, tries, story,
             (SELECT json_build_array(o.app, o.category, o.urgency, o.expires_at, o.content,
-                encode(o.replace_id, 'hex'), o.traceparent, o.options)::text
+                encode(o.replace_id, 'hex'), o.traceparent, o.options,
+                encode(o.campaign_id, 'hex'))::text
             FROM open_messages o WHERE o.id = waiting.message_id),
             provider"
             ),
@@ -378,6 +386,7 @@ macro_rules! take_waiting {
 
 pub const TAKE_URGENT_WAITING: Sql = take_waiting!(0);
 pub const TAKE_DIRECT_WAITING: Sql = take_waiting!(1);
+pub const TAKE_CAMPAIGN_WAITING: Sql = take_waiting!(2);
 
 /// Message, user and device of what messages with the same replace key make obsolete, in both directions:
 /// older deliveries that wait and that no node holds, with the app, and those of the asked messages for
@@ -435,11 +444,11 @@ pub const REPLACED: Sql = Sql {
 pub const FIND_OPEN: Sql = Sql {
     sqlite: "
         SELECT CASE WHEN lease IS NULL THEN 0 ELSE 1 END, CASE WHEN due_at IS NULL THEN 0 ELSE 1 END,
-            recipients
+            recipients, lower(hex(campaign_id)), done
         FROM open_messages WHERE id = unhex($1) AND app = $2",
     postgres: "
         SELECT CASE WHEN lease IS NULL THEN 0 ELSE 1 END, CASE WHEN due_at IS NULL THEN 0 ELSE 1 END,
-            recipients
+            recipients, encode(campaign_id, 'hex'), done
         FROM open_messages WHERE id = decode($1, 'hex') AND app = $2 FOR UPDATE",
 };
 
@@ -465,8 +474,11 @@ pub const NEXT_DUE: Sql = Sql::same(
                 WHERE lease IS NULL AND due_at IS NOT NULL AND lane = 0),
             (SELECT min(due_at) FROM open_messages
                 WHERE lease IS NULL AND due_at IS NOT NULL AND lane = 1),
+            (SELECT min(due_at) FROM open_messages
+                WHERE lease IS NULL AND due_at IS NOT NULL AND lane = 2),
             (SELECT min(due_at) FROM waiting WHERE lease IS NULL AND lane = 0),
             (SELECT min(due_at) FROM waiting WHERE lease IS NULL AND lane = 1),
+            (SELECT min(due_at) FROM waiting WHERE lease IS NULL AND lane = 2),
             (SELECT min(due_at) FROM chores WHERE lease IS NULL),
             (SELECT min(lease_until) FROM nodes),
             (SELECT min(due_at) FROM campaign_parts WHERE state = 0)",
@@ -675,8 +687,10 @@ pub(super) const PLANS: &[(PlanKind, Sql)] = &[
     (PlanKind::Batch, LOCK_WAITS),
     (PlanKind::Batch, TAKE_URGENT_MESSAGES),
     (PlanKind::Batch, TAKE_DIRECT_MESSAGES),
+    (PlanKind::Batch, TAKE_CAMPAIGN_MESSAGES),
     (PlanKind::Batch, TAKE_URGENT_WAITING),
     (PlanKind::Batch, TAKE_DIRECT_WAITING),
+    (PlanKind::Batch, TAKE_CAMPAIGN_WAITING),
     (PlanKind::Batch, REPLACED),
     (PlanKind::Batch, FIND_OPEN),
     (PlanKind::Batch, FIND_FINISHED),

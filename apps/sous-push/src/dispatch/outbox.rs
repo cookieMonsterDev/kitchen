@@ -544,6 +544,35 @@ impl TargetWork {
         is_held.then(|| outbox.reason_now(now))
     }
 
+    /// Why the campaign feeder should pause feeding parts for this target: either the target is
+    /// paused/unhealthy or its campaign lane is full. Unlike [`Self::holds`], this stays `Some`
+    /// even when the target is slow so campaigns stop feeding instead of flooding `waiting`.
+    pub(super) fn holds_campaign(&self, now: Instant) -> Option<Reason> {
+        let outbox = self.lock();
+        if let Some((_, reason)) = outbox.health.paused(now) {
+            return Some(reason);
+        }
+        if let Some(reason) = outbox.holds_back(now) {
+            return Some(reason);
+        }
+        let state = &outbox.lanes[Lane::Campaign as usize];
+        if state.full_since.is_some() {
+            let limited = self
+                .limit
+                .as_ref()
+                .map(|limit| limit.each(Share::NotUrgent));
+            let is_limited = limited.is_some()
+                && self.is_most(state.count)
+                && (outbox.health.pace() <= limited || !outbox.health.is_warm());
+            return Some(if is_limited {
+                Reason::SpeedLimit
+            } else {
+                outbox.reason_now(now)
+            });
+        }
+        None
+    }
+
     /// Takes over deliveries that are ready, or that only have to wait for a moment.
     pub(super) fn push(&self, deliveries: &mut Vec<Delivery>, now: Time, notes: &mut Vec<Note>) {
         let hub = &*self.hub;

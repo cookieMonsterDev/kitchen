@@ -19,6 +19,7 @@ use tracing::{info, warn};
 
 use crate::{
     api::{self, ApiConfig, Node, Room},
+    campaigns::feeder::Feeder,
     chores,
     config::Config,
     dispatch::{Dispatcher, GIVE_BACK_TIME, Parts},
@@ -108,6 +109,13 @@ async fn run_until(
         telemetry.metrics(),
         Arc::clone(&database_outages),
     );
+    let feeder = Feeder::new(
+        store.clone(),
+        Arc::clone(&dispatcher),
+        config.apps.clone(),
+        dispatcher.campaigns_notify(),
+        Arc::clone(&database_outages),
+    );
     let router = api::router(ApiConfig {
         node: Node {
             store: store.clone(),
@@ -135,6 +143,7 @@ async fn run_until(
     let mut parts = JoinSet::new();
     parts.spawn(providers.run(shutdown.clone()));
     parts.spawn(dispatcher.run(shutdown.clone()));
+    parts.spawn(feeder.run(shutdown.clone()));
     parts.spawn(webhooks.run(event_receiver, shutdown.clone()));
     let retention = config.retention;
     parts.spawn(chores::run(

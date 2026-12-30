@@ -123,7 +123,8 @@ fn cost(messages: Vec<Message>) -> AllocationInfo {
         database_outages: Arc::new(OutageLog::new("the database")),
     });
     let send = |messages: Vec<Arc<Message>>| {
-        let reservation = dispatcher.reserve(1, &APP.into(), Lane::Direct, messages.len(), 0);
+        let lane = messages[0].lane;
+        let reservation = dispatcher.reserve(1, &APP.into(), lane, messages.len(), 0);
         let dispatcher = Arc::clone(&dispatcher);
         runtime.block_on(async move {
             dispatcher.send(messages, reservation.unwrap());
@@ -140,6 +141,7 @@ fn cost(messages: Vec<Message>) -> AllocationInfo {
         let name = (device.user.clone(), device.id.clone());
         records.tables().devices.insert(name, device);
     }
+    let is_campaign = messages.first().is_some_and(|m| m.campaign.is_some());
     let messages = messages.into_iter().map(accept).collect();
     // It opens the target.
     let first = vec![accept(to_all(0..1))];
@@ -148,7 +150,12 @@ fn cost(messages: Vec<Message>) -> AllocationInfo {
     runtime.spawn(async move { running.run_without_alerts(&shutdown).await });
     send(first);
     let info = measure(|| send(messages));
-    assert_eq!(records.tables().deliveries.len(), count + 1);
+    if is_campaign {
+        let accepted: u64 = records.tables().campaign_counts.values().sum();
+        assert_eq!(accepted as usize, count);
+    } else {
+        assert_eq!(records.tables().deliveries.len(), count + 1);
+    }
     // Only messages with a replace key ask for others.
     assert_eq!(records.calls("replace_older"), 0);
     info
@@ -200,4 +207,44 @@ async fn the_state_of_a_full_target_costs_no_memory() {
     let info = measure(|| state = target.state_for(&device, &facts, Time::now(), None));
     assert!(state.paused.is_some());
     assert_eq!(info.count_total, 0);
+}
+
+/// Phase 2B allocation guard: delivering a campaign batch of 500 devices costs no more allocations
+/// per delivery than a 500-recipient direct message.
+#[test]
+fn a_campaign_batch_allocates_no_more_than_a_large_message() {
+    use crate::{
+        message::{InCampaign, Recipient},
+        model::CampaignId,
+    };
+
+    let campaign_batch = |count| {
+        let recipients = (0..count).map(|number| Recipient {
+            user: number.to_string().into(),
+            device: Some("phone".into()),
+        });
+        let mut msg = message(recipients);
+        msg.lane = Lane::Campaign;
+        msg.campaign = Some(InCampaign {
+            id: CampaignId([9; 16]),
+            part: 0,
+            batch: 0,
+        });
+        vec![msg]
+    };
+
+    let direct = cost(vec![to_all(0..500)]);
+    let campaign = cost(campaign_batch(500));
+    // Allow small constant overhead (e.g. lane-2 queue activation), never per-delivery growth.
+    assert!(
+        campaign.count_total <= direct.count_total + 100,
+        "campaign={} direct={}",
+        campaign.count_total,
+        direct.count_total
+    );
+    let device = 250;
+    for (allocations, bytes) in costs_of_one(campaign_batch) {
+        assert!(allocations <= 0.05, "{allocations} allocations");
+        assert!(bytes + device <= DELIVERY_BYTES, "{bytes} bytes");
+    }
 }

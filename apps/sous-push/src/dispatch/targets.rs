@@ -96,6 +96,52 @@ impl Targets {
         targets.find_map(|target| target.holds(lane, now))
     }
 
+    /// Like [`Self::holds`], scoped to a single provider of `app` so a full provider does not hold
+    /// campaign batches of other providers.
+    pub fn holds_for_provider(
+        &self,
+        app: &AppName,
+        provider: ProviderKind,
+        lane: Lane,
+    ) -> Option<Reason> {
+        if self.hub.full.load(Relaxed) == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let open = self.read();
+        let mut targets = open
+            .values()
+            .filter(|target| target.key().app == *app && target.key().provider == provider);
+        targets.find_map(|target| target.holds(lane, now))
+    }
+
+    /// Why the campaign feeder should pause feeding parts of `(app, provider)`. Checks only this
+    /// provider's targets so a downed or throttled provider never blocks other providers.
+    pub fn holds_campaign(&self, app: &AppName, provider: ProviderKind) -> Option<Reason> {
+        let now = Instant::now();
+        let open = self.read();
+        let mut matching = open
+            .values()
+            .filter(|target| target.key().app == *app && target.key().provider == provider);
+        if provider == ProviderKind::WebPush {
+            // One downed stranger push server must not stop an entire Web Push campaign; pause
+            // only if every open Web Push target for this app is held.
+            let mut reason = None;
+            let mut any = false;
+            for target in matching {
+                any = true;
+                match target.holds_campaign(now) {
+                    Some(held) => {
+                        reason.get_or_insert(held);
+                    }
+                    None => return None,
+                }
+            }
+            return any.then_some(reason).flatten();
+        }
+        matching.find_map(|target| target.holds_campaign(now))
+    }
+
     fn read(&self) -> RwLockReadGuard<'_, Open> {
         locks::read(&self.open)
     }

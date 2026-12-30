@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     panic::AssertUnwindSafe,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -13,18 +13,23 @@ use tracing::{error, warn};
 
 use super::{
     HandledBefore, Queue, Store, StoreError,
+    campaigns::upsert_campaign_counts,
     engine::Engine,
     events::insert_events,
-    finish::{self, Change, Complete, Completed, Deliveries, push_result},
+    finish::{self, Change, Complete, Completed, Counted, Deliveries, push_result},
     load::read_ids,
     row,
     rows::Rows,
     sql,
 };
 use crate::{
+    campaigns::compact_positions,
     locks::lock,
-    message::{Counts, Ended, Message, end_of},
-    model::{EventBatchId, Hex, MessageId, Millis, NodeId, ProviderKind, ReplaceId, Status, now},
+    message::{Counts, Ended, Message, Positions, end_of},
+    model::{
+        CampaignId, EventBatchId, Hex, MessageId, Millis, NodeId, ProviderKind, ReplaceId, Status,
+        now,
+    },
     reason::Reason,
     story::Story,
     telemetry::CommitKind,
@@ -132,14 +137,16 @@ impl Store {
         results: Arc<Results>,
     ) -> Result<Recorded, StoreError> {
         let mut recorded = Recorded::default();
+        let mut closed_campaigns = BTreeSet::new();
         let mut parts = vec![results];
         while let Some(part) = parts.pop() {
             // It also panics outside of the writer, while it makes the parameters.
             let stored = AssertUnwindSafe(self.record_part(node, Arc::clone(&part))).catch_unwind();
             let error = match stored.await.unwrap_or(Err(StoreError::Panicked)) {
-                Ok(stored) => {
+                Ok((stored, campaigns)) => {
                     recorded.lost.extend(stored.lost);
                     recorded.events.extend(stored.events);
+                    closed_campaigns.extend(campaigns);
                     continue;
                 }
                 Err(error) if error.is_hopeless() => error,
@@ -155,6 +162,12 @@ impl Store {
             error!(message_id, %error, "a result cannot be stored, so it is left out");
             recorded.lost.extend(messages);
         }
+        // Completion detection runs AFTER the commit that deleted campaign batches, never inside
+        // it, so concurrent nodes deleting their last batches cannot miss each other.
+        if !closed_campaigns.is_empty() {
+            let ids: Vec<CampaignId> = closed_campaigns.into_iter().collect();
+            let _ = self.finish_campaigns_of(&ids).await;
+        }
         Ok(recorded)
     }
 
@@ -164,7 +177,7 @@ impl Store {
         &self,
         node: NodeId,
         results: Arc<Results>,
-    ) -> Result<Recorded, StoreError> {
+    ) -> Result<(Recorded, BTreeSet<CampaignId>), StoreError> {
         let builder = self.events.clone();
         let changes = Changes::of(&results, &builder, &BTreeSet::new(), None);
         let recording = Arc::new(Recording {
@@ -180,7 +193,7 @@ impl Store {
             self.writer.run_as(
                 Queue::Record,
                 CommitKind::Record,
-                |(_, rows)| *rows,
+                |(_, _, rows)| *rows,
                 |_| {},
                 input,
                 |(recording, is_checked, is_repeated), connection| {
@@ -195,12 +208,17 @@ impl Store {
                 result => result,
             }
         });
-        let recorded = recorded.await?.map_or_else(
-            || Recorded {
-                lost: recording.results.messages().into_iter().collect(),
-                events: Vec::new(),
+        let (recorded, campaigns) = recorded.await?.map_or_else(
+            || {
+                (
+                    Recorded {
+                        lost: recording.results.messages().into_iter().collect(),
+                        events: Vec::new(),
+                    },
+                    BTreeSet::new(),
+                )
             },
-            |(recorded, _)| recorded,
+            |(recorded, campaigns, _)| (recorded, campaigns),
         );
         if !recorded.lost.is_empty() {
             let messages = recorded.lost.len();
@@ -209,7 +227,7 @@ impl Store {
                 "dropped results, because this node lost its lease"
             );
         }
-        Ok(recorded)
+        Ok((recorded, campaigns))
     }
 }
 
@@ -288,6 +306,31 @@ fn waits_of(message: &Message) -> impl Iterator<Item = (MessageId, &str, &str)> 
     })
 }
 
+/// How a lost-answer retry verifies whether a campaign-only transaction committed.
+#[derive(Clone)]
+enum CampaignProbe {
+    /// A `Finished` campaign batch was deleted from `open_messages`.
+    Deleted(MessageId),
+    /// A non-waiting `Partial` campaign batch appended `position` to `open_messages.done`.
+    DonePosition(MessageId, u16),
+    /// A `were_waiting` `Partial` deleted a `waiting` row.
+    DeletedWait(MessageId, Box<str>, Box<str>),
+}
+
+/// Maps `(user, device)` -> position in `message.recipients` for a campaign batch.
+fn recipient_positions(message: &Message) -> HashMap<(&str, &str), u16> {
+    message
+        .recipients
+        .iter()
+        .enumerate()
+        .filter_map(|(index, recipient)| {
+            let pos = u16::try_from(index).ok()?;
+            let device = recipient.device.as_deref().unwrap_or_default();
+            Some(((&*recipient.user, device), pos))
+        })
+        .collect()
+}
+
 /// The parameters of the statements.
 struct Changes {
     /// IDs of messages that are finished.
@@ -298,6 +341,12 @@ struct Changes {
     messages: BTreeMap<MessageId, Change>,
     ended_waits: Rows,
     new_waits: Rows,
+    /// Aggregated counts for campaign batches (no rows in `deliveries` or `messages`).
+    campaign_counts: BTreeMap<(CampaignId, Status, Option<Reason>), u64>,
+    /// Campaigns whose `Finished` batch is closed by `closed`.
+    closed_campaigns: BTreeSet<CampaignId>,
+    /// Probe for lost-answer retry when a transaction carries only campaign results.
+    campaign_probe: Option<CampaignProbe>,
     events: Vec<EventBatch>,
 }
 
@@ -316,6 +365,12 @@ impl Changes {
         let mut messages: BTreeMap<MessageId, Change> = BTreeMap::new();
         let mut ended_waits = BTreeSet::new();
         let mut new_waits = Rows::default();
+        let mut campaign_counts: BTreeMap<(CampaignId, Status, Option<Reason>), u64> =
+            BTreeMap::new();
+        let mut closed_campaigns = BTreeSet::new();
+        let mut campaign_probe = None;
+        let mut done_positions: BTreeMap<MessageId, Vec<u16>> = BTreeMap::new();
+        let mut pos_maps: HashMap<MessageId, HashMap<(&str, &str), u16>> = HashMap::new();
         let mut is_new = |id: MessageId, user: &str, device: &str| {
             seen.as_mut()
                 .is_none_or(|seen| seen.insert((id, user.into(), device.into())))
@@ -324,8 +379,20 @@ impl Changes {
         let is_held = |message: &Message| !lost.contains(&message.id);
         for finished in results.finished.iter().filter(|it| is_held(&it.message)) {
             let message = &finished.message;
-            let (status, reason) = finished.end();
             closed.push(message.id);
+            if let Some(campaign) = message.campaign {
+                closed_campaigns.insert(campaign.id);
+                campaign_probe.get_or_insert(CampaignProbe::Deleted(message.id));
+                for ended in &finished.deliveries {
+                    if is_new(message.id, &ended.user, &ended.device) {
+                        *campaign_counts
+                            .entry((campaign.id, ended.status, ended.reason))
+                            .or_default() += 1;
+                    }
+                }
+                continue;
+            }
+            let (status, reason) = finished.end();
             for ended in &finished.deliveries {
                 if is_new(message.id, &ended.user, &ended.device) {
                     push_result(&mut rows, message.id, ended, replaces(message, ended));
@@ -355,6 +422,46 @@ impl Changes {
                 change.is_held = true;
                 change.is_done |= partial.gives_up_lease;
             }
+            if let Some(campaign) = partial.message.campaign {
+                if partial.were_waiting {
+                    if let Some((mid, user, device)) = waits_of(&partial.message).next() {
+                        campaign_probe.get_or_insert(CampaignProbe::DeletedWait(
+                            mid,
+                            user.into(),
+                            device.into(),
+                        ));
+                    }
+                    for ended in &partial.deliveries {
+                        if is_new(id, &ended.user, &ended.device) {
+                            change.counts.add(ended.status);
+                            *campaign_counts
+                                .entry((campaign.id, ended.status, ended.reason))
+                                .or_default() += 1;
+                        }
+                    }
+                } else {
+                    let positions = pos_maps
+                        .entry(id)
+                        .or_insert_with(|| recipient_positions(&partial.message));
+                    for ended in &partial.deliveries {
+                        let pos = positions.get(&(&*ended.user, &*ended.device)).copied();
+                        if pos.is_some_and(|pos| partial.message.done.contains(pos)) {
+                            continue;
+                        }
+                        if is_new(id, &ended.user, &ended.device) {
+                            change.counts.add(ended.status);
+                            *campaign_counts
+                                .entry((campaign.id, ended.status, ended.reason))
+                                .or_default() += 1;
+                            if let Some(pos) = pos {
+                                done_positions.entry(id).or_default().push(pos);
+                                campaign_probe.get_or_insert(CampaignProbe::DonePosition(id, pos));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             for ended in &partial.deliveries {
                 if is_new(id, &ended.user, &ended.device) {
                     change.counts.add(ended.status);
@@ -372,6 +479,14 @@ impl Changes {
             }
             if is_new(id, &wait.user, &wait.device) {
                 change.waiting += 1;
+                if wait.message.campaign.is_some() && !wait.was_waiting {
+                    let positions = pos_maps
+                        .entry(id)
+                        .or_insert_with(|| recipient_positions(&wait.message));
+                    if let Some(&pos) = positions.get(&(&*wait.user, &*wait.device)) {
+                        done_positions.entry(id).or_default().push(pos);
+                    }
+                }
                 new_waits.push(&(
                     id.hex(),
                     &wait.user,
@@ -384,6 +499,12 @@ impl Changes {
                     wait.message.replace_id.map(|id| Hex::of(&id.0)),
                     &wait.story,
                 ));
+            }
+        }
+        for (id, positions) in done_positions {
+            let compact = compact_positions(positions);
+            if !compact.is_empty() {
+                messages.entry(id).or_default().done_append = Some(compact);
             }
         }
         // This also locks the message of a delivery that waits once more, so that a request that stops the
@@ -402,6 +523,9 @@ impl Changes {
             messages,
             ended_waits: Rows::of_waits(&ended_waits),
             new_waits,
+            campaign_counts,
+            closed_campaigns,
+            campaign_probe,
             events: batches(events, now()),
         }
     }
@@ -423,6 +547,8 @@ struct Recording {
 #[derive(Clone, Default)]
 struct Last {
     recorded: Recorded,
+    campaigns: BTreeSet<CampaignId>,
+    campaign_probe: Option<CampaignProbe>,
     /// Also of batches that this node does not send.
     batch: Option<EventBatchId>,
 }
@@ -439,7 +565,7 @@ impl Recording {
         connection: &mut AnyConnection,
         is_checked: bool,
         is_repeated: bool,
-    ) -> sqlx::Result<(Recorded, usize)> {
+    ) -> sqlx::Result<(Recorded, BTreeSet<CampaignId>, usize)> {
         if !is_checked {
             return self
                 .store(connection, &self.changes, &BTreeSet::new())
@@ -449,7 +575,7 @@ impl Recording {
         if is_repeated {
             let last = self.last().clone();
             if self.is_stored(connection, &last).await? {
-                return Ok((last.recorded, 0));
+                return Ok((last.recorded, last.campaigns, 0));
             }
         }
         let open = self.results.messages();
@@ -537,9 +663,13 @@ impl Recording {
     async fn is_stored(&self, connection: &mut AnyConnection, last: &Last) -> sqlx::Result<bool> {
         let was_held = |message: &Message| !last.recorded.lost.contains(&message.id);
         let finished = self.results.finished.iter();
-        let finished = finished.map(|finished| (&finished.message, &finished.deliveries));
+        let finished = finished
+            .filter(|finished| finished.message.campaign.is_none())
+            .map(|finished| (&finished.message, &finished.deliveries));
         let partial = self.results.partial.iter();
-        let partial = partial.map(|partial| (&partial.message, &partial.deliveries));
+        let partial = partial
+            .filter(|partial| partial.message.campaign.is_none())
+            .map(|partial| (&partial.message, &partial.deliveries));
         let mut ended = finished
             .chain(partial)
             .filter(|(message, _)| was_held(message))
@@ -550,30 +680,76 @@ impl Recording {
             .iter()
             .filter(|wait| was_held(&wait.message));
         // The batches of events come last, because another node may have delivered them already.
-        let query = if let Some((id, ended)) = ended.next() {
-            sqlx::query(
+        if let Some((id, ended)) = ended.next() {
+            let query = sqlx::query(
                 "SELECT 1 FROM deliveries \
                  WHERE message_id = $1 AND user_id = $2 AND device_id = $3 AND finished_at = $4",
             )
             .bind(id.0.to_vec())
             .bind(&*ended.user)
             .bind(&*ended.device)
-            .bind(ended.finished_at)
-        } else if let Some(wait) = waits.next() {
-            sqlx::query(
+            .bind(ended.finished_at);
+            return Ok(query.fetch_optional(connection).await?.is_some());
+        }
+        if let Some(wait) = waits.next() {
+            let query = sqlx::query(
                 "SELECT 1 FROM waiting \
                  WHERE message_id = $1 AND user_id = $2 AND device_id = $3 AND due_at = $4",
             )
             .bind(wait.message.id.0.to_vec())
             .bind(&*wait.user)
             .bind(&*wait.device)
-            .bind(wait.due_at)
-        } else if let Some(batch) = last.batch {
-            sqlx::query("SELECT 1 FROM event_batches WHERE id = $1").bind(batch.0.to_vec())
-        } else {
-            return Ok(false);
-        };
-        Ok(query.fetch_optional(connection).await?.is_some())
+            .bind(wait.due_at);
+            return Ok(query.fetch_optional(connection).await?.is_some());
+        }
+        if let Some(probe) = &last.campaign_probe {
+            match probe {
+                CampaignProbe::Deleted(id) => {
+                    let lease_alive =
+                        sqlx::query("SELECT 1 FROM nodes WHERE id = $1 AND lease_until > 0")
+                            .bind(self.node)
+                            .fetch_optional(&mut *connection)
+                            .await?
+                            .is_some();
+                    if lease_alive {
+                        let open = sqlx::query("SELECT 1 FROM open_messages WHERE id = $1")
+                            .bind(id.0.to_vec())
+                            .fetch_optional(connection)
+                            .await?;
+                        return Ok(open.is_none());
+                    }
+                    return Ok(false);
+                }
+                CampaignProbe::DonePosition(id, pos) => {
+                    let row = sqlx::query("SELECT done FROM open_messages WHERE id = $1")
+                        .bind(id.0.to_vec())
+                        .fetch_optional(connection)
+                        .await?;
+                    return Ok(match row {
+                        None => true,
+                        Some(row) => Positions::parse(row.try_get(0)?).contains(*pos),
+                    });
+                }
+                CampaignProbe::DeletedWait(id, user, device) => {
+                    let row = sqlx::query(
+                        "SELECT 1 FROM waiting \
+                         WHERE message_id = $1 AND user_id = $2 AND device_id = $3",
+                    )
+                    .bind(id.0.to_vec())
+                    .bind(&**user)
+                    .bind(&**device)
+                    .fetch_optional(connection)
+                    .await?;
+                    return Ok(row.is_none());
+                }
+            }
+        }
+        if let Some(batch) = last.batch {
+            let query =
+                sqlx::query("SELECT 1 FROM event_batches WHERE id = $1").bind(batch.0.to_vec());
+            return Ok(query.fetch_optional(connection).await?.is_some());
+        }
+        Ok(false)
     }
 
     /// Messages come before the rows of `waiting`, like in all transactions, so that two nodes never
@@ -583,10 +759,11 @@ impl Recording {
         connection: &mut AnyConnection,
         changes: &Changes,
         lost: &BTreeSet<MessageId>,
-    ) -> sqlx::Result<(Recorded, usize)> {
+    ) -> sqlx::Result<(Recorded, BTreeSet<CampaignId>, usize)> {
         let (engine, node) = (self.engine, self.node);
         finish::close(connection, engine, &changes.closed, Some(node)).await?;
-        let complete = finish::count(connection, engine, &changes.messages, Some(node)).await?;
+        let Counted { complete, .. } =
+            finish::count(connection, engine, &changes.messages, Some(node)).await?;
         if !changes.ended_waits.is_empty() {
             let query = sqlx::query(sql::END_WAITS.text(engine))
                 .bind(changes.ended_waits.text())
@@ -601,12 +778,17 @@ impl Recording {
         )
         .await?;
         finish::insert(connection, sql::RESULTS.text(engine), &changes.results).await?;
+        upsert_campaign_counts(connection, engine, &changes.campaign_counts).await?;
 
         let at = now();
         let deliveries = self.results.deliveries_of(&complete);
         let Completed {
-            history, events, ..
+            history,
+            events,
+            campaigns: mut closed_campaigns,
+            ..
         } = finish::complete(connection, engine, &self.builder, complete, &deliveries, at).await?;
+        closed_campaigns.extend(&changes.closed_campaigns);
         let history = Rows::join([&changes.history, &history].into_iter());
         finish::insert(connection, sql::HISTORY.text(engine), &history).await?;
 
@@ -625,11 +807,14 @@ impl Recording {
         };
         *self.last() = Last {
             recorded: recorded.clone(),
+            campaigns: closed_campaigns.clone(),
+            campaign_probe: changes.campaign_probe.clone(),
             batch,
         };
         Ok((
             recorded,
-            changes.results.count() + changes.new_waits.count(),
+            closed_campaigns,
+            changes.results.count() + changes.new_waits.count() + changes.campaign_counts.len(),
         ))
     }
 }

@@ -284,6 +284,8 @@ pub struct Dispatcher<R = Store> {
     targets: Targets,
     event_sender: EventSender,
     chores: Arc<Notify>,
+    /// Told when a campaign part becomes due or a campaign is created/resumed.
+    campaigns: Arc<Notify>,
     /// Something in the tables may be due.
     due: Notify,
     database_outages: Arc<OutageLog>,
@@ -376,9 +378,75 @@ impl<R: Records> Dispatcher<R> {
             begun: Begun::default(),
             event_sender: parts.event_sender,
             chores: parts.chores,
+            campaigns: Arc::new(Notify::new()),
             due: Notify::new(),
             database_outages: parts.database_outages,
         })
+    }
+
+    /// Shared notification handle woken when a campaign part is due or a campaign is created or
+    /// resumed.
+    pub fn campaigns_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.campaigns)
+    }
+
+    /// Wakes the campaign feeder immediately (e.g. after campaign creation or resume).
+    pub fn wake_campaigns(&self) {
+        self.campaigns.notify_one();
+    }
+
+    /// Backpressure check for the campaign feeder BEFORE reading a page for `(app, provider)`.
+    /// Returns `Some(reason)` if this provider's targets are paused/full or lane 2 already has at
+    /// least `max_queued` batches buffered for this `(app, provider)`.
+    pub fn campaign_backpressure(
+        &self,
+        app: &AppName,
+        provider: ProviderKind,
+        max_queued: usize,
+    ) -> Option<Reason> {
+        if self.hub.is_stopping() {
+            return Some(Reason::ServerRestarted);
+        }
+        if !self.hub.lease.allows_tries() {
+            return Some(Reason::ServerBusy);
+        }
+        if let Some(reason) = self.targets.holds_campaign(app, provider) {
+            return Some(reason);
+        }
+        if self.intake.campaigns.count_for(app, provider) >= max_queued {
+            return Some(Reason::ServerBusy);
+        }
+        if self.intake.budget.free(Lane::Campaign).count == 0 {
+            return Some(Reason::ServerBusy);
+        }
+        None
+    }
+
+    /// Hands newly created, leased campaign batches directly to the lane-2 campaign loader.
+    pub fn send_campaign(
+        &self,
+        messages: Vec<Arc<Message>>,
+        provider: ProviderKind,
+        reservation: Reservation,
+    ) {
+        let Reservation { mut portion, node } = reservation;
+        let items: Vec<Item> = messages
+            .into_iter()
+            .map(|message| Item {
+                due_at: message.id.created_at(),
+                node,
+                wait: None,
+                campaign_provider: Some(provider),
+                portion: portion.split(Size {
+                    count: 1,
+                    bytes: message.memory(),
+                }),
+                message,
+            })
+            .collect();
+        if !items.is_empty() {
+            self.enqueue(Lane::Campaign, items);
+        }
     }
 
     /// Memory for messages of an app, before they are stored with the lease of `node`. When there is no
@@ -413,21 +481,25 @@ impl<R: Records> Dispatcher<R> {
     /// Takes over messages after their commit. It never waits.
     pub fn send(&self, messages: Vec<Arc<Message>>, reservation: Reservation) {
         let Reservation { mut portion, node } = reservation;
-        let items = messages.into_iter().map(|message| Item {
-            due_at: message.id.created_at(),
-            node,
-            wait: None,
-            portion: portion.split(Size {
-                count: 1,
-                bytes: message.memory(),
-            }),
-            message,
-        });
-        let (urgent, others): (Vec<_>, _) =
-            items.partition(|item| item.message.lane == Lane::Urgent);
-        for (lane, items) in [(Lane::Urgent, urgent), (Lane::Direct, others)] {
+        let mut by_lane: [Vec<Item>; 3] = Default::default();
+        for message in messages {
+            let lane = message.lane;
+            let item = Item {
+                due_at: message.id.created_at(),
+                node,
+                wait: None,
+                campaign_provider: None,
+                portion: portion.split(Size {
+                    count: 1,
+                    bytes: message.memory(),
+                }),
+                message,
+            };
+            by_lane[lane as usize].push(item);
+        }
+        for (lane, items) in Lane::ALL.iter().zip(by_lane) {
             if !items.is_empty() {
-                self.enqueue(lane, items);
+                self.enqueue(*lane, items);
             }
         }
     }
@@ -480,8 +552,8 @@ impl<R: Records> Dispatcher<R> {
             async move { dispatcher.record_results(over, abort).await }
         });
         let mut parts = JoinSet::new();
-        for lane in [Lane::Urgent, Lane::Direct] {
-            let (dispatcher, stop) = (Arc::clone(&self), stop.clone());
+        for lane in Lane::ALL {
+            let (dispatcher, stop, lane) = (Arc::clone(&self), stop.clone(), *lane);
             parts.spawn(async move { dispatcher.load_messages(lane, stop).await });
         }
         parts.spawn({
@@ -525,7 +597,11 @@ impl<R: Records> Dispatcher<R> {
     /// Takes nothing more, and gives back what waits in memory.
     fn stop(&self) {
         self.hub.is_stopping.store(true, SeqCst);
-        for queue in [&self.intake.urgent, &self.intake.others] {
+        for queue in [
+            &self.intake.urgent,
+            &self.intake.others,
+            &self.intake.campaigns,
+        ] {
             self.give_back(queue.close());
         }
         for target in self.targets.all() {

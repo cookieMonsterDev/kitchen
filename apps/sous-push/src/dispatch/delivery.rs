@@ -264,8 +264,12 @@ impl Delivery {
         self.tracked.store_wait(wait, event, notes);
     }
 
-    /// The first time that a provider makes it wait for long.
+    /// The first time that a provider makes it wait for long. Campaign deliveries never emit
+    /// `message.*` events.
     fn delayed_event(&self, until: Millis, reason: Reason, now: Time, hub: &Hub) -> Option<Event> {
+        if self.tracked.message.campaign.is_some() {
+            return None;
+        }
         let is_long = |from, until| until - from > DELAY_FOR_EVENT;
         if !is_from_provider(reason) || !is_long(now.millis, until) {
             return None;

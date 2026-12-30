@@ -1,6 +1,7 @@
 //! Tests of the whole dispatcher, with a store in memory and connections that answer by a script.
 
 mod alerts;
+mod campaigns;
 mod costs;
 mod interruptions;
 mod network;

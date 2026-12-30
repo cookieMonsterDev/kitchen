@@ -14,6 +14,7 @@ mod support;
 use std::{collections::BTreeSet, time::Duration};
 
 use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, Executor};
 use tokio::time::sleep;
 
 use support::{
@@ -217,4 +218,103 @@ async fn what_another_app_uses_costs_nothing() {
         costs.push(cost_of(1, &server, &receiver).await);
     }
     assert_eq!(costs[0], costs[1]);
+}
+
+/// Phase 2B statement guard: a campaign for 10,000 devices runs in ~3 statements per 1,000-device
+/// batch plus ~2 per 5,000-device page, and writes zero rows to `deliveries` or `messages`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn campaign_statements_scale_by_batches_and_pages() {
+    const CAMPAIGN_DEVICES: u32 = 10_000;
+
+    let database = Database::new();
+    let providers = Providers::start().await;
+    let receiver = WebhookReceiver::start().await;
+    let server = ServerConfig::new(&database, &providers, &receiver)
+        .webhook("main", &receiver, ALL_EVENTS)
+        .start()
+        .await;
+    let Some(mut conn) = database.connect().await else {
+        // Docker volume databases are unreachable from the host.
+        return;
+    };
+
+    // Warm up the server and insert 10,000 APNs devices directly.
+    server.api().register(ANN, "phone", &ipad(1)).await;
+    cost_of(1, &server, &receiver).await;
+
+    let insert_devices = if database.is_postgres() {
+        format!(
+            "WITH n(i) AS (SELECT generate_series(1, {CAMPAIGN_DEVICES})) \
+             INSERT INTO devices (app, user_id, device_id, platform, provider, address, \
+             address_hash, details, created_at, registered_at, changed_at) \
+             SELECT 'shop', 'u' || lpad(i::text, 5, '0'), 'phone', 1, 1, \
+             'facade' || lpad(to_hex(i), 58, '0'), \
+             decode(lpad(to_hex(i + 1000000), 32, '0'), 'hex'), \
+             '{{\"environment\":\"production\"}}'::jsonb, 1, 1, 1 FROM n"
+        )
+    } else {
+        format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {CAMPAIGN_DEVICES}) \
+             INSERT INTO devices (app, user_id, device_id, platform, provider, address, \
+             address_hash, details, created_at, registered_at, changed_at) \
+             SELECT 'shop', printf('u%05d', i), 'phone', 1, 1, \
+             'facade' || printf('%058x', i), \
+             unhex(printf('%032x', i + 1000000)), \
+             '{{\"environment\":\"production\"}}', 1, 1, 1 FROM n"
+        )
+    };
+    conn.execute(AssertSqlSafe(insert_devices)).await.unwrap();
+
+    let before = statements(&server).len();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let cmp_id = if database.is_postgres() {
+        "decode('01950000000070008000000000000001', 'hex')"
+    } else {
+        "unhex('01950000000070008000000000000001')"
+    };
+    let insert_campaign = format!(
+        "INSERT INTO campaigns (id, app, name, audience, content, urgency, lifetime, status, \
+         started_at, progress_at) VALUES ({cmp_id}, 'shop', 'cost-check', '\"everyone\"', \
+         '{{\"title\":\"Hello\",\"text\":\"Campaign\"}}', 1, 3600000, 1, {now_ms}, {})",
+        now_ms + 10_000
+    );
+    let insert_part = format!(
+        "INSERT INTO campaign_parts (campaign_id, number, provider, starts_at, due_at, state) \
+         VALUES ({cmp_id}, 0, 1, {now_ms}, {now_ms}, 0)"
+    );
+    conn.execute(AssertSqlSafe(insert_campaign)).await.unwrap();
+    conn.execute(AssertSqlSafe(insert_part)).await.unwrap();
+
+    eventually("campaign.finished event", async || {
+        receiver.events("campaign.finished").into_iter().next()
+    })
+    .await;
+
+    let mut after = statements(&server);
+    loop {
+        sleep(Duration::from_millis(500)).await;
+        let current = statements(&server);
+        if current.len() == after.len() {
+            break;
+        }
+        after = current;
+    }
+    let campaign_stmts = after.split_off(before);
+
+    // Zero rows written to `deliveries` or `messages`.
+    let bad = campaign_stmts.iter().find(|stmt| {
+        stmt.contains("INSERT INTO deliveries") || stmt.contains("INSERT INTO messages")
+    });
+    assert_eq!(bad, None, "campaign must never write deliveries/messages");
+
+    // 10,001 devices (10,000 + ANN) = 3 pages (5,000 + 5,000 + 1) and 11 batches.
+    // Expected: ~3 statements/batch + ~2/page + start/finish/webhook overhead (well under 80).
+    assert!(
+        campaign_stmts.len() <= 80,
+        "too many statements for 10k campaign: {}\n{campaign_stmts:#?}",
+        campaign_stmts.len()
+    );
 }

@@ -24,18 +24,22 @@ use crate::{
 
 const MIB: usize = 1024 * 1024;
 
-/// The last 2,000 messages and 4 MiB are only for urgent ones.
-const LIMITS: [Size; 3] = {
-    let others = Size {
-        count: 18_000,
-        bytes: 20 * MIB,
-    };
-    let all = Size {
+/// The last 2,000 messages and 4 MiB are only for urgent ones, and campaigns leave room for both
+/// direct and urgent messages.
+const LIMITS: [Size; 3] = [
+    Size {
         count: 20_000,
         bytes: 24 * MIB,
-    };
-    [all, others, others]
-};
+    },
+    Size {
+        count: 18_000,
+        bytes: 20 * MIB,
+    },
+    Size {
+        count: 16_000,
+        bytes: 16 * MIB,
+    },
+];
 
 /// Room for messages, before they are stored with the lease of this node. It is free again when it is
 /// dropped.
@@ -50,6 +54,9 @@ pub struct Item {
     /// The number of this node that its row has.
     pub node: NodeId,
     pub wait: Option<Wait>,
+    /// Provider of a campaign batch handed directly from the feeder, so backpressure and holds
+    /// isolate providers within the same app.
+    pub campaign_provider: Option<ProviderKind>,
     /// When it could have been sent, if there had been room.
     pub due_at: Millis,
     pub portion: Portion,
@@ -101,6 +108,7 @@ pub struct Intake {
     pub budget: Arc<Budget>,
     pub urgent: Queue,
     pub others: Queue,
+    pub campaigns: Queue,
 }
 
 impl Default for Intake {
@@ -109,6 +117,7 @@ impl Default for Intake {
             budget: Budget::new(LIMITS),
             urgent: Queue::default(),
             others: Queue::default(),
+            campaigns: Queue::default(),
         }
     }
 }
@@ -117,7 +126,8 @@ impl Intake {
     pub fn queue(&self, lane: Lane) -> &Queue {
         match lane {
             Lane::Urgent => &self.urgent,
-            Lane::Direct | Lane::Campaign => &self.others,
+            Lane::Direct => &self.others,
+            Lane::Campaign => &self.campaigns,
         }
     }
 }
@@ -172,11 +182,13 @@ impl Queue {
     }
 
     /// Moves messages with at most this many recipients together into `batch`, but always one if there
-    /// is one. An app keeps its messages while there is a reason to hold back the next one.
+    /// is one. An app keeps its messages while there is a reason to hold back the next one. For
+    /// campaign batches tagged with a provider, a held provider does not block batches of other
+    /// providers in the same app.
     pub fn take(
         &self,
         recipients: usize,
-        mut hold: impl FnMut(&Message) -> Option<Reason>,
+        mut hold: impl FnMut(&Item) -> Option<Reason>,
         batch: &mut Vec<Item>,
     ) {
         let State {
@@ -188,16 +200,35 @@ impl Queue {
         while room > 0 && skipped < turns.len() {
             let Some(app) = turns.pop_front() else { return };
             let queue = apps.get_mut(&app).expect("it has messages");
-            if let Some(reason) = queue.front().and_then(|item| hold(&item.message)) {
-                holds.insert(app.clone(), (Time::now().millis, reason));
+            let first_ready = if queue.front().and_then(&mut hold).is_none() {
+                Some(0)
+            } else if queue
+                .front()
+                .is_some_and(|item| item.campaign_provider.is_some())
+            {
+                queue.iter().position(|item| hold(item).is_none())
+            } else {
+                None
+            };
+            let Some(mut next_index) = first_ready else {
+                if let Some(reason) = queue.front().and_then(&mut hold) {
+                    holds.insert(app.clone(), (Time::now().millis, reason));
+                }
                 turns.push_back(app);
                 skipped += 1;
                 continue;
-            }
+            };
             skipped = 0;
             let mut rest_of_turn = turn;
-            while let Some(item) = queue.front() {
-                if rest_of_turn == 0 {
+            while rest_of_turn > 0 {
+                let Some(item) = queue.get(next_index) else {
+                    break;
+                };
+                if hold(item).is_some() {
+                    if item.campaign_provider.is_some() {
+                        next_index += 1;
+                        continue;
+                    }
                     break;
                 }
                 let count = item.message.recipients.len();
@@ -205,7 +236,8 @@ impl Queue {
                     turns.push_front(app);
                     return;
                 }
-                batch.extend(queue.pop_front());
+                let taken = queue.remove(next_index).expect("index is in bounds");
+                batch.push(taken);
                 room = room.saturating_sub(count.max(1));
                 rest_of_turn = rest_of_turn.saturating_sub(count.max(1));
             }
@@ -213,6 +245,21 @@ impl Queue {
                 turns.push_back(app);
             }
         }
+    }
+
+    /// Number of queued non-waiting campaign batches for `(app, provider)` (including untagged
+    /// batches taken back from the database for `app`).
+    pub fn count_for(&self, app: &AppName, provider: ProviderKind) -> usize {
+        let state = self.lock();
+        state.apps.get(app).map_or(0, |items| {
+            items
+                .iter()
+                .filter(|item| {
+                    item.wait.is_none()
+                        && item.campaign_provider.is_none_or(|other| other == provider)
+                })
+                .count()
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -271,6 +318,7 @@ mod tests {
         Item {
             node: 1,
             wait: None,
+            campaign_provider: None,
             due_at: 0,
             portion: Budget::new(LIMITS).take_anyway(Lane::Direct, Size::default()),
             message: Arc::new(message),
@@ -286,7 +334,7 @@ mod tests {
     /// The apps and recipients of the messages of a batch.
     fn take(queue: &Queue, recipients: usize, held: &str) -> Vec<(String, usize)> {
         let mut batch = Vec::new();
-        let hold = |message: &Message| (*message.app == *held).then_some(Reason::ProviderBusy);
+        let hold = |item: &Item| (*item.message.app == *held).then_some(Reason::ProviderBusy);
         queue.take(recipients, hold, &mut batch);
         let name = |item: &Item| (item.message.app.to_string(), item.message.recipients.len());
         batch.iter().map(name).collect()

@@ -32,18 +32,23 @@ struct Rows {
     accepted: Vec<(MessageId, Instant)>,
     urgent: Held,
     others: Held,
+    campaigns: Held,
 }
 
 impl Rows {
     fn taken(&mut self, lane: Lane) -> &mut Held {
         match lane {
             Lane::Urgent => &mut self.urgent,
-            Lane::Direct | Lane::Campaign => &mut self.others,
+            Lane::Direct => &mut self.others,
+            Lane::Campaign => &mut self.campaigns,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.accepted.is_empty() && self.urgent.is_empty() && self.others.is_empty()
+        self.accepted.is_empty()
+            && self.urgent.is_empty()
+            && self.others.is_empty()
+            && self.campaigns.is_empty()
     }
 }
 

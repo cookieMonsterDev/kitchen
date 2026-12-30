@@ -13,7 +13,9 @@ use tokio::{sync::watch, time::timeout};
 use crate::{
     dispatch::{Records, clock::Time},
     message::{Address, Content, Device, Ended, Message, Recipient},
-    model::{AppName, Lane, MessageId, Millis, NodeId, ProviderKind, ReplaceId, Status},
+    model::{
+        AppName, CampaignId, Lane, MessageId, Millis, NodeId, ProviderKind, ReplaceId, Status,
+    },
     reason::Reason,
     store::{
         ActivityToken, Alert, Asked, AskedActivity, Counter, CounterAsk, DueWait, GoneDevice,
@@ -51,6 +53,8 @@ pub struct Tables {
     pub open: BTreeMap<MessageId, OpenMessage>,
     pub waiting: BTreeMap<Name, WaitingRow>,
     pub deliveries: BTreeMap<Name, Ended>,
+    /// Aggregated counts recorded for campaign batches (no rows in `deliveries` or `finished`).
+    pub campaign_counts: BTreeMap<(CampaignId, Status, Option<Reason>), u64>,
     /// The time when each message finished, and its story.
     pub finished: BTreeMap<MessageId, (Millis, Story)>,
     /// The replace keys of all messages that have one.
@@ -332,8 +336,17 @@ impl Tables {
                 assert!(self.waiting.remove(&name).is_some(), "{name:?} is no row");
             }
         }
-        for ended in &partial.deliveries {
-            self.end(id, ended);
+        if let Some(campaign) = partial.message.campaign {
+            for ended in &partial.deliveries {
+                *self
+                    .campaign_counts
+                    .entry((campaign.id, ended.status, ended.reason))
+                    .or_default() += 1;
+            }
+        } else {
+            for ended in &partial.deliveries {
+                self.end(id, ended);
+            }
         }
         if partial.gives_up_lease {
             let open = self.open.get_mut(&id).expect("the lease was checked");
@@ -392,7 +405,9 @@ impl Tables {
         let is_over = |open: &OpenMessage| open.lease.is_none() && open.due_at.is_none();
         if !waits && self.open.get(&id).is_some_and(is_over) {
             let open = self.open.remove(&id).expect("it was there");
-            self.finished.insert(id, (now, open.story));
+            if open.message.campaign.is_none() {
+                self.finished.insert(id, (now, open.story));
+            }
         }
     }
 
@@ -408,7 +423,7 @@ impl Tables {
     }
 
     fn is_in(lane: Lane, message: &Message) -> bool {
-        (lane == Lane::Urgent) == (message.lane == Lane::Urgent)
+        message.lane == lane
     }
 
     fn due_messages(&self, lane: Lane) -> Vec<(Millis, MessageId)> {
@@ -592,6 +607,16 @@ impl Records for FakeRecords {
                     recorded.lost.push(id);
                     continue;
                 }
+                if let Some(campaign) = finished.message.campaign {
+                    for ended in &finished.deliveries {
+                        *tables
+                            .campaign_counts
+                            .entry((campaign.id, ended.status, ended.reason))
+                            .or_default() += 1;
+                    }
+                    tables.open.remove(&id).expect("it is held");
+                    continue;
+                }
                 for ended in &finished.deliveries {
                     tables.end(id, ended);
                 }
@@ -675,8 +700,10 @@ impl Records for FakeRecords {
             NextDue {
                 urgent_messages: first_message(Lane::Urgent),
                 messages: first_message(Lane::Direct),
+                campaign_messages: first_message(Lane::Campaign),
                 urgent_waiting: first_waiting(Lane::Urgent),
                 waiting: first_waiting(Lane::Direct),
+                campaign_waiting: first_waiting(Lane::Campaign),
                 campaigns: None,
                 chores: None,
                 lease_until: None,

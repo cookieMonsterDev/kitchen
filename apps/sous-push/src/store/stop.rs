@@ -5,14 +5,15 @@ use std::{
     sync::Arc,
 };
 
-use sqlx::AnyConnection;
+use sqlx::{AnyConnection, Row};
 use tracing::error;
 
 use super::{
     Queue, Store, StoreError,
+    campaigns::upsert_campaign_counts,
     engine::Engine,
     events::insert_events,
-    finish::{self, Change, Completed, Deliveries, push_result},
+    finish::{self, Change, Completed, Counted, Deliveries, push_result, read_campaign_id},
     load::read_ids,
     row,
     rows::{DeliveryId, MAX_ROWS, Rows},
@@ -20,7 +21,7 @@ use super::{
 };
 use crate::{
     message::{Counts, Ended, Message, Recipient},
-    model::{AppName, Hex, MessageId, Millis, NodeId, ProviderKind, Status, now},
+    model::{AppName, CampaignId, Hex, MessageId, Millis, NodeId, ProviderKind, Status, now},
     reason::Reason,
     story::Story,
     webhooks::{EventBuilder, batches},
@@ -105,15 +106,24 @@ impl Store {
         };
         let skip = |(message_id, ..): &DeliveryId, error: &StoreError| {
             error!(%message_id, %error, "an older message cannot be replaced, so it still waits");
-            0
+            (0_u64, BTreeSet::new())
         };
+        let mut finished_campaigns = BTreeSet::new();
         for (app, waits) in waits {
             let waits: Vec<_> = waits.into_iter().collect();
             for waits in waits.chunks(MAX_ROWS) {
-                let counts = self.write_in_parts(waits.to_vec(), replace, skip).await?;
-                let count = counts.iter().sum();
+                let outcomes = self.write_in_parts(waits.to_vec(), replace, skip).await?;
+                let mut count = 0;
+                for (replaced, campaigns) in outcomes {
+                    count += replaced;
+                    finished_campaigns.extend(campaigns);
+                }
                 self.count_ended(&app, Status::Replaced, Reason::ReplacedByNewer, count);
             }
+        }
+        if !finished_campaigns.is_empty() {
+            let ids: Vec<_> = finished_campaigns.into_iter().collect();
+            let _ = self.finish_campaigns_of(&ids).await;
         }
         Ok(obsolete)
     }
@@ -155,12 +165,12 @@ pub struct Stopping {
 
 impl Stopping {
     /// Ends those of these waits that no node has taken since they were found, and returns their
-    /// number.
+    /// number along with any campaigns whose batch closed.
     async fn replace(
         &self,
         connection: &mut AnyConnection,
         waits: &[DeliveryId],
-    ) -> sqlx::Result<u64> {
+    ) -> sqlx::Result<(u64, BTreeSet<CampaignId>)> {
         // Messages come before the rows of `waiting`, as in `record`.
         let ids: BTreeSet<_> = waits.iter().map(|(id, ..)| *id).collect();
         let ids = Rows::of(ids.into_iter().map(MessageId::hex));
@@ -177,11 +187,14 @@ impl Stopping {
         for (id, deliveries) in &ended {
             changes.insert(*id, stopped(deliveries, deliveries.len()));
         }
-        self.store(connection, &changes, None, &ended).await?;
-        Ok(ended
+        let (_, campaigns) = self
+            .store_with_campaigns(connection, &changes, None, &ended)
+            .await?;
+        let count = ended
             .values()
             .map(|deliveries| deliveries.len() as u64)
-            .sum())
+            .sum();
+        Ok((count, campaigns))
     }
 
     async fn cancel(
@@ -198,6 +211,10 @@ impl Stopping {
             let finished = finished.fetch_optional(connection).await?;
             return Ok(finished.map_or(Cancelled::NotFound, |_| Cancelled::Finished));
         };
+        // Internal campaign batches are cancelled via `cancel_campaign`, never as a message.
+        if read_campaign_id(open.try_get(3)?, 3)?.is_some() {
+            return Ok(Cancelled::NotFound);
+        }
         let is_held = row::number::<i64>(&open, 0)? == 1;
         let is_due = row::number::<i64>(&open, 1)? == 1;
         let recipients: Vec<Recipient> = row::json(&open, 2)?;
@@ -293,24 +310,54 @@ impl Stopping {
         node: Option<NodeId>,
         ended: &Deliveries<'_>,
     ) -> sqlx::Result<Option<Status>> {
+        let (status, _) = self
+            .store_with_campaigns(connection, changes, node, ended)
+            .await?;
+        Ok(status)
+    }
+
+    /// Like [`Self::store`], also returning campaigns whose batch closed so the caller can run
+    /// post-commit completion detection.
+    pub async fn store_with_campaigns(
+        &self,
+        connection: &mut AnyConnection,
+        changes: &BTreeMap<MessageId, Change>,
+        node: Option<NodeId>,
+        ended: &Deliveries<'_>,
+    ) -> sqlx::Result<(Option<Status>, BTreeSet<CampaignId>)> {
         let engine = self.engine;
-        let complete = finish::count(connection, engine, changes, node).await?;
+        let Counted {
+            complete,
+            campaigns,
+        } = finish::count(connection, engine, changes, node).await?;
         let mut results = Rows::default();
+        let mut campaign_counts: BTreeMap<(CampaignId, Status, Option<Reason>), u64> =
+            BTreeMap::new();
         for (id, deliveries) in ended {
-            for delivery in &**deliveries {
-                push_result(&mut results, *id, delivery, None);
+            if let Some(&cid) = campaigns.get(id) {
+                for delivery in &**deliveries {
+                    *campaign_counts
+                        .entry((cid, delivery.status, delivery.reason))
+                        .or_default() += 1;
+                }
+            } else {
+                for delivery in &**deliveries {
+                    push_result(&mut results, *id, delivery, None);
+                }
             }
         }
         finish::insert(connection, sql::RESULTS.text(engine), &results).await?;
+        upsert_campaign_counts(connection, engine, &campaign_counts).await?;
         let at = now();
         let Completed {
             history,
             events,
             status,
+            campaigns: closed_campaigns,
         } = finish::complete(connection, engine, &self.builder, complete, ended, at).await?;
         finish::insert(connection, sql::HISTORY.text(engine), &history).await?;
         insert_events(connection, engine, &batches(events, at), None, at).await?;
-        Ok(status)
+        Ok((status, closed_campaigns))
     }
 }
 

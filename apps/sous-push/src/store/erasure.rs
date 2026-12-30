@@ -2,7 +2,7 @@
 //! the rest, for all users who wait for it.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fmt::{self, Display, Formatter},
     str::FromStr,
 };
@@ -13,8 +13,9 @@ use tracing::error;
 
 use super::{
     ChoreGuard, Queue, Store, StoreError,
+    campaigns::upsert_campaign_counts,
     events::insert_events,
-    finish::{Change, Deliveries},
+    finish::{Change, Deliveries, read_campaign_id},
     nodes::GRACE,
     row,
     rows::to_json,
@@ -22,8 +23,9 @@ use super::{
     stop::Stopping,
 };
 use crate::{
-    message::{Counts, Recipient},
-    model::{AppName, EventBatchId, MessageId, Millis, Status, millis, now},
+    campaigns::compact_positions,
+    message::{Counts, Positions, Recipient},
+    model::{AppName, CampaignId, EventBatchId, MessageId, Millis, Status, millis, now},
     reason::Reason,
     webhooks::batches,
 };
@@ -301,8 +303,12 @@ struct Shrink {
 }
 
 impl Shrink {
-    /// Returns whether no node has the message any more, nor a delivery to one of the users.
-    async fn store(&self, connection: &mut AnyConnection) -> sqlx::Result<bool> {
+    /// Returns whether no node has the message any more, nor a delivery to one of the users, along
+    /// with any campaigns whose batch closed in this transaction.
+    async fn store(
+        &self,
+        connection: &mut AnyConnection,
+    ) -> sqlx::Result<(bool, BTreeSet<CampaignId>)> {
         let engine = self.stopping.engine;
         let open = sqlx::query(FIND_OPEN.text(engine))
             .bind(self.id.hex().as_str())
@@ -310,19 +316,81 @@ impl Shrink {
             .fetch_optional(&mut *connection)
             .await?;
         // One that ended meanwhile has only deliveries, which the step deletes next.
-        let Some(open) = open else { return Ok(true) };
+        let Some(open) = open else {
+            return Ok((true, BTreeSet::new()));
+        };
         let is_held = row::number::<i64>(&open, 0)? == 1;
         let is_due = row::number::<i64>(&open, 1)? == 1;
         if is_held {
-            return Ok(false);
+            return Ok((false, BTreeSet::new()));
         }
         let Ok(mut recipients) = row::json::<Vec<Recipient>>(&open, 2) else {
-            return self.stopping.forget(connection, self.id).await;
+            let gone = self.stopping.forget(connection, self.id).await?;
+            return Ok((gone, BTreeSet::new()));
         };
+        let campaign_id = read_campaign_id(open.try_get(3)?, 3)?;
 
         let users = to_json(&self.users);
         let stopped = find_users(connection, END_WAITING.text(engine), self.id, &users).await?;
         let held = find_users(connection, FIND_WAITING.text(engine), self.id, &users).await?;
+
+        if let Some(cid) = campaign_id {
+            let done = Positions::parse(open.try_get(4)?);
+            let mut newly_done = Vec::new();
+            let mut any_remaining = false;
+            for (index, recipient) in recipients.iter_mut().enumerate() {
+                if self.users.contains(&recipient.user) && !held.contains(&recipient.user) {
+                    // Preserve positional indices for `done` and Phase 4 tracking.
+                    *recipient = Recipient {
+                        user: "".into(),
+                        device: Some("".into()),
+                    };
+                    if is_due
+                        && let Ok(pos) = u16::try_from(index)
+                        && !done.contains(pos)
+                    {
+                        newly_done.push(pos);
+                    }
+                } else if is_due
+                    && !recipient.user.is_empty()
+                    && u16::try_from(index).is_ok_and(|pos| !done.contains(pos))
+                {
+                    any_remaining = true;
+                }
+            }
+            let erased_count = (stopped.len() + newly_done.len()) as u64;
+            let done_append = (!newly_done.is_empty()).then(|| compact_positions(newly_done));
+            sqlx::query("UPDATE open_messages SET recipients = $2 WHERE id = $1")
+                .bind(self.id.0.to_vec())
+                .bind(to_json(&recipients))
+                .execute(&mut *connection)
+                .await?;
+            if erased_count > 0 {
+                let counts = BTreeMap::from([(
+                    (cid, Status::Cancelled, Some(Reason::UserErased)),
+                    erased_count,
+                )]);
+                upsert_campaign_counts(connection, engine, &counts).await?;
+            }
+            let change = Change {
+                waiting: -(stopped.len() as i64),
+                counts: Counts {
+                    stopped: erased_count as u32,
+                    ..Counts::default()
+                },
+                is_done: !any_remaining,
+                is_held: false,
+                unlisted: Some((Status::Cancelled, Reason::UserErased)),
+                done_append,
+            };
+            let changes = BTreeMap::from([(self.id, change)]);
+            let (_, closed_campaigns) = self
+                .stopping
+                .store_with_campaigns(connection, &changes, None, &Deliveries::new())
+                .await?;
+            return Ok((held.is_empty(), closed_campaigns));
+        }
+
         let is_erased = |recipient: &Recipient| {
             self.users.contains(&recipient.user) && !held.contains(&recipient.user)
         };
@@ -352,12 +420,13 @@ impl Shrink {
             is_done: !is_due || recipients.is_empty(),
             is_held: false,
             unlisted: Some((Status::Cancelled, Reason::UserErased)),
+            done_append: None,
         };
         let changes = BTreeMap::from([(self.id, change)]);
         self.stopping
             .store(connection, &changes, None, &Deliveries::new())
             .await?;
-        Ok(held.is_empty())
+        Ok((held.is_empty(), BTreeSet::new()))
     }
 }
 
@@ -551,6 +620,7 @@ impl Store {
             recipients.map(move |recipient| (&**app, &*recipient.user))
         });
         let erased = self.find_erased(&named.collect()).await?;
+        let mut finished_campaigns = BTreeSet::new();
         for (id, app, recipients) in &messages {
             let users = recipients.iter().flatten().filter(|recipient| {
                 let one = (app.clone(), recipient.user.clone());
@@ -569,10 +639,16 @@ impl Store {
             let store = self.writer.run(Queue::Other, shrink, |shrink, connection| {
                 Box::pin(shrink.store(connection))
             });
-            if !store.await? {
+            let (is_clear, closed) = store.await?;
+            finished_campaigns.extend(closed);
+            if !is_clear {
                 next = Some(*id);
                 break;
             }
+        }
+        if !finished_campaigns.is_empty() {
+            let ids: Vec<_> = finished_campaigns.into_iter().collect();
+            let _ = self.finish_campaigns_of(&ids).await;
         }
         self.erase_deliveries(first, next.unwrap_or(end)).await?;
         Ok(next)

@@ -225,6 +225,13 @@ async fn fill(store: &Store) {
          SELECT CASE WHEN i % 2 = 0 THEN 'shop' ELSE 'blog' END, 'topic-' || (i % 5), 'u' || i, 'd', 1 FROM n",
         "INSERT INTO segments (app, name, filter, updated_at) \
          SELECT CASE WHEN i % 2 = 0 THEN 'shop' ELSE 'blog' END, 'seg-' || i, '{\"platform\":[\"ios\"]}', 1 FROM n",
+        "INSERT INTO campaigns (id, app, audience, content, urgency, lifetime, status) \
+         SELECT ID, CASE WHEN i % 2 = 0 THEN 'shop' ELSE 'blog' END, '\"everyone\"', '{\"text\":\"hi\"}', \
+         1, 60000, CASE WHEN i % 5 = 0 THEN 1 ELSE 3 END FROM n",
+        "INSERT INTO campaign_parts (campaign_id, number, provider, starts_at, due_at, state) \
+         SELECT ID, 0, 1, i, i, CASE WHEN i % 5 = 0 THEN 0 ELSE 2 END FROM n",
+        "INSERT INTO campaign_counts (campaign_id, status, reason, count) \
+         SELECT ID, 1, '', 10 FROM n",
     ] {
         insert(store, 10_000, rows).await;
     }

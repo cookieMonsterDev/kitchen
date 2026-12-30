@@ -473,8 +473,8 @@ impl Ready {
 }
 
 impl<R: Records> Dispatcher<R> {
-    /// Loads the messages of the intake: urgent ones, or all others. After `stop`, it gives back what
-    /// it has.
+    /// Loads the messages of the intake: urgent, direct, or campaign lane. After `stop`, it gives
+    /// back what it has.
     pub(super) async fn load_messages(&self, lane: Lane, stop: CancellationToken) {
         let queue = self.intake.queue(lane);
         let mut batch = Vec::new();
@@ -482,7 +482,13 @@ impl<R: Records> Dispatcher<R> {
         loop {
             let added = queue.added();
             let has_room = self.hub.room.notified();
-            let hold = |message: &Message| self.targets.holds(&message.app, message.lane);
+            let hold = |item: &Item| match (lane, item.campaign_provider) {
+                (Lane::Campaign, Some(provider)) => {
+                    self.targets
+                        .holds_for_provider(&item.message.app, provider, lane)
+                }
+                _ => self.targets.holds(&item.message.app, item.message.lane),
+            };
             queue.take(MAX_RECIPIENTS, hold, &mut batch);
             if batch.is_empty() {
                 let is_held = !queue.is_empty();
@@ -520,15 +526,20 @@ impl<R: Records> Dispatcher<R> {
     ) -> usize {
         let mut asked = Vec::new();
         let mut item_needs = Vec::new();
+        let mut active_counts = Vec::with_capacity(batch.len());
         for item in batch {
             let start = asked.len();
-            for recipient in &item.message.recipients {
+            for (index, recipient) in item.message.recipients.iter().enumerate() {
+                if is_skipped_position(&item.message, index, recipient) {
+                    continue;
+                }
                 asked.push(Asked {
                     app: &item.message.app,
                     user: &recipient.user,
                     device: recipient.device.as_deref(),
                 });
             }
+            active_counts.push(asked.len() - start);
             let mut needs = self.hub.rules.needs(&item.message);
             // A device-level wait already passed user rules 4–10 and does not count again.
             if item
@@ -566,10 +577,10 @@ impl<R: Records> Dispatcher<R> {
         }
         let mut ready = Ready::new();
         let mut done = 0;
-        for item in batch {
+        for (item, active) in batch.iter().zip(active_counts) {
             done += 1;
             let tracked = Tracked::new(item, item.message.is_partial, &self.hub.inbox);
-            let end = reader.next + item.message.recipients.len();
+            let end = reader.next + active;
             let load = self.load(item, &tracked, &mut reader, &mut ready);
             let loaded = AssertUnwindSafe(load).catch_unwind().await;
             match loaded.unwrap_or(Err(Unanswered::Hopeless)) {
@@ -592,7 +603,11 @@ impl<R: Records> Dispatcher<R> {
     /// Reads what another node did with messages before, ends older ones that these replace, and finds out
     /// which of these are replaced themselves.
     async fn look_back(&self, batch: &[Item], reader: &mut Reader<'_>) -> Result<(), Unanswered> {
-        let is_partial = |item: &&Item| item.wait.is_none() && item.message.is_partial;
+        // Campaign batches track completed and waiting positions in `open_messages.done` and write
+        // no rows into `deliveries`, so they never query `handled_before`.
+        let is_partial = |item: &&Item| {
+            item.wait.is_none() && item.message.is_partial && item.message.campaign.is_none()
+        };
         let partial = batch.iter().filter(is_partial);
         let partial: Vec<_> = partial.map(|item| item.message.id).collect();
         let (node, stop) = (reader.node, reader.stop);
@@ -645,6 +660,9 @@ impl<R: Records> Dispatcher<R> {
         let mut decided = Vec::new();
         let mut loaded = Ok(());
         for (index, recipient) in message.recipients.iter().enumerate() {
+            if is_skipped_position(message, index, recipient) {
+                continue;
+            }
             if reader.next == reader.read.end {
                 match self.read_more(reader, ready).await {
                     Err(Unanswered::Hopeless) => {
@@ -916,6 +934,14 @@ impl<R: Records> Dispatcher<R> {
         }
         ready.hand_over(&self.hub);
     }
+}
+
+/// Whether a recipient slot of a campaign batch is already finished/waiting (`done`) or erased
+/// (`["",""]`).
+fn is_skipped_position(message: &Message, index: usize, recipient: &Recipient) -> bool {
+    message.campaign.is_some()
+        && (recipient.user.is_empty()
+            || u16::try_from(index).is_ok_and(|pos| message.done.contains(pos)))
 }
 
 /// About a recipient as a whole, because nobody knows which of its devices the panic was about.

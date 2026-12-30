@@ -338,6 +338,7 @@ mod tests {
             )),
             node: 1,
             wait,
+            campaign_provider: None,
             due_at: now(),
             portion: budget.take_anyway(Lane::Direct, Size::default()),
         };

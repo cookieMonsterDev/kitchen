@@ -2,6 +2,7 @@
 //! it.
 
 mod accept;
+mod campaigns;
 mod load;
 mod nodes;
 mod plans;

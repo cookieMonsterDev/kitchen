@@ -9,6 +9,7 @@ use tracing::error;
 use super::{
     DueWait, Queue, Store, StoreError,
     engine::Engine,
+    finish::read_campaign_id,
     row,
     rows::{DeliveryId, MAX_ROWS, Rows},
     sql::{self, Sql},
@@ -16,7 +17,7 @@ use super::{
     unreadable::{Expired, Unreadable},
 };
 use crate::{
-    message::{Message, Options, Positions, Recipient},
+    message::{InCampaign, Message, Options, Positions, Recipient},
     model::{Lane, MessageId, Millis, NodeId, ReplaceId, now},
     reason::Reason,
     story::{Entry, Story},
@@ -28,8 +29,10 @@ use crate::{
 pub struct NextDue {
     pub urgent_messages: Option<Millis>,
     pub messages: Option<Millis>,
+    pub campaign_messages: Option<Millis>,
     pub urgent_waiting: Option<Millis>,
     pub waiting: Option<Millis>,
+    pub campaign_waiting: Option<Millis>,
     pub chores: Option<Millis>,
     /// The first end of the lease of a node, which can be this one.
     pub lease_until: Option<Millis>,
@@ -70,11 +73,13 @@ impl Store {
         Ok(NextDue {
             urgent_messages: at(0)?,
             messages: at(1)?,
-            urgent_waiting: at(2)?,
-            waiting: at(3)?,
-            chores: at(4)?,
-            lease_until: at(5)?,
-            campaigns: at(6)?,
+            campaign_messages: at(2)?,
+            urgent_waiting: at(3)?,
+            waiting: at(4)?,
+            campaign_waiting: at(5)?,
+            chores: at(6)?,
+            lease_until: at(7)?,
+            campaigns: at(8)?,
         })
     }
 
@@ -186,9 +191,9 @@ impl Store {
     /// Releases the rows that have the lease of this node, but that no part of it may know.
     pub(super) async fn release_unclaimed(&self) -> Result<(), StoreError> {
         let node = self.lease.node();
-        for lane in [Lane::Urgent, Lane::Direct] {
-            self.take_messages(node, lane, 0).await?;
-            self.take_waiting(node, lane, 0).await?;
+        for lane in Lane::ALL {
+            self.take_messages(node, *lane, 0).await?;
+            self.take_waiting(node, *lane, 0).await?;
         }
         let ids = self.unclaimed.accepted();
         for ids in ids.chunks(MAX_ROWS) {
@@ -319,7 +324,7 @@ impl Taking {
         let sql = match self.lane {
             Lane::Urgent => sql::TAKE_URGENT_MESSAGES,
             Lane::Direct => sql::TAKE_DIRECT_MESSAGES,
-            Lane::Campaign => return Ok((Vec::new(), Vec::new(), claim)),
+            Lane::Campaign => sql::TAKE_CAMPAIGN_MESSAGES,
         };
         let rows = self.take(connection, sql).await?;
         let mut messages = Vec::with_capacity(rows.len());
@@ -352,7 +357,7 @@ impl Taking {
         let sql = match self.lane {
             Lane::Urgent => sql::TAKE_URGENT_WAITING,
             Lane::Direct => sql::TAKE_DIRECT_WAITING,
-            Lane::Campaign => return Ok((Vec::new(), Vec::new(), claim)),
+            Lane::Campaign => sql::TAKE_CAMPAIGN_WAITING,
         };
         let rows = self.take(connection, sql).await?;
         let mut waits = Vec::with_capacity(rows.len());
@@ -426,6 +431,13 @@ fn read_message(row: &AnyRow, id: MessageId, lane: Lane) -> sqlx::Result<Message
     let options: Option<Options> = row::optional_text(row, 11)?
         .map(|text| row::from_json(&text, 11))
         .transpose()?;
+    let campaign_id = read_campaign_id(row.try_get(12)?, 12)?;
+    let campaign = campaign_id.map(|cid| InCampaign {
+        id: cid,
+        part: options.as_ref().and_then(|o| o.part).unwrap_or(0),
+        batch: options.as_ref().and_then(|o| o.batch).unwrap_or(0),
+    });
+    let done = Positions::parse(row.try_get(13)?);
     Ok(Message {
         id,
         app: row.try_get::<&str, _>(1)?.into(),
@@ -439,9 +451,9 @@ fn read_message(row: &AnyRow, id: MessageId, lane: Lane) -> sqlx::Result<Message
         is_partial: row::number::<i64>(row, 8)? == 1,
         story: row::story(row, 9, id),
         traceparent: row::optional_text(row, 10)?,
-        campaign: None,
+        campaign,
         options: options.map(Box::new),
-        done: Positions::default(),
+        done,
     })
 }
 
@@ -457,6 +469,8 @@ pub struct OfMessage {
     traceparent: Option<Box<str>>,
     #[serde(default)]
     options: Option<Box<str>>,
+    #[serde(default)]
+    campaign_id: Option<Box<str>>,
 }
 
 /// `None` when the message is gone.
@@ -474,6 +488,12 @@ fn read_wait(
         .as_deref()
         .map(|text| row::from_json(text, 5))
         .transpose()?;
+    let campaign_id = read_campaign_id(of_message.campaign_id.as_deref(), 5)?;
+    let campaign = campaign_id.map(|cid| InCampaign {
+        id: cid,
+        part: options.as_ref().and_then(|o| o.part).unwrap_or(0),
+        batch: options.as_ref().and_then(|o| o.batch).unwrap_or(0),
+    });
     let recipient = Recipient {
         user: user.clone(),
         device: (!device.is_empty()).then(|| device.clone()),
@@ -491,7 +511,7 @@ fn read_wait(
         is_partial: false,
         story: Story::default(),
         traceparent: of_message.traceparent,
-        campaign: None,
+        campaign,
         options: options.map(Box::new),
         done: Positions::default(),
     };
