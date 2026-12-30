@@ -46,9 +46,20 @@ uuid = { workspace = true, features = ["v7", "fast-rng"] }
 [dev-dependencies]
 allocation-counter = "0.8.1"
 axum = { workspace = true, features = ["http1", "tokio"] }
+hdrhistogram.workspace = true
 kitchen-telemetry = { workspace = true, features = ["testing"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustix = { workspace = true, features = ["net"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["signal", "test-util"] }
 tower = { workspace = true, features = ["util"] }
+
+# These need a `path`, because the images of other apps are built without the folders.
+[[example]]
+name = "simulator"
+path = "simulator/main.rs"
+
+# Cargo does not run the unit tests of an example, nor of benchmarks without a harness.
+[[test]]
+name = "simulator-checks"
+path = "simulator/unit_tests.rs"

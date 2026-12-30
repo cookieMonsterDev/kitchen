@@ -1,0 +1,73 @@
+//! What a server needs to use the simulated providers.
+
+use std::{fs, io, path::Path};
+
+use crate::sim::{
+    credentials::{
+        Credentials, PRODUCTION_KEY_ID, SANDBOX_KEY_ID, TEAM_ID, TOPICS, application_server_key,
+    },
+    local::Local,
+};
+
+/// Writes the keys of the simulated accounts and the CA.
+pub fn write_credentials(credentials: &Credentials, directory: &Path) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    let files = [
+        ("ca.pem", credentials.ca_pem.clone()),
+        ("apns.p8", credentials.production_key.serialize_pem()),
+        ("apns-sandbox.p8", credentials.sandbox_key.serialize_pem()),
+        ("firebase.json", credentials.service_account_file()),
+        ("vapid.pem", credentials.vapid_key.serialize_pem()),
+        ("vapid.pub", application_server_key(&credentials.vapid_key)),
+    ];
+    for (name, content) in files {
+        fs::write(directory.join(name), content)?;
+    }
+    Ok(())
+}
+
+/// Writes `apps.toml`, with one app that uses the services and the keys, and returns the variables for the
+/// server.
+pub fn write_app(local: &Local, directory: &Path) -> io::Result<String> {
+    // The server can run in another directory.
+    let directory = directory.canonicalize()?;
+    let file = |name: &str| directory.join(name).display().to_string();
+    let [topic, macos_topic] = TOPICS;
+    let app = format!(
+        r#"[shop.apns]
+team_id = "{TEAM_ID}"
+topic = "{topic}"
+macos_topic = "{macos_topic}"
+key_id = "{PRODUCTION_KEY_ID}"
+key_file = {:?}
+sandbox_key_id = "{SANDBOX_KEY_ID}"
+sandbox_key_file = {:?}
+url = "{}"
+sandbox_url = "{}"
+
+[shop.fcm]
+service_account_file = {:?}
+url = "{}"
+token_url = "{}/token"
+
+[shop.web_push]
+subject = "mailto:push@shop.example"
+private_key_file = {:?}
+default_link = "https://shop.example"
+"#,
+        file("apns.p8"),
+        file("apns-sandbox.p8"),
+        local.apns,
+        local.apns_sandbox,
+        file("firebase.json"),
+        local.fcm,
+        local.fcm,
+        file("vapid.pem"),
+    );
+    fs::write(directory.join("apps.toml"), app)?;
+    Ok(format!(
+        "SOUS_PUSH_APPS_FILE={}\nSOUS_PUSH_EXTRA_CA_FILE={}\nSOUS_PUSH_ALLOWED_PRIVATE_ADDRESSES=127.0.0.1",
+        file("apps.toml"),
+        file("ca.pem"),
+    ))
+}
