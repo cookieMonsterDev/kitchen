@@ -12,6 +12,7 @@ body:
       options:
         - sous-files
         - sous-realtime
+        - sous-push
         - sous-docs
         - workspace / tooling
         - a new app

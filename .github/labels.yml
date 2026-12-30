@@ -26,6 +26,9 @@
 - name: 'app: sous-realtime'
   color: '06b6d4'
   description: Real-time messaging and presence service
+- name: 'app: sous-push'
+  color: '84cc16'
+  description: Push notification service
 - name: 'app: sous-docs'
   color: '9333ea'
   description: The documentation site
