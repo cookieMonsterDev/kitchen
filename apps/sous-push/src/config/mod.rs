@@ -3,8 +3,10 @@
 mod api_keys;
 mod apps;
 mod database;
+mod features;
 mod keys;
 mod network;
+mod providers;
 mod tables;
 #[cfg(test)]
 mod tests;
@@ -32,8 +34,20 @@ use tables::Names;
 use webhooks::WebhookEntry;
 
 pub use api_keys::{ApiKey, Permission};
-pub use apps::{ApnsConfig, ApnsKey, App, FcmConfig, WebPushConfig};
+pub use apps::App;
 pub use database::DatabaseConfig;
+#[allow(unused_imports)]
+pub use features::{
+    CampaignsConfig, CategoryConfig, ClearEverywhereConfig, DirectConfig, EncryptionConfig,
+    FallbackConfig, Feature, GroupingConfig, KaiosConfig, LimitConfig, LimitPeriod,
+    LiveActivitiesConfig, OnlyWhenNeededConfig, QuietAction, QuietHoursConfig, TemplatesConfig,
+    TrackingConfig, UnifiedPushConfig,
+};
+#[allow(unused_imports)]
+pub use providers::{
+    ApnsConfig, ApnsKey, FcmConfig, HarmonyosConfig, HarmonyosReceipts, HmsConfig,
+    UbuntuTouchConfig, WebPushConfig, WnsConfig,
+};
 pub use webhooks::WebhookConfig;
 
 /// What the names of all variables start with.
@@ -253,13 +267,32 @@ pub mod testing {
             Self {
                 name: name.into(),
                 default_expiry: Duration::from_hours(24),
+                time_zone: jiff::tz::TimeZone::UTC,
                 webhook: None,
                 client_keys: Vec::new(),
                 client_origins: BTreeSet::new(),
-                categories: BTreeSet::new(),
+                categories: BTreeMap::new(),
+                campaigns: CampaignsConfig::default(),
                 apns: None,
                 fcm: None,
                 web_push: None,
+                hms: None,
+                harmonyos: None,
+                ubuntu_touch: None,
+                wns: None,
+                templates: None,
+                quiet_hours: None,
+                limits: Vec::new(),
+                grouping: None,
+                live_activities: None,
+                only_when_needed: None,
+                clear_everywhere: None,
+                fallback: None,
+                tracking: None,
+                encryption: None,
+                unified_push: None,
+                kaios: None,
+                direct: None,
             }
         }
 
@@ -280,8 +313,8 @@ pub mod testing {
                     sandbox_key: None,
                     retry_after: Duration::from_mins(15),
                     max_connections: connections(8),
-                    url: apps::APNS_URL.parse().unwrap(),
-                    sandbox_url: apps::APNS_SANDBOX_URL.parse().unwrap(),
+                    url: providers::APNS_URL.parse().unwrap(),
+                    sandbox_url: providers::APNS_SANDBOX_URL.parse().unwrap(),
                 }),
                 fcm: Some(FcmConfig {
                     project_id: "shop-example".into(),
@@ -290,8 +323,8 @@ pub mod testing {
                     key: Arc::new(RsaKey::generate()),
                     messages_per_minute: connections(600_000),
                     max_connections: connections(16),
-                    url: apps::FCM_URL.parse().unwrap(),
-                    token_url: apps::GOOGLE_TOKEN_URL.parse().unwrap(),
+                    url: providers::FCM_URL.parse().unwrap(),
+                    token_url: providers::GOOGLE_TOKEN_URL.parse().unwrap(),
                 }),
                 web_push: Some(WebPushConfig {
                     subject: "mailto:push@shop.example".into(),

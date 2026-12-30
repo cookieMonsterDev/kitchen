@@ -132,6 +132,17 @@ fn p256_key() -> String {
     key.serialize_pem()
 }
 
+fn harmonyos_service_account() -> String {
+    let key = KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_2048).unwrap();
+    json!({
+        "project_id": "1234567890",
+        "key_id": "0123456789abcdef",
+        "private_key": key.serialize_pem(),
+        "sub_account": "100000001",
+    })
+    .to_string()
+}
+
 fn service_account(changes: Value) -> String {
     let key = KeyPair::generate_rsa_for(&PKCS_RSA_SHA256, RsaKeySize::_2048).unwrap();
     let mut account = json!({
@@ -173,8 +184,8 @@ fn reads_every_field() {
     assert_eq!(app.webhook.as_deref(), Some("main"));
     assert_eq!(app.client_keys.len(), 1);
     assert_eq!(app.client_origins, ["https://shop.example".into()].into());
-    let categories = ["orders", "price_alerts"].map(Into::into);
-    assert_eq!(app.categories, categories.into());
+    let categories: Vec<_> = app.categories.keys().map(|name| &**name).collect();
+    assert_eq!(categories, ["orders", "price_alerts"]);
 
     let apns = app.apns.as_ref().unwrap();
     assert_eq!(&*apns.team_id, "TEAM123456");
@@ -192,7 +203,7 @@ fn reads_every_field() {
     );
     assert_eq!(fcm.key_id.as_deref(), Some("0123456789abcdef"));
     // Google wants its own address in the claims, whatever the file names.
-    assert_eq!(fcm.token_url.as_str(), apps::GOOGLE_TOKEN_URL);
+    assert_eq!(fcm.token_url.as_str(), providers::GOOGLE_TOKEN_URL);
 
     let web_push = app.web_push.as_ref().unwrap();
     assert_eq!(&*web_push.subject, "mailto:push@shop.example");
@@ -246,11 +257,14 @@ fn filled(example: &str, folder: &Path) -> (&'static str, String) {
         .lines()
         .filter_map(|line| line.split_once(" = \"/run/secrets/"));
     for (field, name) in files {
+        let name = name.trim_end_matches('"');
         let content = match field {
+            "service_account_file" if name.contains("harmonyos") => harmonyos_service_account(),
             "service_account_file" => service_account(json!({})),
+            "realtime_secrets_file" => testing::WEBHOOK_SECRET.to_owned(),
             _ => p256_key(),
         };
-        fs::write(folder.join(name.trim_end_matches('"')), content).unwrap();
+        fs::write(folder.join(name), content).unwrap();
     }
     let client_secret = "a secret for the tokens of the shop";
     let filled = in_folder(example, folder)
@@ -997,8 +1011,9 @@ fn a_webhook_gets_the_events_that_it_names() {
         })
         .collect();
     assert_eq!(wanted["quiet"], [EventKind::UserErased].into());
-    assert_eq!(wanted["main"].len(), EventKind::ALL.len() - 1);
+    assert_eq!(wanted["main"].len(), EventKind::ALL.len() - 2);
     assert!(!wanted["main"].contains(&EventKind::MessageAccepted));
+    assert!(!wanted["main"].contains(&EventKind::MessageOpened));
 }
 
 #[test]
@@ -1029,7 +1044,7 @@ fn explains_problems_with_webhooks() {
     for events in [
         "[]",
         "['hunter2']",
-        "['campaign.*']",
+        "['order.*']",
         "['message.failed', 'hunter2']",
         "['*']",
     ] {

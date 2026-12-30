@@ -55,12 +55,13 @@ impl Provider for PushServices {
     fn request(
         &self,
         prepared: &Prepared,
+        personal: &crate::providers::Personal<'_>,
         device: &Device,
         access: &Access,
         now: Millis,
     ) -> Result<PushRequest, Refusal> {
         self.panic_in("request", device);
-        self.fake.request(prepared, device, access, now)
+        self.fake.request(prepared, personal, device, access, now)
     }
 
     fn outcome(

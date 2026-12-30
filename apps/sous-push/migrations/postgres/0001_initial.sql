@@ -24,6 +24,7 @@ CREATE TABLE devices (
     changed_at          BIGINT NOT NULL,
     removed_at          BIGINT,
     removed_reason      TEXT,
+    confirm_hash        BYTEA,
     PRIMARY KEY (app, user_id, device_id)
 );
 
@@ -51,7 +52,10 @@ CREATE TABLE open_messages (
     failed              INTEGER NOT NULL DEFAULT 0,
     stopped             INTEGER NOT NULL DEFAULT 0,
     story               TEXT,
-    traceparent         TEXT
+    traceparent         TEXT,
+    campaign_id         BYTEA,
+    done                TEXT,
+    options             TEXT
 ) WITH (
     autovacuum_vacuum_scale_factor = 0,
     autovacuum_vacuum_threshold = 20000
@@ -59,6 +63,7 @@ CREATE TABLE open_messages (
 
 CREATE INDEX open_messages_due ON open_messages (lane, due_at)
     WHERE lease IS NULL AND due_at IS NOT NULL;
+CREATE INDEX open_messages_campaign ON open_messages (campaign_id) WHERE campaign_id IS NOT NULL;
 
 CREATE TABLE waiting (
     message_id          BYTEA NOT NULL,
@@ -80,6 +85,7 @@ CREATE TABLE waiting (
 
 CREATE INDEX waiting_due ON waiting (lane, due_at) WHERE lease IS NULL;
 CREATE INDEX waiting_replace ON waiting (replace_id, user_id) WHERE replace_id IS NOT NULL;
+CREATE INDEX waiting_offline ON waiting (user_id, device_id) WHERE reason = 'device_offline';
 
 CREATE TABLE messages (
     id                  BYTEA PRIMARY KEY,
@@ -109,6 +115,9 @@ CREATE TABLE deliveries (
     provider_id         TEXT,
     replace_id          BYTEA,
     story               TEXT,
+    delivered_at        BIGINT,
+    opened_at           BIGINT,
+    read_at             BIGINT,
     PRIMARY KEY (message_id, user_id, device_id)
 );
 
@@ -166,3 +175,145 @@ CREATE TABLE chores (
     due_at              BIGINT NOT NULL,
     cursor              TEXT
 );
+
+CREATE TABLE subscriptions (
+    app                 TEXT COLLATE "C" NOT NULL,
+    topic               TEXT COLLATE "C" NOT NULL,
+    user_id             TEXT COLLATE "C" NOT NULL,
+    device_id           TEXT COLLATE "C" NOT NULL,
+    created_at          BIGINT NOT NULL,
+    PRIMARY KEY (app, topic, user_id, device_id)
+);
+
+CREATE INDEX subscriptions_user ON subscriptions (app, user_id);
+
+CREATE TABLE segments (
+    app                 TEXT COLLATE "C" NOT NULL,
+    name                TEXT COLLATE "C" NOT NULL,
+    filter              TEXT NOT NULL,
+    updated_at          BIGINT NOT NULL,
+    PRIMARY KEY (app, name)
+);
+
+CREATE TABLE campaigns (
+    id                  BYTEA PRIMARY KEY,
+    app                 TEXT COLLATE "C" NOT NULL,
+    name                TEXT,
+    audience            TEXT NOT NULL,
+    content             TEXT,
+    category            TEXT,
+    urgency             SMALLINT NOT NULL,
+    options             TEXT,
+    replace_id          BYTEA,
+    speed               INTEGER,
+    lifetime            BIGINT NOT NULL,
+    status              SMALLINT NOT NULL,
+    started_at          BIGINT,
+    finished_at         BIGINT,
+    progress_at         BIGINT,
+    story               TEXT
+);
+
+CREATE INDEX campaigns_app ON campaigns (app, id);
+
+CREATE TABLE campaign_parts (
+    campaign_id         BYTEA NOT NULL,
+    number              INTEGER NOT NULL,
+    provider            SMALLINT NOT NULL,
+    zones               TEXT,
+    starts_at           BIGINT NOT NULL,
+    due_at              BIGINT NOT NULL,
+    state               SMALLINT NOT NULL,
+    reason              TEXT,
+    cursor_user         TEXT COLLATE "C",
+    cursor_device       TEXT COLLATE "C",
+    batches             INTEGER NOT NULL DEFAULT 0,
+    scanned             BIGINT NOT NULL DEFAULT 0,
+    devices             BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (campaign_id, number)
+);
+
+CREATE INDEX campaign_parts_due ON campaign_parts (due_at) WHERE state = 0;
+
+CREATE TABLE campaign_counts (
+    campaign_id         BYTEA NOT NULL,
+    status              SMALLINT NOT NULL,
+    reason              TEXT NOT NULL,
+    count               BIGINT NOT NULL,
+    PRIMARY KEY (campaign_id, status, reason)
+);
+
+CREATE TABLE campaign_tracking (
+    campaign_id         BYTEA NOT NULL,
+    part                INTEGER NOT NULL,
+    batch               INTEGER NOT NULL,
+    delivered           BYTEA,
+    opened              BYTEA,
+    PRIMARY KEY (campaign_id, part, batch)
+);
+
+CREATE TABLE users (
+    app                 TEXT COLLATE "C" NOT NULL,
+    user_id             TEXT COLLATE "C" NOT NULL,
+    preferences         TEXT,
+    online              SMALLINT,
+    status_at           BIGINT,
+    online_until        BIGINT,
+    clears              TEXT,
+    PRIMARY KEY (app, user_id)
+);
+
+CREATE TABLE user_counters (
+    app                 TEXT COLLATE "C" NOT NULL,
+    user_id             TEXT COLLATE "C" NOT NULL,
+    name                TEXT COLLATE "C" NOT NULL,
+    window_start        BIGINT NOT NULL,
+    count               INTEGER NOT NULL,
+    last_source         BYTEA,
+    PRIMARY KEY (app, user_id, name)
+) WITH (
+    autovacuum_vacuum_scale_factor = 0,
+    autovacuum_vacuum_threshold = 20000
+);
+
+CREATE TABLE templates (
+    app                 TEXT COLLATE "C" NOT NULL,
+    name                TEXT COLLATE "C" NOT NULL,
+    version             INTEGER NOT NULL,
+    languages           TEXT NOT NULL,
+    updated_at          BIGINT NOT NULL,
+    PRIMARY KEY (app, name)
+);
+
+CREATE TABLE activities (
+    app                 TEXT COLLATE "C" NOT NULL,
+    user_id             TEXT COLLATE "C" NOT NULL,
+    device_id           TEXT COLLATE "C" NOT NULL,
+    kind                TEXT COLLATE "C" NOT NULL,
+    name                TEXT COLLATE "C" NOT NULL,
+    token               TEXT NOT NULL,
+    expires_at          BIGINT NOT NULL,
+    PRIMARY KEY (app, user_id, device_id, kind, name)
+);
+
+CREATE INDEX activities_name ON activities (app, name) WHERE name <> '';
+
+CREATE TABLE activity_channels (
+    app                 TEXT COLLATE "C" NOT NULL,
+    name                TEXT COLLATE "C" NOT NULL,
+    environment         SMALLINT NOT NULL,
+    channel_id          TEXT NOT NULL,
+    stores              SMALLINT NOT NULL,
+    created_at          BIGINT NOT NULL,
+    PRIMARY KEY (app, name, environment)
+);
+
+CREATE TABLE socket_connections (
+    app                 TEXT COLLATE "C" NOT NULL,
+    user_id             TEXT COLLATE "C" NOT NULL,
+    device_id           TEXT COLLATE "C" NOT NULL,
+    node                BIGINT NOT NULL,
+    PRIMARY KEY (app, user_id, device_id)
+);
+
+CREATE INDEX socket_connections_node ON socket_connections (node);

@@ -11,6 +11,20 @@
 
 use super::engine::Engine;
 
+/// How the plan test checks a statement.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PlanKind {
+    /// Writer and loader connections, whose prepared plans are kept across table growth.
+    Batch,
+    /// API and chore reader connections.
+    Reader,
+    /// Queue inspection queries that must read only from indexes on SQLite.
+    Queue,
+    /// Small tables where a full scan is expected.
+    SmallTable,
+}
+
 /// One statement for both databases.
 #[derive(Clone, Copy, Debug)]
 pub struct Sql {
@@ -35,26 +49,29 @@ impl Sql {
 }
 
 /// `$1`: `[[id, app, lane, what it waits for, due_at, recipients, recipient_count, category, urgency,
-/// expires_at, content, replace_id, traceparent], ...]`, `$2`: the lease of this node, for those that do
-/// not wait. The others get a story with the reason. No row is stored when another node took this one
-/// over: nobody would look for rows with its lease again. PostgreSQL locks the node, so that [`RETIRE`]
-/// waits for this transaction.
+/// expires_at, content, replace_id, traceparent, options, accepted_at], ...]`, `$2`: the lease of this
+/// node, for those that do not wait. The others get a story with the reason. No row is stored when
+/// another node took this one over: nobody would look for rows with its lease again. PostgreSQL locks
+/// the node, so that [`RETIRE`] waits for this transaction.
 pub const ACCEPT: Sql = Sql {
     sqlite: "
         INSERT INTO open_messages (id, app, lane, lease, due_at, recipients, recipient_count, category,
-            urgency, expires_at, content, replace_id, traceparent, story)
+            urgency, expires_at, content, replace_id, traceparent, options, story)
         SELECT unhex(value->>0), value->>1, value->>2, CASE WHEN value->>3 IS NULL THEN $2 END, value->>4,
             value->5, value->>6, value->>7, value->>8, value->>9, value->10, unhex(value->>11),
-            value->>12,
-            '[[\"waiting\",' || (value->>4) || ',\"' || (value->>3) || '\"]]'
+            value->>12, nullif(value->13, 'null'),
+            '[[\"waiting\",' || (value->>14) || ',\"' || (value->>3) || '\"'
+                || CASE WHEN (value->>4) > (value->>14) THEN ',' || (value->>4) ELSE '' END || ']]'
         FROM jsonb_each($1) WHERE EXISTS (SELECT 1 FROM nodes WHERE id = $2 AND lease_until > 0)",
     postgres: "
         INSERT INTO open_messages (id, app, lane, lease, due_at, recipients, recipient_count, category,
-            urgency, expires_at, content, replace_id, traceparent, story)
+            urgency, expires_at, content, replace_id, traceparent, options, story)
         SELECT decode(v->>0, 'hex'), v->>1, (v->>2)::smallint,
             CASE WHEN v->>3 IS NULL THEN $2::bigint END, (v->>4)::bigint, v->>5, (v->>6)::int,
             v->>7, (v->>8)::smallint, (v->>9)::bigint, v->>10, decode(v->>11, 'hex'), v->>12,
-            '[[\"waiting\",' || (v->>4) || ',\"' || (v->>3) || '\"]]'
+            nullif(v->>13, 'null'),
+            '[[\"waiting\",' || (v->>14) || ',\"' || (v->>3) || '\"'
+                || CASE WHEN (v->>4)::bigint > (v->>14)::bigint THEN ',' || (v->>4) ELSE '' END || ']]'
         FROM jsonb_array_elements($1::jsonb) t(v)
         WHERE EXISTS (SELECT 1 FROM nodes WHERE id = $2::bigint AND lease_until > 0 FOR KEY SHARE)",
 };
@@ -285,7 +302,8 @@ macro_rules! take_messages {
             AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND lease_until > 0)
         RETURNING lower(hex(id)), app, recipients, category, urgency, expires_at, content,
             lower(hex(replace_id)),
-            CASE WHEN waiting + accepted + failed + stopped > 0 THEN 1 ELSE 0 END, story, traceparent"
+            CASE WHEN waiting + accepted + failed + stopped > 0 THEN 1 ELSE 0 END, story, traceparent,
+            options"
             ),
             postgres: concat!(
                 "
@@ -297,7 +315,8 @@ macro_rules! take_messages {
             AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND lease_until > 0 FOR KEY SHARE)
         RETURNING encode(id, 'hex'), app, recipients, category, urgency, expires_at, content,
             encode(replace_id, 'hex'),
-            CASE WHEN waiting + accepted + failed + stopped > 0 THEN 1 ELSE 0 END, story, traceparent"
+            CASE WHEN waiting + accepted + failed + stopped > 0 THEN 1 ELSE 0 END, story, traceparent,
+            options"
             ),
         }
     };
@@ -436,7 +455,8 @@ pub const NEXT_DUE: Sql = Sql::same(
             (SELECT min(due_at) FROM waiting WHERE lease IS NULL AND lane = 0),
             (SELECT min(due_at) FROM waiting WHERE lease IS NULL AND lane = 1),
             (SELECT min(due_at) FROM chores WHERE lease IS NULL),
-            (SELECT min(lease_until) FROM nodes)",
+            (SELECT min(lease_until) FROM nodes),
+            (SELECT min(due_at) FROM campaign_parts WHERE state = 0)",
 );
 
 /// What waits without a lease, by table (the same order as in [`crate::telemetry::QueueKind`]) and
@@ -623,3 +643,43 @@ pub const RELEASE_ACCEPTED: Sql = Sql {
 /// `$1`: a lease, `$2`: when they are due.
 pub const RELEASE_CHORES: Sql =
     Sql::same("UPDATE chores SET lease = NULL, due_at = $2 WHERE lease = $1");
+
+#[cfg(test)]
+pub(super) const PLANS: &[(PlanKind, Sql)] = &[
+    (PlanKind::Batch, ACCEPT),
+    (PlanKind::Batch, KEYS),
+    (PlanKind::Batch, FIND_KEYS),
+    (PlanKind::Batch, LOAD),
+    (PlanKind::Batch, HANDLED_BEFORE),
+    (PlanKind::Batch, CLOSE),
+    (PlanKind::Batch, HISTORY),
+    (PlanKind::Batch, RESULTS),
+    (PlanKind::Batch, STORE_WAITS),
+    (PlanKind::Batch, END_WAITS),
+    (PlanKind::Batch, COUNT_RESULTS),
+    (PlanKind::Batch, ENDS),
+    (PlanKind::Batch, LOCK),
+    (PlanKind::Batch, LOCK_WAITS),
+    (PlanKind::Batch, TAKE_URGENT_MESSAGES),
+    (PlanKind::Batch, TAKE_DIRECT_MESSAGES),
+    (PlanKind::Batch, TAKE_URGENT_WAITING),
+    (PlanKind::Batch, TAKE_DIRECT_WAITING),
+    (PlanKind::Batch, REPLACED),
+    (PlanKind::Batch, FIND_OPEN),
+    (PlanKind::Batch, FIND_FINISHED),
+    (PlanKind::Batch, FIND_WAITS),
+    (PlanKind::Batch, RENEW),
+    (PlanKind::Batch, RETIRE),
+    (PlanKind::Batch, RELEASE),
+    (PlanKind::Batch, RELEASE_WAITS),
+    (PlanKind::Batch, RELEASE_EVENTS),
+    (PlanKind::Batch, RELEASE_ACCEPTED),
+    (PlanKind::Batch, PUT_OFF),
+    (PlanKind::Batch, PUT_OFF_WAITS),
+    (PlanKind::Reader, FIND_LEASED_MESSAGES),
+    (PlanKind::Reader, FIND_LEASED_WAITS),
+    (PlanKind::Reader, FIND_LEASED_EVENTS),
+    (PlanKind::Queue, NEXT_DUE),
+    (PlanKind::Queue, QUEUES),
+    (PlanKind::SmallTable, RELEASE_CHORES),
+];

@@ -13,10 +13,12 @@ use std::{
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use http::{HeaderValue, StatusCode, header::CONTENT_TYPE};
+use kitchen_config::Secret;
 use kitchen_http::describe;
 use opentelemetry::trace::{SpanKind, Status, TraceContextExt};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::Url;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use tokio::{
     select,
@@ -29,7 +31,7 @@ use tracing::warn;
 
 use super::{Backoff, TargetKey, apns, documented, retry_after, words_of};
 use crate::{
-    config::{ApnsKey, Apps, FcmConfig, WebPushConfig},
+    config::{ApnsKey, Apps, FcmConfig, HarmonyosConfig, WebPushConfig},
     locks,
     message::Environment,
     model::{Millis, ProviderKind, millis, now},
@@ -202,6 +204,20 @@ enum Credentials<'a> {
         config: &'a WebPushConfig,
         origin: &'a str,
     },
+    /// OAuth 2.0 client credentials flow (HMS, WNS).
+    OAuthClient {
+        token_url: &'a Url,
+        client_id: &'a str,
+        client_secret: &'a Secret,
+        scope: Option<&'a str>,
+        outages: OutageLog,
+    },
+    /// Self-signed PS256 JWT (HarmonyOS 5+ Push Kit v3).
+    Harmonyos {
+        config: &'a HarmonyosConfig,
+    },
+    /// Providers that need no provider-level access token (Ubuntu Touch, Direct Socket).
+    None,
 }
 
 struct Token {
@@ -297,6 +313,34 @@ impl Renewal {
                 Credentials::Vapid { config, origin } => {
                     vapid_token(config, origin, (self.clock)())
                 }
+                Credentials::OAuthClient {
+                    token_url,
+                    client_id,
+                    client_secret,
+                    scope,
+                    outages,
+                } => {
+                    self.oauth_client_token(
+                        entry,
+                        token_url,
+                        client_id,
+                        client_secret,
+                        *scope,
+                        outages,
+                        is_refused,
+                    )
+                    .await
+                }
+                Credentials::Harmonyos { config } => harmonyos_token(config, (self.clock)()).await,
+                Credentials::None => {
+                    let access = Arc::new(Access {
+                        authorization: HeaderValue::from_static(""),
+                        of_vapid_keys: Vec::new(),
+                        valid_until: Millis::MAX,
+                    });
+                    entry.state.send_replace(AccessState::Ready(access));
+                    return;
+                }
             };
             let access = Arc::new(token.access.clone());
             entry.state.send_replace(AccessState::Ready(access));
@@ -327,6 +371,43 @@ impl Renewal {
                 config: app.web_push.as_ref()?,
                 origin: &target.scope,
             },
+            ProviderKind::Hms => {
+                let config = app.hms.as_ref()?;
+                Credentials::OAuthClient {
+                    token_url: &config.token_url,
+                    client_id: &config.client_id,
+                    client_secret: &config.client_secret,
+                    scope: None,
+                    outages: OutageLog::new(format!(
+                        "the login at Huawei HMS of the app {}",
+                        app.name
+                    )),
+                }
+            }
+            ProviderKind::Harmonyos => Credentials::Harmonyos {
+                config: app.harmonyos.as_ref()?,
+            },
+            ProviderKind::Wns => {
+                let config = app.wns.as_ref()?;
+                Credentials::OAuthClient {
+                    token_url: &config.token_url,
+                    client_id: &config.client_id,
+                    client_secret: &config.client_secret,
+                    scope: Some("https://wns.windows.com/.default"),
+                    outages: OutageLog::new(format!(
+                        "the login at Microsoft Entra of the app {}",
+                        app.name
+                    )),
+                }
+            }
+            ProviderKind::UbuntuTouch => {
+                app.ubuntu_touch.as_ref()?;
+                Credentials::None
+            }
+            ProviderKind::Socket => {
+                app.direct.as_ref()?;
+                Credentials::None
+            }
         })
     }
 
@@ -387,14 +468,67 @@ impl Renewal {
         }
     }
 
+    /// Asks an OAuth 2.0 client credentials token endpoint (HMS, WNS) until it grants a token.
+    #[allow(clippy::too_many_arguments)]
+    async fn oauth_client_token(
+        &self,
+        entry: &Entry,
+        token_url: &Url,
+        client_id: &str,
+        client_secret: &Secret,
+        scope: Option<&str>,
+        outages: &OutageLog,
+        is_refused: bool,
+    ) -> Token {
+        let mut failures = 0;
+        loop {
+            let failure = match self
+                .ask_oauth_client(token_url, client_id, client_secret, scope)
+                .await
+            {
+                Ok(token) => {
+                    outages.record_success();
+                    return token;
+                }
+                Err(failure) => failure,
+            };
+            outages.record_failure(&failure.text);
+            failures += 1;
+            let wait = Backoff::doubling(Duration::from_secs(1)).after(failures);
+            let wait = wait.min(MAX_RETRY_INTERVAL).max(failure.retry_after);
+            let failed_at = (self.clock)();
+            let retry_at = failed_at.saturating_add(millis(wait));
+            let valid_until = if is_refused { 0 } else { entry.valid_until() };
+            self.sleep(failed_at, retry_at.min(valid_until)).await;
+            if valid_until <= retry_at {
+                entry.fail(failure.reason);
+                self.sleep(failed_at, retry_at).await;
+            }
+        }
+    }
+
+    async fn ask_oauth_client(
+        &self,
+        token_url: &Url,
+        client_id: &str,
+        client_secret: &Secret,
+        scope: Option<&str>,
+    ) -> Result<Token, Failure> {
+        let issued_at = (self.clock)();
+        let mut form = format!(
+            "grant_type=client_credentials&client_id={}&client_secret={}",
+            form_encode(client_id),
+            form_encode(client_secret.expose())
+        );
+        if let Some(scope) = scope {
+            form.push_str("&scope=");
+            form.push_str(&form_encode(scope));
+        }
+        self.exchange_oauth(token_url, form, issued_at).await
+    }
+
     /// <https://developers.google.com/identity/protocols/oauth2/service-account#authorizingrequests>
     async fn ask_google(&self, config: &FcmConfig) -> Result<Token, Failure> {
-        #[derive(Deserialize)]
-        struct Granted {
-            access_token: Box<str>,
-            expires_in: u32,
-        }
-
         let issued_at = (self.clock)();
         let claims = json!({
             "iss": config.client_email,
@@ -408,8 +542,25 @@ impl Renewal {
         let assertion = assertion.await.expect("signing does not panic");
         let grant = "urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer";
         let form = format!("grant_type={grant}&assertion={assertion}");
+        self.exchange_oauth(&config.token_url, form, issued_at)
+            .await
+    }
+
+    async fn exchange_oauth(
+        &self,
+        token_url: &Url,
+        form: String,
+        issued_at: Millis,
+    ) -> Result<Token, Failure> {
+        #[derive(Deserialize)]
+        struct Granted {
+            access_token: Box<str>,
+            #[serde(deserialize_with = "deserialize_expires_in")]
+            expires_in: u32,
+        }
+
         let span = self.metrics.span("login", SpanKind::Client);
-        let answer = self.google.ask(&config.token_url, form).await;
+        let answer = self.google.ask(token_url, form).await;
         let answer = answer.and_then(|answer| match answer.status.is_success() {
             true => Ok(answer),
             false => Err(Failure::refused(&answer, issued_at)),
@@ -606,6 +757,54 @@ fn vapid_token(config: &WebPushConfig, origin: &str, now: Millis) -> Token {
         // Another one from the same keys would be refused too.
         refresh_from: Millis::MAX,
     }
+}
+
+/// Self-signed PS256 JWT for Huawei HarmonyOS 5+ Push Kit v3. Valid for 1 hour, renewed after 50
+/// minutes.
+async fn harmonyos_token(config: &HarmonyosConfig, now: Millis) -> Token {
+    let iat = now / 1000;
+    let claims = json!({
+        "aud": "https://oauth-login.cloud.huawei.com/oauth2/v3/token",
+        "iss": config.sub_account,
+        "iat": iat,
+        "exp": iat + 3600,
+    });
+    let (key, key_id) = (config.key.clone(), config.key_id.clone());
+    let token = spawn_blocking(move || key.sign_ps256(Some(&key_id), &claims))
+        .await
+        .expect("signing does not panic");
+    let valid_until = now + HOUR;
+    Token {
+        access: Access {
+            authorization: secret(&format!("Bearer {token}")).expect("a JWT is ASCII"),
+            of_vapid_keys: Vec::new(),
+            valid_until,
+        },
+        issued_at: now,
+        renew_at: now + 50 * MINUTE,
+        refresh_from: now + MINUTE,
+    }
+}
+
+/// Accepts `expires_in` as either a JSON integer (Google, Huawei, Entra) or a string (WNS docs).
+fn deserialize_expires_in<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumberOrText {
+        Number(u32),
+        Text(String),
+    }
+
+    match NumberOrText::deserialize(deserializer)? {
+        NumberOrText::Number(seconds) => Ok(seconds),
+        NumberOrText::Text(text) => text
+            .parse()
+            .map_err(|_| serde::de::Error::custom("expires_in must be a whole number")),
+    }
+}
+
+fn form_encode(text: &str) -> String {
+    utf8_percent_encode(text, NON_ALPHANUMERIC).to_string()
 }
 
 /// A value that is hidden in logs.

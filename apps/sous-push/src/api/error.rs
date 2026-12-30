@@ -107,6 +107,16 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "already_finished", message)
     }
 
+    pub fn campaign_running() -> Self {
+        let message = "this resource is used by a running campaign";
+        Self::new(StatusCode::CONFLICT, "campaign_running", message)
+    }
+
+    pub fn missing_variable(message: impl Into<Message>) -> Self {
+        let status = StatusCode::UNPROCESSABLE_ENTITY;
+        Self::new(status, "missing_variable", message)
+    }
+
     /// The message names the field that is wrong, but does not quote it.
     pub fn invalid_request(message: impl Into<Message>) -> Self {
         let status = StatusCode::UNPROCESSABLE_ENTITY;

@@ -56,6 +56,8 @@ async fn shows_what_each_device_would_get_and_sends_nothing() {
         wait: 0,
         fail: 2,
         expire: 0,
+        skip: 0,
+        replace: 0,
         reasons: reasons.into(),
     };
     assert_eq!(preview.counts, expected);

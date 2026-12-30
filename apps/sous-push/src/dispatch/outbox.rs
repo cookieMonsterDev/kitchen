@@ -34,7 +34,9 @@ use crate::{
     message::Device,
     model::{Lane, Millis},
     outage::OutageLog,
-    providers::{AccessState, AnswerCounts, Outcome, Provider, TargetKey, outcome_of_error},
+    providers::{
+        AccessState, AnswerCounts, Outcome, Personal, Provider, TargetKey, outcome_of_error,
+    },
     rate::{Meter, Share},
     reason::{Reason, Refusal},
     transport::{Answer, ConnectionState, PushRequest, SendError, Target, TargetHandle, Work},
@@ -957,7 +959,14 @@ impl Work for TargetWork {
         };
         let request = guarded(delivery.tracked.message.id, || {
             let provider = &self.provider;
-            provider.request(&delivery.prepared, &delivery.device, access, now.millis)
+            let personal = Personal::default();
+            provider.request(
+                &delivery.prepared,
+                &personal,
+                &delivery.device,
+                access,
+                now.millis,
+            )
         })?;
         delivery.sent_at = Some(now);
         Ok(request)

@@ -88,6 +88,9 @@ pub struct DeliveryRecord {
     /// `None` while it waits.
     pub finished_at: Option<Millis>,
     pub took: Option<u32>,
+    pub delivered_at: Option<Millis>,
+    pub opened_at: Option<Millis>,
+    pub read_at: Option<Millis>,
     pub story: Story,
 }
 
@@ -134,7 +137,11 @@ macro_rules! messages {
 /// `$1`: the message, `$2`: its app.
 macro_rules! message {
     ($id:literal) => {
-        messages!($id, "id = $1 AND app = $2", "id = $1 AND app = $2")
+        messages!(
+            $id,
+            "id = $1 AND app = $2",
+            "id = $1 AND app = $2 AND campaign_id IS NULL"
+        )
     };
 }
 
@@ -147,9 +154,11 @@ pub(super) const MESSAGE: Sql = Sql {
 /// a user, `$7`: the limit, `$8`: how a recipient with this user begins. Each table gives as many as the
 /// limit, newest first.
 macro_rules! listed {
-    ($names_user:expr) => {
+    ($extra:expr, $names_user:expr) => {
         concat!(
-            "id >= $1 AND id < $2 AND app = $3 AND (CAST($4 AS BIGINT) IS NULL OR status = $4)
+            "id >= $1 AND id < $2 AND app = $3",
+            $extra,
+            " AND (CAST($4 AS BIGINT) IS NULL OR status = $4)
                 AND (CAST($5 AS TEXT) IS NULL OR category = $5)
                 AND (CAST($6 AS TEXT) IS NULL OR ",
             $names_user,
@@ -164,9 +173,13 @@ macro_rules! list {
         messages!(
             $id,
             listed!(
+                "",
                 "(SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.user_id = $6 LIMIT 1) = 1"
             ),
-            listed!(concat!($find_text, "(m.recipients, $8) > 0"))
+            listed!(
+                " AND campaign_id IS NULL",
+                concat!($find_text, "(m.recipients, $8) > 0")
+            )
         )
     };
 }
@@ -183,12 +196,12 @@ pub(super) const FIND_LIST_END: Sql = Sql {
         SELECT (SELECT lower(hex(id)) FROM messages WHERE id >= $1 AND id < $2
                 ORDER BY id DESC LIMIT 1 OFFSET $3),
             (SELECT lower(hex(id)) FROM open_messages WHERE id >= $1 AND id < $2
-                ORDER BY id DESC LIMIT 1 OFFSET $4)",
+                AND campaign_id IS NULL ORDER BY id DESC LIMIT 1 OFFSET $4)",
     postgres: "
         SELECT (SELECT encode(id, 'hex') FROM messages WHERE id >= $1 AND id < $2
                 ORDER BY id DESC LIMIT 1 OFFSET $3),
             (SELECT encode(id, 'hex') FROM open_messages WHERE id >= $1 AND id < $2
-                ORDER BY id DESC LIMIT 1 OFFSET $4)",
+                AND campaign_id IS NULL ORDER BY id DESC LIMIT 1 OFFSET $4)",
 };
 
 /// `$1`: the message, and more for the condition. Those that ended, and those that wait, with a status
@@ -197,7 +210,8 @@ macro_rules! deliveries {
     ($condition:literal, $limit:literal) => {
         Sql::same(concat!(
             "
-        SELECT * FROM (SELECT user_id, device_id, provider, status, reason, tries, finished_at, took, story
+        SELECT * FROM (SELECT user_id, device_id, provider, status, reason, tries, finished_at, took,
+                delivered_at, opened_at, read_at, story
             FROM deliveries WHERE message_id = $1 AND ",
             $condition,
             " ORDER BY user_id, device_id",
@@ -206,7 +220,8 @@ macro_rules! deliveries {
         UNION ALL
         SELECT * FROM (SELECT user_id, device_id, provider,
                 CASE WHEN lease IS NULL THEN 101 ELSE 102 END, reason, tries, CAST(NULL AS BIGINT),
-                CAST(NULL AS BIGINT), story
+                CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT),
+                story
             FROM waiting WHERE message_id = $1 AND ",
             $condition,
             " ORDER BY user_id, device_id",
@@ -223,6 +238,15 @@ pub(super) const DELIVERIES: Sql = deliveries!("(user_id, device_id) > ($2, $3)"
 
 /// `$2`: the user.
 pub(super) const USER_DELIVERIES: Sql = deliveries!("user_id = $2", "");
+
+#[cfg(test)]
+pub(super) const PLANS: &[(super::sql::PlanKind, Sql)] = &[
+    (super::sql::PlanKind::Reader, MESSAGE),
+    (super::sql::PlanKind::Reader, LIST),
+    (super::sql::PlanKind::Reader, FIND_LIST_END),
+    (super::sql::PlanKind::Reader, DELIVERIES),
+    (super::sql::PlanKind::Reader, USER_DELIVERIES),
+];
 
 fn read_summary(row: &AnyRow) -> sqlx::Result<MessageSummary> {
     Ok(MessageSummary {
@@ -251,7 +275,10 @@ fn read_delivery(row: &AnyRow, id: MessageId) -> sqlx::Result<DeliveryRecord> {
         tries: row::number(row, 5)?,
         finished_at: row.try_get(6)?,
         took: row::optional_number(row, 7)?,
-        story: row::story(row, 8, id),
+        delivered_at: row.try_get(8)?,
+        opened_at: row.try_get(9)?,
+        read_at: row.try_get(10)?,
+        story: row::story(row, 11, id),
     })
 }
 

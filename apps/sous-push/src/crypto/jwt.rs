@@ -9,7 +9,7 @@ use aws_lc_rs::{
     rsa,
     signature::{
         ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair,
-        ParsedPublicKey, RSA_PKCS1_SHA256,
+        ParsedPublicKey, RSA_PKCS1_SHA256, RSA_PSS_SHA256,
     },
 };
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
@@ -94,11 +94,26 @@ impl RsaKey {
     }
 
     pub fn sign(&self, key_id: Option<&str>, claims: &impl Serialize) -> String {
-        let text = signed_part("RS256", key_id, claims);
+        self.sign_with("RS256", &RSA_PKCS1_SHA256, key_id, claims)
+    }
+
+    /// Signs a token with RSASSA-PSS using SHA-256 (PS256), as HarmonyOS Push Kit v3 requires.
+    pub fn sign_ps256(&self, key_id: Option<&str>, claims: &impl Serialize) -> String {
+        self.sign_with("PS256", &RSA_PSS_SHA256, key_id, claims)
+    }
+
+    fn sign_with(
+        &self,
+        algorithm: &str,
+        encoding: &'static dyn aws_lc_rs::signature::RsaEncoding,
+        key_id: Option<&str>,
+        claims: &impl Serialize,
+    ) -> String {
+        let text = signed_part(algorithm, key_id, claims);
         let mut signature = vec![0; self.0.public_modulus_len()];
         self.0
             .sign(
-                &RSA_PKCS1_SHA256,
+                encoding,
                 &SystemRandom::new(),
                 text.as_bytes(),
                 &mut signature,
@@ -209,7 +224,8 @@ fn join(mut text: String, signature: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use aws_lc_rs::signature::{
-        ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey,
+        ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256, RSA_PSS_2048_8192_SHA256,
+        UnparsedPublicKey,
     };
     use serde_json::Value;
 
@@ -246,6 +262,21 @@ mod tests {
         let (header, _, text, signature) = parts(&token);
         assert_eq!(header, json!({ "alg": "RS256", "typ": "JWT" }));
         UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, key.0.public_key().as_ref())
+            .verify(text.as_bytes(), &signature)
+            .unwrap();
+    }
+
+    #[test]
+    fn signs_with_ps256() {
+        let key = RsaKey::generate();
+        let token = key.sign_ps256(Some("kid-1"), &json!({ "iss": "sub-1" }));
+        let (header, claims, text, signature) = parts(&token);
+        assert_eq!(
+            header,
+            json!({ "alg": "PS256", "typ": "JWT", "kid": "kid-1" })
+        );
+        assert_eq!(claims, json!({ "iss": "sub-1" }));
+        UnparsedPublicKey::new(&RSA_PSS_2048_8192_SHA256, key.0.public_key().as_ref())
             .verify(text.as_bytes(), &signature)
             .unwrap();
     }

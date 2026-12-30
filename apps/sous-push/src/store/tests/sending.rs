@@ -265,7 +265,7 @@ async fn steps(count: usize, events: &EventFilter) -> Vec<Vec<String>> {
     let messages = self::messages(count);
     let news = messages.iter().map(|message| NewMessage {
         message: Arc::clone(message),
-        waits_for: Some(Reason::ServerBusy),
+        waits_for: Some((now(), Reason::ServerBusy)),
     });
     store.accept_now(news.collect(), None).await.unwrap();
     let take = async {

@@ -15,8 +15,8 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, Outcome, Prepared, Provider, Scope, TargetKey, Variant, address_of,
-    authority, check_limit, documented, header,
+    About, Access, Backoff, Outcome, Personal, Prepared, Provider, Scope, TargetKey, Variant,
+    address_of, authority, check_limit, documented, header,
     json::{push_field, push_fields, push_name},
     push_reference, unshared, words_of,
 };
@@ -117,7 +117,7 @@ impl Provider for Apns {
         about: &About<'_>,
         variant: Variant,
     ) -> Result<Prepared, Refusal> {
-        let body = payload(content, about);
+        let (body, insert_at) = payload_with_insert(content, about);
         let size = body.len();
         check_limit(size, LIMIT)?;
         let topic = match variant.platform {
@@ -134,6 +134,7 @@ impl Provider for Apns {
             id: about.id,
             expires_at: about.expires_at,
             body: body.into(),
+            insert_at,
             headers,
             size,
             limit: LIMIT,
@@ -143,6 +144,7 @@ impl Provider for Apns {
     fn request(
         &self,
         prepared: &Prepared,
+        personal: &Personal<'_>,
         device: &Device,
         access: &Access,
         _: Millis,
@@ -154,10 +156,11 @@ impl Provider for Apns {
         let mut headers = prepared.headers.clone();
         headers.insert(AUTHORIZATION, access.authorization.clone());
         headers.insert(ID, unshared(request_id(prepared.id, device)));
+        let body = personal.write(&prepared.body, prepared.insert_at, false);
         Ok(PushRequest {
             path: path.try_into().map_err(|_| Reason::AddressInvalid)?,
             headers,
-            body: prepared.body.clone(),
+            body,
         })
     }
 
@@ -238,6 +241,10 @@ struct ErrorBody {
 
 /// The JSON for an Apple device. FCM passes the same on to Apple.
 pub fn payload(content: &Content, about: &About<'_>) -> Vec<u8> {
+    payload_with_insert(content, about).0
+}
+
+pub fn payload_with_insert(content: &Content, about: &About<'_>) -> (Vec<u8>, usize) {
     let mut body = Vec::with_capacity(content.size() + 320);
     body.extend_from_slice(br#"{"aps":{"alert":{"#);
     let texts = [
@@ -263,12 +270,12 @@ pub fn payload(content: &Content, about: &About<'_>) -> Vec<u8> {
     }
     body.push(b'}');
     push_name(&mut body, "sous_push");
-    push_reference(&mut body, about.id, content.link.as_deref());
+    let insert_at = push_reference(&mut body, about.id, content.link.as_deref());
     if let Some(data) = &content.data {
         push_fields(&mut body, data);
     }
     body.push(b'}');
-    body
+    (body, insert_at)
 }
 
 /// `apns-priority`. With 5, Apple considers the battery of the device.
@@ -327,13 +334,17 @@ mod tests {
 
     fn request(content: &Content, about: &About<'_>, device: &Device) -> PushRequest {
         let provider = provider();
-        let variant = Variant {
-            platform: device.platform,
-        };
+        let variant = Variant::plain(device.platform);
         let prepared = provider.prepare(content, about, variant).unwrap();
         assert_eq!(prepared.size, prepared.body.len());
         let request = provider
-            .request(&prepared, device, &access(), CREATED_AT)
+            .request(
+                &prepared,
+                &Personal::default(),
+                device,
+                &access(),
+                CREATED_AT,
+            )
             .unwrap();
         assert_previewed(provider, &prepared, CREATED_AT, &request, &request.body);
         request
@@ -437,9 +448,7 @@ mod tests {
     fn a_payload_has_at_most_4096_bytes() {
         let prepare = |length| {
             let content = content(json!({ "text": "\u{fc}".repeat(length / 2) }));
-            let variant = Variant {
-                platform: Platform::Ios,
-            };
+            let variant = Variant::plain(Platform::Ios);
             provider().prepare(&content, &about(), variant)
         };
         let frame = prepare(0).unwrap().size;
@@ -484,11 +493,15 @@ mod tests {
         ] {
             assert_eq!(provider.target(&device), Err(reason.into()));
             let content = content(json!({ "text": "Hello" }));
-            let variant = Variant {
-                platform: Platform::Ios,
-            };
+            let variant = Variant::plain(Platform::Ios);
             let prepared = provider.prepare(&content, &about(), variant).unwrap();
-            let request = provider.request(&prepared, &device, &access(), CREATED_AT);
+            let request = provider.request(
+                &prepared,
+                &Personal::default(),
+                &device,
+                &access(),
+                CREATED_AT,
+            );
             assert_eq!(request.unwrap_err(), reason.into());
         }
     }

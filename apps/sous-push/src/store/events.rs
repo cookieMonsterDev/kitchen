@@ -54,6 +54,17 @@ pub struct EventBatchFilter {
 
 /// `$1`: the webhook, `$2`: now, `$3`: the limit. Urgent batches come first. Each lane has a search of
 /// its own, because one for all would read every batch that waits for a later time.
+#[cfg(test)]
+pub(super) const PLANS: &[(super::sql::PlanKind, Sql)] = &[
+    (super::sql::PlanKind::Batch, INSERT_EVENTS),
+    (super::sql::PlanKind::Batch, TAKE_EVENTS),
+    (super::sql::PlanKind::Batch, UNDO_TAKE),
+    (super::sql::PlanKind::Batch, DELETE_EVENTS),
+    (super::sql::PlanKind::Batch, PUT_EVENTS_BACK),
+    (super::sql::PlanKind::Batch, REDELIVER),
+    (super::sql::PlanKind::Reader, FIND_DUE_EVENTS),
+    (super::sql::PlanKind::Reader, LIST_EVENTS),
+];
 macro_rules! find_due_events {
     ($id:literal) => {
         concat!(

@@ -12,10 +12,10 @@ use super::{
     request::{Entries, ReadBody, Text, check_name, check_text},
 };
 use crate::{
-    config::{App, WebPushConfig},
+    config::{App, Feature, WebPushConfig},
     crypto::{encryption::is_point, jwt::EcKey},
-    message::{Address, Environment, FcmId, decode_key},
-    model::{Platform, ProviderKind},
+    message::{Address, Environment, FcmId, Keys, WebPushEncoding, decode_key},
+    model::Platform,
     store::Registration,
     transport::{AddressPolicy, BadEndpoint},
 };
@@ -42,6 +42,7 @@ struct DeviceRequest<'a> {
     time_zone: Option<Text<'a>>,
     app_version: Option<Text<'a>>,
     attributes: Option<Entries<'a, Attribute<'a>, MAX_ATTRIBUTES>>,
+    encryption: Option<WebPushKeys<'a>>,
     replaces: Option<Text<'a>>,
 }
 
@@ -53,7 +54,30 @@ struct AddressEntry<'a> {
     apns: Option<ApnsEntry<'a>>,
     fcm: Option<FcmEntry<'a>>,
     web_push: Option<WebPushEntry<'a>>,
+    hms: Option<TokenEntry<'a>>,
+    harmonyos: Option<TokenEntry<'a>>,
+    ubuntu_touch: Option<TokenEntry<'a>>,
+    wns: Option<WnsEntry<'a>>,
+    socket: Option<SocketEntry>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenEntry<'a> {
+    #[serde(borrow)]
+    token: Text<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WnsEntry<'a> {
+    #[serde(borrow)]
+    channel: Text<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SocketEntry {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +108,8 @@ struct WebPushEntry<'a> {
     keys: WebPushKeys<'a>,
     /// The `applicationServerKey` of the subscription, which `toJSON()` leaves out.
     vapid_key: Option<Text<'a>>,
+    /// `aes128gcm` (default) or `aesgcm` (KaiOS 2.5).
+    encoding: Option<WebPushEncoding>,
 }
 
 #[derive(Deserialize)]
@@ -144,6 +170,10 @@ pub fn read_registration(
             .map(check_attributes)
             .transpose()?
             .flatten(),
+        encryption: request
+            .encryption
+            .map(|keys| check_encryption_keys(keys, app))
+            .transpose()?,
         replaces: request
             .replaces
             .as_deref()
@@ -152,58 +182,163 @@ pub fn read_registration(
     })
 }
 
+fn check_encryption_keys(keys: WebPushKeys<'_>, app: &App) -> Result<Box<Keys>, ApiError> {
+    if !app.is_on(Feature::Encryption) {
+        return Err(ApiError::feature_off(
+            "encryption",
+            &app.name,
+            Feature::Encryption.setting(),
+        ));
+    }
+    let p256dh = decode_key(Some(&keys.p256dh))
+        .filter(is_point)
+        .ok_or_else(|| ApiError::invalid_request("encryption.p256dh must be a P-256 public key"))?;
+    let auth = decode_key(Some(&keys.auth)).ok_or_else(|| {
+        ApiError::invalid_request("encryption.auth must be 16 bytes in base64url")
+    })?;
+    Ok(Box::new(Keys { p256dh, auth }))
+}
+
 fn check_address(
     address: AddressEntry<'_>,
     platform: Platform,
     app: &App,
     policy: &AddressPolicy,
 ) -> Result<Address, ApiError> {
-    let require = |provider: ProviderKind, is_on: bool| {
-        let name = provider.name();
+    let require = |feature: &str, setting: &str, is_on: bool| {
         is_on
             .then_some(())
-            .ok_or_else(|| ApiError::feature_off(name, &app.name, name))
+            .ok_or_else(|| ApiError::feature_off(feature, &app.name, setting))
     };
-    match (address.apns, address.fcm, address.web_push) {
-        (Some(apns), None, None) => {
-            require(ProviderKind::Apns, app.apns.is_some())?;
-            if !matches!(platform, Platform::Ios | Platform::Macos) {
-                let message = "an address of `apns` needs the platform `ios` or `macos`";
+    let count = usize::from(address.apns.is_some())
+        + usize::from(address.fcm.is_some())
+        + usize::from(address.web_push.is_some())
+        + usize::from(address.hms.is_some())
+        + usize::from(address.harmonyos.is_some())
+        + usize::from(address.ubuntu_touch.is_some())
+        + usize::from(address.wns.is_some())
+        + usize::from(address.socket.is_some());
+    if count != 1 {
+        return Err(ApiError::invalid_request(
+            "address must have exactly one of `apns`, `fcm`, `web_push`, `hms`, `harmonyos`, \
+             `ubuntu_touch`, `wns` and `socket`",
+        ));
+    }
+    if let Some(apns) = address.apns {
+        require("apns", "apns", app.apns.is_some())?;
+        if !matches!(platform, Platform::Ios | Platform::Macos) {
+            let message = "an address of `apns` needs the platform `ios` or `macos`";
+            return Err(ApiError::invalid_request(message));
+        }
+        let token = apns_token(&apns.token).ok_or_else(|| {
+            ApiError::invalid_request("address.apns.token must be hexadecimal digits")
+        })?;
+        return Ok(Address::Apns {
+            token,
+            environment: apns.environment,
+        });
+    }
+    if let Some(fcm) = address.fcm {
+        require("fcm", "fcm", app.fcm.is_some())?;
+        let (id, kind, field) = match (fcm.token, fcm.fid) {
+            (Some(token), None) => (token, FcmId::Token, "address.fcm.token"),
+            (None, Some(fid)) => (fid, FcmId::Fid, "address.fcm.fid"),
+            _ => {
+                let message = "address.fcm must have either `token` or `fid`";
                 return Err(ApiError::invalid_request(message));
             }
-            let token = apns_token(&apns.token).ok_or_else(|| {
-                ApiError::invalid_request("address.apns.token must be hexadecimal digits")
-            })?;
-            Ok(Address::Apns {
-                token,
-                environment: apns.environment,
-            })
-        }
-        (None, Some(fcm), None) => {
-            require(ProviderKind::Fcm, app.fcm.is_some())?;
-            let (id, kind, field) = match (fcm.token, fcm.fid) {
-                (Some(token), None) => (token, FcmId::Token, "address.fcm.token"),
-                (None, Some(fid)) => (fid, FcmId::Fid, "address.fcm.fid"),
-                _ => {
-                    let message = "address.fcm must have either `token` or `fid`";
-                    return Err(ApiError::invalid_request(message));
-                }
-            };
-            check_name(field, &id, MAX_TOKEN_BYTES)?;
-            Ok(Address::Fcm {
-                id: id.into(),
-                kind,
-            })
-        }
-        (None, None, Some(web_push)) => {
-            require(ProviderKind::WebPush, app.web_push.is_some())?;
-            let config = app.web_push.as_ref().expect("it is on");
-            check_web_push(web_push, config, policy)
-        }
-        _ => Err(ApiError::invalid_request(
-            "address must have exactly one of `apns`, `fcm` and `web_push`",
-        )),
+        };
+        check_name(field, &id, MAX_TOKEN_BYTES)?;
+        return Ok(Address::Fcm {
+            id: id.into(),
+            kind,
+        });
     }
+    if let Some(web_push) = address.web_push {
+        require("web_push", "web_push", app.web_push.is_some())?;
+        if platform == Platform::Kaios {
+            require("kaios", Feature::Kaios.setting(), app.is_on(Feature::Kaios))?;
+        }
+        if web_push.encoding == Some(WebPushEncoding::Aesgcm) {
+            require("kaios", Feature::Kaios.setting(), app.is_on(Feature::Kaios))?;
+        }
+        if matches!(platform, Platform::Android | Platform::Linux) {
+            require(
+                "unified_push",
+                Feature::UnifiedPush.setting(),
+                app.is_on(Feature::UnifiedPush),
+            )?;
+        }
+        let config = app.web_push.as_ref().expect("it is on");
+        return check_web_push(web_push, config, policy);
+    }
+    if let Some(hms) = address.hms {
+        require("hms", Feature::Hms.setting(), app.is_on(Feature::Hms))?;
+        check_name("address.hms.token", &hms.token, MAX_TOKEN_BYTES)?;
+        return Ok(Address::Hms {
+            token: hms.token.into(),
+        });
+    }
+    if let Some(harmonyos) = address.harmonyos {
+        require(
+            "harmonyos",
+            Feature::Harmonyos.setting(),
+            app.is_on(Feature::Harmonyos),
+        )?;
+        check_name("address.harmonyos.token", &harmonyos.token, MAX_TOKEN_BYTES)?;
+        return Ok(Address::Harmonyos {
+            token: harmonyos.token.into(),
+        });
+    }
+    if let Some(ut) = address.ubuntu_touch {
+        require(
+            "ubuntu_touch",
+            Feature::UbuntuTouch.setting(),
+            app.is_on(Feature::UbuntuTouch),
+        )?;
+        check_name("address.ubuntu_touch.token", &ut.token, MAX_TOKEN_BYTES)?;
+        return Ok(Address::UbuntuTouch {
+            token: ut.token.into(),
+        });
+    }
+    if let Some(wns) = address.wns {
+        require("wns", Feature::Wns.setting(), app.is_on(Feature::Wns))?;
+        let origin = check_wns_channel(&wns.channel, policy)?;
+        return Ok(Address::Wns {
+            channel: wns.channel.into(),
+            origin,
+        });
+    }
+    require(
+        "direct",
+        Feature::Direct.setting(),
+        app.is_on(Feature::Direct),
+    )?;
+    Ok(Address::Socket)
+}
+
+fn check_wns_channel(
+    channel: &str,
+    policy: &AddressPolicy,
+) -> Result<crate::message::Origin, ApiError> {
+    let origin = policy.check_url(channel).map_err(|problem| {
+        ApiError::invalid_request(match problem {
+            BadEndpoint::Private => {
+                "address.wns.channel is in a private network that is not allowed"
+            }
+            BadEndpoint::Malformed => {
+                "address.wns.channel must be a complete URL with https on *.notify.windows.com"
+            }
+        })
+    })?;
+    let host = origin.0.trim_start_matches("https://");
+    let is_wns_host = host == "notify.windows.com" || host.ends_with(".notify.windows.com");
+    if !is_wns_host {
+        return Err(ApiError::invalid_request(
+            "address.wns.channel host must be notify.windows.com or a subdomain of it",
+        ));
+    }
+    Ok(origin)
 }
 
 fn check_web_push(
@@ -240,6 +375,7 @@ fn check_web_push(
         p256dh,
         auth,
         vapid_key: vapid_key.into(),
+        encoding: subscription.encoding.unwrap_or_default(),
     })
 }
 
@@ -469,7 +605,7 @@ mod tests {
         let app = App::for_tests(APP);
         for (fields, expected) in [
             (
-                json!({ "platform": "harmonyos" }),
+                json!({ "platform": "symbian" }),
                 "platform must be one of `ios`, `macos`",
             ),
             (json!({ "address": {} }), "address must have exactly one of"),

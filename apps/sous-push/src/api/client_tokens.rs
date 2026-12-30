@@ -1,13 +1,15 @@
 //! The tokens with which an app talks to `/v1/client`. The backend of the app signs them, and needs no
 //! request to this server for that.
 
+use std::{collections::BTreeSet, str::FromStr};
+
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::{
     config::Apps,
     crypto::jwt,
-    model::{AppName, Millis},
+    model::{AppName, Millis, Unknown},
 };
 
 /// What `aud` has before the name of the app.
@@ -18,6 +20,43 @@ const MAX_LIFETIME_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 /// How much the clocks of the backend and this server may differ.
 const CLOCK_TOLERANCE_SECONDS: f64 = 30.0;
 
+/// Scopes that a client token can grant in its `can` claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ClientScope {
+    Devices,
+    Topics,
+    Preferences,
+    Read,
+    Socket,
+}
+
+impl ClientScope {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Devices => "devices",
+            Self::Topics => "topics",
+            Self::Preferences => "preferences",
+            Self::Read => "read",
+            Self::Socket => "socket",
+        }
+    }
+}
+
+impl FromStr for ClientScope {
+    type Err = Unknown;
+
+    fn from_str(name: &str) -> Result<Self, Unknown> {
+        match name {
+            "devices" => Ok(Self::Devices),
+            "topics" => Ok(Self::Topics),
+            "preferences" => Ok(Self::Preferences),
+            "read" => Ok(Self::Read),
+            "socket" => Ok(Self::Socket),
+            _ => Err(Unknown("client_scope")),
+        }
+    }
+}
+
 /// Who an app speaks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Client {
@@ -26,6 +65,16 @@ pub struct Client {
     /// Set when the token is only for this device.
     pub device: Option<Box<str>>,
     pub can_register: bool,
+    pub scopes: BTreeSet<ClientScope>,
+}
+
+impl Client {
+    pub fn can(&self, scope: ClientScope) -> bool {
+        match scope {
+            ClientScope::Devices => self.can_register || self.scopes.contains(&scope),
+            _ => self.scopes.contains(&scope),
+        }
+    }
 }
 
 /// Why a token is refused. The text is for the developer of the app, and has nothing of the token.
@@ -94,13 +143,17 @@ impl ClientTokens {
         if claims.sub.is_empty() {
             return Err(InvalidToken("sub must be the ID of the user"));
         }
-        let permissions = claims.can.as_deref();
+        let scopes: BTreeSet<ClientScope> = match claims.can.as_deref() {
+            Some(names) => names.iter().filter_map(|name| name.parse().ok()).collect(),
+            None => [ClientScope::Devices].into(),
+        };
+        let can_register = scopes.contains(&ClientScope::Devices);
         Ok(Client {
             app: app.name.clone(),
             user: claims.sub,
             device: claims.device,
-            can_register: permissions
-                .is_none_or(|names| names.iter().any(|name| name == "devices")),
+            can_register,
+            scopes,
         })
     }
 }
@@ -191,6 +244,7 @@ mod tests {
             user: "ann".into(),
             device: None,
             can_register: true,
+            scopes: [ClientScope::Devices].into(),
         };
         assert_eq!(check(json!({})), Ok(expected.clone()));
         let audiences = json!(["https://other.example", "sous-push/shop"]);

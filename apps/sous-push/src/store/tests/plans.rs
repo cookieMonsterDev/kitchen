@@ -9,9 +9,12 @@ use std::{
 use sqlx::{AnyConnection, AssertSqlSafe, Executor, Row};
 
 use super::super::{
-    Engine, Store, alerts, chores, devices, erasure, events, messages,
-    sql::{self, Sql},
+    Engine, Store, activities, alerts, audience, campaigns, chores, clears, confirm, counters,
+    devices, erasure, events, fallback, import, messages, segments, socket,
+    sql::{self, PlanKind, Sql},
+    subscriptions, templates,
     testing::TestDatabase,
+    tracking, users,
 };
 use crate::{
     message::Message,
@@ -19,94 +22,39 @@ use crate::{
     testing::{message, user},
 };
 
-/// Those of the writer and of the loader, for which PostgreSQL has the same settings.
-const OF_BATCHES: &[Sql] = &[
-    sql::ACCEPT,
-    sql::KEYS,
-    sql::FIND_KEYS,
-    sql::LOAD,
-    sql::HANDLED_BEFORE,
-    sql::CLOSE,
-    sql::HISTORY,
-    sql::RESULTS,
-    sql::STORE_WAITS,
-    sql::END_WAITS,
-    sql::COUNT_RESULTS,
-    sql::ENDS,
-    sql::LOCK,
-    sql::LOCK_WAITS,
-    sql::TAKE_URGENT_MESSAGES,
-    sql::TAKE_DIRECT_MESSAGES,
-    sql::TAKE_URGENT_WAITING,
-    sql::TAKE_DIRECT_WAITING,
-    sql::REPLACED,
-    sql::FIND_OPEN,
-    sql::FIND_FINISHED,
-    sql::FIND_WAITS,
-    sql::RENEW,
-    sql::RETIRE,
-    sql::RELEASE,
-    sql::RELEASE_WAITS,
-    sql::RELEASE_EVENTS,
-    sql::RELEASE_ACCEPTED,
-    sql::PUT_OFF,
-    sql::PUT_OFF_WAITS,
-    devices::FORGET_ADDRESSES,
-    devices::REGISTER,
-    devices::FIND_EXCESS,
-    devices::REMOVE_ONE,
-    devices::REMOVE,
-    devices::FIND_ADDRESSES,
-    events::INSERT_EVENTS,
-    events::TAKE_EVENTS,
-    events::UNDO_TAKE,
-    events::DELETE_EVENTS,
-    events::PUT_EVENTS_BACK,
-    events::REDELIVER,
-    alerts::BEGIN_ALERT,
-    alerts::END_ALERT,
-    erasure::ERASE_DEVICES,
-    erasure::ERASE_DELIVERIES,
-    erasure::END_WAITING,
-    erasure::FIND_WAITING,
-    erasure::FIND_ENDED,
-    chores::TAKE_CHORE,
-    chores::DELETE_SOME_DELIVERIES,
-    chores::DELETE_DELIVERIES,
-    chores::DELETE_MESSAGES,
-    chores::DELETE_EVENT_BATCHES,
-    chores::DELETE_DEVICES,
-    chores::DELETE_KEYS,
+/// All statements collected from every store module.
+const ALL_PLANS: &[&[(PlanKind, Sql)]] = &[
+    sql::PLANS,
+    devices::PLANS,
+    events::PLANS,
+    alerts::PLANS,
+    erasure::PLANS,
+    chores::PLANS,
+    messages::PLANS,
+    subscriptions::PLANS,
+    segments::PLANS,
+    audience::PLANS,
+    campaigns::PLANS,
+    import::PLANS,
+    templates::PLANS,
+    activities::PLANS,
+    users::PLANS,
+    counters::PLANS,
+    tracking::PLANS,
+    fallback::PLANS,
+    clears::PLANS,
+    socket::PLANS,
+    confirm::PLANS,
 ];
 
-const OF_READERS: &[Sql] = &[
-    sql::FIND_LEASED_MESSAGES,
-    sql::FIND_LEASED_WAITS,
-    sql::FIND_LEASED_EVENTS,
-    devices::DEVICES,
-    devices::DEVICE,
-    messages::MESSAGE,
-    messages::LIST,
-    messages::FIND_LIST_END,
-    messages::DELIVERIES,
-    messages::USER_DELIVERIES,
-    events::FIND_DUE_EVENTS,
-    events::LIST_EVENTS,
-    alerts::ALERTS,
-    erasure::FIND_PAGE_END,
-    erasure::FIND_RECIPIENTS,
-    erasure::FIND_DELIVERIES,
-    erasure::FIND_EVENT_BATCHES,
-    erasure::FIND_ERASED,
-    chores::OLD_MESSAGES,
-    chores::OLD_EVENT_BATCHES,
-];
-
-/// These read what waits, and only from its indexes.
-const OF_QUEUES: &[Sql] = &[sql::NEXT_DUE, sql::QUEUES];
-
-/// These read all of a table that has a few rows.
-const OF_SMALL_TABLES: &[Sql] = &[sql::RELEASE_CHORES, alerts::END_SILENT_ALERTS];
+fn plans_of(kind: PlanKind) -> Vec<Sql> {
+    ALL_PLANS
+        .iter()
+        .flat_map(|list| list.iter())
+        .filter(|(other, _)| *other == kind)
+        .map(|(_, statement)| *statement)
+        .collect()
+}
 
 const TABLES: &[&str] = &[
     "nodes",
@@ -120,6 +68,18 @@ const TABLES: &[&str] = &[
     "provider_alerts",
     "erasures",
     "chores",
+    "subscriptions",
+    "segments",
+    "campaigns",
+    "campaign_parts",
+    "campaign_counts",
+    "campaign_tracking",
+    "users",
+    "user_counters",
+    "templates",
+    "activities",
+    "activity_channels",
+    "socket_connections",
 ];
 
 async fn plan(connection: &mut AnyConnection, engine: Engine, statement: &Sql) -> Vec<String> {
@@ -145,8 +105,8 @@ async fn both_databases_understand_the_statements_after_a_later_migration() {
         let change = format!("ALTER TABLE {table} ADD COLUMN later TEXT");
         connection.execute(AssertSqlSafe(change)).await.unwrap();
     }
-    for statement in [OF_BATCHES, OF_READERS, OF_QUEUES, OF_SMALL_TABLES].concat() {
-        plan(&mut connection, store.engine, &statement).await;
+    for (_, statement) in ALL_PLANS.iter().flat_map(|list| list.iter()) {
+        plan(&mut connection, store.engine, statement).await;
     }
 }
 
@@ -163,8 +123,8 @@ async fn no_statement_reads_all_of_a_large_table() {
     fill(&store).await;
     check_batches(&store).await;
     let mut connection = store.readers.acquire().await.unwrap();
-    for statement in OF_READERS {
-        check_plan(&mut connection, engine, statement).await;
+    for statement in plans_of(PlanKind::Reader) {
+        check_plan(&mut connection, engine, &statement).await;
     }
 }
 
@@ -172,8 +132,8 @@ async fn no_statement_reads_all_of_a_large_table() {
 async fn check_batches(store: &Store) {
     let engine = store.engine;
     let mut connection = store.loader(Lane::Direct).acquire().await.unwrap();
-    for statement in OF_BATCHES {
-        check_plan(&mut connection, engine, statement).await;
+    for statement in plans_of(PlanKind::Batch) {
+        check_plan(&mut connection, engine, &statement).await;
     }
     // Many rows can have the same replace key.
     let steps = plan(&mut connection, engine, &sql::REPLACED).await;
@@ -186,10 +146,18 @@ async fn check_batches(store: &Store) {
     let count = steps.iter().filter(finds_user).count();
     assert_eq!(count, 3, "{steps:#?}");
     // PostgreSQL decides that by how much of a table was changed lately.
-    for statement in OF_QUEUES.iter().filter(|_| engine == Engine::Sqlite) {
-        let steps = plan(&mut connection, engine, statement).await;
+    for statement in plans_of(PlanKind::Queue)
+        .into_iter()
+        .filter(|_| engine == Engine::Sqlite)
+    {
+        let steps = plan(&mut connection, engine, &statement).await;
         let reads_table = |step: &&String| {
-            let queues = ["open_messages", "waiting", "event_batches"];
+            let queues = [
+                "open_messages",
+                "waiting",
+                "event_batches",
+                "campaign_parts",
+            ];
             queues.iter().any(|queue| step.contains(queue)) && !step.contains("COVERING INDEX")
         };
         assert_eq!(steps.iter().find(reads_table), None, "{steps:#?}");

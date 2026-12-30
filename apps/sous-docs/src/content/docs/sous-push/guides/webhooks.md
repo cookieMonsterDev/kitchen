@@ -46,13 +46,21 @@ An app without `webhook` has no events. Several apps can name the same webhook. 
 | `message.replaced` | It is finished, because a newer message with the same `replace_key` came before a provider took it |
 | `message.skipped` | It is finished, no provider took it and nothing failed, but its deliveries stopped in different ways: one was replaced and another cancelled, for example |
 | `message.delayed` | A provider makes a delivery wait for more than 30 seconds. Once for each delivery |
+| `message.fallback` | A message with `fallback_after` was not delivered or opened in time |
+| `campaign.started` | A campaign began sending |
+| `campaign.paused` | A campaign was paused |
+| `campaign.resumed` | A paused campaign resumed sending |
+| `campaign.finished` | A campaign finished sending to its audience |
+| `campaign.cancelled` | A campaign was cancelled |
+| `campaign.progress` | Periodic progress update for a running campaign |
 | `device.removed` | A device lost its address, and not because you removed it: the provider says that it is gone, another device registered the address, the app replaced it, or the user has more than 100 devices |
 | `provider.alert` | A provider has a [problem that a person has to solve](../../reference/reasons/#reasons-for-an-alert), such as refused credentials |
 | `provider.recovered` | This problem is over |
 | `user.erased` | Everything about an [erased user](../../reference/api/#erase-a-user) is deleted |
 | `message.accepted` | A message is finished, and a provider took it for at least one device. **Off by default** |
+| `message.opened` | A tracked notification was opened by the user. **Off by default** |
 
-`message.accepted` comes for nearly every message, which is a lot of requests for something that mostly nobody reads. To get it, name it in [`events`](../../reference/configuration/#webhooks):
+`message.accepted` and `message.opened` come for high-volume traffic that many backends do not need. To get them, name them in [`events`](../../reference/configuration/#webhooks):
 
 ```toml
 [main]
@@ -110,6 +118,10 @@ The `data` of an event depends on its type:
 | --- | --- |
 | `message.accepted`, `.failed`, `.expired`, `.cancelled`, `.replaced`, `.skipped` | `id`, `reason`, `recipients`, `accepted`, `failed`, `stopped`, `problems`, `more_problems`, `traceparent` |
 | `message.delayed` | `id`, `user`, `device`, `reason`, `until` |
+| `message.fallback` | `id`, `user`, `category`, `reason`, `waited_seconds` |
+| `message.opened` | `id`, `campaign`, `user`, `device`, `opened_at` |
+| `campaign.started`, `.paused`, `.resumed`, `.finished`, `.cancelled` | `id`, `status`, `counts` (`accepted`, `failed`, `stopped`, `waiting`, `delivered`, `opened`) |
+| `campaign.progress` | `id`, `percent`, `counts` (`accepted`, `failed`, `stopped`, `waiting`, `delivered`, `opened`) |
 | `device.removed` | `user`, `device`, `platform`, `reason` |
 | `provider.alert`, `provider.recovered` | `provider`, `scope`, `reason`, `count`, `since` |
 | `user.erased` | `user` |

@@ -19,7 +19,7 @@ use super::{
 use crate::{
     locks::lock,
     message::Message,
-    model::{Hex, Lane, MessageId, NodeId, now},
+    model::{Hex, Lane, MessageId, Millis, NodeId, now},
     reason::Reason,
     telemetry::CommitKind,
 };
@@ -33,8 +33,8 @@ const CAPACITY: usize = 4 * 1024 * 1024;
 /// A message that the API accepts.
 pub struct NewMessage {
     pub message: Arc<Message>,
-    /// Why this node has no room to send it at once. Then it is stored without a lease and taken later.
-    pub waits_for: Option<Reason>,
+    /// When and why this message waits without a lease (room full, or planned for later).
+    pub waits_for: Option<(Millis, Reason)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,12 +72,16 @@ impl Store {
         let mut rows = Rows::default();
         let accepted_at = now();
         for NewMessage { message, waits_for } in &messages {
+            let (due_at, reason) = match waits_for {
+                Some((due_at, reason)) => (*due_at, Some(reason.code())),
+                None => (accepted_at, None),
+            };
             rows.push(&(
                 message.id.hex(),
                 &message.app,
                 message.lane.number(),
-                waits_for.map(Reason::code),
-                accepted_at,
+                reason,
+                due_at,
                 &message.recipients,
                 message.recipients.len(),
                 &message.category,
@@ -86,6 +90,8 @@ impl Store {
                 &message.content,
                 message.replace_id.map(|id| Hex::of(&id.0)),
                 &message.traceparent,
+                message.options.as_deref(),
+                accepted_at,
             ));
         }
         let leased = messages.iter().filter(|new| new.waits_for.is_none());

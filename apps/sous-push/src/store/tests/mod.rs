@@ -74,7 +74,7 @@ async fn accept(store: &Store, messages: &[Arc<Message>]) {
 async fn accept_as(store: &Store, messages: &[Arc<Message>], is_leased: bool) {
     let messages = messages.iter().map(|message| NewMessage {
         message: Arc::clone(message),
-        waits_for: (!is_leased).then_some(Reason::ServerBusy),
+        waits_for: (!is_leased).then_some((now(), Reason::ServerBusy)),
     });
     let accepted = store.accept_now(messages.collect(), None).await;
     assert_eq!(accepted.unwrap(), Accepted::Stored);

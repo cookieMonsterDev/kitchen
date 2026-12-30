@@ -2,7 +2,9 @@
 //! ended.
 
 use std::{
+    collections::BTreeMap,
     fmt::{self, Debug, Formatter},
+    ops::RangeInclusive,
     sync::Arc,
     time::Duration,
 };
@@ -15,8 +17,8 @@ use serde_json::value::RawValue;
 
 use crate::{
     model::{
-        AppName, Digest, Lane, MessageId, Millis, Platform, ProviderKind, ReplaceId, Status,
-        Unknown, Urgency, digest,
+        AppName, CampaignId, Digest, Lane, MessageId, Millis, Platform, ProviderKind, ReplaceId,
+        Status, Unknown, Urgency, digest,
     },
     reason::{Reason, StoredReason},
     story::{Story, Words},
@@ -37,6 +39,113 @@ pub struct Content {
     pub data: Option<Box<RawValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<Box<str>>,
+    /// Boxed so a plain message stays as small as without optional features.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extras: Option<Box<Extras>>,
+}
+
+/// Optional content fields used by rich notifications, templates, clear-everywhere, Live Activities
+/// and backend-sealed encryption.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Extras {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<Action>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_silent: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub clear: Vec<ReplaceId>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub translations: BTreeMap<Box<str>, Texts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_language: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<Activity>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sealed: BTreeMap<Box<str>, Box<str>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Action {
+    pub id: Box<str>,
+    pub title: Box<str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<Box<str>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Texts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<Box<str>>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Activity {
+    pub event: ActivityEvent,
+    pub kind: Box<str>,
+    pub name: Box<str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<Box<RawValue>>,
+    pub state: Box<RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_at: Option<Millis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dismiss_at: Option<Millis>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityEvent {
+    Start,
+    Update,
+    End,
+}
+
+impl Extras {
+    pub fn size(&self) -> usize {
+        let texts = [&self.image, &self.sound, &self.fallback_language];
+        let mut bytes: usize = texts.into_iter().flatten().map(|text| text.len()).sum();
+        for action in &self.actions {
+            bytes += action.id.len() + action.title.len();
+            bytes += action.link.as_ref().map_or(0, |link| link.len());
+        }
+        bytes += self.clear.len() * size_of::<ReplaceId>();
+        for (language, texts) in &self.translations {
+            bytes += language.len();
+            bytes += [&texts.title, &texts.subtitle, &texts.text]
+                .into_iter()
+                .flatten()
+                .map(|text| text.len())
+                .sum::<usize>();
+        }
+        if let Some(activity) = &self.activity {
+            bytes += activity.kind.len()
+                + activity.name.len()
+                + activity.channel.as_ref().map_or(0, |name| name.len())
+                + activity
+                    .attributes
+                    .as_ref()
+                    .map_or(0, |value| value.get().len())
+                + activity.state.get().len();
+        }
+        for (device, sealed) in &self.sealed {
+            bytes += device.len() + sealed.len();
+        }
+        bytes
+    }
 }
 
 impl Content {
@@ -44,11 +153,13 @@ impl Content {
     pub fn size(&self) -> usize {
         let texts = [&self.title, &self.subtitle, &self.text, &self.link];
         let data = self.data.as_ref().map_or(0, |data| data.get().len());
-        data + texts
-            .into_iter()
-            .flatten()
-            .map(|text| text.len())
-            .sum::<usize>()
+        let extras = self.extras.as_ref().map_or(0, |extras| extras.size());
+        data + extras
+            + texts
+                .into_iter()
+                .flatten()
+                .map(|text| text.len())
+                .sum::<usize>()
     }
 }
 
@@ -91,6 +202,82 @@ impl<'de> Deserialize<'de> for Recipient {
 /// one no longer.
 pub const MAX_LIFE: Duration = Duration::from_hours(28 * 24);
 
+/// Which campaign and batch an open message belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InCampaign {
+    pub id: CampaignId,
+    pub part: u16,
+    pub batch: u32,
+}
+
+/// Optional per-message delivery settings stored as JSON in `open_messages.options`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send_at: Option<Millis>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send_at_local: Option<Box<str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<Box<str>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub only_when_needed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_after: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch: Option<u32>,
+}
+
+/// Positions in `Message::recipients` that a campaign batch no longer serves, stored as `"0-255,300,"`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Positions(pub Vec<RangeInclusive<u16>>);
+
+impl Positions {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains(&self, position: u16) -> bool {
+        self.0.iter().any(|range| range.contains(&position))
+    }
+
+    pub fn parse(stored: Option<&str>) -> Self {
+        let Some(stored) = stored else {
+            return Self::default();
+        };
+        let mut ranges = Vec::new();
+        for part in stored.split(',').filter(|part| !part.is_empty()) {
+            let parsed = match part.split_once('-') {
+                Some((start, end)) => start
+                    .parse::<u16>()
+                    .ok()
+                    .zip(end.parse::<u16>().ok())
+                    .filter(|(start, end)| start <= end)
+                    .map(|(start, end)| start..=end),
+                None => part.parse::<u16>().ok().map(|single| single..=single),
+            };
+            if let Some(range) = parsed {
+                ranges.push(range);
+            }
+        }
+        Self(ranges)
+    }
+
+    pub fn format(&self) -> String {
+        let mut text = String::new();
+        for range in &self.0 {
+            if range.start() == range.end() {
+                text.push_str(&format!("{},", range.start()));
+            } else {
+                text.push_str(&format!("{}-{},", range.start(), range.end()));
+            }
+        }
+        text
+    }
+}
+
 /// A message that this node holds. All its deliveries share it.
 #[derive(Debug)]
 pub struct Message {
@@ -110,12 +297,23 @@ pub struct Message {
     /// Of the whole message, such as a wait for room in memory.
     pub story: Story,
     pub traceparent: Option<Box<str>>,
+    pub campaign: Option<InCampaign>,
+    pub options: Option<Box<Options>>,
+    pub done: Positions,
 }
 
 impl Message {
     /// What the provider gets, so that a repeat of this message replaces the first notification.
     pub fn replaces(&self) -> ReplaceId {
         self.replace_id.unwrap_or_else(|| self.id.into())
+    }
+
+    /// When the message becomes due: `send_at` when planned for later, else the time in its ID.
+    pub fn due_at(&self) -> Millis {
+        self.options
+            .as_deref()
+            .and_then(|options| options.send_at)
+            .unwrap_or_else(|| self.id.created_at())
     }
 
     /// About the bytes that it needs in memory.
@@ -128,6 +326,19 @@ impl Message {
     }
 }
 
+/// Public encryption key and auth secret of a device (for optional end-to-end encryption).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Keys {
+    pub p256dh: [u8; 65],
+    pub auth: [u8; 16],
+}
+
+impl Debug for Keys {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Keys(hidden)")
+    }
+}
+
 /// A device as the loader reads it.
 #[derive(Clone, Debug)]
 pub struct Device {
@@ -137,6 +348,11 @@ pub struct Device {
     /// `None` for a removed device, and for one that this version cannot read.
     pub address: Option<Address>,
     pub removed: Option<(Millis, StoredReason)>,
+    pub language: Option<Box<str>>,
+    pub time_zone: Option<Box<str>>,
+    pub registered_at: Millis,
+    pub encryption: Option<Box<Keys>>,
+    pub is_confirmed: bool,
 }
 
 impl Device {
@@ -148,6 +364,11 @@ impl Device {
             platform: Platform::Web,
             address: None,
             removed: None,
+            language: None,
+            time_zone: None,
+            registered_at: 0,
+            encryption: None,
+            is_confirmed: true,
         }
     }
 }
@@ -186,6 +407,15 @@ impl Origin {
     }
 }
 
+/// Content encoding for Web Push (RFC 8291 `aes128gcm`, or draft-04 `aesgcm` for KaiOS 2.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebPushEncoding {
+    #[default]
+    Aes128gcm,
+    Aesgcm,
+}
+
 /// What a provider needs to reach a device. The logs never show it.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Address {
@@ -204,7 +434,22 @@ pub enum Address {
         auth: [u8; 16],
         /// The public key of the app that the browser subscribed with. It accepts no other one.
         vapid_key: Box<[u8; 65]>,
+        encoding: WebPushEncoding,
     },
+    Hms {
+        token: Box<str>,
+    },
+    Harmonyos {
+        token: Box<str>,
+    },
+    UbuntuTouch {
+        token: Box<str>,
+    },
+    Wns {
+        channel: Box<str>,
+        origin: Origin,
+    },
+    Socket,
 }
 
 /// The column `details` of a device: what only some providers need.
@@ -221,6 +466,16 @@ struct Details {
     auth: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vapid_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encoding: Option<WebPushEncoding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    encryption: Option<StoredKeys>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredKeys {
+    p256dh: String,
+    auth: String,
 }
 
 impl Device {
@@ -236,21 +491,36 @@ impl Address {
             Self::Apns { .. } => ProviderKind::Apns,
             Self::Fcm { .. } => ProviderKind::Fcm,
             Self::WebPush { .. } => ProviderKind::WebPush,
+            Self::Hms { .. } => ProviderKind::Hms,
+            Self::Harmonyos { .. } => ProviderKind::Harmonyos,
+            Self::UbuntuTouch { .. } => ProviderKind::UbuntuTouch,
+            Self::Wns { .. } => ProviderKind::Wns,
+            Self::Socket => ProviderKind::Socket,
         }
     }
 
     /// The column `address`: the token, the installation ID or the endpoint.
     pub fn text(&self) -> &str {
         match self {
-            Self::Apns { token, .. } => token,
+            Self::Apns { token, .. }
+            | Self::Hms { token }
+            | Self::Harmonyos { token }
+            | Self::UbuntuTouch { token } => token,
             Self::Fcm { id, .. } => id,
             Self::WebPush { endpoint, .. } => endpoint,
+            Self::Wns { channel, .. } => channel,
+            Self::Socket => "",
         }
     }
 
     /// The column `details`, as JSON.
     pub fn details(&self) -> String {
-        let details = match self {
+        self.details_with_encryption(None)
+    }
+
+    /// The column `details`, as JSON, with optional end-to-end encryption keys of the device.
+    pub fn details_with_encryption(&self, encryption: Option<&Keys>) -> String {
+        let mut details = match self {
             Self::Apns { environment, .. } => Details {
                 environment: Some(*environment),
                 ..Details::default()
@@ -263,15 +533,36 @@ impl Address {
                 p256dh,
                 auth,
                 vapid_key,
+                encoding,
                 ..
             } => Details {
                 p256dh: Some(BASE64_URL_SAFE_NO_PAD.encode(p256dh)),
                 auth: Some(BASE64_URL_SAFE_NO_PAD.encode(auth)),
                 vapid_key: Some(BASE64_URL_SAFE_NO_PAD.encode(**vapid_key)),
+                encoding: (*encoding != WebPushEncoding::Aes128gcm).then_some(*encoding),
                 ..Details::default()
             },
+            Self::Hms { .. }
+            | Self::Harmonyos { .. }
+            | Self::UbuntuTouch { .. }
+            | Self::Wns { .. }
+            | Self::Socket => Details::default(),
         };
+        details.encryption = encryption.map(|keys| StoredKeys {
+            p256dh: BASE64_URL_SAFE_NO_PAD.encode(keys.p256dh),
+            auth: BASE64_URL_SAFE_NO_PAD.encode(keys.auth),
+        });
         serde_json::to_string(&details).expect("details have only text")
+    }
+
+    /// Reads optional device encryption keys stored inside `details`.
+    pub fn read_encryption(details: &str) -> Option<Box<Keys>> {
+        let details: Details = serde_json::from_str(details).ok()?;
+        let stored = details.encryption?;
+        Some(Box::new(Keys {
+            p256dh: decode_key(Some(&stored.p256dh))?,
+            auth: decode_key(Some(&stored.auth))?,
+        }))
     }
 
     /// Reads the columns of a device.
@@ -295,7 +586,16 @@ impl Address {
                 vapid_key: decode_key(details.vapid_key.as_deref())
                     .map(Box::new)
                     .ok_or(PROBLEM)?,
+                encoding: details.encoding.unwrap_or_default(),
             },
+            ProviderKind::Hms => Self::Hms { token: text.into() },
+            ProviderKind::Harmonyos => Self::Harmonyos { token: text.into() },
+            ProviderKind::UbuntuTouch => Self::UbuntuTouch { token: text.into() },
+            ProviderKind::Wns => Self::Wns {
+                channel: text.into(),
+                origin: Origin::of(text).ok_or(PROBLEM)?,
+            },
+            ProviderKind::Socket => Self::Socket,
         };
         Ok(address)
     }

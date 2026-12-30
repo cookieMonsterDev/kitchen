@@ -36,6 +36,8 @@ pub enum Verdict {
 pub enum End {
     Failed,
     Expired,
+    Skipped,
+    Replaced,
 }
 
 impl From<End> for Status {
@@ -43,6 +45,8 @@ impl From<End> for Status {
         match end {
             End::Failed => Self::Failed,
             End::Expired => Self::Expired,
+            End::Skipped => Self::Skipped,
+            End::Replaced => Self::Replaced,
         }
     }
 }
@@ -184,6 +188,13 @@ pub fn is_from_provider(reason: Reason) -> bool {
             | Reason::InternalError
             | Reason::SpeedLimit
             | Reason::ProviderBusy
+            | Reason::Scheduled
+            | Reason::CampaignSpeed
+            | Reason::CampaignPaused
+            | Reason::QuietHours
+            | Reason::Grouping
+            | Reason::WaitingForUser
+            | Reason::DeviceOffline
     )
 }
 

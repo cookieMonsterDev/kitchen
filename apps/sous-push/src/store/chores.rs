@@ -5,7 +5,7 @@ use std::time::Duration;
 use sqlx::{Any, AnyConnection, Encode, Row, Type};
 
 use super::{Queue, Store, StoreError, engine::Engine, nodes::GRACE, row, rows::to_json, sql::Sql};
-use crate::model::{EventBatchId, MessageId, Millis, millis, now};
+use crate::model::{CampaignId, EventBatchId, MessageId, Millis, NodeId, millis, now};
 
 /// How many rows of messages or event batches a step reads. The rows that it deletes are neighbours.
 const ROWS_PER_STEP: i64 = 500;
@@ -19,9 +19,12 @@ const SCATTERED_ROWS_PER_STEP: i64 = 200;
 /// How long a request can be repeated with the same `Idempotency-Key`.
 const KEY_LIFETIME: Duration = Duration::from_hours(24);
 
-/// After this time, no webhook tries a batch any more. One that still waits belongs to a webhook that
-/// is no longer in the configuration.
+/// After this time past `due_at`, no webhook tries a batch any more. One that still waits belongs
+/// to a webhook that is no longer in the configuration.
 const MAX_EVENT_AGE: Duration = Duration::from_hours(24 * 4);
+
+/// Frequency limit windows are at most a week, so older counters are never read again.
+const MAX_COUNTER_AGE: Duration = Duration::from_hours(24 * 8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chore {
@@ -48,15 +51,41 @@ pub struct ChoreGuard {
     pub cursor: Option<Box<str>>,
 }
 
+/// Cursor for paging through `user_counters` during pruning.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CounterCursor {
+    pub app: Box<str>,
+    pub user: Box<str>,
+    pub name: Box<str>,
+}
+
+/// Cursor for paging through `activities` during pruning.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActivityCursor {
+    pub app: Box<str>,
+    pub user: Box<str>,
+    pub device: Box<str>,
+    pub kind: Box<str>,
+    pub name: Box<str>,
+}
+
 /// Where a pass over old records is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrunePlace {
     /// The next page begins at this message.
     Messages(MessageId),
+    /// The next page begins at this campaign.
+    Campaigns(CampaignId),
     /// The next page begins after this batch.
     EventBatches(EventBatchId),
     Devices,
     IdempotencyKeys,
+    /// The next page begins after `(app, user_id, name)`.
+    UserCounters(Box<CounterCursor>),
+    /// The next page begins after `(app, user_id, device_id, kind, name)`.
+    Activities(Box<ActivityCursor>),
+    /// The next page begins after this dead node ID.
+    SocketConnections(NodeId),
 }
 
 impl Default for PrunePlace {
@@ -66,7 +95,7 @@ impl Default for PrunePlace {
 }
 
 /// What a step did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PruneStep {
     /// The rows that it deleted.
     pub rows: u64,
@@ -136,16 +165,114 @@ pub(super) const OLD_EVENT_BATCHES: Sql = Sql {
         ORDER BY id LIMIT $3",
 };
 
-/// `$1`: `[id, ...]`, `$2`: the end of those that go although they still wait. Somebody may have asked
-/// for one of the others again meanwhile.
+/// `$1`: `[id, ...]`, `$2`: cutoff `due_at` for stale waiting batches (more than 4 days ago).
+/// Somebody may have asked for one of the others again meanwhile.
 pub(super) const DELETE_EVENT_BATCHES: Sql = Sql {
     sqlite: "
         DELETE FROM event_batches WHERE id IN (SELECT unhex(value) FROM jsonb_each($1))
-            AND lease IS NULL AND (due_at IS NULL OR id < $2)",
+            AND lease IS NULL AND (due_at IS NULL OR due_at < $2)",
     postgres: "
         DELETE FROM event_batches
         WHERE id = ANY(ARRAY(SELECT decode(x, 'hex') FROM jsonb_array_elements_text($1::jsonb) r(x)))
-            AND lease IS NULL AND (due_at IS NULL OR id < $2)",
+            AND lease IS NULL AND (due_at IS NULL OR due_at < $2)",
+};
+
+/// `$1` and `$2`: the first campaign, and the end, `$3`: the limit.
+pub(super) const OLD_CAMPAIGNS: Sql = Sql {
+    sqlite: "
+        SELECT lower(hex(id)), finished_at FROM campaigns WHERE id >= $1 AND id < $2
+        ORDER BY id LIMIT $3",
+    postgres: "
+        SELECT encode(id, 'hex'), finished_at FROM campaigns WHERE id >= $1 AND id < $2
+        ORDER BY id LIMIT $3",
+};
+
+macro_rules! delete_by_campaign_id {
+    ($table:literal, $column:literal) => {
+        Sql {
+            sqlite: concat!(
+                "DELETE FROM ",
+                $table,
+                " WHERE ",
+                $column,
+                " IN (SELECT unhex(value) FROM jsonb_each($1))"
+            ),
+            postgres: concat!(
+                "
+        DELETE FROM ",
+                $table,
+                " WHERE ",
+                $column,
+                " = ANY(ARRAY(SELECT decode(x, 'hex') FROM jsonb_array_elements_text($1::jsonb) r(x)))"
+            ),
+        }
+    };
+}
+
+pub(super) const DELETE_CAMPAIGN_TRACKING: Sql =
+    delete_by_campaign_id!("campaign_tracking", "campaign_id");
+pub(super) const DELETE_CAMPAIGN_COUNTS: Sql =
+    delete_by_campaign_id!("campaign_counts", "campaign_id");
+pub(super) const DELETE_CAMPAIGN_PARTS: Sql =
+    delete_by_campaign_id!("campaign_parts", "campaign_id");
+pub(super) const DELETE_CAMPAIGNS: Sql = delete_by_campaign_id!("campaigns", "id");
+
+/// `$1..=$3`: last `(app, user_id, name)`, `$4`: limit.
+pub(super) const OLD_COUNTERS: Sql = Sql::same(
+    "
+        SELECT app, user_id, name, window_start FROM user_counters
+        WHERE (app, user_id, name) > ($1, $2, $3)
+        ORDER BY app, user_id, name LIMIT $4",
+);
+
+/// `$1`: `[[app, user_id, name], ...]`, `$2`: cutoff `window_start`.
+pub(super) const DELETE_COUNTERS: Sql = Sql {
+    sqlite: "
+        DELETE FROM user_counters WHERE (app, user_id, name) IN (
+            SELECT value->>0, value->>1, value->>2 FROM jsonb_each($1)) AND window_start < $2",
+    postgres: "
+        DELETE FROM user_counters USING jsonb_array_elements($1::jsonb) r(v)
+        WHERE app = ANY(ARRAY[r.v->>0]) AND user_id = r.v->>1 AND name = r.v->>2
+            AND window_start < $2",
+};
+
+/// `$1..=$5`: last `(app, user_id, device_id, kind, name)`, `$6`: limit.
+pub(super) const OLD_ACTIVITIES: Sql = Sql::same(
+    "
+        SELECT app, user_id, device_id, kind, name, expires_at FROM activities
+        WHERE (app, user_id, device_id, kind, name) > ($1, $2, $3, $4, $5)
+        ORDER BY app, user_id, device_id, kind, name LIMIT $6",
+);
+
+/// `$1`: `[[app, user_id, device_id, kind, name], ...]`, `$2`: now.
+pub(super) const DELETE_ACTIVITIES: Sql = Sql {
+    sqlite: "
+        DELETE FROM activities WHERE (app, user_id, device_id, kind, name) IN (
+            SELECT value->>0, value->>1, value->>2, value->>3, value->>4 FROM jsonb_each($1))
+            AND expires_at <= $2",
+    postgres: "
+        DELETE FROM activities USING jsonb_array_elements($1::jsonb) r(v)
+        WHERE app = ANY(ARRAY[r.v->>0]) AND user_id = r.v->>1 AND device_id = r.v->>2
+            AND kind = r.v->>3 AND name = r.v->>4 AND expires_at <= $2",
+};
+
+/// `$1`: last node ID, `$2`: limit.
+pub(super) const OLD_SOCKET_CONNECTIONS: Sql = Sql::same(
+    "
+        SELECT node FROM socket_connections
+        WHERE node > $1 AND NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.id = socket_connections.node)
+        ORDER BY node LIMIT $2",
+);
+
+/// `$1`: `[node, ...]`.
+pub(super) const DELETE_SOCKET_CONNECTIONS: Sql = Sql {
+    sqlite: "
+        DELETE FROM socket_connections WHERE node IN (SELECT value FROM jsonb_each($1))
+            AND NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.id = socket_connections.node)",
+    postgres: "
+        DELETE FROM socket_connections
+        WHERE node = ANY(ARRAY(SELECT (x)::bigint FROM jsonb_array_elements_text($1::jsonb) r(x)))
+            AND NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.id = socket_connections.node)",
 };
 
 /// `$1`: the last time, `$2`: the limit. More rows go when they have the same time.
@@ -183,6 +310,30 @@ pub(super) const DELETE_KEYS: Sql = Sql {
     sqlite: delete_keys!("min"),
     postgres: delete_keys!("least"),
 };
+
+#[cfg(test)]
+pub(super) const PLANS: &[(super::sql::PlanKind, Sql)] = &[
+    (super::sql::PlanKind::Batch, TAKE_CHORE),
+    (super::sql::PlanKind::Batch, DELETE_SOME_DELIVERIES),
+    (super::sql::PlanKind::Batch, DELETE_DELIVERIES),
+    (super::sql::PlanKind::Batch, DELETE_MESSAGES),
+    (super::sql::PlanKind::Batch, DELETE_CAMPAIGN_TRACKING),
+    (super::sql::PlanKind::Batch, DELETE_CAMPAIGN_COUNTS),
+    (super::sql::PlanKind::Batch, DELETE_CAMPAIGN_PARTS),
+    (super::sql::PlanKind::Batch, DELETE_CAMPAIGNS),
+    (super::sql::PlanKind::Batch, DELETE_EVENT_BATCHES),
+    (super::sql::PlanKind::Batch, DELETE_DEVICES),
+    (super::sql::PlanKind::Batch, DELETE_KEYS),
+    (super::sql::PlanKind::Batch, DELETE_COUNTERS),
+    (super::sql::PlanKind::Batch, DELETE_ACTIVITIES),
+    (super::sql::PlanKind::Batch, DELETE_SOCKET_CONNECTIONS),
+    (super::sql::PlanKind::Reader, OLD_MESSAGES),
+    (super::sql::PlanKind::Reader, OLD_CAMPAIGNS),
+    (super::sql::PlanKind::Reader, OLD_EVENT_BATCHES),
+    (super::sql::PlanKind::Reader, OLD_COUNTERS),
+    (super::sql::PlanKind::Reader, OLD_ACTIVITIES),
+    (super::sql::PlanKind::Reader, OLD_SOCKET_CONNECTIONS),
+];
 
 /// Deletes messages with their deliveries. Returns the number of rows, and whether the messages are
 /// gone. When they have too many deliveries for one step, only some of those go.
@@ -293,8 +444,13 @@ impl Store {
         let (rows, next) = match place {
             PrunePlace::Messages(first) => {
                 let (rows, next) = self.prune_messages(before, first).await?;
+                let campaigns = PrunePlace::Campaigns(CampaignId([0; 16]));
+                (rows, Some(next.map_or(campaigns, PrunePlace::Messages)))
+            }
+            PrunePlace::Campaigns(first) => {
+                let (rows, next) = self.prune_campaigns(before, first).await?;
                 let batches = PrunePlace::EventBatches(EventBatchId([0; 16]));
-                (rows, Some(next.map_or(batches, PrunePlace::Messages)))
+                (rows, Some(next.map_or(batches, PrunePlace::Campaigns)))
             }
             PrunePlace::EventBatches(after) => {
                 let (rows, next) = self.prune_event_batches(before, after).await?;
@@ -306,14 +462,39 @@ impl Store {
                 let next = if is_done {
                     PrunePlace::IdempotencyKeys
                 } else {
-                    place
+                    PrunePlace::Devices
                 };
                 (rows, Some(next))
             }
             PrunePlace::IdempotencyKeys => {
                 let end = MessageId::first_at(now() - millis(KEY_LIFETIME));
                 let (rows, is_done) = self.delete_first(DELETE_KEYS, end.0.to_vec()).await?;
-                (rows, (!is_done).then_some(place))
+                let next = if is_done {
+                    PrunePlace::UserCounters(Box::default())
+                } else {
+                    PrunePlace::IdempotencyKeys
+                };
+                (rows, Some(next))
+            }
+            PrunePlace::UserCounters(after) => {
+                let (rows, next) = self.prune_counters(&after).await?;
+                let next = next.map_or_else(
+                    || PrunePlace::Activities(Box::default()),
+                    PrunePlace::UserCounters,
+                );
+                (rows, Some(next))
+            }
+            PrunePlace::Activities(after) => {
+                let (rows, next) = self.prune_activities(&after).await?;
+                let next = next.map_or(
+                    PrunePlace::SocketConnections(NodeId::MIN),
+                    PrunePlace::Activities,
+                );
+                (rows, Some(next))
+            }
+            PrunePlace::SocketConnections(after) => {
+                let (rows, next) = self.prune_socket_connections(after).await?;
+                (rows, next.map(PrunePlace::SocketConnections))
             }
         };
         Ok(PruneStep { rows, next })
@@ -373,24 +554,225 @@ impl Store {
         let page = page.await?;
         let last = page.last().map(|(last, _)| *last);
         let last = last.filter(|_| page.len() == ROWS_PER_STEP as usize);
-        let forgotten = EventBatchId::first_at(before.min(now() - millis(MAX_EVENT_AGE)));
+        let stale_due = now() - millis(MAX_EVENT_AGE);
         let old = page.iter();
-        let old = old.filter(|(id, due_at)| due_at.is_none() || *id < forgotten);
+        let old = old.filter(|(_, due_at)| due_at.is_none_or(|at| at < stale_due));
         let old: Vec<_> = old.map(|(id, _)| id.hex()).collect();
         if old.is_empty() {
             return Ok((0, last));
         }
         let text = self.text(DELETE_EVENT_BATCHES);
-        let input = (to_json(&old), forgotten.0.to_vec());
+        let input = (to_json(&old), stale_due);
         let delete = self
             .writer
-            .run(Queue::Other, input, move |(ids, forgotten), connection| {
+            .run(Queue::Other, input, move |(ids, stale_due), connection| {
                 Box::pin(async move {
-                    let delete = sqlx::query(text).bind(ids).bind(forgotten);
+                    let delete = sqlx::query(text).bind(ids).bind(*stale_due);
                     Ok(delete.execute(connection).await?.rows_affected())
                 })
             });
         Ok((delete.await?, last))
+    }
+
+    async fn prune_campaigns(
+        &self,
+        before: Millis,
+        first: CampaignId,
+    ) -> Result<(u64, Option<CampaignId>), StoreError> {
+        let find = sqlx::query(self.text(OLD_CAMPAIGNS))
+            .bind(first.0.to_vec())
+            .bind(CampaignId::first_at(before).0.to_vec())
+            .bind(ROWS_PER_STEP);
+        let page = self.read(async |connection| {
+            let rows = find.fetch_all(connection).await?;
+            rows.iter()
+                .map(|row| Ok((CampaignId(row::message_id(row, 0)?.0), row.try_get(1)?)))
+                .collect::<sqlx::Result<Vec<(CampaignId, Option<Millis>)>>>()
+        });
+        let page = page.await?;
+        let next = page.last().map(|(last, _)| last.nth(1));
+        let next = next.filter(|_| page.len() == ROWS_PER_STEP as usize);
+        let old: Vec<_> = page
+            .iter()
+            .filter(|(_, finished_at)| finished_at.is_some_and(|at| at < before))
+            .map(|(id, _)| id.hex())
+            .collect();
+        if old.is_empty() {
+            return Ok((0, next));
+        }
+        let engine = self.engine;
+        let delete = self
+            .writer
+            .run(Queue::Other, to_json(&old), move |ids, connection| {
+                Box::pin(async move {
+                    let mut rows = 0;
+                    for statement in [
+                        DELETE_CAMPAIGN_TRACKING,
+                        DELETE_CAMPAIGN_COUNTS,
+                        DELETE_CAMPAIGN_PARTS,
+                        DELETE_CAMPAIGNS,
+                    ] {
+                        let query = sqlx::query(statement.text(engine)).bind(ids);
+                        rows += query.execute(&mut *connection).await?.rows_affected();
+                    }
+                    Ok(rows)
+                })
+            });
+        Ok((delete.await?, next))
+    }
+
+    async fn prune_counters(
+        &self,
+        after: &CounterCursor,
+    ) -> Result<(u64, Option<Box<CounterCursor>>), StoreError> {
+        let find = sqlx::query(self.text(OLD_COUNTERS))
+            .bind(&*after.app)
+            .bind(&*after.user)
+            .bind(&*after.name)
+            .bind(ROWS_PER_STEP);
+        let page = self.read(async |connection| {
+            let rows = find.fetch_all(connection).await?;
+            rows.iter()
+                .map(|row| {
+                    Ok((
+                        row::text(row, 0)?,
+                        row::text(row, 1)?,
+                        row::text(row, 2)?,
+                        row.try_get::<Millis, _>(3)?,
+                    ))
+                })
+                .collect::<sqlx::Result<Vec<_>>>()
+        });
+        let page = page.await?;
+        let next = page
+            .last()
+            .filter(|_| page.len() == ROWS_PER_STEP as usize)
+            .map(|(app, user, name, _)| {
+                Box::new(CounterCursor {
+                    app: app.clone(),
+                    user: user.clone(),
+                    name: name.clone(),
+                })
+            });
+        let cutoff = now() - millis(MAX_COUNTER_AGE);
+        let old: Vec<_> = page
+            .iter()
+            .filter(|(_, _, _, start)| *start < cutoff)
+            .map(|(app, user, name, _)| (&**app, &**user, &**name))
+            .collect();
+        if old.is_empty() {
+            return Ok((0, next));
+        }
+        let text = self.text(DELETE_COUNTERS);
+        let input = (to_json(&old), cutoff);
+        let delete = self
+            .writer
+            .run(Queue::Other, input, move |(keys, cutoff), connection| {
+                Box::pin(async move {
+                    let delete = sqlx::query(text).bind(keys).bind(*cutoff);
+                    Ok(delete.execute(connection).await?.rows_affected())
+                })
+            });
+        Ok((delete.await?, next))
+    }
+
+    async fn prune_activities(
+        &self,
+        after: &ActivityCursor,
+    ) -> Result<(u64, Option<Box<ActivityCursor>>), StoreError> {
+        let find = sqlx::query(self.text(OLD_ACTIVITIES))
+            .bind(&*after.app)
+            .bind(&*after.user)
+            .bind(&*after.device)
+            .bind(&*after.kind)
+            .bind(&*after.name)
+            .bind(ROWS_PER_STEP);
+        let page = self.read(async |connection| {
+            let rows = find.fetch_all(connection).await?;
+            rows.iter()
+                .map(|row| {
+                    Ok((
+                        row::text(row, 0)?,
+                        row::text(row, 1)?,
+                        row::text(row, 2)?,
+                        row::text(row, 3)?,
+                        row::text(row, 4)?,
+                        row.try_get::<Millis, _>(5)?,
+                    ))
+                })
+                .collect::<sqlx::Result<Vec<_>>>()
+        });
+        let page = page.await?;
+        let next = page
+            .last()
+            .filter(|_| page.len() == ROWS_PER_STEP as usize)
+            .map(|(app, user, device, kind, name, _)| {
+                Box::new(ActivityCursor {
+                    app: app.clone(),
+                    user: user.clone(),
+                    device: device.clone(),
+                    kind: kind.clone(),
+                    name: name.clone(),
+                })
+            });
+        let current = now();
+        let old: Vec<_> = page
+            .iter()
+            .filter(|(_, _, _, _, _, expires_at)| *expires_at <= current)
+            .map(|(app, user, device, kind, name, _)| {
+                (&**app, &**user, &**device, &**kind, &**name)
+            })
+            .collect();
+        if old.is_empty() {
+            return Ok((0, next));
+        }
+        let text = self.text(DELETE_ACTIVITIES);
+        let input = (to_json(&old), current);
+        let delete = self
+            .writer
+            .run(Queue::Other, input, move |(keys, current), connection| {
+                Box::pin(async move {
+                    let delete = sqlx::query(text).bind(keys).bind(*current);
+                    Ok(delete.execute(connection).await?.rows_affected())
+                })
+            });
+        Ok((delete.await?, next))
+    }
+
+    async fn prune_socket_connections(
+        &self,
+        after: NodeId,
+    ) -> Result<(u64, Option<NodeId>), StoreError> {
+        let find = sqlx::query(self.text(OLD_SOCKET_CONNECTIONS))
+            .bind(after)
+            .bind(ROWS_PER_STEP);
+        let nodes = self
+            .read(async |connection| {
+                let rows = find.fetch_all(connection).await?;
+                rows.iter()
+                    .map(|row| row.try_get::<NodeId, _>(0))
+                    .collect::<sqlx::Result<Vec<_>>>()
+            })
+            .await?;
+        let next = nodes
+            .last()
+            .copied()
+            .filter(|_| nodes.len() == ROWS_PER_STEP as usize);
+        let mut dead = nodes;
+        dead.dedup();
+        if dead.is_empty() {
+            return Ok((0, next));
+        }
+        let text = self.text(DELETE_SOCKET_CONNECTIONS);
+        let delete = self
+            .writer
+            .run(Queue::Other, to_json(&dead), move |nodes, connection| {
+                Box::pin(async move {
+                    let delete = sqlx::query(text).bind(nodes);
+                    Ok(delete.execute(connection).await?.rows_affected())
+                })
+            });
+        Ok((delete.await?, next))
     }
 
     /// Deletes the first rows of an index, up to this value. Returns their number, and whether there are

@@ -84,12 +84,15 @@ secrets = "whsec_..."
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `default_expiry` | `86400` | For how many seconds a message without [`expires_in`](../api/#send-a-message) can be sent, 0 to 2419200, which is 28 days |
+| `time_zone` | none | Fallback IANA time zone (such as `Europe/Berlin`) for local-time sending and quiet hours when a device has none |
 | `webhook` | none | Name of the [webhook](#webhooks) that gets the events of this app. Without one, the app has no events |
 | `client_secrets` | none | List of secrets of at least 32 bytes that sign [client tokens](../api/#client-tokens) with HS256 |
 | `client_public_keys` | none | List of P-256 public keys in PEM, with the line `BEGIN PUBLIC KEY`, that check client tokens with ES256 |
 | `client_origins` | none | List of origins, such as `https://shop.example.com`, whose pages may use `/v1/client`. No `*` and no path. An app in a web view can have one such as `capacitor://localhost` |
-| `categories` | none | [Categories](#categories) that messages may name |
-| `apns`, `fcm`, `web_push` | none | Credentials of the providers. A provider without its table is off, and a registration for it gets [`feature_off`](../api/#errors) |
+| `categories` | none | [Categories](#categories) that messages may name, with preference defaults |
+| `campaigns` | none | Default settings for [campaigns](#campaigns) |
+| `apns`, `fcm`, `web_push`, `hms`, `harmonyos`, `ubuntu_touch`, `wns` | none | Credentials of the providers. A provider without its table is off, and a registration for it gets [`feature_off`](../api/#errors) |
+| `templates`, `quiet_hours`, `limits`, `grouping`, `live_activities`, `only_when_needed`, `clear_everywhere`, `fallback`, `tracking`, `encryption`, `unified_push`, `kaios`, `direct` | off | [Optional features](#optional-features). Each is off until its table is configured |
 
 Without `client_secrets` and `client_public_keys`, no client token is valid for the app, and only your backend can register devices.
 
@@ -100,13 +103,26 @@ A key or secret in the tables below can be in the field itself or in a file that
 ```toml
 [shop.categories.orders]
 name = "Orders"
+required = true
 
 [shop.categories.offers]
+default = "off"
 ```
 
-The name of the table is what a message has in `category`: 1 to 32 characters from `a-z`, `0-9`, `-` and `_`. `name` is a name for people, and optional. sous-push does not show it anywhere, so it is only for the reader of the file.
+The name of the table is what a message has in `category`: 1 to 32 characters from `a-z`, `0-9`, `-` and `_`. `name` is a name for people, and optional. `required` (default `false`) prevents users from turning the category off in preferences. `default` is `"on"` (default) or `"off"`, and cannot be `"off"` together with `required = true`.
 
 Once an app lists a category, a message with any other is refused with `unknown_category`. This protects from typing mistakes, because Android shows a message with an unknown channel in the default one. An app without a list takes any category of up to 64 bytes. A message never needs a category.
+
+### Campaigns
+
+```toml
+[shop.campaigns]
+speed = 500
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `speed` | none | Default maximum devices per second for campaigns of this app |
 
 ### Apple
 
@@ -179,6 +195,233 @@ private_key_file = "/run/secrets/vapid-key-2026"
 
 With several keys, a registration has to say which one the browser used, in [`vapid_key`](../api/#register-a-device). [Web Push](../../providers/web-push/) shows how to create a key.
 
+### Huawei HMS
+
+```toml
+[shop.hms]
+client_id = "100000001"
+client_secret_file = "/run/secrets/hms-secret"
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `client_id` | required | OAuth client ID of your AppGallery Connect app |
+| `client_secret` or `client_secret_file` | required | OAuth client secret |
+| `max_connections` | `8` | Connections of each node to Huawei HMS |
+| `url`, `token_url` | those of Huawei | Other addresses, for tests with a simulated HMS |
+
+### HarmonyOS
+
+```toml
+[shop.harmonyos]
+service_account_file = "/run/secrets/harmonyos"
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `service_account` or `service_account_file` | required | Huawei service account JSON (`project_id`, `key_id`, `sub_account`, `private_key`) |
+| `client_id` | none | Optional client ID header |
+| `category` | none | Default Huawei message category |
+| `receipts` | none | Optional `[<app>.harmonyos.receipts]` with `user` and `key` / `key_file` for signed delivery receipts |
+| `max_connections` | `8` | Connections of each node to Huawei Push Kit |
+| `url` | that of Huawei | Another address, for tests with a simulated HarmonyOS push server |
+
+### Ubuntu Touch
+
+```toml
+[shop.ubuntu_touch]
+app_id = "shop.example_shop"
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `app_id` | required | Ubuntu Touch application ID (`<package>_<app>`) |
+| `clear_pending` | `false` | Clear pending messages on the server when sending a new one |
+| `max_connections` | `4` | Connections of each node to the UBports push server |
+| `url` | that of UBports | Another address, for tests with a simulated UBports server |
+
+### Windows (WNS)
+
+```toml
+[shop.wns]
+tenant_id = "00000000-0000-0000-0000-000000000000"
+client_id = "11111111-1111-1111-1111-111111111111"
+client_secret_file = "/run/secrets/wns-secret"
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `tenant_id` | required | Microsoft Entra tenant ID |
+| `client_id` | required | Application (client) ID |
+| `client_secret` or `client_secret_file` | required | Client secret |
+| `max_connections` | `8` | Connections of each node to WNS |
+| `token_url` | that of Microsoft | Another address, for tests with a simulated token server |
+
+### Optional features
+
+Each optional feature is off until its table is added to an app. Calling an endpoint or using a field whose feature is off returns `409 feature_off`.
+
+#### Templates (`[<app>.templates]`)
+
+```toml
+[shop.templates]
+fallback_language = "en"
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `fallback_language` | required | BCP 47 language tag used when a device has no matching translation |
+
+#### Quiet hours (`[<app>.quiet_hours]`)
+
+```toml
+[shop.quiet_hours]
+from = "22:00"
+to = "08:00"
+then = "postpone"
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `from`, `to` | required | Start and end local time (`HH:MM`) |
+| `then` | `"postpone"` | `"postpone"` until `to`, or `"drop"` |
+| `categories` | all non-required | Categories covered by quiet hours |
+
+#### Frequency caps (`[[<app>.limits]]`)
+
+Up to 20 limit rules per app:
+
+```toml
+[[shop.limits]]
+name = "marketing"
+category = "offers"
+messages = 3
+per = "week"
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `name` | required | Unique rule name (1 to 32 chars from `a-z`, `0-9`, `-`, `_`) |
+| `category` | all | Restrict this rule to one category |
+| `messages` | required | Maximum messages per user in the period |
+| `per` | required | `"hour"`, `"day"`, or `"week"` |
+
+#### Grouping (`[<app>.grouping]`)
+
+```toml
+[shop.grouping]
+window = 30
+text = { en = "{{count}} new messages" }
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `window` | required | Batching window in seconds (5 to 3600) |
+| `text` | required | Summary text per language; must include `{{count}}` |
+
+#### Live Activities (`[<app>.live_activities]`)
+
+```toml
+[shop.live_activities]
+```
+
+Turns on Apple Live Activities endpoints for the app.
+
+#### Only when needed (`[<app>.only_when_needed]`)
+
+```toml
+[shop.only_when_needed]
+wait = 10
+online_for = 120
+realtime_secrets_file = "/run/secrets/realtime-secret"
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `wait` | `10` | Seconds to wait while the user is online (1 to 300) |
+| `online_for` | `120` | Seconds a user stays online after a status event (1 to 86400) |
+| `realtime_secrets` or `realtime_secrets_file` | none | Signing secrets (`whsec_…`) for signed `sous-realtime` user-status webhooks |
+
+#### Clear everywhere (`[<app>.clear_everywhere]`)
+
+```toml
+[shop.clear_everywhere]
+silent_updates = true
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `silent_updates` | `false` | Send silent pushes to dismiss notifications on a user's other devices |
+
+#### Fallback (`[<app>.fallback]`)
+
+Requires `webhook` on the app:
+
+```toml
+[shop]
+webhook = "main"
+
+[shop.fallback]
+```
+
+Turns on `fallback_after` on messages, sending a `message.fallback` webhook event when a message is not delivered or opened in time.
+
+#### Tracking (`[<app>.tracking]`)
+
+```toml
+[shop.tracking]
+key_file = "/run/secrets/tracking-key"
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `key` or `key_file` | required | Signing key of at least 32 bytes for anonymous delivery and open tokens |
+
+#### Encryption (`[<app>.encryption]`)
+
+```toml
+[shop.encryption]
+neutral_text = { en = "You have a new message." }
+required = false
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `neutral_text` | required | Non-sensitive placeholder text per language shown if the app cannot decrypt |
+| `required` | `false` | Require sealed payloads on messages for this app |
+
+#### UnifiedPush and KaiOS (`[<app>.unified_push]`, `[<app>.kaios]`)
+
+Both require `[<app>.web_push]`:
+
+```toml
+[shop.web_push]
+subject = "mailto:push@example.com"
+private_key_file = "/run/secrets/vapid-key"
+
+[shop.unified_push]
+confirm = true
+known_servers = ["https://ntfy.sh"]
+
+[shop.kaios]
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `unified_push.confirm` | `false` | Require device confirmation before sending to UnifiedPush endpoints |
+| `unified_push.known_servers` | none | Origins of known UnifiedPush distributors (such as `https://ntfy.sh`) |
+
+#### Direct connection (`[<app>.direct]`)
+
+```toml
+[shop.direct]
+ping = 60
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `ping` | `60` | WebSocket keepalive interval in seconds (10 to 300) |
+
 ## API keys
 
 ```toml
@@ -218,8 +461,12 @@ A key can do nothing that its list does not name:
 | --- | --- |
 | `messages:send` | Send, preview and cancel messages |
 | `messages:read` | Read messages, their stories and "why not" |
-| `users:read` | Read users and their devices |
-| `users:write` | Register and remove devices |
+| `campaigns:write` | Create, pause, resume and cancel campaigns, manage topics and segments, and import devices |
+| `campaigns:read` | Read campaigns, their counts, topics and segments |
+| `content:write` | Create, update and delete templates |
+| `content:read` | Read templates |
+| `users:read` | Read users, their devices and preferences |
+| `users:write` | Register and remove devices, update preferences, report status, mark read and send Live Activities |
 | `users:erase` | Delete everything about a user |
 | `events:read` | List the batches of events that were not delivered |
 | `events:write` | Send such a batch again |
@@ -240,7 +487,7 @@ events = ["message.failed", "message.expired", "device.removed", "provider.*"]
 | --- | --- | --- |
 | `url` | required | Where the events are sent. It must have `https`, except for a host or address in [`SOUS_PUSH_ALLOWED_PRIVATE_ADDRESSES`](#private-addresses) |
 | `secrets` | required | One text with the signing secrets, separated by spaces, the current one first. Each is `whsec_` and 24 to 64 bytes in base64 |
-| `events` | all but `message.accepted` | List of [events](../../guides/webhooks/#events), or patterns such as `message.*`. An empty list is an error |
+| `events` | all but `message.accepted` and `message.opened` | List of [events](../../guides/webhooks/#events), or patterns such as `message.*` or `campaign.*`. An empty list is an error |
 
 ## Network
 
@@ -300,7 +547,8 @@ Encode special characters of the password, such as `%23` for `#`.
 sous-push deletes old records by itself. Every hour, a node looks for those that are older than `SOUS_PUSH_RETENTION_DAYS`:
 
 - **Finished messages,** with their deliveries and stories. After that, "[why not](../api/#ask-why-a-user-got-nothing)" answers that it cannot be known any more. The days count from the end of the message.
-- **Batches of events** that could not be delivered.
+- **Finished campaigns,** with their parts, counts and tracking.
+- **Batches of events** that could not be delivered (not before 4 days after their `due_at`).
 - **Removed devices,** which stay until then to explain what happened to them.
 
 These have other rules:

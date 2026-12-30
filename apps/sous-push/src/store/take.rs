@@ -16,7 +16,7 @@ use super::{
     unreadable::{Expired, Unreadable},
 };
 use crate::{
-    message::{Message, Recipient},
+    message::{Message, Options, Positions, Recipient},
     model::{Lane, MessageId, Millis, NodeId, ReplaceId, now},
     reason::Reason,
     story::{Entry, Story},
@@ -33,6 +33,8 @@ pub struct NextDue {
     pub chores: Option<Millis>,
     /// The first end of the lease of a node, which can be this one.
     pub lease_until: Option<Millis>,
+    /// The earliest active campaign part that is due.
+    pub campaigns: Option<Millis>,
 }
 
 /// What this node held and gives back.
@@ -72,6 +74,7 @@ impl Store {
             waiting: at(3)?,
             chores: at(4)?,
             lease_until: at(5)?,
+            campaigns: at(6)?,
         })
     }
 
@@ -420,6 +423,9 @@ impl Taking {
 }
 
 fn read_message(row: &AnyRow, id: MessageId, lane: Lane) -> sqlx::Result<Message> {
+    let options: Option<Options> = row::optional_text(row, 11)?
+        .map(|text| row::from_json(&text, 11))
+        .transpose()?;
     Ok(Message {
         id,
         app: row.try_get::<&str, _>(1)?.into(),
@@ -433,6 +439,9 @@ fn read_message(row: &AnyRow, id: MessageId, lane: Lane) -> sqlx::Result<Message
         is_partial: row::number::<i64>(row, 8)? == 1,
         story: row::story(row, 9, id),
         traceparent: row::optional_text(row, 10)?,
+        campaign: None,
+        options: options.map(Box::new),
+        done: Positions::default(),
     })
 }
 
@@ -475,6 +484,9 @@ fn read_wait(
         is_partial: false,
         story: Story::default(),
         traceparent: of_message.traceparent,
+        campaign: None,
+        options: None,
+        done: Positions::default(),
     };
     Ok(Some(DueWait {
         message: Arc::new(message),

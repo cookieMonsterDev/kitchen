@@ -10,13 +10,16 @@ use serde_json::value::RawValue;
 use super::{
     error::ApiError,
     request::{Entries, List, ReadBody, Text, check_name, check_text, hint},
+    times,
 };
 use crate::{
     config::App,
-    message::{Content, MAX_LIFE, Message, Recipient},
+    message::{Content, MAX_LIFE, Message, Positions, Recipient},
     model::{MessageId, ReplaceId, Urgency, millis},
     providers::Providers,
+    rich, rules, sealing,
     story::Story,
+    templates,
 };
 
 /// 1,000 messages of 4 KB.
@@ -33,6 +36,9 @@ const MAX_DATA_ENTRIES: usize = 100;
 pub const MAX_CATEGORY_BYTES: usize = 64;
 const MAX_REPLACE_KEY_BYTES: usize = 255;
 const MAX_LINK_BYTES: usize = 2000;
+const MAX_ACTIONS: usize = 3;
+const MIN_FALLBACK_AFTER: u32 = 60;
+const MAX_FALLBACK_AFTER: u32 = 86_400;
 
 /// The body of `POST /messages`, and an element of a batch.
 #[derive(Deserialize)]
@@ -50,6 +56,35 @@ struct MessageRequest<'a> {
     urgency: Option<Text<'a>>,
     replace_key: Option<Text<'a>>,
     expires_in: Option<u32>,
+    send_at: Option<Text<'a>>,
+    send_at_local: Option<Text<'a>>,
+    template: Option<TemplateRequest<'a>>,
+    image: Option<Text<'a>>,
+    actions: Option<List<ActionRequest<'a>, MAX_ACTIONS>>,
+    sound: Option<Text<'a>>,
+    badge: Option<u32>,
+    silent: Option<bool>,
+    group: Option<Text<'a>>,
+    only_when_needed: Option<bool>,
+    fallback_after: Option<u32>,
+    sealed: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TemplateRequest<'a> {
+    #[serde(borrow)]
+    name: Text<'a>,
+    variables: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActionRequest<'a> {
+    #[serde(borrow)]
+    id: Text<'a>,
+    title: Text<'a>,
+    link: Option<Text<'a>>,
 }
 
 /// The body of `POST /messages/batch`.
@@ -149,13 +184,51 @@ impl MessageRequest<'_> {
         };
         if let Some(category) = &self.category {
             check_name("category", category, MAX_CATEGORY_BYTES)?;
-            if !app.categories.is_empty() && !app.categories.contains(&**category) {
+            if !app.categories.is_empty() && !app.categories.contains_key(&**category) {
                 let message = format!("category is not in `apps.{}.categories`", app.name);
                 return Err(ApiError::unknown_category(message));
             }
         }
         if let Some(replace_key) = &self.replace_key {
             check_name("replace_key", replace_key, MAX_REPLACE_KEY_BYTES)?;
+        }
+        if self.send_at.is_some() || self.send_at_local.is_some() {
+            times::check(self.send_at.as_deref(), self.send_at_local.as_deref())?;
+        }
+        if let Some(template) = &self.template {
+            templates::render(app, &template.name)?;
+        }
+        let is_silent = self.silent.unwrap_or(false);
+        if self.image.is_some()
+            || self.actions.is_some()
+            || self.sound.is_some()
+            || self.badge.is_some()
+            || self.silent.is_some()
+        {
+            if let Some(actions) = &self.actions
+                && actions.is_too_long()
+            {
+                let message = format!("actions can have at most {MAX_ACTIONS} entries");
+                return Err(ApiError::invalid_request(message));
+            }
+            rich::check()?;
+        }
+        if self.group.is_some() {
+            rules::grouping::check()?;
+        }
+        if let Some(after) = self.fallback_after
+            && !(MIN_FALLBACK_AFTER..=MAX_FALLBACK_AFTER).contains(&after)
+        {
+            let message = format!(
+                "fallback_after must be from {MIN_FALLBACK_AFTER} to {MAX_FALLBACK_AFTER} seconds"
+            );
+            return Err(ApiError::invalid_request(message));
+        }
+        if self.only_when_needed.is_some() || self.fallback_after.is_some() {
+            rules::needed::check()?;
+        }
+        if self.sealed.is_some() {
+            sealing::check()?;
         }
         let expiry = self.expires_in.map_or(app.default_expiry, |seconds| {
             Duration::from_secs(seconds.into())
@@ -181,10 +254,14 @@ impl MessageRequest<'_> {
                 [self.title, self.subtitle, self.text],
                 self.data,
                 self.link,
+                is_silent,
             )?,
             is_partial: false,
             story: Story::default(),
             traceparent: context.trace.as_deref().map(Into::into),
+            campaign: None,
+            options: None,
+            done: Positions::default(),
         };
         let size = context.providers.check_size(&message);
         size.map_err(ApiError::payload_too_large)?;
@@ -197,13 +274,14 @@ fn check_content(
     [title, subtitle, text]: [Option<Text<'_>>; 3],
     data: Option<&RawValue>,
     link: Option<Text<'_>>,
+    is_silent: bool,
 ) -> Result<Content, ApiError> {
     let texts = [("title", &title), ("subtitle", &subtitle), ("text", &text)];
     let given = texts.map(|(name, text)| (name, text.as_deref().unwrap_or_default()));
     for (name, text) in given {
         check_text(name, text)?;
     }
-    if given.iter().all(|(_, text)| text.is_empty()) {
+    if !is_silent && given.iter().all(|(_, text)| text.is_empty()) {
         let message = "a message needs a title, a subtitle or a text";
         return Err(ApiError::invalid_request(message));
     }
@@ -215,7 +293,7 @@ fn check_content(
             }
         }
         // Browsers show no notification without one.
-        None => {
+        None if !is_silent => {
             let web_push = app.web_push.as_ref();
             if web_push.is_some_and(|config| config.default_link.is_none()) {
                 let message = format!(
@@ -225,6 +303,7 @@ fn check_content(
                 return Err(ApiError::invalid_request(message));
             }
         }
+        None => {}
     }
     let has_data = data.map_or(Ok(false), check_data)?;
     Ok(Content {
@@ -233,6 +312,7 @@ fn check_content(
         text: text.map(Into::into),
         data: data.filter(|_| has_data).map(ToOwned::to_owned),
         link: link.map(Into::into),
+        extras: None,
     })
 }
 
@@ -584,7 +664,7 @@ mod tests {
             let error = read_with(&app, body, read_message).unwrap_err();
             assert_eq!((error.status(), error.message()), (status, message));
         }
-        for field in ["send_at", "template", "silent"] {
+        for field in ["unknown_field", "another_unknown", "not_a_field"] {
             let error = refuse(&app, json!({ field: "x" }));
             assert_eq!(error.code(), "invalid_request");
             assert!(error.message().contains("expected one of `to`"), "{field}");
@@ -619,7 +699,15 @@ mod tests {
     #[test]
     fn an_app_can_limit_the_categories() {
         let app = App {
-            categories: ["orders".into()].into(),
+            categories: [(
+                "orders".into(),
+                crate::config::CategoryConfig {
+                    name: None,
+                    is_required: false,
+                    default_on: true,
+                },
+            )]
+            .into(),
             ..App::bare(APP)
         };
         let error = refuse(&app, json!({ "category": "news" }));
@@ -646,7 +734,7 @@ mod tests {
                 "messages[1]: urgency",
             ),
             (
-                request(json!({ "silent": true })),
+                request(json!({ "unknown_field": true })),
                 "messages[1]: line 1 column ",
             ),
             (json!({ "title": "a" }), "messages[1]: line 1 column "),

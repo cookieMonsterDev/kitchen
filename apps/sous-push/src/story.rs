@@ -57,6 +57,9 @@ steps! {
     Cancelled "cancelled",
     Expired "expired",
     Replaced "replaced",
+    Delivered "delivered",
+    Opened "opened",
+    Read "read",
 }
 
 /// The last step, for those that can be stored.
@@ -299,6 +302,24 @@ impl Story {
             reason: end.reason.as_ref().map(StoredReason::explain),
             number: None,
         }));
+        let mut after: Vec<(Millis, Step)> = [
+            end.delivered_at.map(|at| (at, Step::Delivered)),
+            end.opened_at.map(|at| (at, Step::Opened)),
+            end.read_at.map(|at| (at, Step::Read)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        after.sort_by_key(|(at, _)| *at);
+        for (at, step) in after {
+            views.push(EntryView::Entry {
+                at: timestamp(at),
+                step: step.name(),
+                until: None,
+                reason: None,
+                number: None,
+            });
+        }
         views
     }
 
@@ -325,6 +346,9 @@ pub struct DeliveryEnd {
     /// Milliseconds of the last try. `None` when nothing was sent.
     pub took: Option<u32>,
     pub tries: u32,
+    pub delivered_at: Option<Millis>,
+    pub opened_at: Option<Millis>,
+    pub read_at: Option<Millis>,
 }
 
 impl Serialize for Story {
@@ -452,8 +476,7 @@ mod tests {
 
     #[test]
     fn reads_the_story_of_a_newer_version() {
-        let stored =
-            r#"[["opened",1,"because",2,null,3,"more"],["waiting",2,"comet",null,null,null,7]]"#;
+        let stored = r#"[["future_step",1,"because",2,null,3,"more"],["waiting",2,"comet",null,null,null,7]]"#;
         let story = Story::read(Some(stored)).unwrap();
         assert_eq!(story.omitted, 1);
         let reason = story.entries()[0].reason.as_ref().unwrap();
@@ -495,6 +518,9 @@ mod tests {
             finished_at: START + 300,
             took: (tries > 0).then_some(60),
             tries,
+            delivered_at: None,
+            opened_at: None,
+            read_at: None,
         };
         let steps = |story: &Story, end: &DeliveryEnd| {
             let views = json!(story.of_delivery(end));

@@ -27,14 +27,14 @@ Webhooks and metrics have only the code.
 
 | Code | Sentence | Remedy |
 | --- | --- | --- |
-| `server_busy` | The server had no room in memory for this message, or could not reach its database, so the message waited there. | Check whether the database or a provider is slow, or whether a limit is reached. If not, add a node. |
+| `server_busy` | The server had no room in memory for this message, or could not reach its database, so the message waited there. | Send to large audiences with a campaign. Otherwise check whether the database or a provider is slow, or whether a limit is reached. If not, add a node. |
 | `node_stopped` | The node that had this message failed, or lost its database, before the result was stored. It may have been sent twice. | If it happens often, look at the logs of the node. |
 | `stored_data_unreadable` | The server could not read this message, or a device that it is for, from its database. | Look at the log of the server. For a short time this is normal while nodes of different versions run. |
 | `server_restarted` | The server was stopped before it sent this message. It was sent after the restart, or by another node. | |
 | `internal_error` | The server made a mistake while it handled this message. | Report it. The log has an error with the ID of the message. |
 | `speed_limit` | The limit for this provider in the configuration was reached. | Raise `messages_per_minute` if the provider allows more. |
 | `provider_busy` | All connections to the provider were in use. | Check why answers are slow. For Apple and Firebase, you can also raise `max_connections`. |
-| `provider_throttled` | The provider asked to send more slowly for the whole app. | Send to large audiences more slowly, or ask the provider for a higher quota. |
+| `provider_throttled` | The provider asked to send more slowly for the whole app. | Lower the speed of campaigns, send to large audiences with a campaign, or ask the provider for a higher quota. |
 | `device_throttled` | The provider limits messages to this one device. | Send fewer messages to it, or use a replace key. |
 | `provider_unavailable` | The provider answered that it cannot take messages now. | Nothing. Use another way for messages that cannot wait. |
 | `provider_unreachable` | No connection to the provider could be opened. | Check DNS, firewall and certificates of the server. |
@@ -68,10 +68,37 @@ Webhooks and metrics have only the code.
 | `replaced_registration` | The app replaced this address with a new one. | |
 | `unregistered` | The app or the backend removed the device. | |
 | `too_many_devices` | The user had more than 100 devices, so the oldest was removed. | |
-| `many_invalid_addresses` | The provider refused the addresses of many devices as invalid. The devices were kept. | Check the credentials and the environment. |
+| `many_invalid_addresses` | The provider refused the addresses of many devices as invalid. The devices were kept. | Pause running campaigns and check the credentials and the environment. |
 | `many_devices_gone` | The provider reported many devices as gone, and they were removed. | Nothing after a message to devices that were quiet for long. Otherwise check the last release of the app. |
 | `not_a_recipient` | The message does not name this user. A user whose data was deleted is not named any more either. | |
 | `records_deleted` | It cannot be known, because the records were deleted. | |
+| `scheduled` | The message is planned for later. | |
+| `campaign_speed` | The campaign sends at its own speed. | Raise `speed`. |
+| `campaign_paused` | The campaign was paused by a request. | Resume it. |
+| `campaign_cancelled` | The campaign was cancelled by a request. | |
+| `category_off` | The user turned this category off. | |
+| `quiet_hours` | It is night for the user, so the message waits until the morning. | Use `urgency: urgent` if it cannot wait. |
+| `quiet_hours_dropped` | It was night for the user, and the app drops such messages. | Use `urgency: urgent` if it must arrive. |
+| `grouping` | The message waits a moment, so that several become one. | |
+| `combined` | The message became part of a newer one of its group. | |
+| `limit_reached` | The user already got as many messages in this time as the app allows. | Raise the limit, or use `urgency: urgent`. |
+| `not_supported` | The platform of this device cannot show this kind of message. | See the table of platforms. |
+| `activity_unknown` | The device has no token for this Live Activity. | The app must send its token after the start. |
+| `waiting_for_user` | The server waits a moment, in case the user sees the message without a push. | |
+| `user_online` | The user was online, so no push was needed. | |
+| `already_read` | The user has read the message, so no push was needed. | |
+| `not_opened` | The user did not open the message in time. | |
+| `endpoint_not_confirmed` | The device has not confirmed its endpoint yet. | The app must return the code that it got. |
+| `encryption_key_missing` | The device has no key for encryption. | Update the app, so that it registers one. |
+| `sealed_content_missing` | The request has no encrypted content for this device. | Encrypt the content for each device of the user. |
+| `device_offline` | The device is not connected. The message waits for it. | |
+| `provider_quota` | Huawei allows no more messages of this kind today. | Ask Huawei for the right category. |
+| `content_refused` | The provider refused the content of the message. | Check the text and the category. |
+| `not_in_audience` | The campaign was not for this user. | |
+| `registered_later` | The user registered after the campaign had passed. | |
+| `not_reached_yet` | The campaign has not come to this user yet. | |
+| `not_recorded` | A campaign keeps counts, and not each result. | |
+| `changed_since` | Something that decides about this user changed after the campaign. | |
 
 To reach a large audience, send several messages of up to [1,000 users](../api/#recipients) each.
 

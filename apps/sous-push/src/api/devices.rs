@@ -246,6 +246,7 @@ mod tests {
             user: "ann".into(),
             device: device.map(Into::into),
             can_register: true,
+            scopes: [super::super::client_tokens::ClientScope::Devices].into(),
         }
     }
 

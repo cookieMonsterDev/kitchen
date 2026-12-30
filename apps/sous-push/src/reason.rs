@@ -52,7 +52,7 @@ macro_rules! reasons {
 reasons! {
     ServerBusy "server_busy"
         "The server had no room in memory for this message, or could not reach its database, so the message waited there."
-        => "Check whether the database or a provider is slow, or whether a limit is reached. If not, add a node.";
+        => "Send to large audiences with a campaign. Otherwise check whether the database or a provider is slow, or whether a limit is reached. If not, add a node.";
     NodeStopped "node_stopped"
         "The node that had this message failed, or lost its database, before the result was stored. It may have been sent twice."
         => "If it happens often, look at the logs of the node.";
@@ -72,7 +72,7 @@ reasons! {
         => "Check why answers are slow. For Apple and Firebase, you can also raise `max_connections`.";
     ProviderThrottled "provider_throttled"
         "The provider asked to send more slowly for the whole app."
-        => "Send to large audiences more slowly, or ask the provider for a higher quota.";
+        => "Lower the speed of campaigns, send to large audiences with a campaign, or ask the provider for a higher quota.";
     DeviceThrottled "device_throttled"
         "The provider limits messages to this one device."
         => "Send fewer messages to it, or use a replace key.";
@@ -166,7 +166,7 @@ reasons! {
         "The user had more than 100 devices, so the oldest was removed.";
     ManyInvalidAddresses "many_invalid_addresses"
         "The provider refused the addresses of many devices as invalid. The devices were kept."
-        => "Check the credentials and the environment.";
+        => "Pause running campaigns and check the credentials and the environment.";
     ManyDevicesGone "many_devices_gone"
         "The provider reported many devices as gone, and they were removed."
         => "Nothing after a message to devices that were quiet for long. Otherwise check the last release of the app.";
@@ -174,6 +174,72 @@ reasons! {
         "The message does not name this user. A user whose data was deleted is not named any more either.";
     RecordsDeleted "records_deleted"
         "It cannot be known, because the records were deleted.";
+    Scheduled "scheduled"
+        "The message is planned for later.";
+    CampaignSpeed "campaign_speed"
+        "The campaign sends at its own speed."
+        => "Raise `speed`.";
+    CampaignPaused "campaign_paused"
+        "The campaign was paused by a request."
+        => "Resume it.";
+    CampaignCancelled "campaign_cancelled"
+        "The campaign was cancelled by a request.";
+    CategoryOff "category_off"
+        "The user turned this category off.";
+    QuietHours "quiet_hours"
+        "It is night for the user, so the message waits until the morning."
+        => "Use `urgency: urgent` if it cannot wait.";
+    QuietHoursDropped "quiet_hours_dropped"
+        "It was night for the user, and the app drops such messages."
+        => "Use `urgency: urgent` if it must arrive.";
+    Grouping "grouping"
+        "The message waits a moment, so that several become one.";
+    Combined "combined"
+        "The message became part of a newer one of its group.";
+    LimitReached "limit_reached"
+        "The user already got as many messages in this time as the app allows."
+        => "Raise the limit, or use `urgency: urgent`.";
+    NotSupported "not_supported"
+        "The platform of this device cannot show this kind of message."
+        => "See the table of platforms.";
+    ActivityUnknown "activity_unknown"
+        "The device has no token for this Live Activity."
+        => "The app must send its token after the start.";
+    WaitingForUser "waiting_for_user"
+        "The server waits a moment, in case the user sees the message without a push.";
+    UserOnline "user_online"
+        "The user was online, so no push was needed.";
+    AlreadyRead "already_read"
+        "The user has read the message, so no push was needed.";
+    NotOpened "not_opened"
+        "The user did not open the message in time.";
+    EndpointNotConfirmed "endpoint_not_confirmed"
+        "The device has not confirmed its endpoint yet."
+        => "The app must return the code that it got.";
+    EncryptionKeyMissing "encryption_key_missing"
+        "The device has no key for encryption."
+        => "Update the app, so that it registers one.";
+    SealedContentMissing "sealed_content_missing"
+        "The request has no encrypted content for this device."
+        => "Encrypt the content for each device of the user.";
+    DeviceOffline "device_offline"
+        "The device is not connected. The message waits for it.";
+    ProviderQuota "provider_quota"
+        "Huawei allows no more messages of this kind today."
+        => "Ask Huawei for the right category.";
+    ContentRefused "content_refused"
+        "The provider refused the content of the message."
+        => "Check the text and the category.";
+    NotInAudience "not_in_audience"
+        "The campaign was not for this user.";
+    RegisteredLater "registered_later"
+        "The user registered after the campaign had passed.";
+    NotReachedYet "not_reached_yet"
+        "The campaign has not come to this user yet.";
+    NotRecorded "not_recorded"
+        "A campaign keeps counts, and not each result.";
+    ChangedSince "changed_since"
+        "Something that decides about this user changed after the campaign.";
 }
 
 impl Reason {

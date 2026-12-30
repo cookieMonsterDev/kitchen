@@ -11,7 +11,7 @@ use crate::{
     dispatch::{Dispatcher, Preview},
     locks::lock,
     message::Message,
-    model::{AppName, Lane},
+    model::{AppName, Lane, now},
     outage::OutageLog,
     providers::Providers,
     store::{Accepted, IdempotencyKey, NewMessage, Registered, Registration, Store, StoreError},
@@ -67,11 +67,13 @@ impl Node {
             Some((messages, reserved))
         };
         let lanes: Vec<_> = Lane::ALL.iter().map(reserve).collect();
+        let accepted_at = now();
         let new_messages = messages.iter().map(|message| NewMessage {
             message: Arc::clone(message),
             waits_for: lanes[message.lane as usize]
                 .as_ref()
-                .and_then(|(_, reserved)| reserved.as_ref().err().copied()),
+                .and_then(|(_, reserved)| reserved.as_ref().err().copied())
+                .map(|reason| (accepted_at, reason)),
         });
         let accepted = self.store.accept(node, new_messages.collect(), key).await?;
         if accepted == Accepted::Stored {

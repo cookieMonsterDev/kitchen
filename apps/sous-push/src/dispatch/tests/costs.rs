@@ -12,7 +12,7 @@ use crate::{
     message::Content,
     model::Millis,
     outage::OutageLog,
-    providers::{About, Access, Outcome, Prepared, TargetKey, Variant},
+    providers::{About, Access, Outcome, Personal, Prepared, TargetKey, Variant},
     reason::Refusal,
     transport::{Alpn, Answer, ConnectionLimits, PushRequest, Target, TargetHandle, Work},
 };
@@ -30,6 +30,7 @@ impl Provider for FreeProvider {
             id: about.id,
             expires_at: about.expires_at,
             body: Bytes::new(),
+            insert_at: 0,
             headers: HeaderMap::new(),
             size: 0,
             limit: 0,
@@ -39,6 +40,7 @@ impl Provider for FreeProvider {
     fn request(
         &self,
         prepared: &Prepared,
+        _: &Personal<'_>,
         _: &Device,
         _: &Access,
         _: Millis,

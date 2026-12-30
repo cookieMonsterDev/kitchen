@@ -26,11 +26,12 @@ use crate::{
 };
 
 /// How much the answer can be trusted. Those to questions about messages are always read from records,
-/// as long as there are some.
+/// as long as there are some. Campaigns derive answers from current facts when nothing changed.
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Certainty {
+pub enum Certainty {
     Recorded,
+    Derived,
     Unknown,
 }
 
@@ -199,6 +200,9 @@ mod tests {
             reason: reason.map(Into::into),
             tries: 1,
             finished_at: (status != Status::Waiting).then(now),
+            delivered_at: None,
+            opened_at: None,
+            read_at: None,
             took: Some(50),
             story: Story::default(),
         };

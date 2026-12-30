@@ -21,8 +21,8 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, Outcome, Prepared, Provider, Scope, TargetKey, Variant, address_of,
-    check_limit, header,
+    About, Access, Backoff, Outcome, Personal, Prepared, Provider, Scope, TargetKey, Variant,
+    address_of, check_limit, header,
     json::{push_field, push_fields, push_name},
     push_reference, seconds_left, text_with_subtitle, unshared, words_of,
 };
@@ -59,7 +59,7 @@ impl WebPush {
 
     /// The JSON that browsers show themselves, or hand to the service worker of the site. The format
     /// needs a title.
-    fn declaration(&self, content: &Content, about: &About<'_>) -> Vec<u8> {
+    fn declaration(&self, content: &Content, about: &About<'_>) -> (Vec<u8>, usize) {
         let [title, subtitle, text] = [&content.title, &content.subtitle, &content.text]
             .map(|text| text.as_deref().filter(|text| !text.is_empty()));
         let (title, text) = match (title, subtitle) {
@@ -80,7 +80,7 @@ impl WebPush {
         push_name(&mut body, "data");
         body.push(b'{');
         push_name(&mut body, "sous_push");
-        push_reference(&mut body, about.id, None);
+        let insert_at = push_reference(&mut body, about.id, None);
         if let Some(data) = &content.data {
             push_fields(&mut body, data);
         }
@@ -90,7 +90,7 @@ impl WebPush {
             body.extend_from_slice(br#","mutable":true"#);
         }
         body.push(b'}');
-        body
+        (body, insert_at)
     }
 }
 
@@ -105,7 +105,7 @@ impl Provider for WebPush {
         about: &About<'_>,
         _: Variant,
     ) -> Result<Prepared, Refusal> {
-        let body = self.declaration(content, about);
+        let (body, insert_at) = self.declaration(content, about);
         let size = body.len();
         check_limit(size, LIMIT)?;
         let urgency = match about.urgency {
@@ -123,6 +123,7 @@ impl Provider for WebPush {
             id: about.id,
             expires_at: about.expires_at,
             body: body.into(),
+            insert_at,
             headers,
             size,
             limit: LIMIT,
@@ -138,6 +139,7 @@ impl Provider for WebPush {
     fn request(
         &self,
         prepared: &Prepared,
+        personal: &Personal<'_>,
         device: &Device,
         access: &Access,
         now: Millis,
@@ -157,6 +159,7 @@ impl Provider for WebPush {
         let authorization = keys.find(|(key, _)| *key == **vapid_key);
         let (_, authorization) = authorization.ok_or(Reason::VapidKeyMissing)?;
         let (mut headers, body) = self.shared(prepared, now);
+        let body = personal.write(&body, prepared.insert_at, false);
         let body = encrypt(&body, &DeviceKeys { p256dh, auth })?;
         // WNS refuses a body without it.
         headers.insert(CONTENT_LENGTH, body.len().into());
@@ -436,9 +439,9 @@ mod tests {
         testing::{self, APP, WEB_PUSH_KEYS},
     };
 
-    const WEB: Variant = Variant {
-        platform: Platform::Web,
-    };
+    fn web() -> Variant {
+        Variant::plain(Platform::Web)
+    }
 
     fn provider() -> &'static WebPush {
         static PROVIDER: LazyLock<WebPush> = LazyLock::new(|| {
@@ -453,7 +456,7 @@ mod tests {
     }
 
     fn declaration(content: &Content, about: &About<'_>) -> String {
-        let prepared = provider().prepare(content, about, WEB).unwrap();
+        let prepared = provider().prepare(content, about, web()).unwrap();
         assert_eq!(prepared.size, prepared.body.len());
         String::from_utf8(prepared.body.into()).unwrap()
     }
@@ -464,10 +467,10 @@ mod tests {
     fn makes_a_request() {
         let device = browser("https://push.example.net/push/JzLQ3raZJfFBR0aqvOMsLrt54w4rJUsV?a=b");
         let content = content(json!({ "title": "Hello" }));
-        let prepared = provider().prepare(&content, &about(), WEB).unwrap();
+        let prepared = provider().prepare(&content, &about(), web()).unwrap();
         let now = CREATED_AT + 1500;
         let request = provider()
-            .request(&prepared, &device, &access(), now)
+            .request(&prepared, &Personal::default(), &device, &access(), now)
             .unwrap();
         let length = format!("content-length: {}", prepared.size + 103);
         assert_eq!(
@@ -539,7 +542,7 @@ mod tests {
                 ..config.clone()
             };
             let content = content(json!({ "title": "Hello" }));
-            let prepared = WebPush::new(&app, &config).prepare(&content, &about(), WEB);
+            let prepared = WebPush::new(&app, &config).prepare(&content, &about(), web());
             let body: serde_json::Value = serde_json::from_slice(&prepared.unwrap().body).unwrap();
             assert_eq!(body.get("mutable"), None, "there is no data");
             body["notification"].get("navigate").cloned()
@@ -570,9 +573,15 @@ mod tests {
                 ..about()
             };
             let content = content(json!({ "title": "Hello" }));
-            let prepared = provider().prepare(&content, &about, WEB).unwrap();
+            let prepared = provider().prepare(&content, &about, web()).unwrap();
             let device = browser("https://push.example.net/a");
-            let request = provider().request(&prepared, &device, &access(), CREATED_AT);
+            let request = provider().request(
+                &prepared,
+                &Personal::default(),
+                &device,
+                &access(),
+                CREATED_AT,
+            );
             let head = head_of(&request.unwrap());
             assert_eq!(head[head.len() - 2..], expected);
         }
@@ -582,13 +591,19 @@ mod tests {
     fn a_request_has_at_most_4096_bytes() {
         let prepare = |length| {
             let content = content(json!({ "title": "x".repeat(length) }));
-            provider().prepare(&content, &about(), WEB)
+            provider().prepare(&content, &about(), web())
         };
         let largest = 3993 - prepare(0).unwrap().size;
         let prepared = prepare(largest).unwrap();
         assert_eq!(prepared.size, 3993);
         let device = browser("https://push.example.net/a");
-        let request = provider().request(&prepared, &device, &access(), CREATED_AT);
+        let request = provider().request(
+            &prepared,
+            &Personal::default(),
+            &device,
+            &access(),
+            CREATED_AT,
+        );
         assert_eq!(request.unwrap().body.len(), 4096);
         let refusal = prepare(largest + 1).err().unwrap();
         assert_eq!(refusal.reason, Reason::PayloadTooLarge);
@@ -744,8 +759,14 @@ mod tests {
         assert_eq!(provider().target(&other), Err(refusal.clone()));
         assert!(provider().target(&browser(OTHER)).is_ok());
         let content = content(json!({ "title": "Hello" }));
-        let prepared = provider().prepare(&content, &about(), WEB).unwrap();
-        let request = provider().request(&prepared, &other, &access(), CREATED_AT);
+        let prepared = provider().prepare(&content, &about(), web()).unwrap();
+        let request = provider().request(
+            &prepared,
+            &Personal::default(),
+            &other,
+            &access(),
+            CREATED_AT,
+        );
         assert_eq!(request.unwrap_err(), refusal);
     }
 

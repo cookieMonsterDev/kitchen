@@ -178,15 +178,13 @@ impl<'a> Look<'a> {
         device: &Device,
     ) -> Result<Arc<Prepared>, Refusal> {
         let kind = provider.kind();
-        let variant = Variant {
-            platform: device.platform,
-        };
-        let is_it = |other: &&(ProviderKind, Variant, _)| (other.0, other.1) == (kind, variant);
+        let variant = Variant::plain(device.platform);
+        let is_it = |other: &&(ProviderKind, Variant, _)| other.0 == kind && other.1 == variant;
         if let Some((_, _, prepared)) = self.prepared.iter().find(is_it) {
             return prepared.clone();
         }
         let about = About::from(self.message);
-        let prepare = || provider.prepare(&self.message.content, &about, variant);
+        let prepare = || provider.prepare(&self.message.content, &about, variant.clone());
         // Here, so that a panic is not repeated for each device.
         let prepared = guarded(self.message.id, prepare).map(Arc::new);
         self.prepared.push((kind, variant, prepared.clone()));

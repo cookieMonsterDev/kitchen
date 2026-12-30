@@ -511,6 +511,7 @@ mod tests {
             user: "ann".into(),
             device: None,
             can_register: true,
+            scopes: [super::super::client_tokens::ClientScope::Devices].into(),
         };
         let api = TestApi::for_client(client).await;
         pause();

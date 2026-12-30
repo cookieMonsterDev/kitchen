@@ -2,11 +2,16 @@
 //! or reads the database.
 
 mod access;
+pub mod activities;
 mod alerts;
 mod apns;
 mod fcm;
+mod harmonyos;
+mod hms;
 mod json;
+mod ubuntu_touch;
 mod web_push;
+mod wns;
 
 use std::{
     borrow::Cow, collections::HashMap, fmt::Debug, num::NonZeroU32, sync::Arc, time::Duration,
@@ -28,7 +33,7 @@ use crate::{
     transport::{Answer, PushRequest, SendError, Target},
 };
 
-use json::push_field;
+use json::{push_field, push_string};
 
 pub use access::{Access, AccessState, AccessTokens};
 pub use alerts::{AlertChange, AlertWindow, AnswerCounts};
@@ -58,11 +63,12 @@ pub trait Provider: Send + Sync + 'static {
         (prepared.headers.clone(), prepared.body.clone())
     }
 
-    /// The request for one device. It adds what [`Self::shared`] leaves out. It joins prepared parts and never waits. Called on the task of the
-    /// connection.
+    /// The request for one device. It adds what [`Self::shared`] leaves out. It joins prepared parts
+    /// and never waits. Called on the task of the connection.
     fn request(
         &self,
         prepared: &Prepared,
+        personal: &Personal<'_>,
         device: &Device,
         access: &Access,
         now: Millis,
@@ -114,9 +120,76 @@ impl<'a> From<&'a Message> for About<'a> {
 }
 
 /// What makes the prepared parts of two devices differ.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Variant {
     pub platform: Platform,
+    pub language: Option<Box<str>>,
+    pub grouped: Option<u32>,
+    pub is_sealed: bool,
+}
+
+impl Variant {
+    pub fn plain(platform: Platform) -> Self {
+        Self {
+            platform,
+            language: None,
+            grouped: None,
+            is_sealed: false,
+        }
+    }
+}
+
+/// Per-device additions placed inside `sous_push`. Empty for almost every message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Personal<'a> {
+    pub track: Option<&'a str>,
+    pub clears: &'a [ReplaceId],
+}
+
+impl Personal<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.track.is_none() && self.clears.is_empty()
+    }
+
+    /// Inserts personal fields into `body` at `insert_at` (before the closing `}` of `sous_push`).
+    /// When empty, clones `body` without copying its bytes.
+    pub fn write(&self, body: &Bytes, insert_at: usize, is_escaped: bool) -> Bytes {
+        if self.is_empty() {
+            return body.clone();
+        }
+        let mut extra = Vec::with_capacity(96 + self.clears.len() * 25);
+        if let Some(track) = self.track {
+            extra.extend_from_slice(br#","token":"#);
+            push_string(&mut extra, track);
+        }
+        if !self.clears.is_empty() {
+            extra.extend_from_slice(br#","clear":["#);
+            for (index, id) in self.clears.iter().enumerate() {
+                if index > 0 {
+                    extra.push(b',');
+                }
+                push_string(&mut extra, &id.text());
+            }
+            extra.push(b']');
+        }
+        let insert = if is_escaped {
+            let mut escaped = Vec::with_capacity(extra.len() + 16);
+            for &byte in &extra {
+                if byte == b'"' || byte == b'\\' {
+                    escaped.push(b'\\');
+                }
+                escaped.push(byte);
+            }
+            escaped
+        } else {
+            extra
+        };
+        let mut out = Vec::with_capacity(body.len() + insert.len());
+        out.extend_from_slice(&body[..insert_at]);
+        out.extend_from_slice(&insert);
+        out.extend_from_slice(&body[insert_at..]);
+        out.into()
+    }
 }
 
 /// The shared part of the requests for one message, provider and variant.
@@ -126,6 +199,8 @@ pub struct Prepared {
     pub expires_at: Millis,
     /// The whole body, or the part of it that is the same for all devices.
     pub body: Bytes,
+    /// Byte offset inside `body` where [`Personal::write`] splices per-device fields.
+    pub insert_at: usize,
     /// Those that are the same for all devices.
     pub headers: HeaderMap,
     /// In bytes, as the provider counts them.
@@ -364,13 +439,8 @@ impl Providers {
         }
         let about = About::from(message);
         for provider in self.enabled(&message.app) {
-            let platforms: &[Platform] = match provider.kind() {
-                ProviderKind::Apns => &[Platform::Ios],
-                ProviderKind::Fcm => &[Platform::Android, Platform::Ios],
-                ProviderKind::WebPush => &[Platform::Web],
-            };
-            for &platform in platforms {
-                let prepared = provider.prepare(&message.content, &about, Variant { platform });
+            for &platform in provider.kind().platforms() {
+                let prepared = provider.prepare(&message.content, &about, Variant::plain(platform));
                 let size = prepared.err().and_then(|refusal| refusal.size);
                 if let Some((size, limit)) = size {
                     return Err(TooLarge {
@@ -449,14 +519,17 @@ fn text_with_subtitle(content: &Content) -> Option<Cow<'_, str>> {
     }
 }
 
-/// Appends what the app learns about a message besides its content.
-fn push_reference(buffer: &mut Vec<u8>, id: MessageId, link: Option<&str>) {
+/// Appends what the app learns about a message besides its content. Returns the byte offset of the
+/// closing `}`, where [`Personal::write`] splices per-device fields.
+fn push_reference(buffer: &mut Vec<u8>, id: MessageId, link: Option<&str>) -> usize {
     buffer.push(b'{');
     push_field(buffer, "id", &id.to_string());
     if let Some(link) = link {
         push_field(buffer, "link", link);
     }
+    let insert_at = buffer.len();
     buffer.push(b'}');
+    insert_at
 }
 
 /// How long a provider may keep a message, in whole seconds.
@@ -607,6 +680,7 @@ pub mod testing {
                 id: about.id,
                 expires_at: about.expires_at,
                 body: body.to_string().into(),
+                insert_at: 0,
                 headers: HeaderMap::new(),
                 size,
                 limit: self.max_size,
@@ -616,6 +690,7 @@ pub mod testing {
         fn request(
             &self,
             prepared: &Prepared,
+            _: &Personal<'_>,
             device: &Device,
             access: &Access,
             _: Millis,
@@ -897,9 +972,7 @@ mod tests {
             ..App::for_tests(APP)
         });
         let message = message(testing::content(json!({ "text": "\n".repeat(2500) })));
-        let variant = Variant {
-            platform: Platform::Ios,
-        };
+        let variant = Variant::plain(Platform::Ios);
         let provider = &providers.enabled(&APP.into())[0];
         let prepared = provider.prepare(&message.content, &About::from(&message), variant);
         assert_eq!(prepared.err().unwrap().reason, Reason::PayloadTooLarge);
@@ -929,9 +1002,7 @@ mod tests {
             message.content = testing::content(texts);
             for provider in providers.enabled(&APP.into()) {
                 for platform in Platform::ALL {
-                    let variant = Variant {
-                        platform: *platform,
-                    };
+                    let variant = Variant::plain(*platform);
                     let about = About::from(&message);
                     let prepared = provider.prepare(&message.content, &about, variant);
                     assert!(prepared.is_ok(), "{platform:?} {text:?}");

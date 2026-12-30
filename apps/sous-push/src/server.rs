@@ -209,12 +209,33 @@ async fn record_queues(store: Store, body_memory: Arc<Room>, metrics: Metrics, s
 /// Files the node may have open at the same time, when all clients are connected and all providers are
 /// busy.
 fn open_files(config: &Config) -> u64 {
-    let to_providers = config.apps.values().flat_map(|app| {
+    let to_providers = config.apps.values().map(|app| {
         // The sandbox of Apple has connections of its own.
-        let apns = app.apns.iter();
-        let apns = apns.map(|apns| 2 * u64::from(apns.max_connections.get()));
-        let fcm = app.fcm.iter();
-        apns.chain(fcm.map(|fcm| fcm.max_connections.get().into()))
+        let apns = app
+            .apns
+            .as_ref()
+            .map_or(0, |apns| 2 * u64::from(apns.max_connections.get()));
+        let fcm = app
+            .fcm
+            .as_ref()
+            .map_or(0, |fcm| u64::from(fcm.max_connections.get()));
+        let hms = app
+            .hms
+            .as_ref()
+            .map_or(0, |hms| u64::from(hms.max_connections.get()));
+        let harmonyos = app
+            .harmonyos
+            .as_ref()
+            .map_or(0, |config| u64::from(config.max_connections.get()));
+        let ubuntu_touch = app
+            .ubuntu_touch
+            .as_ref()
+            .map_or(0, |config| u64::from(config.max_connections.get()));
+        let wns = app
+            .wns
+            .as_ref()
+            .map_or(0, |wns| u64::from(wns.max_connections.get()));
+        apns + fcm + hms + harmonyos + ubuntu_touch + wns
     });
     http::MAX_CONNECTIONS as u64 + to_providers.sum::<u64>() + OTHER_FILES
 }

@@ -59,7 +59,15 @@ struct CountsView {
     wait: u32,
     fail: u32,
     expire: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    skip: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    replace: u32,
     reasons: BTreeMap<&'static str, u32>,
+}
+
+fn is_zero(count: &u32) -> bool {
+    *count == 0
 }
 
 #[derive(Serialize)]
@@ -113,6 +121,8 @@ fn view(preview: &Preview) -> PreviewView<'_> {
             wait: counts.wait,
             fail: counts.fail,
             expire: counts.expire,
+            skip: counts.skip,
+            replace: counts.replace,
             reasons: reasons
                 .map(|(reason, count)| (reason.code(), *count))
                 .collect(),
@@ -145,6 +155,8 @@ const fn word(end: End) -> &'static str {
     match end {
         End::Failed => "fail",
         End::Expired => "expire",
+        End::Skipped => "skip",
+        End::Replaced => "replace",
     }
 }
 
@@ -223,6 +235,8 @@ mod tests {
                 wait: 1,
                 fail: 6,
                 expire: 2,
+                skip: 0,
+                replace: 0,
                 reasons: [
                     (Reason::ProviderUnavailable, 1),
                     (Reason::NoDevice, 6),

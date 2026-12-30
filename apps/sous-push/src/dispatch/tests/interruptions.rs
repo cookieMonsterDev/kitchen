@@ -738,6 +738,7 @@ async fn an_older_message_does_not_go_out_after_a_newer_one() {
         app_version: None,
         version_number: None,
         attributes: None,
+        encryption: None,
         replaces: None,
     };
     store.register(vec![phone]).await.unwrap();
@@ -750,7 +751,7 @@ async fn an_older_message_does_not_go_out_after_a_newer_one() {
         });
         let accepting = NewMessage {
             message: Arc::clone(&message),
-            waits_for: Some(Reason::ServerBusy),
+            waits_for: Some((crate::model::now(), Reason::ServerBusy)),
         };
         store.accept_now(vec![accepting], None).await.unwrap();
         node.dispatcher.wake();

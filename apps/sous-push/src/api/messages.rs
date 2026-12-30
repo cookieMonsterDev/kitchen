@@ -24,7 +24,7 @@ use super::{
     request::{ReadBody, UnreadRequest, check_name},
 };
 use crate::{
-    config::Permission,
+    config::{Feature, Permission},
     message::{Counts, Message},
     model::{AppName, MessageId, Millis, ProviderKind, Status, Urgency, timestamp},
     reason::{Explanation, StoredReason},
@@ -310,6 +310,12 @@ impl Serialize for DeliveryView<'_> {
             #[serde(skip_serializing_if = "Option::is_none")]
             reason: Option<Explanation<'a>>,
             tries: u32,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            delivered_at: Option<Timestamp>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            opened_at: Option<Timestamp>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            read_at: Option<Timestamp>,
             story: Vec<EntryView<'a>>,
         }
 
@@ -320,6 +326,9 @@ impl Serialize for DeliveryView<'_> {
             finished_at,
             took: record.took,
             tries: record.tries,
+            delivered_at: record.delivered_at,
+            opened_at: record.opened_at,
+            read_at: record.read_at,
         });
         let view = View {
             user: &record.user,
@@ -328,6 +337,9 @@ impl Serialize for DeliveryView<'_> {
             status: record.status,
             reason: record.reason.as_ref().map(StoredReason::explain),
             tries: record.tries,
+            delivered_at: record.delivered_at.map(timestamp),
+            opened_at: record.opened_at.map(timestamp),
+            read_at: record.read_at.map(timestamp),
             story: match &end {
                 Some(end) => record.story.of_delivery(end),
                 None => waiting_story(&record.story),
@@ -382,6 +394,8 @@ pub async fn read(
 struct DeliveryList<'a> {
     deliveries: Vec<DeliveryView<'a>>,
     next_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tracking: Option<&'static str>,
 }
 
 pub async fn deliveries(
@@ -391,7 +405,8 @@ pub async fn deliveries(
     query: Result<Query<PageQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     caller.require(&app, Permission::MessagesRead)?;
-    let app = &api.app(&app)?.name;
+    let app_config = api.app(&app)?;
+    let app = &app_config.name;
     let id = parse(&id, UNKNOWN_MESSAGE)?;
     let Query(query) = query?;
     let page: Page<DeliveryCursor> =
@@ -407,6 +422,7 @@ pub async fn deliveries(
     let list = DeliveryList {
         deliveries: record.deliveries.iter().map(DeliveryView).collect(),
         next_cursor: next.map(|next| cursor(DELIVERIES, next)),
+        tracking: (!app_config.is_on(Feature::Tracking)).then_some("unknown"),
     };
     Ok(Json(list).into_response())
 }

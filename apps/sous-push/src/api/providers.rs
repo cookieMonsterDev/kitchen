@@ -146,6 +146,11 @@ fn is_configured(app: &App, provider: ProviderKind) -> bool {
         ProviderKind::Apns => app.apns.is_some(),
         ProviderKind::Fcm => app.fcm.is_some(),
         ProviderKind::WebPush => app.web_push.is_some(),
+        ProviderKind::Hms => app.hms.is_some(),
+        ProviderKind::Harmonyos => app.harmonyos.is_some(),
+        ProviderKind::UbuntuTouch => app.ubuntu_touch.is_some(),
+        ProviderKind::Wns => app.wns.is_some(),
+        ProviderKind::Socket => app.direct.is_some(),
     }
 }
 
@@ -159,7 +164,16 @@ fn limits(app: &App, provider: ProviderKind) -> Limits {
                 fcm.map(|fcm| fcm.messages_per_minute),
             )
         }
-        ProviderKind::WebPush => (None, None),
+        ProviderKind::Hms => (app.hms.as_ref().map(|hms| hms.max_connections), None),
+        ProviderKind::Harmonyos => (
+            app.harmonyos
+                .as_ref()
+                .map(|harmonyos| harmonyos.max_connections),
+            None,
+        ),
+        ProviderKind::UbuntuTouch => (app.ubuntu_touch.as_ref().map(|ut| ut.max_connections), None),
+        ProviderKind::Wns => (app.wns.as_ref().map(|wns| wns.max_connections), None),
+        ProviderKind::WebPush | ProviderKind::Socket => (None, None),
     };
     Limits {
         max_connections: max_connections.map(Into::into),

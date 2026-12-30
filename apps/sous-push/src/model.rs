@@ -12,7 +12,7 @@ use std::{
 use aws_lc_rs::digest::{Context, SHA256};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use jiff::Timestamp;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
 /// Unix time in milliseconds.
@@ -114,6 +114,11 @@ macro_rules! ids {
             pub fn hex(self) -> Hex {
                 Hex::of(&self.0)
             }
+
+            /// Reads the digits of [`Self::hex`].
+            pub fn from_hex(digits: &str) -> Result<Self, InvalidId> {
+                parse_id(digits).map(Self)
+            }
         }
 
         impl Display for $name {
@@ -147,6 +152,7 @@ macro_rules! ids {
 
 ids! {
     MessageId, "msg_";
+    CampaignId, "cmp_";
     /// Also the `webhook-id` of the request with the batch.
     EventBatchId, "evt_";
 }
@@ -157,10 +163,11 @@ impl MessageId {
     pub fn nth(self, position: u32) -> Self {
         Self((u128::from_be_bytes(self.0) + u128::from(position)).to_be_bytes())
     }
+}
 
-    /// Reads the digits of [`Self::hex`].
-    pub fn from_hex(digits: &str) -> Result<Self, InvalidId> {
-        parse_id(digits).map(Self)
+impl CampaignId {
+    pub fn nth(self, position: u32) -> Self {
+        Self((u128::from_be_bytes(self.0) + u128::from(position)).to_be_bytes())
     }
 }
 
@@ -208,6 +215,21 @@ impl ReplaceId {
 impl From<MessageId> for ReplaceId {
     fn from(id: MessageId) -> Self {
         Self(id.0)
+    }
+}
+
+impl Serialize for ReplaceId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Hex::of(&self.0).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ReplaceId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let digits = <&str>::deserialize(deserializer)?;
+        parse_id(digits)
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom("expected 32 hexadecimal digits"))
     }
 }
 
@@ -320,12 +342,30 @@ numbered! {
         Macos = 2 "macos",
         Android = 3 "android",
         Web = 4 "web",
+        Harmonyos = 5 "harmonyos",
+        Kaios = 6 "kaios",
+        UbuntuTouch = 7 "ubuntu_touch",
+        Linux = 8 "linux",
+        Windows = 9 "windows",
     }
 
     ProviderKind {
         Apns = 1 "apns",
         Fcm = 2 "fcm",
         WebPush = 3 "web_push",
+        Hms = 4 "hms",
+        Harmonyos = 5 "harmonyos",
+        UbuntuTouch = 6 "ubuntu_touch",
+        Wns = 7 "wns",
+        Socket = 8 "socket",
+    }
+
+    CampaignStatus {
+        Scheduled = 0 "scheduled",
+        Running = 1 "running",
+        Paused = 2 "paused",
+        Finished = 3 "finished",
+        Cancelled = 4 "cancelled",
     }
 
     /// With its number in the statement that lists them.
@@ -346,6 +386,22 @@ numbered! {
         Queued = 100 "queued",
         Waiting = 101 "waiting",
         Sending = 102 "sending",
+    }
+}
+
+impl ProviderKind {
+    /// The platforms whose payload shapes this provider checks when a message is accepted.
+    pub const fn platforms(self) -> &'static [Platform] {
+        match self {
+            Self::Apns => &[Platform::Ios],
+            Self::Fcm => &[Platform::Android, Platform::Ios],
+            Self::WebPush => &[Platform::Web],
+            Self::Hms => &[Platform::Android, Platform::Harmonyos],
+            Self::Harmonyos => &[Platform::Harmonyos],
+            Self::UbuntuTouch => &[Platform::UbuntuTouch],
+            Self::Wns => &[Platform::Windows],
+            Self::Socket => &[Platform::Linux, Platform::Android],
+        }
     }
 }
 
@@ -465,9 +521,41 @@ mod tests {
         check!(Urgency, [(0, "low"), (1, "normal"), (2, "urgent")]);
         check!(
             Platform,
-            [(1, "ios"), (2, "macos"), (3, "android"), (4, "web")]
+            [
+                (1, "ios"),
+                (2, "macos"),
+                (3, "android"),
+                (4, "web"),
+                (5, "harmonyos"),
+                (6, "kaios"),
+                (7, "ubuntu_touch"),
+                (8, "linux"),
+                (9, "windows"),
+            ]
         );
-        check!(ProviderKind, [(1, "apns"), (2, "fcm"), (3, "web_push")]);
+        check!(
+            ProviderKind,
+            [
+                (1, "apns"),
+                (2, "fcm"),
+                (3, "web_push"),
+                (4, "hms"),
+                (5, "harmonyos"),
+                (6, "ubuntu_touch"),
+                (7, "wns"),
+                (8, "socket"),
+            ]
+        );
+        check!(
+            CampaignStatus,
+            [
+                (0, "scheduled"),
+                (1, "running"),
+                (2, "paused"),
+                (3, "finished"),
+                (4, "cancelled"),
+            ]
+        );
         check!(
             Status,
             [

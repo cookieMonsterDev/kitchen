@@ -21,7 +21,10 @@ pub async fn preflight(State(api): State<Arc<Api>>, headers: HeaderMap) -> Respo
     allow(&api, headers.get(header::ORIGIN), None, answer);
     if answer.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN) {
         for (name, value) in [
-            (header::ACCESS_CONTROL_ALLOW_METHODS, "POST, PUT, DELETE"),
+            (
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                "GET, POST, PUT, PATCH, DELETE",
+            ),
             (
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
                 "authorization, content-type",
@@ -104,7 +107,7 @@ mod tests {
             assert_eq!(answer.status, StatusCode::NO_CONTENT);
             assert_eq!(allowed(&answer).unwrap(), origin);
             let methods = &answer.headers[header::ACCESS_CONTROL_ALLOW_METHODS];
-            assert_eq!(methods, "POST, PUT, DELETE");
+            assert_eq!(methods, "GET, POST, PUT, PATCH, DELETE");
             let names = &answer.headers[header::ACCESS_CONTROL_ALLOW_HEADERS];
             assert_eq!(names, "authorization, content-type");
         }
@@ -134,6 +137,7 @@ mod tests {
                 user: "ann".into(),
                 device: None,
                 can_register: true,
+                scopes: [super::super::client_tokens::ClientScope::Devices].into(),
             })
             .await;
             let answer = ask(&api, "DELETE", "https://shop.example").await;

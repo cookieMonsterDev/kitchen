@@ -103,7 +103,7 @@ async fn a_message_that_waits_for_room_tells_why() {
         let message = some_message();
         let new = NewMessage {
             message: Arc::clone(&message),
-            waits_for,
+            waits_for: waits_for.map(|reason| (now(), reason)),
         };
         store.accept_now(vec![new], None).await.unwrap();
         let why = store.why(&message.app, message.id, "ann").await;

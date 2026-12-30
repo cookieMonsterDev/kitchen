@@ -60,6 +60,9 @@ struct Instruments {
     commit_rows: Histogram<u64>,
     webhook_requests: Histogram<f64>,
     webhook_events: Counter<u64>,
+    campaign_devices: Counter<u64>,
+    campaign_running: Gauge<u64>,
+    socket_connections: Gauge<u64>,
     leases_lost: Counter<u64>,
     clock_difference: Gauge<f64>,
 }
@@ -204,6 +207,18 @@ records! {
         instruments.webhook_events.add(events.into(), &attributes);
     }
 
+    fn campaign_devices(app: &str, count: u64) {
+        instruments.campaign_devices.add(count, &[instruments.names.app(app)]);
+    }
+
+    fn campaign_running(app: &str, count: u64) {
+        instruments.campaign_running.record(count, &[instruments.names.app(app)]);
+    }
+
+    fn socket_connections(app: &str, count: u64) {
+        instruments.socket_connections.record(count, &[instruments.names.app(app)]);
+    }
+
     fn lease_lost() {
         instruments.leases_lost.add(1, &[]);
     }
@@ -316,6 +331,21 @@ impl Instruments {
                 "sous_push.webhook.events",
                 "{event}",
                 "Events in requests to webhooks. Each try counts",
+            ),
+            campaign_devices: counter(
+                "sous_push.campaign.devices",
+                "{device}",
+                "Devices fed into campaign batches",
+            ),
+            campaign_running: gauge(
+                "sous_push.campaign.running",
+                "{campaign}",
+                "Campaigns currently running for an app",
+            ),
+            socket_connections: gauge(
+                "sous_push.socket.connections",
+                "{connection}",
+                "Open direct WebSocket connections on this node",
             ),
             leases_lost: counter(
                 "sous_push.lease.lost",

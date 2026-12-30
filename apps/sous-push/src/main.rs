@@ -1,10 +1,17 @@
+// Skeleton S1 (packages-phases.md): remove after Phase 5F.
+#![allow(dead_code)]
+
 mod api;
+mod audience;
+mod campaigns;
 mod chores;
+mod clears;
 mod config;
 mod crypto;
 mod decision;
 mod dispatch;
 mod http;
+mod import;
 mod locks;
 mod message;
 mod model;
@@ -13,13 +20,19 @@ mod panics;
 mod providers;
 mod rate;
 mod reason;
+mod rich;
+mod rules;
+mod sealing;
 mod server;
 mod shutdown;
+mod socket;
 mod store;
 mod story;
 mod telemetry;
+mod templates;
 #[cfg(test)]
 mod testing;
+mod tracking;
 mod transport;
 mod webhooks;
 

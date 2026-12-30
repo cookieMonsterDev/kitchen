@@ -68,7 +68,7 @@ mod tests {
         let first = message.id;
         let new = NewMessage {
             message,
-            waits_for: Some(Reason::ServerBusy),
+            waits_for: Some((crate::model::now(), Reason::ServerBusy)),
         };
         let accepted = store.accept_now(vec![new], Some(key("shop", "1"))).await;
         assert_eq!(accepted.unwrap(), Accepted::Stored);

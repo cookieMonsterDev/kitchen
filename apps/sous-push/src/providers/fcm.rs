@@ -19,8 +19,8 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, Outcome, Prepared, Provider, Scope, TargetKey, Variant, address_of,
-    apns, authority, check_limit, documented,
+    About, Access, Backoff, Outcome, Personal, Prepared, Provider, Scope, TargetKey, Variant,
+    address_of, apns, authority, check_limit, documented,
     json::{push_comma, push_field, push_fields, push_name},
     push_reference, seconds_left, text_with_subtitle, words_of,
 };
@@ -103,9 +103,9 @@ impl Provider for Fcm {
         about: &About<'_>,
         variant: Variant,
     ) -> Result<Prepared, Refusal> {
-        let (body, size) = match variant.platform {
+        let (body, size, insert_at) = match variant.platform {
             Platform::Ios | Platform::Macos => for_apple(content, about),
-            Platform::Android | Platform::Web => for_android(content, about),
+            _ => for_android(content, about),
         };
         check_limit(size, LIMIT)?;
         let json = HeaderValue::from_static("application/json");
@@ -113,6 +113,7 @@ impl Provider for Fcm {
             id: about.id,
             expires_at: about.expires_at,
             body: body.into(),
+            insert_at,
             headers: [(CONTENT_TYPE, json)].into_iter().collect(),
             size,
             limit: LIMIT,
@@ -122,13 +123,14 @@ impl Provider for Fcm {
     fn shared(&self, prepared: &Prepared, now: Millis) -> (HeaderMap, Bytes) {
         let mut body = Vec::with_capacity(prepared.body.len() + 40);
         body.extend_from_slice(START.as_bytes());
-        push_shared(&mut body, prepared, now);
+        push_shared(&mut body, prepared, &Personal::default(), now);
         (prepared.headers.clone(), body.into())
     }
 
     fn request(
         &self,
         prepared: &Prepared,
+        personal: &Personal<'_>,
         device: &Device,
         access: &Access,
         now: Millis,
@@ -143,7 +145,7 @@ impl Provider for Fcm {
             FcmId::Fid => "fid",
         };
         push_field(&mut body, name, id);
-        push_shared(&mut body, prepared, now);
+        push_shared(&mut body, prepared, personal, now);
         let mut headers = prepared.headers.clone();
         headers.insert(AUTHORIZATION, access.authorization.clone());
         Ok(PushRequest {
@@ -214,8 +216,10 @@ impl Provider for Fcm {
 
 /// Appends the shared part, with the seconds that are left. For Apple devices, it has the time when the
 /// message expires.
-fn push_shared(body: &mut Vec<u8>, prepared: &Prepared, now: Millis) {
-    let shared = match prepared.body.strip_prefix(ANDROID_START.as_bytes()) {
+fn push_shared(body: &mut Vec<u8>, prepared: &Prepared, personal: &Personal<'_>, now: Millis) {
+    let is_android = prepared.body.starts_with(ANDROID_START.as_bytes());
+    let personalized = personal.write(&prepared.body, prepared.insert_at, is_android);
+    let shared = match personalized.strip_prefix(ANDROID_START.as_bytes()) {
         Some(shared) => {
             let seconds = seconds_left(prepared.expires_at, now);
             push_name(body, "android");
@@ -223,14 +227,14 @@ fn push_shared(body: &mut Vec<u8>, prepared: &Prepared, now: Millis) {
             push_field(body, "ttl", &format!("{seconds}s"));
             shared
         }
-        None => &prepared.body[START.len()..],
+        None => &personalized[START.len()..],
     };
     push_comma(body);
     body.extend_from_slice(shared);
 }
 
-/// The shared part of a body, and its size as FCM counts it.
-fn for_android(content: &Content, about: &About<'_>) -> (Vec<u8>, usize) {
+/// The shared part of a body, its size as FCM counts it, and the insert offset for personal fields.
+fn for_android(content: &Content, about: &About<'_>) -> (Vec<u8>, usize, usize) {
     let mut size = 0;
     let mut push = |body: &mut Vec<u8>, name: &str, text: &str| {
         push_field(body, name, text);
@@ -267,12 +271,14 @@ fn for_android(content: &Content, about: &About<'_>) -> (Vec<u8>, usize) {
     push_reference(&mut reference, about.id, content.link.as_deref());
     let reference = str::from_utf8(&reference).expect("JSON is text");
     push(&mut body, "sous_push", reference);
+    // Right before `}"` at the end of the escaped JSON string value of `sous_push`.
+    let insert_at = body.len() - 2;
     if let Some(data) = &content.data {
         push_fields(&mut body, data);
         size += size_of_data(data.get());
     }
     body.extend_from_slice(b"}}}");
-    (body, size)
+    (body, size, insert_at)
 }
 
 /// The names and values of an object without the escapes of JSON.
@@ -290,9 +296,9 @@ fn size_of_data(data: &str) -> usize {
     }
 }
 
-/// The shared part of a body, and the size of the payload in it.
-fn for_apple(content: &Content, about: &About<'_>) -> (Vec<u8>, usize) {
-    let payload = apns::payload(content, about);
+/// The shared part of a body, the size of the payload in it, and the insert offset for personal fields.
+fn for_apple(content: &Content, about: &About<'_>) -> (Vec<u8>, usize, usize) {
+    let (payload, payload_insert_at) = apns::payload_with_insert(content, about);
     let mut body = Vec::with_capacity(payload.len() + 160);
     body.extend_from_slice(START.as_bytes());
     push_name(&mut body, "apns");
@@ -308,9 +314,10 @@ fn for_apple(content: &Content, about: &About<'_>) -> (Vec<u8>, usize) {
     push_field(&mut body, "apns-collapse-id", &about.replace_id.text());
     body.push(b'}');
     push_name(&mut body, "payload");
+    let insert_at = body.len() + payload_insert_at;
     body.extend_from_slice(&payload);
     body.extend_from_slice(b"}}}");
-    (body, payload.len())
+    (body, payload.len(), insert_at)
 }
 
 /// The last part of `projects/shop/messages/0:1500415314455276%31bd1c9631bd1c96`.
@@ -443,12 +450,10 @@ mod tests {
     }
 
     fn request(content: &Content, about: &About<'_>, device: &Device, now: Millis) -> PushRequest {
-        let variant = Variant {
-            platform: device.platform,
-        };
+        let variant = Variant::plain(device.platform);
         let prepared = provider().prepare(content, about, variant).unwrap();
         let request = provider()
-            .request(&prepared, device, &access(), now)
+            .request(&prepared, &Personal::default(), device, &access(), now)
             .unwrap();
         assert_previewed(provider(), &prepared, now, &request, &request.body);
         request
@@ -540,7 +545,7 @@ mod tests {
         for platform in [Platform::Android, Platform::Ios] {
             let prepare = |length| {
                 let content = content(json!({ "text": "x".repeat(length) }));
-                provider().prepare(&content, &about(), Variant { platform })
+                provider().prepare(&content, &about(), Variant::plain(platform))
             };
             let largest = 4096 - prepare(0).unwrap().size;
             assert_eq!(prepare(largest).unwrap().size, 4096);
@@ -557,9 +562,7 @@ mod tests {
             "text": "\u{fc}",
             "data": { "a\"": "\n", "b": "" },
         }));
-        let variant = Variant {
-            platform: Platform::Android,
-        };
+        let variant = Variant::plain(Platform::Android);
         let prepared = provider().prepare(&content, &about(), variant).unwrap();
         let expected = [
             ("tag", "CWMFe_vx6q76TlnHhaequQ"),

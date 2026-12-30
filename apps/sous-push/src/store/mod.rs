@@ -22,12 +22,26 @@ mod unclaimed;
 mod unreadable;
 
 // Records, which the API and background work read and change.
+mod activities;
 mod alerts;
+mod audience;
+mod campaigns;
 mod chores;
+mod clears;
+mod confirm;
+mod counters;
 mod devices;
 mod erasure;
 mod events;
+mod fallback;
+mod import;
 mod messages;
+mod segments;
+mod socket;
+mod subscriptions;
+mod templates;
+mod tracking;
+mod users;
 
 #[cfg(test)]
 pub mod testing;

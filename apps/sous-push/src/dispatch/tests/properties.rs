@@ -67,6 +67,7 @@ fn random_devices() -> Vec<Device> {
                     let service = fastrand::u8(0..3);
                     web_push(&format!("https://push-{service}.example/{address}"))
                 }
+                _ => unreachable!("KINDS only lists APNs, FCM and Web Push"),
             };
             let mut device = device(&user.to_string(), &number.to_string(), address);
             if is_one_of(8) {

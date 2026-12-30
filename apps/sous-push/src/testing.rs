@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use crate::{
     message::{
-        Address, Content, Device, Ended, Environment, FcmId, Message, Origin, Recipient, decode_key,
+        Address, Content, Device, Ended, Environment, FcmId, Message, Origin, Positions, Recipient,
+        WebPushEncoding, decode_key,
     },
     model::{Lane, MessageId, Millis, Platform, ProviderKind, Status, Urgency, now},
     reason::Reason,
@@ -47,6 +48,7 @@ pub fn web_push(endpoint: &str) -> Address {
         p256dh: decode_key(Some(WEB_PUSH_KEYS.0)).unwrap(),
         auth: decode_key(Some(WEB_PUSH_KEYS.1)).unwrap(),
         vapid_key: Box::new(decode_key(Some(VAPID_KEY.1)).unwrap()),
+        encoding: WebPushEncoding::Aes128gcm,
     }
 }
 
@@ -57,11 +59,20 @@ pub fn device(user: &str, id: &str, address: Address) -> Device {
         id: id.into(),
         platform: match address.provider() {
             ProviderKind::Apns => Platform::Ios,
-            ProviderKind::Fcm => Platform::Android,
+            ProviderKind::Fcm | ProviderKind::Hms => Platform::Android,
             ProviderKind::WebPush => Platform::Web,
+            ProviderKind::Harmonyos => Platform::Harmonyos,
+            ProviderKind::UbuntuTouch => Platform::UbuntuTouch,
+            ProviderKind::Wns => Platform::Windows,
+            ProviderKind::Socket => Platform::Linux,
         },
         address: Some(address),
         removed: None,
+        language: None,
+        time_zone: None,
+        registered_at: 0,
+        encryption: None,
+        is_confirmed: true,
     }
 }
 
@@ -98,6 +109,9 @@ pub fn message(recipients: impl IntoIterator<Item = Recipient>) -> Message {
         is_partial: false,
         story: Story::default(),
         traceparent: None,
+        campaign: None,
+        options: None,
+        done: Positions::default(),
     }
 }
 

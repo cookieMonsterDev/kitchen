@@ -155,7 +155,7 @@ impl TestApi {
         let message = Arc::new(message);
         let new = NewMessage {
             message: Arc::clone(&message),
-            waits_for: (!is_leased).then_some(Reason::ServerBusy),
+            waits_for: (!is_leased).then_some((crate::model::now(), Reason::ServerBusy)),
         };
         self.node.store.accept_now(vec![new], None).await.unwrap();
         message

@@ -6,7 +6,7 @@ order: 1
 
 Requests and answers are JSON. A body needs `Content-Type: application/json`. An unknown field in a body or a query is an error, so a typing mistake does not go unnoticed. Times are RFC 3339 in UTC. The [glossary](https://github.com/cookieMonsterDev/kitchen/blob/master/apps/sous-push/GLOSSARY.md) explains the words.
 
-`{app}` is the name of a table in [`SOUS_PUSH_APPS`](../configuration/#apps). The IDs of users and devices are yours: any text of 1 to 255 bytes. In a path, percent-encode their special characters, such as `%2F` for `/`. The IDs of messages and of batches of events come from sous-push. They begin with `msg_` and `evt_`.
+`{app}` is the name of a table in [`SOUS_PUSH_APPS`](../configuration/#apps). The IDs of users and devices are yours: any text of 1 to 255 bytes. In a path, percent-encode their special characters, such as `%2F` for `/`. The IDs of messages, campaigns and batches of events come from sous-push. They begin with `msg_`, `cmp_` and `evt_`.
 
 | Endpoint | Permission | Purpose |
 | --- | --- | --- |
@@ -69,7 +69,19 @@ curl https://push.example.com/v1/apps/shop/messages \
 | `to` | Required. Exactly one of the four [forms](#recipients) below |
 | `title` | Optional. The first line |
 | `subtitle` | Optional. A line below the title. Only Apple has one. Elsewhere it becomes a part of the text |
-| `text` | Optional. The text. A message needs a `title`, a `subtitle` or a `text` that is not empty |
+| `text` | Optional. The text. A non-silent message without a `template` needs a `title`, a `subtitle` or a `text` that is not empty |
+| `template` | Optional. Name and variables of a stored [template](#templates) |
+| `image` | Optional. HTTPS URL of an image attachment |
+| `actions` | Optional. Interactive action buttons |
+| `sound` | Optional. Sound name (`default` or a bundled sound) |
+| `badge` | Optional. Numeric app icon badge |
+| `silent` | Optional. `true` for a background/silent update without visible alert text |
+| `group` | Optional. Group key when [grouping](../configuration/#grouping-appgrouping) is enabled |
+| `send_at` | Optional. RFC 3339 UTC timestamp to schedule delivery in the future |
+| `send_at_local` | Optional. Wall-clock local time (`YYYY-MM-DDTHH:MM:SS`) per device time zone |
+| `only_when_needed` | Optional. Delay and skip if the user is active online (`only_when_needed` feature) |
+| `fallback_after` | Optional. Seconds before emitting `message.fallback` if not delivered/opened (`fallback` feature) |
+| `sealed` | Optional. Map of device IDs to backend-encrypted payloads (`encryption` feature) |
 | `data` | Optional. An object with at most 100 texts for your app. The names `aps`, `from`, `message_type`, `gcm` and `sous_push`, and those that begin with `google` or `gcm.`, are reserved |
 | `link` | Optional. A complete URL of at most 2,000 bytes that opens after a click. Required when the app has Web Push without a [`default_link`](../configuration/#web-push) |
 | `category` | Optional. The kind of the message, such as `orders`, 1 to 64 bytes. It must be in the [configuration](../configuration/#categories) if the app lists categories |
@@ -255,8 +267,8 @@ curl https://push.example.com/v1/apps/shop/messages/msg_01a2c2eff7db77008f9e7c62
 
 - `recipients` is the number of users or devices that the message names. `accepted`, `failed` and `stopped` count the deliveries that ended: one for each device, and one for a user without a device. So `accepted` can be larger than `recipients`: a message to one user with three devices has 1 recipient and up to 3 accepted deliveries.
 - `reason` is there when all deliveries that led to the status have the same one.
-- `deliveries` has the first 100 of those that ended or wait. One that is being sent at this moment is missing. `device` and `provider` are `null` for a user without a device, and only `provider` for a device without an address, such as one that was removed.
-- `next_deliveries` is `null`, or the `cursor` for the next page: `GET /v1/apps/{app}/messages/{id}/deliveries?cursor=…&limit=100`. It answers `{ "deliveries": […], "next_cursor": … }`.
+- `deliveries` has the first 100 of those that ended or wait. One that is being sent at this moment is missing. `device` and `provider` are `null` for a user without a device, and only `provider` for a device without an address, such as one that was removed. Each delivery may include `delivered_at`, `opened_at` and `read_at` when known.
+- `next_deliveries` is `null`, or the `cursor` for the next page: `GET /v1/apps/{app}/messages/{id}/deliveries?cursor=…&limit=100`. It answers `{ "deliveries": […], "next_cursor": … }`, with `"tracking": "unknown"` when [tracking](../configuration/#tracking-apptracking) is off.
 - The title, text and data are not in the answer. They are deleted when the message is finished.
 
 | Status | Meaning |
@@ -275,7 +287,7 @@ The last six are final. A delivery is `waiting`, `accepted`, `failed`, `cancelle
 
 ### Stories
 
-The `story` tells what happened, in order. `at` is the time and `step` is one of `queued`, `waiting`, `sent`, `retried`, `accepted`, `failed`, `cancelled`, `expired` and `replaced`. Every wait and every end other than `accepted` has a [`reason`](../reasons/). `until` is when a wait ends, and `try` the number of a repeated try.
+The `story` tells what happened, in order. `at` is the time and `step` is one of `queued`, `waiting`, `sent`, `retried`, `accepted`, `failed`, `cancelled`, `expired`, `replaced`, `delivered`, `opened` and `read`. Every wait and every end other than `accepted` has a [`reason`](../reasons/). `until` is when a wait ends, and `try` the number of a repeated try.
 
 A story has at most 40 entries. When there are more, those in the middle are replaced by one entry `{ "omitted": 12 }`.
 
@@ -354,7 +366,7 @@ Go on until `next_cursor` is `null`. One request looks at a limited number of me
 
 - **`deliveries`** has those of the user, as in [the message](#read-a-message).
 - **`status` and `reason`** are those of the device for which it went best. When one device got the message, `status` is `accepted`, although another one failed.
-- **`certainty`** is `recorded` when the answer is from the records. It is `unknown`, with the reason `records_deleted`, when the ID is from a time whose records are deleted. A younger ID that does not exist gets `404 not_found`.
+- **`certainty`** is `recorded` when the answer is from the records, `derived` when inferred from campaign state, and `unknown` with the reason `records_deleted` when the ID is from a time whose records are deleted. A younger ID that does not exist gets `404 not_found`.
 - **A user that the message does not name** gets the reason `not_a_recipient`, with `status` `null`. An [erased](#erase-a-user) user gets the same answer.
 
 `accepted` is all that sous-push can know. If the user saw nothing after that, look at the settings of the device. [Stories and preview](../../guides/stories-and-preview/) has more examples.
@@ -388,12 +400,13 @@ curl --request PUT https://push.example.com/v1/apps/shop/users/ann/devices/ann-p
 
 | Field | Rule |
 | --- | --- |
-| `platform` | Required. `ios`, `macos`, `android` or `web` |
+| `platform` | Required. `ios`, `macos`, `android`, `web`, `harmonyos`, `kaios`, `ubuntu_touch`, `linux` or `windows` |
 | `address` | Required. Exactly one of the [addresses](#addresses) below |
 | `language` | Optional. A language tag such as `de-CH`, at most 35 bytes |
 | `time_zone` | Optional. An IANA name such as `Europe/Zurich` |
 | `app_version` | Optional. 1 to 64 bytes |
 | `attributes` | Optional. An object with at most 50 texts, numbers and booleans of your own. A name has 1 to 64 characters, a text at most 256 |
+| `encryption` | Optional. Device P-256 public key (`p256dh`, `auth`) for sealed payloads |
 | `replaces` | Optional. The old address of this installation, if the app knows that it changed. The device that has it is removed |
 
 A registration replaces everything that was known of the device. A field that you leave out is empty after that, so send all of them each time. `language`, `time_zone`, `app_version` and `attributes` are stored and [shown](#read-a-user-and-their-devices), and do not change what is sent.
@@ -423,7 +436,12 @@ The answer is `201` for a new device and `200` for a known one:
 | --- | --- |
 | `{ "apns": { "token", "environment" } }` | For `ios` and `macos`. `token` has hexadecimal digits. `environment` is `production` or `sandbox`, and has no default, because a token works only in its own one |
 | `{ "fcm": { "token" } }` or `{ "fcm": { "fid" } }` | A registration token or a Firebase installation ID, at most 4,096 bytes |
-| `{ "web_push": { "endpoint", "keys", "vapid_key" } }` | For `web`. The result of `subscription.toJSON()` in the browser, whose `expirationTime` is allowed too. `vapid_key` is the public key with which the browser subscribed. It is required when the app has [several keys](../configuration/#web-push) |
+| `{ "web_push": { "endpoint", "keys", "vapid_key", "encoding" } }` | For `web`, `kaios` and UnifiedPush. The result of `subscription.toJSON()` in the browser, whose `expirationTime` is allowed too. `vapid_key` is the public key with which the browser subscribed (required with [several keys](../configuration/#web-push)). `encoding` is `aes128gcm` (default) or `aesgcm` |
+| `{ "hms": { "token" } }` | For Huawei HMS on `android` |
+| `{ "harmonyos": { "token" } }` | For Huawei Push Kit on `harmonyos` |
+| `{ "ubuntu_touch": { "token" } }` | For UBports on `ubuntu_touch` |
+| `{ "wns": { "uri" } }` | For Windows Notification Services (`*.notify.windows.com`) on `windows` |
+| `{ "socket": {} }` | For [direct WebSocket delivery](#direct-connection) when `[<app>.direct]` is enabled |
 
 An address of a provider that the app does not have gets `409 feature_off`. An endpoint must have `https` and at most 1,000 bytes, and must not be in a [private network](../configuration/#private-addresses).
 
@@ -585,7 +603,7 @@ Every library for JWT can do the same. `secret` is one of the [`client_secrets`]
 | `iat`, `exp` | Required. When the token was made and when it ends, at most 24 hours later. Minutes are enough |
 | `nbf` | Optional. When it begins to be valid |
 | `device` | Optional. The ID of the only device that the token may register or remove |
-| `can` | Optional. A list that must have `devices`. Without it, the token may register devices |
+| `can` | Optional. A list of scopes from `devices`, `topics`, `preferences`, `read`, `socket`. Without it, the token has `devices` |
 
 The clocks of the two servers may differ by 30 seconds. A token that is not valid gets `401 unauthorized`, with the claim to look at. With `device`, only `PUT` and `DELETE` for this device work, and the rest gets `403 forbidden`.
 
@@ -612,10 +630,12 @@ Decide by `code`; the text of `message` may change. It names the field, but neve
 | `409` | `idempotency_conflict` | The `Idempotency-Key` was used for another request | with another key |
 | `409` | `already_sending` | Nothing could be [cancelled](#cancel-a-message), because it is being sent | no |
 | `409` | `already_finished` | The message is finished, so nothing can be cancelled | no |
+| `409` | `campaign_running` | The campaign is running and cannot be modified in this state | no |
 | `413` | `body_too_large` | The body has more bytes than the endpoint takes | no |
 | `415` | `unsupported_media_type` | The body needs `Content-Type: application/json` | no |
 | `422` | `invalid_request` | A field is missing, unknown or wrong, or the request has more messages for one user than [`messages_per_user_per_minute`](#limits) | no |
 | `422` | `unknown_category` | The app lists its [categories](../configuration/#categories), and this is none of them | no |
+| `422` | `missing_variable` | A required template variable is missing | no |
 | `422` | `too_many_recipients` | More than 1,000 recipients in a message, or 10,000 in a request | in smaller parts |
 | `422` | `payload_too_large` | The message is too large for a provider of the app | no |
 | `429` | `rate_limited` | Too many requests or recipients for this API key or user | after `Retry-After` |
@@ -643,3 +663,55 @@ These limits are [settings of an API key](../configuration/#api-keys), and are o
 
 - **`requests_per_second` and `recipients_per_second`:** after a quiet second, all of that second can come at once. A batch counts all its recipients. A request with more recipients than the limit is accepted too, but then the next one has to wait longer.
 - **`messages_per_user_per_minute`:** after a quiet minute, a user can get all messages of a minute at once. When one user of a request is above the limit, the whole request is refused. A request that has more messages for one user than the limit can never be accepted, so it gets `422 invalid_request` and no `Retry-After`.
+
+## Topics
+
+Manage topic subscriptions from the backend (`PUT`/`DELETE /v1/apps/{app}/topics/{topic}/users/{user}`, `GET /v1/apps/{app}/topics`, `GET /v1/apps/{app}/users/{user}/topics`) or from the app with a client token having the `topics` scope (`PUT`/`DELETE /v1/client/topics/{topic}`, `GET /v1/client/topics`).
+
+## Segments and audiences
+
+Define reusable user/device filter segments (`PUT`/`GET`/`DELETE /v1/apps/{app}/segments/{name}`, `GET /v1/apps/{app}/segments`) and estimate audience size (`POST /v1/apps/{app}/audiences/count`).
+
+## Campaigns
+
+Send, preview, pause, resume, cancel and inspect large-audience campaigns (`POST`/`GET /v1/apps/{app}/campaigns`, `POST /v1/apps/{app}/campaigns/preview`, `GET /v1/apps/{app}/campaigns/{id}`, `POST /v1/apps/{app}/campaigns/{id}/{pause,resume,cancel}`, `GET /v1/apps/{app}/campaigns/{id}/users/{user}`).
+
+## Import devices
+
+Bulk-import devices from another push service (`POST /v1/apps/{app}/devices/import`).
+
+## Preferences
+
+Read and update user category preferences and quiet hours from the backend (`GET`/`PATCH /v1/apps/{app}/users/{user}/preferences`) or from the app with the `preferences` scope (`GET`/`PATCH /v1/client/preferences`).
+
+## Templates
+
+Manage localized message templates (`PUT`/`GET`/`DELETE /v1/apps/{app}/templates/{name}`, `GET /v1/apps/{app}/templates`) when `[<app>.templates]` is configured.
+
+## Live Activities
+
+Register Live Activity tokens and send start, update or end events (`POST /v1/apps/{app}/activities/start`, `PUT`/`DELETE /v1/apps/{app}/activities/{kind}/{name}`, `POST /v1/apps/{app}/activities/{kind}/{name}/{update,end}`, `PUT /v1/client/activities/{kind}/{name}`) when `[<app>.live_activities]` is configured.
+
+## User status
+
+Report user online/offline presence (`POST /v1/apps/{app}/users/{user}/status`) or receive signed `sous-realtime` presence webhooks (`POST /v1/apps/{app}/user-status-events`) when `[<app>.only_when_needed]` is configured.
+
+## Read and clear
+
+Mark messages read and dismiss notifications across a user's devices (`POST /v1/apps/{app}/users/{user}/read`, `POST /v1/client/read`) when `[<app>.clear_everywhere]` is configured.
+
+## Tracking
+
+Record anonymous delivery and open confirmations (`POST /v1/client/track`) with signed tracking tokens when `[<app>.tracking]` is configured. No client token or API key is required.
+
+## Confirm a device
+
+Confirm a UnifiedPush device address (`POST /v1/client/devices/{device}/confirm`) when `[<app>.unified_push]` has `confirm = true`.
+
+## Direct connection
+
+Open a direct WebSocket channel (`GET /v1/client/socket`) with a client token having the `socket` scope when `[<app>.direct]` is configured.
+
+## Huawei receipts
+
+Receive signed HarmonyOS Push Kit delivery receipts (`POST /v1/apps/{app}/huawei-receipts`) when `[<app>.harmonyos.receipts]` is configured.

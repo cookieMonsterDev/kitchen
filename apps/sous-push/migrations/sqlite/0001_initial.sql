@@ -29,6 +29,8 @@ CREATE TABLE devices (
     changed_at          INTEGER NOT NULL,
     removed_at          INTEGER,
     removed_reason      TEXT,
+    -- UnifiedPush: set until the device confirmed its endpoint.
+    confirm_hash        BLOB,
     PRIMARY KEY (app, user_id, device_id)
 ) STRICT, WITHOUT ROWID;
 
@@ -59,13 +61,20 @@ CREATE TABLE open_messages (
     failed              INTEGER NOT NULL DEFAULT 0,
     stopped             INTEGER NOT NULL DEFAULT 0,
     story               TEXT,
-    traceparent         TEXT
+    traceparent         TEXT,
+    -- NULL for a direct message; set for a batch of a campaign.
+    campaign_id         BLOB,
+    -- Of a campaign: the positions in `recipients` that this row does not serve any more.
+    done                TEXT,
+    -- JSON of optional per-message settings. NULL for a plain message.
+    options             TEXT
 ) STRICT, WITHOUT ROWID;
 
 -- In the indexes of what is due, the lease is always NULL. With it, SQLite counts the rows and finds the
 -- first one without reading the table.
 CREATE INDEX open_messages_due ON open_messages (lane, due_at, lease)
     WHERE lease IS NULL AND due_at IS NOT NULL;
+CREATE INDEX open_messages_campaign ON open_messages (campaign_id) WHERE campaign_id IS NOT NULL;
 
 -- One device of an open message that has to be tried later. An empty device is the whole user.
 CREATE TABLE waiting (
@@ -85,6 +94,7 @@ CREATE TABLE waiting (
 
 CREATE INDEX waiting_due ON waiting (lane, due_at, lease) WHERE lease IS NULL;
 CREATE INDEX waiting_replace ON waiting (replace_id, user_id) WHERE replace_id IS NOT NULL;
+CREATE INDEX waiting_offline ON waiting (user_id, device_id) WHERE reason = 'device_offline';
 
 -- Finished messages, without content.
 CREATE TABLE messages (
@@ -120,6 +130,9 @@ CREATE TABLE deliveries (
     -- itself, or ended by a request.
     replace_id          BLOB,
     story               TEXT,
+    delivered_at        INTEGER,
+    opened_at           INTEGER,
+    read_at             INTEGER,
     PRIMARY KEY (message_id, user_id, device_id)
 ) STRICT, WITHOUT ROWID;
 
@@ -182,3 +195,157 @@ CREATE TABLE chores (
     due_at              INTEGER NOT NULL,
     cursor              TEXT
 ) STRICT, WITHOUT ROWID;
+
+-- Topic subscriptions. An empty device is all devices of the user.
+CREATE TABLE subscriptions (
+    app                 TEXT NOT NULL,
+    topic               TEXT NOT NULL,
+    user_id             TEXT NOT NULL,
+    device_id           TEXT NOT NULL,
+    created_at          INTEGER NOT NULL,
+    PRIMARY KEY (app, topic, user_id, device_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX subscriptions_user ON subscriptions (app, user_id);
+
+-- Named audience filters.
+CREATE TABLE segments (
+    app                 TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    filter              TEXT NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    PRIMARY KEY (app, name)
+) STRICT, WITHOUT ROWID;
+
+-- Campaigns for an audience. Content is removed once the campaign has ended.
+CREATE TABLE campaigns (
+    id                  BLOB PRIMARY KEY,
+    app                 TEXT NOT NULL,
+    name                TEXT,
+    audience            TEXT NOT NULL,
+    content             TEXT,
+    category            TEXT,
+    urgency             INTEGER NOT NULL,
+    options             TEXT,
+    replace_id          BLOB,
+    -- Devices a minute for each provider. NULL is no limit.
+    speed               INTEGER,
+    -- Milliseconds from the start of each part.
+    lifetime            INTEGER NOT NULL,
+    status              INTEGER NOT NULL,
+    started_at          INTEGER,
+    finished_at         INTEGER,
+    -- When the next campaign.progress event is due.
+    progress_at         INTEGER,
+    story               TEXT
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX campaigns_app ON campaigns (app, id);
+
+-- One part for each provider and local-time moment of a campaign.
+CREATE TABLE campaign_parts (
+    campaign_id         BLOB NOT NULL,
+    number              INTEGER NOT NULL,
+    provider            INTEGER NOT NULL,
+    -- JSON list of zone names; null in it is "no zone". NULL is every device.
+    zones               TEXT,
+    starts_at           INTEGER NOT NULL,
+    -- Of the next batch: enforces the speed across all nodes.
+    due_at              INTEGER NOT NULL,
+    -- 0 active, 1 paused, 2 done.
+    state               INTEGER NOT NULL,
+    reason              TEXT,
+    cursor_user         TEXT,
+    cursor_device       TEXT,
+    batches             INTEGER NOT NULL DEFAULT 0,
+    scanned             INTEGER NOT NULL DEFAULT 0,
+    devices             INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (campaign_id, number)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX campaign_parts_due ON campaign_parts (due_at) WHERE state = 0;
+
+CREATE TABLE campaign_counts (
+    campaign_id         BLOB NOT NULL,
+    status              INTEGER NOT NULL,
+    reason              TEXT NOT NULL,
+    count               INTEGER NOT NULL,
+    PRIMARY KEY (campaign_id, status, reason)
+) STRICT, WITHOUT ROWID;
+
+-- One bit for each position of a batch, stored only when a report arrives.
+CREATE TABLE campaign_tracking (
+    campaign_id         BLOB NOT NULL,
+    part                INTEGER NOT NULL,
+    batch               INTEGER NOT NULL,
+    delivered           BLOB,
+    opened              BLOB,
+    PRIMARY KEY (campaign_id, part, batch)
+) STRICT, WITHOUT ROWID;
+
+-- Only users with preferences, online status or pending clears.
+CREATE TABLE users (
+    app                 TEXT NOT NULL,
+    user_id             TEXT NOT NULL,
+    preferences         TEXT,
+    online              INTEGER,
+    status_at           INTEGER,
+    online_until        INTEGER,
+    clears              TEXT,
+    PRIMARY KEY (app, user_id)
+) STRICT, WITHOUT ROWID;
+
+-- Frequency limit and grouping windows.
+CREATE TABLE user_counters (
+    app                 TEXT NOT NULL,
+    user_id             TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    window_start        INTEGER NOT NULL,
+    count               INTEGER NOT NULL,
+    last_source         BLOB,
+    PRIMARY KEY (app, user_id, name)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE templates (
+    app                 TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    version             INTEGER NOT NULL,
+    languages           TEXT NOT NULL,
+    updated_at          INTEGER NOT NULL,
+    PRIMARY KEY (app, name)
+) STRICT, WITHOUT ROWID;
+
+-- Tokens of Live Activities. The token to start one has an empty name.
+CREATE TABLE activities (
+    app                 TEXT NOT NULL,
+    user_id             TEXT NOT NULL,
+    device_id           TEXT NOT NULL,
+    kind                TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    token               TEXT NOT NULL,
+    expires_at          INTEGER NOT NULL,
+    PRIMARY KEY (app, user_id, device_id, kind, name)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX activities_name ON activities (app, name) WHERE name <> '';
+
+CREATE TABLE activity_channels (
+    app                 TEXT NOT NULL,
+    name                TEXT NOT NULL,
+    environment         INTEGER NOT NULL,
+    channel_id          TEXT NOT NULL,
+    stores              INTEGER NOT NULL,
+    created_at          INTEGER NOT NULL,
+    PRIMARY KEY (app, name, environment)
+) STRICT, WITHOUT ROWID;
+
+-- Which node currently holds a direct WebSocket connection for a device.
+CREATE TABLE socket_connections (
+    app                 TEXT NOT NULL,
+    user_id             TEXT NOT NULL,
+    device_id           TEXT NOT NULL,
+    node                INTEGER NOT NULL,
+    PRIMARY KEY (app, user_id, device_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX socket_connections_node ON socket_connections (node);

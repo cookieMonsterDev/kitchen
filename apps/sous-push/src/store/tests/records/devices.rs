@@ -26,6 +26,7 @@ pub(super) fn registration(user: &str, id: &str, address: Address) -> Registrati
         app_version: Some("4.10.1".into()),
         version_number: Some(4_010_001),
         attributes: Some(serde_json::from_str(r#"{"plan":"pro","age":30}"#).unwrap()),
+        encryption: None,
         replaces: None,
     }
 }
@@ -96,7 +97,10 @@ async fn a_device_keeps_all_that_it_registers() {
 
     let devices = setup.store.devices(&app, odd).await.unwrap();
     let providers: Vec<_> = devices.iter().map(|device| device.provider).collect();
-    assert_eq!(providers, ProviderKind::ALL);
+    assert_eq!(
+        providers,
+        [ProviderKind::Apns, ProviderKind::Fcm, ProviderKind::WebPush]
+    );
     let first = &devices[0];
     assert_eq!((&*first.user, &*first.id), (odd, "d0"));
     assert_eq!(first.platform, Platform::Ios);

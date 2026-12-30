@@ -39,8 +39,10 @@ use crate::{
 };
 
 pub use handoff::{EventReceiver, EventSender, handoff};
+#[allow(unused_imports)]
 pub use payload::{
-    AlertEvent, DelayedEvent, Event, EventBuilder, EventFilter, EventKind, MessageEnded,
+    AlertEvent, CampaignEventCounts, CampaignProgressEvent, CampaignStateEvent, DelayedEvent,
+    Event, EventBuilder, EventFilter, EventKind, FallbackEvent, MessageEnded, OpenedEvent,
     RemovedEvent, batches,
 };
 

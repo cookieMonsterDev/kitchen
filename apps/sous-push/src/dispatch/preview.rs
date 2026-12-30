@@ -50,6 +50,8 @@ pub struct PreviewCounts {
     pub wait: u32,
     pub fail: u32,
     pub expire: u32,
+    pub skip: u32,
+    pub replace: u32,
     pub reasons: BTreeMap<Reason, u32>,
 }
 
@@ -97,6 +99,8 @@ impl Preview {
             Verdict::End { end, reason } => match end {
                 End::Failed => (&mut counts.fail, Some(reason)),
                 End::Expired => (&mut counts.expire, Some(reason)),
+                End::Skipped => (&mut counts.skip, Some(reason)),
+                End::Replaced => (&mut counts.replace, Some(reason)),
             },
         };
         *count += 1;

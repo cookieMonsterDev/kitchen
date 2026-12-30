@@ -100,14 +100,42 @@ impl FromStr for ErasurePass {
 }
 
 /// `$1`: `[[app, user_id], ...]`
-pub(super) const ERASE_DEVICES: Sql = Sql {
-    sqlite: "
-        DELETE FROM devices WHERE (app, user_id) IN (
-            SELECT value->>0, value->>1 FROM jsonb_each($1))",
-    postgres: "
-        DELETE FROM devices USING jsonb_array_elements($1::jsonb) r(v)
-        WHERE app = ANY(ARRAY[r.v->>0]) AND user_id = r.v->>1",
-};
+macro_rules! erase_user_table {
+    ($table:literal) => {
+        Sql {
+            sqlite: concat!(
+                "
+        DELETE FROM ",
+                $table,
+                " WHERE (app, user_id) IN (
+            SELECT value->>0, value->>1 FROM jsonb_each($1))"
+            ),
+            postgres: concat!(
+                "
+        DELETE FROM ",
+                $table,
+                " USING jsonb_array_elements($1::jsonb) r(v)
+        WHERE app = ANY(ARRAY[r.v->>0]) AND user_id = r.v->>1"
+            ),
+        }
+    };
+}
+
+pub(super) const ERASE_DEVICES: Sql = erase_user_table!("devices");
+pub(super) const ERASE_SUBSCRIPTIONS: Sql = erase_user_table!("subscriptions");
+pub(super) const ERASE_USERS: Sql = erase_user_table!("users");
+pub(super) const ERASE_USER_COUNTERS: Sql = erase_user_table!("user_counters");
+pub(super) const ERASE_ACTIVITIES: Sql = erase_user_table!("activities");
+pub(super) const ERASE_SOCKET_CONNECTIONS: Sql = erase_user_table!("socket_connections");
+
+const ERASE_USER_TABLES: &[Sql] = &[
+    ERASE_DEVICES,
+    ERASE_SUBSCRIPTIONS,
+    ERASE_USERS,
+    ERASE_USER_COUNTERS,
+    ERASE_ACTIVITIES,
+    ERASE_SOCKET_CONNECTIONS,
+];
 
 /// `$1` and `$2`: app and user, `$3`: now.
 const REQUEST: &str = "
@@ -245,6 +273,25 @@ const END_ERASURES: &str =
             AND EXISTS (SELECT 1 FROM chores WHERE name = 'erase' AND lease = $3)
         RETURNING app, user_id";
 
+#[cfg(test)]
+pub(super) const PLANS: &[(super::sql::PlanKind, Sql)] = &[
+    (super::sql::PlanKind::Batch, ERASE_DEVICES),
+    (super::sql::PlanKind::Batch, ERASE_SUBSCRIPTIONS),
+    (super::sql::PlanKind::Batch, ERASE_USERS),
+    (super::sql::PlanKind::Batch, ERASE_USER_COUNTERS),
+    (super::sql::PlanKind::Batch, ERASE_ACTIVITIES),
+    (super::sql::PlanKind::Batch, ERASE_SOCKET_CONNECTIONS),
+    (super::sql::PlanKind::Batch, ERASE_DELIVERIES),
+    (super::sql::PlanKind::Batch, END_WAITING),
+    (super::sql::PlanKind::Batch, FIND_WAITING),
+    (super::sql::PlanKind::Batch, FIND_ENDED),
+    (super::sql::PlanKind::Reader, FIND_PAGE_END),
+    (super::sql::PlanKind::Reader, FIND_RECIPIENTS),
+    (super::sql::PlanKind::Reader, FIND_DELIVERIES),
+    (super::sql::PlanKind::Reader, FIND_EVENT_BATCHES),
+    (super::sql::PlanKind::Reader, FIND_ERASED),
+];
+
 /// Users to take out of one open message.
 struct Shrink {
     stopping: Stopping,
@@ -364,11 +411,11 @@ fn forget_users(event: &mut Value, is_erased: impl Fn(&str, &str) -> bool) -> bo
 }
 
 impl Store {
-    /// Deletes the devices of a user, and asks for the pass that removes the user from messages,
-    /// deliveries and events.
+    /// Deletes the devices and per-user records of a user, and asks for the pass that removes the user
+    /// from messages, deliveries and events.
     pub async fn erase(&self, app: &AppName, user: &str) -> Result<(), StoreError> {
         let input = (app.clone(), Box::<str>::from(user), now());
-        let erase_devices = self.text(ERASE_DEVICES);
+        let engine = self.engine;
         let erase = self.change_devices(input, move |(app, user, now), connection| {
             Box::pin(async move {
                 // In the order of `begin_erasures` and `end_erasures`, or both could wait for each
@@ -381,8 +428,13 @@ impl Store {
                     .bind(*now)
                     .execute(&mut *connection)
                     .await?;
-                let erase = sqlx::query(erase_devices).bind(to_json(&[(app, user)]));
-                erase.execute(connection).await?;
+                let target = to_json(&[(app, user)]);
+                for statement in ERASE_USER_TABLES {
+                    sqlx::query(statement.text(engine))
+                        .bind(&target)
+                        .execute(&mut *connection)
+                        .await?;
+                }
                 Ok(())
             })
         });
@@ -670,8 +722,13 @@ impl Store {
                         users.push((row.try_get(0)?, row.try_get(1)?));
                     }
                     // Those that were registered since the request, or nothing would ever delete them.
-                    let erase = sqlx::query(ERASE_DEVICES.text(engine)).bind(to_json(&users));
-                    erase.execute(&mut *connection).await?;
+                    let targets = to_json(&users);
+                    for statement in ERASE_USER_TABLES {
+                        sqlx::query(statement.text(engine))
+                            .bind(&targets)
+                            .execute(&mut *connection)
+                            .await?;
+                    }
                     let erased = users.iter();
                     let erased =
                         erased.filter_map(|(app, user)| events.user_erased(app, user, *now));

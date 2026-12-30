@@ -68,6 +68,14 @@ pub(super) const ALERTS: Sql = Sql::same(
         WHERE app = $1 ORDER BY provider, scope, reason",
 );
 
+#[cfg(test)]
+pub(super) const PLANS: &[(super::sql::PlanKind, Sql)] = &[
+    (super::sql::PlanKind::Batch, BEGIN_ALERT),
+    (super::sql::PlanKind::Batch, END_ALERT),
+    (super::sql::PlanKind::Reader, ALERTS),
+    (super::sql::PlanKind::SmallTable, END_SILENT_ALERTS),
+];
+
 fn read_record(row: &AnyRow) -> sqlx::Result<AlertRecord> {
     let reason: &str = row.try_get(3)?;
     Ok(AlertRecord {

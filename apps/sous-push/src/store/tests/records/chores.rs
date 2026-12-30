@@ -174,23 +174,25 @@ async fn event_batches_go_when_nobody_wants_them_any_more() {
     let mut setup = Setup::new().await;
     let before = now() - DAY;
     let batches = [
-        // Age in days, due, leased.
-        (5, false, false, true),
-        (5, true, false, true),
-        (5, true, true, false),
-        (2, false, false, true),
-        (2, true, false, false),
-        (0, false, false, false),
+        // Age in days, due offset in days (None = failed), leased, goes.
+        (5, None, false, true),
+        (5, Some(-5), false, true),
+        (5, Some(1), false, false),
+        (5, Some(-5), true, false),
+        (2, None, false, true),
+        (2, Some(-2), false, false),
+        (0, None, false, false),
     ];
     let mut expected = Vec::new();
-    for (i, (days, is_due, is_leased, goes)) in batches.into_iter().enumerate() {
+    for (i, (days, due_offset, is_leased, goes)) in batches.into_iter().enumerate() {
         let mut id = EventBatchId::first_at(now() - days * DAY - HOUR).0;
         id[15] = i as u8;
         let insert = "INSERT INTO event_batches (id, webhook, lane, lease, due_at, event_count, body) \
                       VALUES ($1, 'main', 1, $2, $3, $4, '{}')";
         let insert = sqlx::query(insert).bind(id.to_vec());
         let insert = insert.bind(is_leased.then_some(1_i64));
-        let insert = insert.bind(is_due.then(now)).bind(i as i64);
+        let due_at = due_offset.map(|offset| now() + offset * DAY - HOUR);
+        let insert = insert.bind(due_at).bind(i as i64);
         insert.execute(&mut setup.connection).await.unwrap();
         if !goes {
             expected.push(i as i64);

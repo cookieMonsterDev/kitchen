@@ -14,7 +14,7 @@ use super::{
     Queue, Store, StoreError, engine::Engine, events::insert_events, row, rows::to_json, sql::Sql,
 };
 use crate::{
-    message::{Address, Device, address_hash},
+    message::{Address, Device, Keys, address_hash},
     model::{AppName, Digest, Hex, Millis, Platform, ProviderKind, now},
     reason::{Reason, StoredReason},
     webhooks::{EventBuilder, RemovedEvent, batches},
@@ -39,6 +39,8 @@ pub struct Registration {
     /// `app_version` as a number that sorts like it.
     pub version_number: Option<i64>,
     pub attributes: Option<Box<RawValue>>,
+    /// Optional end-to-end encryption keys registered for this device.
+    pub encryption: Option<Box<Keys>>,
     /// The old address of the same phone, which another device may still have. Its provider is not
     /// known.
     pub replaces: Option<Box<str>>,
@@ -273,6 +275,18 @@ macro_rules! device_records {
 pub(super) const DEVICES: Sql = device_records!(" ORDER BY device_id");
 pub(super) const DEVICE: Sql = device_records!(" AND device_id = $3");
 
+#[cfg(test)]
+pub(super) const PLANS: &[(super::sql::PlanKind, Sql)] = &[
+    (super::sql::PlanKind::Batch, FORGET_ADDRESSES),
+    (super::sql::PlanKind::Batch, REGISTER),
+    (super::sql::PlanKind::Batch, FIND_EXCESS),
+    (super::sql::PlanKind::Batch, REMOVE_ONE),
+    (super::sql::PlanKind::Batch, REMOVE),
+    (super::sql::PlanKind::Batch, FIND_ADDRESSES),
+    (super::sql::PlanKind::Reader, DEVICES),
+    (super::sql::PlanKind::Reader, DEVICE),
+];
+
 /// App, user and device.
 type DeviceKey = (AppName, Box<str>, Box<str>);
 
@@ -360,7 +374,8 @@ impl<'a> NewRow<'a> {
     fn new(registration: &'a Registration, hash: Digest, lost: Option<Reason>) -> Self {
         let address = lost.is_none().then_some(&registration.address);
         let details = address.map(|address| {
-            RawValue::from_string(address.details()).expect("the details of an address are JSON")
+            let text = address.details_with_encryption(registration.encryption.as_deref());
+            RawValue::from_string(text).expect("the details of an address are JSON")
         });
         Self(
             &registration.app,
@@ -617,17 +632,19 @@ impl Gone {
 /// Reads a row of [`FIND_ADDRESSES`], with the address apart.
 fn read_device(row: &AnyRow) -> sqlx::Result<(Device, Address)> {
     let details: Option<&str> = row.try_get(6)?;
-    let address = Address::read(
-        row::number(row, 4)?,
-        row.try_get(5)?,
-        details.unwrap_or("{}"),
-    );
+    let details = details.unwrap_or("{}");
+    let address = Address::read(row::number(row, 4)?, row.try_get(5)?, details);
     let device = Device {
         user: row::text(row, 1)?,
         id: row::text(row, 2)?,
         platform: row::number(row, 3)?,
         address: None,
         removed: None,
+        language: None,
+        time_zone: None,
+        registered_at: 0,
+        encryption: Address::read_encryption(details),
+        is_confirmed: true,
     };
     Ok((device, address.map_err(row::wrong(6))?))
 }

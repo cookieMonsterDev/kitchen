@@ -16,8 +16,8 @@ use crate::{
     config::{Apps, WebhookConfig},
     message::{Counts, Ended},
     model::{
-        AppName, EventBatchId, Lane, MessageId, Millis, Platform, ProviderKind, Status, Unknown,
-        timestamp,
+        AppName, CampaignId, EventBatchId, Lane, MessageId, Millis, Platform, ProviderKind, Status,
+        Unknown, timestamp,
     },
     reason::Reason,
 };
@@ -59,10 +59,18 @@ events! {
     MessageCancelled "message.cancelled",
     MessageReplaced "message.replaced",
     MessageDelayed "message.delayed",
+    MessageFallback "message.fallback",
+    MessageOpened "message.opened",
     DeviceRemoved "device.removed",
     ProviderAlert "provider.alert",
     ProviderRecovered "provider.recovered",
     UserErased "user.erased",
+    CampaignStarted "campaign.started",
+    CampaignPaused "campaign.paused",
+    CampaignResumed "campaign.resumed",
+    CampaignFinished "campaign.finished",
+    CampaignCancelled "campaign.cancelled",
+    CampaignProgress "campaign.progress",
 }
 
 impl EventKind {
@@ -81,7 +89,7 @@ impl EventKind {
 
     /// Whether a webhook gets it only when its `events` name it, because there are as many as messages.
     fn is_off_by_default(self) -> bool {
-        self == Self::MessageAccepted
+        matches!(self, Self::MessageAccepted | Self::MessageOpened)
     }
 }
 
@@ -191,6 +199,56 @@ pub struct AlertEvent<'a> {
     pub at: Millis,
 }
 
+/// Counts reported in campaign webhook events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CampaignEventCounts {
+    pub scanned: u64,
+    pub devices: u64,
+    pub accepted: u64,
+    pub failed: u64,
+    pub stopped: u64,
+}
+
+/// A lifecycle change of a campaign (`started`, `paused`, `resumed`, `finished`, `cancelled`).
+pub struct CampaignStateEvent<'a> {
+    pub kind: EventKind,
+    pub app: &'a str,
+    pub id: CampaignId,
+    pub name: Option<&'a str>,
+    pub reason: Option<Reason>,
+    pub counts: CampaignEventCounts,
+    pub reasons: &'a BTreeMap<Reason, u64>,
+    pub at: Millis,
+}
+
+/// Periodic progress update of a running campaign.
+pub struct CampaignProgressEvent<'a> {
+    pub app: &'a str,
+    pub id: CampaignId,
+    pub name: Option<&'a str>,
+    pub counts: CampaignEventCounts,
+    pub per_minute: u64,
+    pub at: Millis,
+}
+
+/// Fired when a message with `fallback_after` was not opened in time or could not reach the user.
+pub struct FallbackEvent<'a> {
+    pub app: &'a str,
+    pub id: MessageId,
+    pub user: &'a str,
+    pub reason: Reason,
+    pub at: Millis,
+}
+
+/// Fired when a user opens a tracked message (off by default unless named in `events`).
+pub struct OpenedEvent<'a> {
+    pub app: &'a str,
+    pub id: MessageId,
+    pub user: &'a str,
+    pub device: &'a str,
+    pub at: Millis,
+}
+
 /// Builds events for the webhooks that want them. For the others, nothing is done.
 #[derive(Clone, Default)]
 pub struct EventBuilder(Arc<HashMap<AppName, (Arc<str>, EventFilter)>>);
@@ -286,6 +344,70 @@ impl EventBuilder {
     pub fn user_erased(&self, app: &str, user: &str, at: Millis) -> Option<Event> {
         let kind = EventKind::UserErased;
         self.build(app, kind, Lane::Direct, at, || ErasedData { app, user })
+    }
+
+    pub fn campaign_state(&self, event: &CampaignStateEvent<'_>) -> Option<Event> {
+        self.build(event.app, event.kind, Lane::Campaign, event.at, || {
+            let reasons = event
+                .reasons
+                .iter()
+                .map(|(reason, count)| (reason.code(), *count))
+                .collect();
+            CampaignStateData {
+                app: event.app,
+                id: event.id,
+                name: event.name,
+                reason: event.reason.map(Reason::code),
+                counts: event.counts,
+                reasons,
+            }
+        })
+    }
+
+    pub fn campaign_progress(&self, event: &CampaignProgressEvent<'_>) -> Option<Event> {
+        self.build(
+            event.app,
+            EventKind::CampaignProgress,
+            Lane::Campaign,
+            event.at,
+            || CampaignProgressData {
+                app: event.app,
+                id: event.id,
+                name: event.name,
+                counts: event.counts,
+                per_minute: event.per_minute,
+            },
+        )
+    }
+
+    pub fn message_fallback(&self, event: &FallbackEvent<'_>) -> Option<Event> {
+        self.build(
+            event.app,
+            EventKind::MessageFallback,
+            Lane::Direct,
+            event.at,
+            || FallbackData {
+                app: event.app,
+                id: event.id,
+                user: event.user,
+                reason: event.reason.code(),
+            },
+        )
+    }
+
+    pub fn message_opened(&self, event: &OpenedEvent<'_>) -> Option<Event> {
+        self.build(
+            event.app,
+            EventKind::MessageOpened,
+            Lane::Direct,
+            event.at,
+            || OpenedData {
+                app: event.app,
+                id: event.id,
+                user: event.user,
+                device: event.device,
+            },
+        )
     }
 
     fn build<T: Serialize>(
@@ -441,6 +563,46 @@ struct AlertData<'a> {
 struct ErasedData<'a> {
     app: &'a str,
     user: &'a str,
+}
+
+#[derive(Serialize)]
+struct CampaignStateData<'a> {
+    app: &'a str,
+    id: CampaignId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    #[serde(flatten)]
+    counts: CampaignEventCounts,
+    reasons: BTreeMap<&'static str, u64>,
+}
+
+#[derive(Serialize)]
+struct CampaignProgressData<'a> {
+    app: &'a str,
+    id: CampaignId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<&'a str>,
+    #[serde(flatten)]
+    counts: CampaignEventCounts,
+    per_minute: u64,
+}
+
+#[derive(Serialize)]
+struct FallbackData<'a> {
+    app: &'a str,
+    id: MessageId,
+    user: &'a str,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct OpenedData<'a> {
+    app: &'a str,
+    id: MessageId,
+    user: &'a str,
+    device: &'a str,
 }
 
 #[cfg(test)]

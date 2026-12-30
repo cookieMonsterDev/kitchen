@@ -113,7 +113,9 @@ impl Chores {
         let before = now - millis(self.retention);
         let mut place = Some(Default::default());
         let mut rows = 0;
-        while let Some(current) = place.filter(|_| !self.stop.is_cancelled()) {
+        while !self.stop.is_cancelled()
+            && let Some(current) = place.take()
+        {
             let start = Instant::now();
             let step = self.store.prune(before, current).await?;
             rows += step.rows;

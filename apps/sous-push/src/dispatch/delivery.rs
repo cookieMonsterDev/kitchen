@@ -70,7 +70,7 @@ pub fn facts_of(message: &Message, is_app_known: bool) -> MessageFacts {
     MessageFacts {
         is_app_known,
         lane: message.lane,
-        due_at: message.id.created_at(),
+        due_at: message.due_at(),
         expires_at: message.expires_at,
         was_tried: false,
     }

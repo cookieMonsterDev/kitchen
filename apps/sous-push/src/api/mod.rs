@@ -1,25 +1,39 @@
 //! The HTTP API. The API reference in sous-docs describes it for callers.
 
+mod activities;
 mod admission;
+mod campaigns;
 mod client_tokens;
+mod confirm;
 mod cors;
 mod device_request;
 mod devices;
-mod error;
+pub mod error;
 mod events;
 mod health;
 mod id;
+mod import;
 mod lists;
 mod message_request;
 mod messages;
 mod node;
+mod preferences;
 mod preview;
 mod providers;
+mod read;
+mod receipts;
 mod refusable_body;
 mod request;
 mod room;
+mod segments;
+mod socket;
+mod status;
+mod templates;
 #[cfg(test)]
 mod testing;
+mod times;
+mod topics;
+mod track;
 mod user_limits;
 mod users;
 mod why;
@@ -46,6 +60,14 @@ pub use room::Room;
 
 const CLIENT_DEVICES: &str = "/v1/client/devices";
 const CLIENT_DEVICE: &str = "/v1/client/devices/{device}";
+const CLIENT_DEVICE_CONFIRM: &str = "/v1/client/devices/{device}/confirm";
+const CLIENT_ACTIVITY_START_TOKEN: &str =
+    "/v1/client/devices/{device}/activity-start-tokens/{kind}";
+const CLIENT_ACTIVITY: &str = "/v1/client/devices/{device}/activities/{name}";
+const CLIENT_TOPICS: &str = "/v1/client/topics/{topic}";
+const CLIENT_PREFERENCES: &str = "/v1/client/preferences";
+const CLIENT_READ: &str = "/v1/client/read";
+const CLIENT_TRACK: &str = "/v1/client/track";
 
 pub struct ApiConfig {
     pub node: Node,
@@ -100,9 +122,10 @@ pub fn router(config: ApiConfig) -> Router {
         .nest("/v1/apps/{app}", app_routes())
         .route("/v1/event-batches", get(events::list))
         .route("/v1/event-batches/{id}/redeliver", post(events::redeliver))
-        // Covers only the routes above: probes must work without a key and under load.
+        // Covers only the routes above: probes and custom-signed/tokenless routes sit outside it.
         .route_layer(from_fn_with_state(Arc::clone(&api), admit))
         .merge(client_routes().route_layer(from_fn_with_state(Arc::clone(&api), admit_client)))
+        .merge(public_routes())
         .merge(preflight_routes());
     let health = Router::new()
         .route("/health/live", get(health::live))
@@ -133,6 +156,15 @@ fn app_routes() -> Router<Arc<Api>> {
             get(devices::read).put(devices::put).delete(devices::delete),
         )
         .route("/providers", get(providers::list))
+        .merge(topics::routes())
+        .merge(segments::routes())
+        .merge(campaigns::routes())
+        .merge(import::routes())
+        .merge(preferences::routes())
+        .merge(templates::routes())
+        .merge(activities::routes())
+        .merge(status::routes())
+        .merge(read::routes())
 }
 
 /// What an app may do itself, with the token of its user.
@@ -143,6 +175,21 @@ fn client_routes() -> Router<Arc<Api>> {
             CLIENT_DEVICE,
             put(devices::put_own).delete(devices::delete_own),
         )
+        .merge(topics::client_routes())
+        .merge(preferences::client_routes())
+        .merge(activities::client_routes())
+        .merge(read::client_routes())
+        .merge(confirm::client_routes())
+        .merge(socket::client_routes())
+}
+
+/// Endpoints authenticated by tracking tokens or external provider signatures, mounted outside API
+/// key and client-token middleware.
+fn public_routes() -> Router<Arc<Api>> {
+    Router::new()
+        .merge(track::public_routes())
+        .merge(status::public_routes())
+        .merge(receipts::public_routes())
 }
 
 /// The questions of browsers before these requests, which have no token.
@@ -150,6 +197,13 @@ fn preflight_routes() -> Router<Arc<Api>> {
     Router::new()
         .route(CLIENT_DEVICES, options(cors::preflight))
         .route(CLIENT_DEVICE, options(cors::preflight))
+        .route(CLIENT_DEVICE_CONFIRM, options(cors::preflight))
+        .route(CLIENT_ACTIVITY_START_TOKEN, options(cors::preflight))
+        .route(CLIENT_ACTIVITY, options(cors::preflight))
+        .route(CLIENT_TOPICS, options(cors::preflight))
+        .route(CLIENT_PREFERENCES, options(cors::preflight))
+        .route(CLIENT_READ, options(cors::preflight))
+        .route(CLIENT_TRACK, options(cors::preflight))
 }
 
 #[cfg(test)]

@@ -279,6 +279,7 @@ impl Tables {
             text,
             data,
             link,
+            extras,
         } = &message.content;
         Message {
             id,
@@ -295,7 +296,11 @@ impl Tables {
                 text: text.clone(),
                 data: data.clone(),
                 link: link.clone(),
+                extras: extras.clone(),
             },
+            campaign: message.campaign,
+            options: message.options.clone(),
+            done: message.done.clone(),
             is_partial: self
                 .deliveries
                 .keys()
@@ -589,6 +594,7 @@ impl Records for FakeRecords {
                 messages: first_message(Lane::Direct),
                 urgent_waiting: first_waiting(Lane::Urgent),
                 waiting: first_waiting(Lane::Direct),
+                campaigns: None,
                 chores: None,
                 lease_until: None,
             }
