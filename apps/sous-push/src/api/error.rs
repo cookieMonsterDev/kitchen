@@ -112,6 +112,11 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, "already_finished", message)
     }
 
+    pub fn channel_exists() -> Self {
+        let message = "an activity channel with this name already exists in this environment";
+        Self::new(StatusCode::CONFLICT, "channel_exists", message)
+    }
+
     pub fn missing_variable(message: impl Into<Message>) -> Self {
         let status = StatusCode::UNPROCESSABLE_ENTITY;
         Self::new(status, "missing_variable", message)

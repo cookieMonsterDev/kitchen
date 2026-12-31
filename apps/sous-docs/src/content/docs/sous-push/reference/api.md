@@ -897,7 +897,26 @@ Available when `[<app>.templates]` is configured; otherwise every endpoint below
 
 ## Live Activities
 
-Register Live Activity tokens and send start, update or end events (`POST /v1/apps/{app}/activities/start`, `PUT`/`DELETE /v1/apps/{app}/activities/{kind}/{name}`, `POST /v1/apps/{app}/activities/{kind}/{name}/{update,end}`, `PUT /v1/client/activities/{kind}/{name}`) when `[<app>.live_activities]` is configured.
+Available when `[<app>.live_activities]` is configured; otherwise every endpoint below answers `409 feature_off` naming `apps.<app>.live_activities`. See the [Live Activities guide](../../guides/live-activities/).
+
+| Method and path | Auth / permission | Body and answer |
+| --- | --- | --- |
+| `PUT /v1/client/devices/{device}/activity-start-tokens/{kind}` | client token (`devices`) | `{ "token": "<hex>" }`. Stores or replaces the push-to-start token (iOS 17.2+). Answers `204`. |
+| `PUT /v1/client/devices/{device}/activities/{name}` | client token (`devices`) | `{ "kind": "<attributes-type>", "token": "<hex>" }`. Stores or replaces the per-activity update token (12 h TTL). Answers `204`. |
+| `DELETE /v1/client/devices/{device}/activities/{name}` | client token (`devices`) | Deletes the device's update token for `{name}`. Answers `204`. |
+| `POST /v1/apps/{app}/activities` | `messages:send` | `{ "to", "kind", "name", "attributes", "state", "alert"?, "channel"?, "environment"?, "stale_at"?, "urgency"?, "expires_in"? }`. Starts a Live Activity; `channel` sets `aps.input-push-channel` (iOS 18+). Supports `Idempotency-Key`. Answers `202 { "id" }` (`200` on repeat). |
+| `POST /v1/apps/{app}/activities/preview` | `messages:send` | Same body as `POST /activities`. Answers `200` preview without sending. |
+| `POST /v1/apps/{app}/activities/{name}/updates` | `messages:send` | `{ "state", "alert"?, "stale_at"?, "urgency"?, "expires_in"?, "environment"?, "to"? }`. Targets the broadcast channel if `{name}` is a channel, otherwise up to 1,000 registered devices (`422 too_many_recipients` above 1,000). Supports `Idempotency-Key`. Answers `202 { "id" }`. |
+| `POST /v1/apps/{app}/activities/{name}/updates/preview` | `messages:send` | Same body as `/updates`. Answers `200` preview without sending. |
+| `POST /v1/apps/{app}/activities/{name}/end` | `messages:send` | Same as `/updates`, plus optional `"dismiss_at"` (RFC 3339). Supports `Idempotency-Key`. Answers `202 { "id" }`. |
+| `POST /v1/apps/{app}/activities/{name}/end/preview` | `messages:send` | Same body as `/end`. Answers `200` preview without sending. |
+| `GET /v1/apps/{app}/activity-channels` | `content:read` | Answers `200 { "channels": [{ "name", "environment", "channel_id", "stores", "created_at" }] }`. |
+| `POST /v1/apps/{app}/activity-channels` | `content:write` | `{ "name", "stores": 0 \| 1, "environment"?: "production" \| "sandbox" }`. Creates a channel at Apple. Answers `201` with the channel object, or `409 channel_exists`. |
+| `DELETE /v1/apps/{app}/activity-channels/{name}` | `content:write` | Optional `?environment=production\|sandbox`. Deletes the channel at Apple and in sous-push. Answers `204` or `404 not_found`. |
+
+- Device Live Activity payloads have a 4,096-byte limit; broadcast channel payloads have a 5,120-byte limit. Broadcast channels with `stores: 0` always send `apns-expiration: 0`.
+- When APNs answers `410` for a Live Activity token, sous-push deletes only that row in `activities` and never removes the device.
+- Live Activities cannot be encrypted; when `encryption.required = true`, deliveries are skipped with `not_supported`.
 
 ## User status
 

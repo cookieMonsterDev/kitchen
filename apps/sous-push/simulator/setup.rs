@@ -71,6 +71,8 @@ sandbox_key_id = "{SANDBOX_KEY_ID}"
 sandbox_key_file = {:?}
 url = "{}"
 sandbox_url = "{}"
+channels_url = "{}"
+sandbox_channels_url = "{}"
 
 [shop.fcm]
 service_account_file = {:?}
@@ -106,6 +108,8 @@ token_url = "{}/{WNS_TENANT_ID}/oauth2/v2.0/token"
         file("apns-sandbox.p8"),
         local.apns,
         local.apns_sandbox,
+        local.apns_channels,
+        local.apns_channels,
         file("firebase.json"),
         local.fcm,
         local.fcm,

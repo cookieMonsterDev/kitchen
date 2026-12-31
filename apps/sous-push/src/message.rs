@@ -97,6 +97,10 @@ pub struct Activity {
     pub name: Box<str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel: Option<Box<str>>,
+    /// Broadcast channel storage policy (`0` = no storage, `1` = keep latest). Set only for
+    /// broadcast channel updates and ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stores: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attributes: Option<Box<RawValue>>,
     pub state: Box<RawValue>,

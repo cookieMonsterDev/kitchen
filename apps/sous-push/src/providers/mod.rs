@@ -24,19 +24,20 @@ use kitchen_webhooks::parse_retry_after;
 use reqwest::{Response, Url};
 
 use crate::{
-    config::{App, Apps},
-    message::{Address, Content, Device, MAX_LIFE, Message, Origin},
+    config::{ApnsConfig, App, Apps},
+    message::{ActivityEvent, Address, Content, Device, Environment, MAX_LIFE, Message, Origin},
     model::{AppName, MessageId, Millis, Platform, ProviderKind, ReplaceId, Urgency, timestamp},
     reason::{Reason, Refusal},
     shutdown::Shutdown,
     story::Words,
     telemetry::Metrics,
-    transport::{Answer, PushRequest, SendError, Target},
+    transport::{Answer, Connector, PushRequest, SendError, Target},
 };
 
 use json::{push_bool, push_field, push_name, push_string};
 
 pub use access::{Access, AccessState, AccessTokens};
+pub use activities::ChannelError;
 pub use alerts::{AlertChange, AlertWindow, AnswerCounts};
 pub use firebase_topics::{DeviceTopics, FirebaseTopics, TopicsError};
 pub use web_push::{has_fixed_host, is_known_service};
@@ -141,11 +142,15 @@ impl Variant {
     }
 }
 
-/// Per-device additions placed inside `sous_push`. Empty for almost every message.
+/// Per-device additions placed inside `sous_push`, or a Live Activity push token. Empty for almost
+/// every message.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Personal<'a> {
     pub track: Option<&'a str>,
     pub clears: &'a [ReplaceId],
+    /// Live Activity start or update token for this device (APNs `/3/device/<token>` and FCM
+    /// `apns.live_activity_token`).
+    pub activity_token: Option<&'a str>,
 }
 
 impl Personal<'_> {
@@ -412,16 +417,38 @@ pub struct Providers {
     apps: HashMap<AppName, Vec<Arc<dyn Provider>>>,
     access: AccessTokens,
     http: reqwest::Client,
+    connector: Connector,
 }
 
 impl Providers {
-    pub fn new(apps: &Apps, http: reqwest::Client, metrics: Metrics) -> Self {
+    pub fn new(apps: &Apps, http: reqwest::Client, connector: Connector, metrics: Metrics) -> Self {
         let providers = apps.iter().map(|(name, app)| (name.clone(), all_of(app)));
         Self {
             apps: providers.collect(),
             access: AccessTokens::new(apps, http.clone(), metrics),
             http,
+            connector,
         }
+    }
+
+    /// Creates a Live Activity broadcast channel at Apple's channel management host.
+    pub async fn create_activity_channel(
+        &self,
+        config: &ApnsConfig,
+        environment: Environment,
+        stores: u8,
+    ) -> Result<Box<str>, ChannelError> {
+        activities::create_channel(&self.connector, config, environment, stores).await
+    }
+
+    /// Deletes a Live Activity broadcast channel at Apple's channel management host.
+    pub async fn delete_activity_channel(
+        &self,
+        config: &ApnsConfig,
+        environment: Environment,
+        channel_id: &str,
+    ) -> Result<(), ChannelError> {
+        activities::delete_channel(&self.connector, config, environment, channel_id).await
     }
 
     /// Fails for an app or a provider that is not in the configuration.
@@ -450,8 +477,25 @@ impl Providers {
                 .collect(),
             _ => vec![None],
         };
+        let activity = message
+            .content
+            .extras
+            .as_deref()
+            .and_then(|extras| extras.activity.as_ref());
+        let is_broadcast =
+            activity.is_some_and(|a| a.event != ActivityEvent::Start && a.channel.is_some());
         for provider in self.enabled(&message.app) {
+            if activity.is_some() {
+                match provider.kind() {
+                    ProviderKind::Apns => {}
+                    ProviderKind::Fcm if !is_broadcast => {}
+                    _ => continue,
+                }
+            }
             for &platform in provider.kind().platforms() {
+                if activity.is_some() && !matches!(platform, Platform::Ios | Platform::Macos) {
+                    continue;
+                }
                 for language in &languages {
                     let variant = Variant {
                         platform,
@@ -556,7 +600,17 @@ fn largest_size(message: &Message) -> usize {
             })
             .sum();
         let clear = extras.clear.len() * 26;
-        longest_translation + rich + actions + clear
+        let activity = extras.activity.as_ref().map_or(0, |activity| {
+            escaped_len(&activity.kind)
+                + activity.channel.as_deref().map_or(0, escaped_len)
+                + activity
+                    .attributes
+                    .as_ref()
+                    .map_or(0, |value| value.get().len())
+                + activity.state.get().len()
+                + 160
+        });
+        longest_translation + rich + actions + clear + activity
     });
     let data = content.data.as_ref().map_or(0, |data| data.get().len());
     data + base + extras
@@ -720,6 +774,15 @@ pub mod testing {
         transport::{Alpn, ConnectionLimits},
     };
 
+    pub fn test_connector() -> Connector {
+        let tls = crate::transport::TlsConfig::new(&[]).expect("default TLS");
+        Connector::new(
+            tls,
+            crate::transport::AddressPolicy::default(),
+            Arc::new(crate::transport::SystemDns),
+        )
+    }
+
     impl Providers {
         /// These providers for one app. Every target has access.
         pub fn fake(app: &str, providers: Vec<Arc<dyn Provider>>) -> Self {
@@ -727,6 +790,7 @@ pub mod testing {
                 apps: [(app.into(), providers)].into(),
                 access: AccessTokens::always_ready(),
                 http: reqwest::Client::new(),
+                connector: test_connector(),
             }
         }
 
@@ -747,7 +811,13 @@ pub mod testing {
     ) {
         let (headers, shared) = provider.shared(prepared, now);
         let mut expected = request.headers.clone();
-        for name in ["authorization", "content-length", "apns-id"] {
+        for name in [
+            "authorization",
+            "content-length",
+            "apns-id",
+            "apns-request-id",
+            "apns-channel-id",
+        ] {
             expected.remove(name);
         }
         assert_eq!(headers, expected);
@@ -755,6 +825,9 @@ pub mod testing {
         let mut expected = read(body);
         if let Some(Value::Object(message)) = expected.get_mut("message") {
             message.retain(|name, _| !["token", "fid"].contains(&&**name));
+            if let Some(Value::Object(apns)) = message.get_mut("apns") {
+                apns.remove("live_activity_token");
+            }
         }
         assert_eq!(read(&shared), expected);
     }
@@ -1038,14 +1111,24 @@ mod tests {
 
     fn providers(app: App) -> Providers {
         let apps = [(app.name.clone(), Arc::new(app))].into();
-        Providers::new(&apps, reqwest::Client::new(), Metrics::default())
+        Providers::new(
+            &apps,
+            reqwest::Client::new(),
+            testing::test_connector(),
+            Metrics::default(),
+        )
     }
 
     #[test]
     fn finds_the_providers_of_an_app() {
         let app = App::for_tests(APP);
         let apps = [app, App::bare("bare")].map(|app| (app.name.clone(), Arc::new(app)));
-        let providers = Providers::new(&apps.into(), reqwest::Client::new(), Metrics::default());
+        let providers = Providers::new(
+            &apps.into(),
+            reqwest::Client::new(),
+            testing::test_connector(),
+            Metrics::default(),
+        );
         for kind in ProviderKind::ALL {
             let get = |app: &str| providers.get(&app.into(), *kind);
             assert_eq!(get(APP).unwrap().kind(), *kind);

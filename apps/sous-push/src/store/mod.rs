@@ -72,7 +72,7 @@ use unclaimed::Unclaimed;
 use writer::Writer;
 
 pub use accept::{Accepted, NewMessage};
-pub use activities::{ActivityToken, AskedActivity};
+pub use activities::{ActivityChannel, ActivityToken, AskedActivity, GoneActivityToken};
 pub use alerts::{Alert, AlertRecord};
 pub use audience::{Audience, AudiencePreview};
 #[allow(unused_imports)]

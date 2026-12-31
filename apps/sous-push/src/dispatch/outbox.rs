@@ -999,6 +999,7 @@ impl Work for TargetWork {
             let personal = Personal {
                 track: track.as_deref(),
                 clears: delivery.clears.as_deref().unwrap_or(&[]),
+                activity_token: delivery.activity_token.as_deref(),
             };
             provider.request(
                 &delivery.prepared,

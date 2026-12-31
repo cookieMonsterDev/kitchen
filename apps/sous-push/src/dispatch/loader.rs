@@ -38,12 +38,14 @@ use crate::{
         decide_user, is_registered,
     },
     locks::lock,
-    message::{Device, Ended, Message, Recipient},
-    model::{AppName, Lane, MessageId, Millis, NodeId, ProviderKind, Status},
+    message::{ActivityEvent, Address, Device, Ended, Environment, Message, Recipient},
+    model::{AppName, Lane, MessageId, Millis, NodeId, Platform, ProviderKind, Status},
     providers::{About, Prepared, Provider, TargetKey, Variant},
     reason::{Reason, Refusal},
     rules::{AppRules, Needs, UserCounters},
-    store::{Asked, HandledBefore, NewWait, Obsolete, StoreError, UserRow},
+    store::{
+        ActivityToken, Asked, AskedActivity, HandledBefore, NewWait, Obsolete, StoreError, UserRow,
+    },
     story::Entry,
 };
 
@@ -83,6 +85,10 @@ pub struct Decided<'a> {
     pub device: Option<Device>,
     /// How the message gets to the device. `None` for an end, and when the device cannot be read.
     pub way: Option<Way<'a>>,
+    /// Live Activity push token for this device, if any.
+    pub activity_token: Option<Box<str>>,
+    /// Live Activity kind from the matched row in `activities`, if any.
+    pub activity_kind: Option<Box<str>>,
 }
 
 pub struct Way<'a> {
@@ -118,11 +124,78 @@ impl<'a> Look<'a> {
         devices: &mut Vec<Device>,
         user_row: Option<&UserRow>,
         counters: &UserCounters,
+        activities: &[ActivityToken],
         now: Millis,
         mut state_of: impl FnMut(&Way<'a>, &Device, &MessageFacts) -> TargetState,
         decided: &mut Vec<Decided<'a>>,
     ) {
         let mut verdict = decide_message(&self.facts, now);
+        // Broadcast Live Activity channel recipient: `["", "<channel_name>"]`.
+        if let Some(activity) = self
+            .message
+            .content
+            .extras
+            .as_deref()
+            .and_then(|extras| extras.activity.as_ref())
+            && recipient.user.is_empty()
+            && activity.event != ActivityEvent::Start
+            && activity.channel.is_some()
+        {
+            if verdict != Verdict::Send {
+                decided.push(Decided {
+                    verdict,
+                    device: None,
+                    way: None,
+                    activity_token: None,
+                    activity_kind: None,
+                });
+                return;
+            }
+            let channels: Vec<&ActivityToken> = activities
+                .iter()
+                .filter(|token| {
+                    token.app == self.message.app
+                        && token.user.is_empty()
+                        && token.name == activity.name
+                        && activity
+                            .channel
+                            .as_deref()
+                            .is_none_or(|id| *token.token == *id)
+                })
+                .collect();
+            if channels.is_empty() {
+                decided.push(Decided {
+                    verdict: Verdict::End {
+                        end: End::Skipped,
+                        reason: Reason::ActivityUnknown,
+                    },
+                    device: None,
+                    way: None,
+                    activity_token: None,
+                    activity_kind: None,
+                });
+                return;
+            }
+            for channel in channels {
+                let device = Device {
+                    user: "".into(),
+                    id: channel.device.clone(),
+                    platform: Platform::Ios,
+                    address: Some(Address::Apns {
+                        token: channel.token.clone(),
+                        environment: channel.environment.unwrap_or(Environment::Production),
+                    }),
+                    removed: None,
+                    language: None,
+                    time_zone: None,
+                    registered_at: 0,
+                    encryption: None,
+                    is_confirmed: true,
+                };
+                decided.push(self.decide_device(device, &[], now, &mut state_of));
+            }
+            return;
+        }
         if verdict == Verdict::Send {
             let user = self.rules.facts(
                 self.message,
@@ -137,12 +210,16 @@ impl<'a> Look<'a> {
         }
         if verdict == Verdict::Send {
             let devices = devices.drain(..).filter(is_registered);
-            decided.extend(devices.map(|device| self.decide_device(device, now, &mut state_of)));
+            decided.extend(
+                devices.map(|device| self.decide_device(device, activities, now, &mut state_of)),
+            );
         } else {
             decided.push(Decided {
                 verdict,
                 device: None,
                 way: None,
+                activity_token: None,
+                activity_kind: None,
             });
         }
     }
@@ -151,20 +228,60 @@ impl<'a> Look<'a> {
     fn decide_device(
         &mut self,
         device: Device,
+        activities: &[ActivityToken],
         now: Millis,
         mut state_of: impl FnMut(&Way<'a>, &Device, &MessageFacts) -> TargetState,
     ) -> Decided<'a> {
         let mut providers = self.providers.iter();
         let provider = providers.find(|provider| Some(provider.kind()) == device.provider());
         let id = self.message.id;
-        let is_supported = crate::rich::is_supported(&self.message.content, device.provider());
-        let found = provider.filter(|_| is_supported).map(|provider| {
-            guarded(id, || {
-                let way = self.way_to(&device, provider)?;
-                let state = state_of(&way, &device, &self.facts);
-                Ok((way, state))
-            })
-        });
+        let encryption_required = self
+            .rules
+            .encryption
+            .as_ref()
+            .is_some_and(|enc| enc.required);
+        let is_supported =
+            crate::rich::is_supported_for(&self.message.content, &device, encryption_required);
+        let activity = self
+            .message
+            .content
+            .extras
+            .as_deref()
+            .and_then(|extras| extras.activity.as_ref());
+        let is_broadcast =
+            activity.is_some_and(|a| a.event != ActivityEvent::Start && a.channel.is_some());
+        let (activity_unknown, activity_token, activity_kind) = match activity {
+            Some(activity) if !is_broadcast && provider.is_some() && is_supported => {
+                let lookup_name = match activity.event {
+                    ActivityEvent::Start => "",
+                    ActivityEvent::Update | ActivityEvent::End => &*activity.name,
+                };
+                match activities.iter().find(|token| {
+                    token.app == self.message.app
+                        && token.user == device.user
+                        && token.device == device.id
+                        && token.name.as_ref() == lookup_name
+                        && (activity.kind.is_empty() || token.kind == activity.kind)
+                }) {
+                    Some(matched) => (
+                        false,
+                        Some(matched.token.clone()),
+                        Some(matched.kind.clone()),
+                    ),
+                    None => (true, None, None),
+                }
+            }
+            _ => (false, None, None),
+        };
+        let found = provider
+            .filter(|_| is_supported && !activity_unknown)
+            .map(|provider| {
+                guarded(id, || {
+                    let way = self.way_to(&device, provider)?;
+                    let state = state_of(&way, &device, &self.facts);
+                    Ok((way, state))
+                })
+            });
         let (found, refusal) = match found.transpose() {
             Ok(found) => (found, None),
             Err(refusal) => (None, Some(refusal)),
@@ -174,7 +291,7 @@ impl<'a> Look<'a> {
             device: &device,
             is_configured: provider.is_some(),
             is_supported,
-            activity_unknown: false,
+            activity_unknown,
             encryption_problem: None,
             refusal: refusal.as_ref(),
         };
@@ -183,6 +300,8 @@ impl<'a> Look<'a> {
             verdict,
             device: Some(device),
             way,
+            activity_token,
+            activity_kind,
         }
     }
 
@@ -313,6 +432,14 @@ impl Begun {
     }
 }
 
+/// Activity lookup metadata for a Live Activity item in a loader batch.
+#[derive(Clone, Copy)]
+struct ActivityAsk<'a> {
+    kind: &'a str,
+    name: &'a str,
+    is_start: bool,
+}
+
 /// What a loader reads for a batch of messages.
 struct Reader<'a> {
     lane: Lane,
@@ -321,6 +448,9 @@ struct Reader<'a> {
     asked: Vec<Asked<'a>>,
     /// Extra reads needed by each non-plain item's recipient range. Empty for plain batches.
     item_needs: Vec<(Range<usize>, Needs)>,
+    /// Live Activity items' recipient ranges and lookup keys. Empty when no Live Activity is in
+    /// the batch.
+    activity_items: Vec<(Range<usize>, ActivityAsk<'a>)>,
     /// The recipients of one read. It changes with the number of their devices.
     size: &'a mut usize,
     devices: Devices,
@@ -328,6 +458,8 @@ struct Reader<'a> {
     users: HashMap<(AppName, Box<str>), UserRow>,
     /// Counters for the current chunk, empty when no message in the chunk needs them.
     counters: HashMap<(AppName, Box<str>), UserCounters>,
+    /// Live Activity tokens and channels for the current chunk, empty when unused.
+    activities: Vec<ActivityToken>,
     /// Those of the current recipient.
     of_recipient: Vec<Device>,
     /// The positions of the recipients of the last read.
@@ -540,6 +672,7 @@ impl<R: Records> Dispatcher<R> {
     ) -> usize {
         let mut asked = Vec::new();
         let mut item_needs = Vec::new();
+        let mut activity_items = Vec::new();
         let mut active_counts = Vec::with_capacity(batch.len());
         for item in batch {
             let start = asked.len();
@@ -566,6 +699,23 @@ impl<R: Records> Dispatcher<R> {
             if needs.any() {
                 item_needs.push((start..asked.len(), needs));
             }
+            if needs.activities
+                && let Some(activity) = item
+                    .message
+                    .content
+                    .extras
+                    .as_deref()
+                    .and_then(|extras| extras.activity.as_ref())
+            {
+                activity_items.push((
+                    start..asked.len(),
+                    ActivityAsk {
+                        kind: &activity.kind,
+                        name: &activity.name,
+                        is_start: activity.event == ActivityEvent::Start,
+                    },
+                ));
+            }
         }
         let mut reader = Reader {
             lane,
@@ -573,10 +723,12 @@ impl<R: Records> Dispatcher<R> {
             stop,
             asked,
             item_needs,
+            activity_items,
             size,
             devices: Devices::default(),
             users: HashMap::new(),
             counters: HashMap::new(),
+            activities: Vec::new(),
             of_recipient: Vec::new(),
             read: 0..0,
             next: 0,
@@ -749,10 +901,11 @@ impl<R: Records> Dispatcher<R> {
             .as_ref()
             .and_then(|key| reader.counters.get(key))
             .unwrap_or(&EMPTY_COUNTERS);
+        let activities = reader.activities.as_slice();
         let devices = &mut reader.of_recipient;
         let decide = || {
             look.decide(
-                recipient, devices, user_row, counters, now, state_of, decided,
+                recipient, devices, user_row, counters, activities, now, state_of, decided,
             );
             Ok(())
         };
@@ -782,6 +935,8 @@ impl<R: Records> Dispatcher<R> {
             verdict,
             device,
             way,
+            activity_token,
+            activity_kind,
         } = decided;
         let now = ready.now;
         let end = match verdict {
@@ -811,6 +966,8 @@ impl<R: Records> Dispatcher<R> {
             device,
             prepared: way.prepared,
             clears: (!clears.is_empty()).then(|| Arc::from(clears)),
+            activity_token,
+            activity_kind,
             history,
             queued_at: now,
             sent_at: None,
@@ -868,8 +1025,28 @@ impl<R: Records> Dispatcher<R> {
             reader.users.clear();
         }
         if chunk_needs.activities {
-            let read = || self.records.load_activities(reader.lane, &[]);
-            let _ = self.insist(reader.node, reader.stop, read).await?;
+            let mut asked_activities = Vec::new();
+            for (item_range, ask) in &reader.activity_items {
+                let lo = range.start.max(item_range.start);
+                let hi = range.end.min(item_range.end);
+                for asked in &reader.asked[lo..hi] {
+                    asked_activities.push(AskedActivity {
+                        app: asked.app,
+                        user: asked.user,
+                        device: asked.device,
+                        kind: if asked.user.is_empty() { "" } else { ask.kind },
+                        name: if ask.is_start && !asked.user.is_empty() {
+                            ""
+                        } else {
+                            ask.name
+                        },
+                    });
+                }
+            }
+            let read = || self.records.load_activities(reader.lane, &asked_activities);
+            reader.activities = self.insist(reader.node, reader.stop, read).await?;
+        } else if !reader.activities.is_empty() {
+            reader.activities.clear();
         }
         if chunk_needs.counters {
             let now = ready.now.millis;
@@ -928,7 +1105,7 @@ impl<R: Records> Dispatcher<R> {
         let state_of = |way: &Way<'_>, device: &Device, facts: &MessageFacts| {
             ready.state_of(&self.targets, way, device, facts)
         };
-        let decided = look.decide_device(device, now.millis, state_of);
+        let decided = look.decide_device(device, &[], now.millis, state_of);
         delivery.device = decided.device.expect("it was decided about");
         if let Verdict::End { end, reason } = decided.verdict {
             return delivery.stop(end, reason, None, now, notes);
@@ -966,6 +1143,8 @@ const MISTAKE: Decided<'static> = Decided {
     },
     device: None,
     way: None,
+    activity_token: None,
+    activity_kind: None,
 };
 
 /// Stores a whole-user wait (`device` empty unless a specific device was named, `provider: None`)

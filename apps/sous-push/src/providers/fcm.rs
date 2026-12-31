@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::{
     config::{App, FcmConfig},
-    message::{Address, Content, Device, FcmId},
+    message::{Activity, ActivityEvent, Address, Content, Device, FcmId},
     model::{Millis, Platform, ProviderKind, Urgency},
     reason::{Reason, Refusal},
     transport::{Alpn, Answer, ConnectionLimits, PushRequest, Target},
@@ -21,7 +21,7 @@ use crate::{
 use super::{
     About, Access, Backoff, Outcome, Personal, Prepared, Provider, Scope, TargetKey, Variant,
     address_of, apns, authority, check_limit, documented,
-    json::{push_comma, push_field, push_fields, push_name, push_number},
+    json::{push_comma, push_field, push_fields, push_name, push_number, push_string},
     push_sous_push, seconds_left, text_with_subtitle_of, words_of,
 };
 
@@ -108,6 +108,29 @@ impl Provider for Fcm {
         about: &About<'_>,
         variant: Variant,
     ) -> Result<Prepared, Refusal> {
+        if let Some(activity) = content
+            .extras
+            .as_deref()
+            .and_then(|extras| extras.activity.as_ref())
+        {
+            let is_broadcast = activity.event != ActivityEvent::Start && activity.channel.is_some();
+            if is_broadcast || !matches!(variant.platform, Platform::Ios | Platform::Macos) {
+                return Err(Reason::NotSupported.into());
+            }
+            let (body, size, insert_at) = for_apple_activity(content, about, activity);
+            check_limit(size, LIMIT)?;
+            let json = HeaderValue::from_static("application/json");
+            return Ok(Prepared {
+                id: about.id,
+                expires_at: about.expires_at,
+                body: body.into(),
+                insert_at,
+                headers: [(CONTENT_TYPE, json)].into_iter().collect(),
+                size,
+                limit: LIMIT,
+            });
+        }
+
         let language = variant.language.as_deref();
         let (body, size, insert_at) = match variant.platform {
             Platform::Ios | Platform::Macos => for_apple(content, about, language),
@@ -224,7 +247,18 @@ impl Provider for Fcm {
 /// message expires.
 fn push_shared(body: &mut Vec<u8>, prepared: &Prepared, personal: &Personal<'_>, now: Millis) {
     let is_android = prepared.body.starts_with(ANDROID_START.as_bytes());
-    let personalized = personal.write(&prepared.body, prepared.insert_at, is_android);
+    let personalized = if let Some(activity_token) = personal.activity_token {
+        let mut extra = Vec::with_capacity(activity_token.len() + 32);
+        extra.extend_from_slice(br#","live_activity_token":"#);
+        push_string(&mut extra, activity_token);
+        let mut out = Vec::with_capacity(prepared.body.len() + extra.len());
+        out.extend_from_slice(&prepared.body[..prepared.insert_at]);
+        out.extend_from_slice(&extra);
+        out.extend_from_slice(&prepared.body[prepared.insert_at..]);
+        Bytes::from(out)
+    } else {
+        personal.write(&prepared.body, prepared.insert_at, is_android)
+    };
     let shared = match personalized.strip_prefix(ANDROID_START.as_bytes()) {
         Some(shared) => {
             let seconds = seconds_left(prepared.expires_at, now);
@@ -356,6 +390,36 @@ fn size_of_data(data: &str) -> usize {
             .sum(),
         Err(_) => data.len(),
     }
+}
+
+/// The shared part of a Live Activity body for an iOS/macOS device routed through FCM.
+/// `insert_at` points right before the closing `}` of `apns` so [`push_shared`] can splice
+/// `,"live_activity_token":"..."` per device.
+fn for_apple_activity(
+    content: &Content,
+    about: &About<'_>,
+    activity: &Activity,
+) -> (Vec<u8>, usize, usize) {
+    let payload = apns::activity_payload(content, about, activity);
+    let mut body = Vec::with_capacity(payload.len() + 200);
+    body.extend_from_slice(START.as_bytes());
+    push_name(&mut body, "apns");
+    body.push(b'{');
+    push_name(&mut body, "headers");
+    body.push(b'{');
+    push_field(&mut body, "apns-push-type", "liveactivity");
+    push_field(&mut body, "apns-priority", apns::priority(about.urgency));
+    push_field(
+        &mut body,
+        "apns-expiration",
+        &apns::expiration(about).to_string(),
+    );
+    body.push(b'}');
+    push_name(&mut body, "payload");
+    body.extend_from_slice(&payload);
+    let insert_at = body.len();
+    body.extend_from_slice(b"}}}");
+    (body, payload.len(), insert_at)
 }
 
 /// The shared part of a body, the size of the payload in it, and the insert offset for personal fields.
@@ -1012,5 +1076,72 @@ mod tests {
             }
         }
         assert_hides(provider(), &phone(), "hunter2", &bodies);
+    }
+
+    #[test]
+    fn builds_live_activity_request_with_live_activity_token_for_ios() {
+        use crate::message::{Activity, ActivityEvent, Extras};
+        use serde_json::value::RawValue;
+
+        let content = Content {
+            extras: Some(Box::new(Extras {
+                activity: Some(Activity {
+                    event: ActivityEvent::Update,
+                    kind: "DeliveryAttributes".into(),
+                    name: "order-7".into(),
+                    channel: None,
+                    stores: None,
+                    attributes: None,
+                    state: RawValue::from_string(r#"{"status":"arriving"}"#.into()).unwrap(),
+                    stale_at: None,
+                    dismiss_at: None,
+                }),
+                ..Extras::default()
+            })),
+            ..Content::default()
+        };
+
+        // Android is not supported for Apple Live Activities.
+        assert_eq!(
+            provider()
+                .prepare(&content, &about(), Variant::plain(Platform::Android))
+                .err()
+                .map(|r| r.reason),
+            Some(Reason::NotSupported)
+        );
+
+        let mut ios = phone();
+        ios.platform = Platform::Ios;
+        let prepared = provider()
+            .prepare(&content, &about(), Variant::plain(Platform::Ios))
+            .unwrap();
+        let req = provider()
+            .request(
+                &prepared,
+                &Personal {
+                    activity_token: Some("aabbccdd"),
+                    ..Personal::default()
+                },
+                &ios,
+                &access(),
+                CREATED_AT,
+            )
+            .unwrap();
+        assert_previewed(provider(), &prepared, CREATED_AT, &req, &req.body);
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(
+            body["message"]["token"],
+            "bk3RNwTe3H0:CI2k_HHwgIpoDKCIZvvDMExUdFQ3P1"
+        );
+        assert_eq!(body["message"]["apns"]["live_activity_token"], "aabbccdd");
+        assert_eq!(
+            body["message"]["apns"]["headers"]["apns-push-type"],
+            "liveactivity"
+        );
+        assert_eq!(body["message"]["apns"]["payload"]["aps"]["event"], "update");
+        assert_eq!(
+            body["message"]["apns"]["payload"]["aps"]["content-state"],
+            json!({ "status": "arriving" })
+        );
     }
 }

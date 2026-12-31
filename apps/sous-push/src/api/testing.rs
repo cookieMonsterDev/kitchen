@@ -66,7 +66,13 @@ fn config(change: impl FnOnce(&mut Config)) -> Config {
 fn node(store: Store, config: &Config) -> Node {
     let metrics = Metrics::default();
     let client = reqwest::Client::new();
-    let providers = Arc::new(Providers::new(&config.apps, client, metrics.clone()));
+    let connector = crate::providers::testing::test_connector();
+    let providers = Arc::new(Providers::new(
+        &config.apps,
+        client,
+        connector,
+        metrics.clone(),
+    ));
     let database_outages = Arc::new(OutageLog::new("the database"));
     let dispatcher = Dispatcher::new(Parts {
         records: store.clone(),

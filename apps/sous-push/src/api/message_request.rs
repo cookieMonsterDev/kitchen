@@ -544,7 +544,7 @@ fn is_reserved(name: &str) -> bool {
 }
 
 /// Users or devices that are named twice become one.
-fn check_recipients(to: &RawValue) -> Result<Vec<Recipient>, ApiError> {
+pub(super) fn check_recipients(to: &RawValue) -> Result<Vec<Recipient>, ApiError> {
     let to: To =
         from_raw(to).map_err(|error| ApiError::invalid_request(format!("to: {}", hint(&error))))?;
     let mut recipients = match (to.user, to.users, to.device, to.devices) {

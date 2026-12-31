@@ -708,6 +708,12 @@ impl Google {
     }
 }
 
+/// Builds an APNs `authorization: bearer <JWT>` header using the shared 30-minute window so all
+/// connections and channel management requests produce identical claims.
+pub(super) fn apns_authorization(team_id: &str, key: &ApnsKey, now: Millis) -> HeaderValue {
+    apple_token(team_id, key, now, false).access.authorization
+}
+
 /// Apple wants a new token after 20 to 60 minutes, see
 /// <https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns>.
 /// Its time is that of the last half hour, so that all nodes make the same claims.

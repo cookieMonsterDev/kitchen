@@ -170,7 +170,7 @@ async fn accept(
 
 /// Messages that are not stored do not count. They stay counted when nobody knows, such as after the
 /// client went away.
-async fn submit(
+pub(super) async fn submit(
     api: &Api,
     caller: &Caller,
     messages: Vec<Message>,
@@ -189,7 +189,7 @@ async fn submit(
 }
 
 /// `None` also when the database fails.
-async fn find_repeated(api: &Api, key: Option<&IdempotencyKey>) -> Option<Accepted> {
+pub(super) async fn find_repeated(api: &Api, key: Option<&IdempotencyKey>) -> Option<Accepted> {
     api.node.ask(api.node.store.repeated(key?)).await.ok()?
 }
 
@@ -209,7 +209,7 @@ pub fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> 
 
 /// The `traceparent` of this request, or that of the caller when this server exports no traces. `None`
 /// when the trace is not recorded, because then nobody can look it up.
-fn sampled_trace(headers: &HeaderMap) -> Option<String> {
+pub(super) fn sampled_trace(headers: &HeaderMap) -> Option<String> {
     let trace = current_traceparent().or_else(|| {
         let trace = headers.get("traceparent")?.to_str().ok()?;
         Some(trace.to_owned())

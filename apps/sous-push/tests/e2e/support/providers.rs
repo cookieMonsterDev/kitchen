@@ -148,6 +148,8 @@ impl Providers {
             .set("apns", "retry_after", 10)
             .set("apns", "url", url(&self.apns))
             .set("apns", "sandbox_url", url(&self.apns_sandbox))
+            .set("apns", "channels_url", url(&self.apns_channels))
+            .set("apns", "sandbox_channels_url", url(&self.apns_channels))
             .set("fcm", "service_account", CREDENTIALS.service_account_file())
             .set("fcm", "url", fcm.as_str())
             .set("fcm", "token_url", format!("{fcm}/token"))

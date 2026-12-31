@@ -30,10 +30,10 @@ use crate::{
 };
 
 /// The devices that an answer names. The counts have all.
-const MAX_DEVICES: usize = 100;
+pub(super) const MAX_DEVICES: usize = 100;
 
 #[derive(Serialize)]
-struct PreviewView<'a> {
+pub(super) struct PreviewView<'a> {
     devices: Vec<DeviceView<'a>>,
     more: u32,
     counts: CountsView,
@@ -162,7 +162,7 @@ pub async fn preview(
     Ok(Json(view(&preview)).into_response())
 }
 
-fn view(preview: &Preview) -> PreviewView<'_> {
+pub(super) fn view(preview: &Preview) -> PreviewView<'_> {
     PreviewView {
         devices: preview.devices.iter().map(device).collect(),
         more: preview.more,

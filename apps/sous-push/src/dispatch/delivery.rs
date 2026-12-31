@@ -33,6 +33,10 @@ pub struct Delivery {
     pub(super) prepared: Arc<Prepared>,
     /// Pending clear-everywhere IDs for this user, or `None` when empty (zero allocation).
     pub(super) clears: Option<Arc<[ReplaceId]>>,
+    /// Live Activity push token for this device (APNs path and FCM `live_activity_token`).
+    pub(super) activity_token: Option<Box<str>>,
+    /// Live Activity `kind` from the matched `activities` row (used to delete only that row on 410).
+    pub(super) activity_kind: Option<Box<str>>,
     pub(super) history: History,
     /// When it came to the outbox.
     pub(super) queued_at: Time,

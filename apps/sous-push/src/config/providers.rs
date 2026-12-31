@@ -15,6 +15,9 @@ use crate::{
 
 pub const APNS_URL: &str = "https://api.push.apple.com";
 pub const APNS_SANDBOX_URL: &str = "https://api.sandbox.push.apple.com";
+pub const APNS_CHANNELS_URL: &str = "https://api-manage-broadcast.push.apple.com:2196";
+pub const APNS_SANDBOX_CHANNELS_URL: &str =
+    "https://api-manage-broadcast.sandbox.push.apple.com:2195";
 pub const FCM_URL: &str = "https://fcm.googleapis.com";
 pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const HMS_URL: &str = "https://push-api.cloud.huawei.com";
@@ -51,6 +54,8 @@ pub struct ApnsConfig {
     pub max_connections: NonZeroU32,
     pub url: Url,
     pub sandbox_url: Url,
+    pub channels_url: Url,
+    pub sandbox_channels_url: Url,
 }
 
 impl ApnsConfig {
@@ -58,6 +63,13 @@ impl ApnsConfig {
         match (environment, &self.sandbox_key) {
             (Environment::Sandbox, Some(key)) => key,
             _ => &self.key,
+        }
+    }
+
+    pub fn channels_url_for(&self, environment: Environment) -> &Url {
+        match environment {
+            Environment::Production => &self.channels_url,
+            Environment::Sandbox => &self.sandbox_channels_url,
         }
     }
 }
@@ -152,6 +164,8 @@ pub(super) struct ApnsEntry {
     max_connections: Option<NonZeroU32>,
     url: Option<String>,
     sandbox_url: Option<String>,
+    channels_url: Option<String>,
+    sandbox_channels_url: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -290,6 +304,17 @@ pub(super) fn apns(entry: ApnsEntry) -> Result<ApnsConfig, String> {
         sandbox_url: provider_url(
             "sandbox_url",
             entry.sandbox_url.as_deref().unwrap_or(APNS_SANDBOX_URL),
+        )?,
+        channels_url: provider_url(
+            "channels_url",
+            entry.channels_url.as_deref().unwrap_or(APNS_CHANNELS_URL),
+        )?,
+        sandbox_channels_url: provider_url(
+            "sandbox_channels_url",
+            entry
+                .sandbox_channels_url
+                .as_deref()
+                .unwrap_or(APNS_SANDBOX_CHANNELS_URL),
         )?,
     })
 }

@@ -11,13 +11,14 @@ use crate::{
         clock::Time,
         delivery::{Delivery, after},
         pause::{PauseLength, REFUSED},
-        tracker::{Gone, Note, What},
+        tracker::{Gone, GoneActivity, Note, What},
     },
+    message::{Activity, ActivityEvent},
     model::{Millis, ProviderKind},
     providers::{AnswerCounts, Outcome, Scope},
     rate::vary,
     reason::Reason,
-    store::GoneDevice,
+    store::{GoneActivityToken, GoneDevice},
     story::Words,
 };
 
@@ -63,7 +64,7 @@ impl Turn {
             let counts = &mut self.answers;
             *match outcome {
                 Outcome::Accepted { .. } => &mut counts.accepted,
-                Outcome::DeviceGone { .. } => &mut counts.gone,
+                Outcome::DeviceGone { .. } if delivery.activity_token.is_none() => &mut counts.gone,
                 Outcome::Failed {
                     counts_as_invalid: true,
                     ..
@@ -189,7 +190,25 @@ impl TargetWork {
             Outcome::DeviceGone {
                 valid_until,
                 answer,
-            } => notes.push(gone(delivery, valid_until, answer, now)),
+            } => {
+                if let Some(activity) = delivery
+                    .tracked
+                    .message
+                    .content
+                    .extras
+                    .as_deref()
+                    .and_then(|extras| extras.activity.as_ref())
+                    .cloned()
+                {
+                    if let Some(token) = delivery.activity_token.clone() {
+                        notes.push(gone_activity(delivery, &activity, token, answer, now));
+                    } else {
+                        delivery.fail(Reason::ActivityUnknown, Some(answer), now, notes);
+                    }
+                } else {
+                    notes.push(gone(delivery, valid_until, answer, now));
+                }
+            }
             Outcome::Accepted { provider_id } => delivery.accept(provider_id, now, notes),
             Outcome::Failed { reason, answer, .. } => delivery.fail(reason, answer, now, notes),
         }
@@ -248,6 +267,46 @@ fn gone(delivery: Delivery, valid_until: Option<Millis>, answer: Words, now: Tim
         what: What::Gone(Box::new(Gone {
             delivery,
             device,
+            answer,
+            at: now,
+        })),
+    }
+}
+
+/// A Live Activity token that APNs reported as `410`. Deletes only its row in `activities` and
+/// never touches the device in `devices`.
+fn gone_activity(
+    delivery: Delivery,
+    activity: &Activity,
+    token: Box<str>,
+    answer: Words,
+    now: Time,
+) -> Note {
+    let app = delivery.tracked.message.app.clone();
+    let user = delivery.device.user.clone();
+    let device = delivery.device.id.clone();
+    let kind = delivery
+        .activity_kind
+        .clone()
+        .unwrap_or_else(|| activity.kind.clone());
+    let name: Box<str> = match activity.event {
+        ActivityEvent::Start => "".into(),
+        ActivityEvent::Update | ActivityEvent::End => activity.name.clone(),
+    };
+    let gone = GoneActivityToken {
+        app,
+        user,
+        device,
+        kind,
+        name,
+        token,
+    };
+    Note {
+        node: delivery.tracked.node,
+        portion: None,
+        what: What::GoneActivity(Box::new(GoneActivity {
+            delivery,
+            token: gone,
             answer,
             at: now,
         })),

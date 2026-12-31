@@ -65,6 +65,7 @@ struct Shared {
     current: RwLock<Arc<Current>>,
     records: Records,
     apns_tokens: CheckedTokens<Option<apns::Signed>>,
+    apns_channels: apns_channels::Channels,
     vapid_tokens: CheckedTokens<Option<web_push::Signed>>,
     web_push_keys: web_push::Seen,
     google: fcm::Google,
@@ -89,6 +90,7 @@ impl Simulator {
             current: RwLock::new(Arc::new(Current::new(behaviour))),
             records: Records::new(keep),
             apns_tokens: CheckedTokens::default(),
+            apns_channels: apns_channels::Channels::default(),
             vapid_tokens: CheckedTokens::default(),
             web_push_keys: web_push::Seen::default(),
             google: fcm::Google::default(),
@@ -219,8 +221,8 @@ impl Shared {
             Service::GoogleLogin => fcm::logged_in(self, &current.behaviour),
             Service::WebPush if is_gone => web_push::gone(request),
             Service::WebPush => web_push::accepted(request),
-            Service::ApnsChannels
-            | Service::Hms
+            Service::ApnsChannels => apns_channels::respond(self, request),
+            Service::Hms
             | Service::HmsLogin
             | Service::Harmonyos
             | Service::UbuntuTouch

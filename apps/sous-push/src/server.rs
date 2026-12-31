@@ -80,7 +80,12 @@ async fn run_until(
     let client = http_client(&config.extra_roots)?;
     let tls = TlsConfig::new(&config.extra_roots)?;
     let connector = Connector::new(tls, config.addresses.clone(), Arc::new(SystemDns));
-    let providers = Providers::new(&config.apps, client.clone(), telemetry.metrics());
+    let providers = Providers::new(
+        &config.apps,
+        client.clone(),
+        connector.clone(),
+        telemetry.metrics(),
+    );
     let providers = Arc::new(providers);
     let rules = Arc::new(Rules::new(&config.apps));
     let (event_sender, event_receiver) = handoff();

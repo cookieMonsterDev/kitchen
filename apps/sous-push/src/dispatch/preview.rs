@@ -19,12 +19,12 @@ use crate::{
     campaigns::{BatchContent, Part, effective_speed},
     config::App,
     decision::{End, MessageFacts, Verdict},
-    message::{Device, InCampaign, Message, Recipient},
+    message::{ActivityEvent, Device, InCampaign, Message, Recipient},
     model::{CampaignId, Lane, MessageId, Millis, Platform, ProviderKind},
     providers::{Prepared, Provider, TargetKey},
     reason::Reason,
     rules::UserCounters,
-    store::{Asked, Audience, LoadedUsers, Store, StoreError},
+    store::{Asked, AskedActivity, Audience, LoadedUsers, Store, StoreError},
 };
 
 /// What a preview keeps about the targets of its devices.
@@ -251,9 +251,38 @@ impl<R: Records> Dispatcher<R> {
                 names.dedup();
                 users = self.records.load_users(lane, &names).await?;
             }
-            if needs.activities {
-                let _ = self.records.load_activities(lane, &[]).await?;
-            }
+            let activities = if needs.activities
+                && let Some(activity) = message
+                    .content
+                    .extras
+                    .as_deref()
+                    .and_then(|extras| extras.activity.as_ref())
+            {
+                let is_start = activity.event == ActivityEvent::Start;
+                let asked_activities: Vec<_> = recipients
+                    .iter()
+                    .map(|recipient| AskedActivity {
+                        app,
+                        user: &recipient.user,
+                        device: recipient.device.as_deref(),
+                        kind: if recipient.user.is_empty() {
+                            ""
+                        } else {
+                            &activity.kind
+                        },
+                        name: if is_start && !recipient.user.is_empty() {
+                            ""
+                        } else {
+                            &activity.name
+                        },
+                    })
+                    .collect();
+                self.records
+                    .load_activities(lane, &asked_activities)
+                    .await?
+            } else {
+                Vec::new()
+            };
             let now = time();
             if needs.counters {
                 let _ = self.records.count_users(lane, &[], now.millis).await?;
@@ -278,6 +307,7 @@ impl<R: Records> Dispatcher<R> {
                     &mut of_user,
                     user_row,
                     &empty_counters,
+                    &activities,
                     now.millis,
                     &mut state_of,
                     &mut decided,

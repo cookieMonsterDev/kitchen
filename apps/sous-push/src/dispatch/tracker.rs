@@ -15,7 +15,7 @@ use crate::{
     message::{Ended, Message},
     model::{NodeId, now},
     reason::Reason,
-    store::{Finished, GoneDevice, Held, NewWait, Partial, Stuck},
+    store::{Finished, GoneActivityToken, GoneDevice, Held, NewWait, Partial, Stuck},
     story::{Story, Words},
     webhooks::Event,
 };
@@ -41,6 +41,8 @@ pub enum What {
     Wait(NewWait, Option<Event>),
     /// The provider says that the address of a delivery does not exist any more.
     Gone(Box<Gone>),
+    /// APNs reported a dead Live Activity token (`410`). Deletes only the `activities` row.
+    GoneActivity(Box<GoneActivity>),
     /// Goes back to the table, after the results before it.
     GivenBack(Held, Reason),
     /// Goes back like that, but not at once.
@@ -58,13 +60,25 @@ pub struct Gone {
     pub at: Time,
 }
 
+pub struct GoneActivity {
+    pub delivery: Delivery,
+    pub token: GoneActivityToken,
+    pub answer: Words,
+    /// When the answer came.
+    pub at: Time,
+}
+
 impl Note {
     /// About the rows that it writes.
     pub fn rows(&self) -> usize {
         match &self.what {
             What::Finished(finished) => finished.deliveries.len() + 1,
             What::Partial(partial) => partial.deliveries.len() + 1,
-            What::Wait(..) | What::Gone(_) | What::GivenBack(..) | What::Stuck(_) => 1,
+            What::Wait(..)
+            | What::Gone(_)
+            | What::GoneActivity(_)
+            | What::GivenBack(..)
+            | What::Stuck(_) => 1,
             What::Begun(_) => 0,
         }
     }
@@ -392,6 +406,7 @@ mod tests {
             ),
             What::Wait(..) => "wait".into(),
             What::Gone(_) => "gone".into(),
+            What::GoneActivity(_) => "gone_activity".into(),
             What::GivenBack(held, reason) => {
                 format!("back {} {} {reason}", held.messages.len(), held.waits.len())
             }

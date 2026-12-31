@@ -20,6 +20,12 @@ pub fn push_number(buffer: &mut Vec<u8>, name: &str, value: u32) {
     buffer.extend_from_slice(value.to_string().as_bytes());
 }
 
+/// Appends `"name":1234567890` for signed 64-bit numbers (such as Unix timestamps in seconds).
+pub fn push_i64(buffer: &mut Vec<u8>, name: &str, value: i64) {
+    push_name(buffer, name);
+    buffer.extend_from_slice(value.to_string().as_bytes());
+}
+
 /// Appends `"name":true` or `"name":false`, and a comma before it when the object has a field
 /// already.
 pub fn push_bool(buffer: &mut Vec<u8>, name: &str, value: bool) {

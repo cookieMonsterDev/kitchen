@@ -553,12 +553,28 @@ fn check_apns(
             return Err(bad_request(name, "Invalid value (TYPE_STRING)"));
         }
     }
+    if let Some(live_token) = apns.get("live_activity_token") {
+        let valid = live_token.as_str().is_some_and(|token| {
+            !token.is_empty()
+                && token.len().is_multiple_of(2)
+                && token.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+        if !valid {
+            return Err(bad_request(
+                "message.apns.live_activity_token",
+                "Invalid live_activity_token",
+            ));
+        }
+    }
     let Some(payload) = apns.get("payload") else {
         return Ok(0);
     };
     let headers = apns.get("headers");
     let push_type = headers.and_then(|headers| headers["apns-push-type"].as_str());
     let priority = headers.and_then(|headers| headers["apns-priority"].as_str());
+    if apns.contains_key("live_activity_token") && push_type != Some("liveactivity") {
+        notes.push("live_activity_token requires apns-push-type: liveactivity".to_owned());
+    }
     if push_type == Some("background") && !matches!(priority, Some("5" | "1")) {
         notes.push("apns background push through FCM must use priority 5".to_owned());
     }

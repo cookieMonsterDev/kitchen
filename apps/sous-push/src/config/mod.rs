@@ -315,6 +315,8 @@ pub mod testing {
                     max_connections: connections(8),
                     url: providers::APNS_URL.parse().unwrap(),
                     sandbox_url: providers::APNS_SANDBOX_URL.parse().unwrap(),
+                    channels_url: providers::APNS_CHANNELS_URL.parse().unwrap(),
+                    sandbox_channels_url: providers::APNS_SANDBOX_CHANNELS_URL.parse().unwrap(),
                 }),
                 fcm: Some(FcmConfig {
                     project_id: "shop-example".into(),

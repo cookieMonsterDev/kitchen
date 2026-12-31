@@ -8,7 +8,7 @@ use uuid::{Builder, fmt::Hyphenated};
 
 use crate::{
     config::{ApnsConfig, App},
-    message::{Address, Content, Device, Environment},
+    message::{Activity, ActivityEvent, Address, Content, Device, Environment},
     model::{MessageId, Millis, Platform, ProviderKind, Urgency, digest},
     reason::{Reason, Refusal},
     transport::{Alpn, Answer, ConnectionLimits, PushRequest, Target},
@@ -17,12 +17,15 @@ use crate::{
 use super::{
     About, Access, Backoff, Outcome, Personal, Prepared, Provider, Scope, TargetKey, Variant,
     address_of, authority, check_limit, documented, header,
-    json::{push_field, push_fields, push_name, push_number},
+    json::{push_field, push_fields, push_i64, push_name, push_number},
     push_sous_push, unshared, words_of,
 };
 
-/// Bytes of a payload that Apple takes.
+/// Bytes of a device push payload that Apple takes (including device Live Activities).
 pub const LIMIT: usize = 4096;
+
+/// Bytes of a Live Activity broadcast channel payload that Apple takes.
+pub const BROADCAST_LIMIT: usize = 5120;
 
 /// The scopes of the two environments in a [`TargetKey`].
 pub const PRODUCTION: &str = "production";
@@ -34,11 +37,14 @@ const PRIORITY: HeaderName = HeaderName::from_static("apns-priority");
 const EXPIRATION: HeaderName = HeaderName::from_static("apns-expiration");
 const COLLAPSE_ID: HeaderName = HeaderName::from_static("apns-collapse-id");
 const ID: HeaderName = HeaderName::from_static("apns-id");
+const CHANNEL_ID: HeaderName = HeaderName::from_static("apns-channel-id");
+const REQUEST_ID: HeaderName = HeaderName::from_static("apns-request-id");
 
-/// Words that Apple documents for an answer.
+/// Words that Apple documents for an answer (device push and broadcast/channel push).
 pub const WORDS: &[&str] = &[
     "BadCertificate",
     "BadCertificateEnvironment",
+    "BadChannelId",
     "BadCollapseId",
     "BadDeviceToken",
     "BadEnvironmentKeyIdInToken",
@@ -46,19 +52,26 @@ pub const WORDS: &[&str] = &[
     "BadMessageId",
     "BadPath",
     "BadPriority",
+    "BadRequestParams",
+    "BadRequestPayload",
     "BadTopic",
+    "CannotCreateChannelConfig",
+    "ChannelNotRegistered",
     "DeviceTokenNotForTopic",
     "DuplicateHeaders",
     "ExpiredProviderToken",
     "ExpiredToken",
+    "FeatureNotEnabled",
     "Forbidden",
     "IdleTimeout",
     "InternalServerError",
     "InvalidProviderToken",
     "InvalidPushType",
     "MethodNotAllowed",
+    "MissingChannelId",
     "MissingDeviceToken",
     "MissingProviderToken",
+    "MissingPushType",
     "MissingTopic",
     "PayloadEmpty",
     "PayloadTooLarge",
@@ -68,13 +81,17 @@ pub const WORDS: &[&str] = &[
     "TooManyProviderTokenUpdates",
     "TooManyRequests",
     "TopicDisallowed",
+    "TopicMismatch",
     "UnrelatedKeyIdInToken",
     "Unregistered",
 ];
 
 pub struct Apns {
+    bundle_id: Box<str>,
     topic: HeaderValue,
     macos_topic: HeaderValue,
+    liveactivity_topic: HeaderValue,
+    macos_liveactivity_topic: HeaderValue,
     retry_after: Duration,
     production: Target,
     sandbox: Target,
@@ -97,8 +114,14 @@ impl Apns {
             },
         };
         Self {
+            bundle_id: config.topic.clone(),
             topic: header(&config.topic),
             macos_topic: header(&config.macos_topic),
+            liveactivity_topic: header(&format!("{}.push-type.liveactivity", config.topic)),
+            macos_liveactivity_topic: header(&format!(
+                "{}.push-type.liveactivity",
+                config.macos_topic
+            )),
             retry_after: config.retry_after,
             production: target(PRODUCTION, &config.url),
             sandbox: target(SANDBOX, &config.sandbox_url),
@@ -117,6 +140,45 @@ impl Provider for Apns {
         about: &About<'_>,
         variant: Variant,
     ) -> Result<Prepared, Refusal> {
+        if let Some(activity) = content
+            .extras
+            .as_deref()
+            .and_then(|extras| extras.activity.as_ref())
+        {
+            let is_broadcast = activity.event != ActivityEvent::Start && activity.channel.is_some();
+            let body = activity_payload(content, about, activity);
+            let size = body.len();
+            let limit = if is_broadcast { BROADCAST_LIMIT } else { LIMIT };
+            check_limit(size, limit)?;
+            let mut headers = HeaderMap::with_capacity(6);
+            headers.insert(PUSH_TYPE, HeaderValue::from_static("liveactivity"));
+            headers.insert(PRIORITY, HeaderValue::from_static(priority(about.urgency)));
+            if is_broadcast {
+                let exp = if activity.stores == Some(0) {
+                    0
+                } else {
+                    expiration(about)
+                };
+                headers.insert(EXPIRATION, unshared(exp.into()));
+            } else {
+                let topic = match variant.platform {
+                    Platform::Macos => &self.macos_liveactivity_topic,
+                    _ => &self.liveactivity_topic,
+                };
+                headers.insert(TOPIC, topic.clone());
+                headers.insert(EXPIRATION, unshared(expiration(about).into()));
+            }
+            return Ok(Prepared {
+                id: about.id,
+                expires_at: about.expires_at,
+                body: body.into(),
+                insert_at: 0,
+                headers,
+                size,
+                limit,
+            });
+        }
+
         let is_silent = content
             .extras
             .as_deref()
@@ -161,11 +223,27 @@ impl Provider for Apns {
         let Address::Apns { token, .. } = address_of(device)? else {
             return Err(Reason::ProviderNotConfigured.into());
         };
-        let path = ["/3/device/", token].concat();
         let mut headers = prepared.headers.clone();
         headers.insert(AUTHORIZATION, access.authorization.clone());
+        if !prepared.headers.contains_key(TOPIC) {
+            // Broadcast Live Activity push: `/4/broadcasts/apps/<bundle_id>` with `apns-channel-id`.
+            let path = ["/4/broadcasts/apps/", &self.bundle_id].concat();
+            headers.insert(CHANNEL_ID, unshared(header(token)));
+            headers.insert(REQUEST_ID, unshared(request_id(prepared.id, device)));
+            return Ok(PushRequest {
+                path: path.try_into().map_err(|_| Reason::RequestRefused)?,
+                headers,
+                body: prepared.body.clone(),
+            });
+        }
+        let target_token = personal.activity_token.unwrap_or(token);
+        let path = ["/3/device/", target_token].concat();
         headers.insert(ID, unshared(request_id(prepared.id, device)));
-        let body = personal.write(&prepared.body, prepared.insert_at, false);
+        let body = if prepared.insert_at > 0 {
+            personal.write(&prepared.body, prepared.insert_at, false)
+        } else {
+            prepared.body.clone()
+        };
         Ok(PushRequest {
             path: path.try_into().map_err(|_| Reason::AddressInvalid)?,
             headers,
@@ -187,18 +265,34 @@ impl Provider for Apns {
             },
             (400, "BadDeviceToken") => Outcome::invalid(Reason::AddressInvalid, words),
             (400, "DeviceTokenNotForTopic") => Outcome::invalid(Reason::AddressOfOtherApp, words),
-            (400, "BadTopic" | "TopicDisallowed") => Outcome::refused(Reason::TopicRefused, words),
+            (400, "BadTopic" | "TopicDisallowed" | "FeatureNotEnabled") => {
+                Outcome::refused(Reason::TopicRefused, words)
+            }
+            (400, "ChannelNotRegistered") => Outcome::failed(Reason::ActivityUnknown, words),
             (400, "IdleTimeout") => Outcome::Again {
                 reason: Reason::ConnectionClosed,
             },
             (
                 400,
-                "BadCollapseId" | "BadExpirationDate" | "BadMessageId" | "BadPriority"
-                | "DuplicateHeaders" | "InvalidPushType" | "MissingDeviceToken" | "MissingTopic"
+                "BadChannelId"
+                | "BadCollapseId"
+                | "BadExpirationDate"
+                | "BadMessageId"
+                | "BadPriority"
+                | "BadRequestParams"
+                | "BadRequestPayload"
+                | "CannotCreateChannelConfig"
+                | "DuplicateHeaders"
+                | "InvalidPushType"
+                | "MissingChannelId"
+                | "MissingDeviceToken"
+                | "MissingPushType"
+                | "MissingTopic"
                 | "PayloadEmpty",
             )
             | (404, "BadPath")
             | (405, _) => Outcome::failed(Reason::RequestRefused, words),
+            (403, "TopicMismatch") => Outcome::refused(Reason::TopicRefused, words),
             (403, word) => Outcome::Refused {
                 reason: Reason::CredentialsRefused,
                 answer: words,
@@ -246,6 +340,61 @@ struct ErrorBody {
     reason: Box<str>,
     /// When Apple found that a token is not valid any more, in milliseconds.
     timestamp: Option<Millis>,
+}
+
+/// The JSON for an Apple Live Activity (start, update, end, or broadcast). FCM passes the same on
+/// to Apple when sending via `apns.live_activity_token`.
+pub fn activity_payload(content: &Content, about: &About<'_>, activity: &Activity) -> Vec<u8> {
+    let mut body = Vec::with_capacity(content.size() + 256);
+    body.extend_from_slice(br#"{"aps":{"#);
+    push_i64(&mut body, "timestamp", about.id.created_at() / 1000);
+    let event = match activity.event {
+        ActivityEvent::Start => "start",
+        ActivityEvent::Update => "update",
+        ActivityEvent::End => "end",
+    };
+    push_field(&mut body, "event", event);
+    if activity.event == ActivityEvent::Start {
+        push_field(&mut body, "attributes-type", &activity.kind);
+        if let Some(attributes) = &activity.attributes {
+            push_name(&mut body, "attributes");
+            body.extend_from_slice(attributes.get().as_bytes());
+        }
+        if let Some(channel_id) = &activity.channel {
+            push_field(&mut body, "input-push-channel", channel_id);
+        }
+    }
+    push_name(&mut body, "content-state");
+    body.extend_from_slice(activity.state.get().as_bytes());
+    let sound = content.extras.as_deref().and_then(|e| e.sound.as_deref());
+    let has_alert = content.title.is_some() || content.text.is_some() || sound.is_some();
+    if has_alert {
+        push_name(&mut body, "alert");
+        body.push(b'{');
+        if let Some(title) = &content.title {
+            push_field(&mut body, "title", title);
+        }
+        if let Some(text) = &content.text {
+            push_field(&mut body, "body", text);
+        }
+        if let Some(sound) = sound {
+            push_field(&mut body, "sound", sound);
+        }
+        body.push(b'}');
+    }
+    if let Some(stale_at) = activity.stale_at {
+        push_i64(&mut body, "stale-date", stale_at / 1000);
+    }
+    if activity.event == ActivityEvent::End
+        && let Some(dismiss_at) = activity.dismiss_at
+    {
+        push_i64(&mut body, "dismissal-date", dismiss_at / 1000);
+    }
+    body.push(b'}');
+    push_name(&mut body, "sous_push");
+    push_sous_push(&mut body, about.id, None, None, false, false, false);
+    body.push(b'}');
+    body
 }
 
 /// The JSON for an Apple device. FCM passes the same on to Apple.
@@ -632,18 +781,39 @@ mod tests {
                 "TopicDisallowed",
                 &refused(Reason::TopicRefused, false),
             ),
+            (
+                400,
+                "FeatureNotEnabled",
+                &refused(Reason::TopicRefused, false),
+            ),
+            (
+                400,
+                "ChannelNotRegistered",
+                &failed(Reason::ActivityUnknown),
+            ),
+            (400, "BadChannelId", &failed(Reason::RequestRefused)),
             (400, "BadCollapseId", &failed(Reason::RequestRefused)),
             (400, "BadExpirationDate", &failed(Reason::RequestRefused)),
             (400, "BadMessageId", &failed(Reason::RequestRefused)),
             (400, "BadPriority", &failed(Reason::RequestRefused)),
+            (400, "BadRequestParams", &failed(Reason::RequestRefused)),
+            (400, "BadRequestPayload", &failed(Reason::RequestRefused)),
+            (
+                400,
+                "CannotCreateChannelConfig",
+                &failed(Reason::RequestRefused),
+            ),
             (400, "DuplicateHeaders", &failed(Reason::RequestRefused)),
             (400, "InvalidPushType", &failed(Reason::RequestRefused)),
+            (400, "MissingChannelId", &failed(Reason::RequestRefused)),
             (400, "MissingDeviceToken", &failed(Reason::RequestRefused)),
+            (400, "MissingPushType", &failed(Reason::RequestRefused)),
             (400, "MissingTopic", &failed(Reason::RequestRefused)),
             (400, "PayloadEmpty", &failed(Reason::RequestRefused)),
             (404, "BadPath", &failed(Reason::RequestRefused)),
             (405, "MethodNotAllowed", &failed(Reason::RequestRefused)),
             (400, "IdleTimeout", &again),
+            (403, "TopicMismatch", &refused(Reason::TopicRefused, false)),
             (
                 403,
                 "ExpiredProviderToken",
@@ -905,5 +1075,110 @@ mod tests {
             actual["aps"]["alert"],
             json!({ "title": "Hallo", "subtitle": "Untertitel", "body": "Welt" })
         );
+    }
+
+    #[test]
+    fn builds_live_activity_start_and_broadcast_requests() {
+        use crate::message::{Activity, ActivityEvent, Extras};
+        use serde_json::value::RawValue;
+
+        let start = Content {
+            title: Some("Order placed".into()),
+            text: Some("Preparing your order".into()),
+            extras: Some(Box::new(Extras {
+                sound: Some("default".into()),
+                activity: Some(Activity {
+                    event: ActivityEvent::Start,
+                    kind: "DeliveryAttributes".into(),
+                    name: "order-7".into(),
+                    channel: Some("Y2hhbm5lbC0x".into()),
+                    stores: None,
+                    attributes: Some(RawValue::from_string(r#"{"orderId":"7"}"#.into()).unwrap()),
+                    state: RawValue::from_string(r#"{"status":"preparing"}"#.into()).unwrap(),
+                    stale_at: Some(CREATED_AT + 3_600_000),
+                    dismiss_at: None,
+                }),
+                ..Extras::default()
+            })),
+            ..Content::default()
+        };
+        let prepared = provider()
+            .prepare(&start, &about(), Variant::plain(Platform::Ios))
+            .unwrap();
+        assert_eq!(prepared.limit, LIMIT);
+        let req = provider()
+            .request(
+                &prepared,
+                &Personal {
+                    activity_token: Some("deadbeef"),
+                    ..Personal::default()
+                },
+                &phone(),
+                &access(),
+                CREATED_AT,
+            )
+            .unwrap();
+        assert_previewed(provider(), &prepared, CREATED_AT, &req, &req.body);
+        assert_eq!(req.path.as_str(), "/3/device/deadbeef");
+        assert_eq!(req.headers["apns-push-type"], "liveactivity");
+        assert_eq!(
+            req.headers["apns-topic"],
+            "com.example.shop.push-type.liveactivity"
+        );
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body["aps"]["event"], "start");
+        assert_eq!(body["aps"]["attributes-type"], "DeliveryAttributes");
+        assert_eq!(body["aps"]["attributes"], json!({ "orderId": "7" }));
+        assert_eq!(body["aps"]["input-push-channel"], "Y2hhbm5lbC0x");
+        assert_eq!(
+            body["aps"]["content-state"],
+            json!({ "status": "preparing" })
+        );
+        assert_eq!(
+            body["aps"]["alert"],
+            json!({ "title": "Order placed", "body": "Preparing your order", "sound": "default" })
+        );
+
+        // Broadcast update with stores == 0 forces apns-expiration: 0 and allows 5,120 bytes.
+        let large_state = format!(r#"{{"pad":"{}"}}"#, "x".repeat(4500));
+        let broadcast = Content {
+            extras: Some(Box::new(Extras {
+                activity: Some(Activity {
+                    event: ActivityEvent::Update,
+                    kind: "".into(),
+                    name: "game-42".into(),
+                    channel: Some("Y2hhbm5lbC0x".into()),
+                    stores: Some(0),
+                    attributes: None,
+                    state: RawValue::from_string(large_state).unwrap(),
+                    stale_at: None,
+                    dismiss_at: None,
+                }),
+                ..Extras::default()
+            })),
+            ..Content::default()
+        };
+        let prepared = provider()
+            .prepare(&broadcast, &about(), Variant::plain(Platform::Ios))
+            .unwrap();
+        assert_eq!(prepared.limit, BROADCAST_LIMIT);
+        assert!(prepared.size > LIMIT && prepared.size <= BROADCAST_LIMIT);
+        let channel_device = testing::device("", "game-42", testing::apns("Y2hhbm5lbC0x"));
+        let req = provider()
+            .request(
+                &prepared,
+                &Personal::default(),
+                &channel_device,
+                &access(),
+                CREATED_AT,
+            )
+            .unwrap();
+        assert_previewed(provider(), &prepared, CREATED_AT, &req, &req.body);
+        assert_eq!(req.path.as_str(), "/4/broadcasts/apps/com.example.shop");
+        assert!(!req.headers.contains_key("apns-topic"));
+        assert_eq!(req.headers["apns-channel-id"], "Y2hhbm5lbC0x");
+        assert_eq!(req.headers["apns-push-type"], "liveactivity");
+        assert_eq!(req.headers["apns-expiration"], "0");
+        assert!(req.headers.contains_key("apns-request-id"));
     }
 }

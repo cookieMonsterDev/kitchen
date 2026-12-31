@@ -48,9 +48,9 @@ use crate::{
     rules::Rules,
     shutdown::Shutdown,
     store::{
-        ActivityToken, Alert, Asked, AskedActivity, CounterAsk, DueWait, GoneDevice, GoneOutcome,
-        HandledBefore, Held, Lease, LoadedCounters, LoadedUsers, NextDue, Obsolete, Recorded,
-        Results, Store, StoreError, Stuck,
+        ActivityToken, Alert, Asked, AskedActivity, CounterAsk, DueWait, GoneActivityToken,
+        GoneDevice, GoneOutcome, HandledBefore, Held, Lease, LoadedCounters, LoadedUsers, NextDue,
+        Obsolete, Recorded, Results, Store, StoreError, Stuck,
     },
     telemetry::{Buffer, Metrics},
     transport::{ConnectionState, Target, TargetHandle},
@@ -126,6 +126,11 @@ pub trait Records: Clone + Send + Sync + 'static {
         &self,
         devices: Vec<GoneDevice>,
     ) -> impl Future<Output = Result<Vec<GoneOutcome>, StoreError>> + Send;
+
+    fn remove_activity_tokens(
+        &self,
+        tokens: Vec<GoneActivityToken>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     fn next_due(&self) -> impl Future<Output = Result<NextDue, StoreError>> + Send;
 
@@ -217,6 +222,13 @@ impl Records for Store {
 
     async fn remove_gone(&self, devices: Vec<GoneDevice>) -> Result<Vec<GoneOutcome>, StoreError> {
         self.remove_gone(devices).await
+    }
+
+    async fn remove_activity_tokens(
+        &self,
+        tokens: Vec<GoneActivityToken>,
+    ) -> Result<(), StoreError> {
+        self.remove_activity_tokens(tokens).await
     }
 
     async fn next_due(&self) -> Result<NextDue, StoreError> {

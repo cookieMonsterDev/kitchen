@@ -298,6 +298,7 @@ impl<'a> CampaignWhy<'a> {
             &mut vec![device.device.clone()],
             self.user_row,
             &UserCounters::new(),
+            &[],
             at,
             |_, _, _| TargetState::default(),
             &mut decided,

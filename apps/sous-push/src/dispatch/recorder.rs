@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     Dispatcher, Records,
     guard::log_mistake,
-    tracker::{Gone, MAX_ROWS, Note, Tracked, What},
+    tracker::{Gone, GoneActivity, MAX_ROWS, Note, Tracked, What},
 };
 use crate::{
     locks,
@@ -137,6 +137,7 @@ impl<R: Records> Dispatcher<R> {
         batch.retain(|note| note.node == node);
         let mut results = Results::default();
         let mut gone = Vec::new();
+        let mut gone_activities = Vec::new();
         let mut given_back = BTreeMap::<Reason, Held>::new();
         let mut all_stuck = Vec::new();
         let mut portions = Vec::with_capacity(batch.len());
@@ -157,6 +158,7 @@ impl<R: Records> Dispatcher<R> {
                 What::Stuck(stuck) => all_stuck.push(stuck),
                 What::Begun(tracked) => begun.push_back((Instant::now(), tracked)),
                 What::Gone(one) => gone.push(*one),
+                What::GoneActivity(one) => gone_activities.push(*one),
             }
         }
         self.store_results(results, node).await;
@@ -171,6 +173,7 @@ impl<R: Records> Dispatcher<R> {
             }
         }
         self.end_gone(gone, node, abort).await;
+        self.end_gone_activities(gone_activities, node, abort).await;
     }
 
     async fn store_results(&self, mut results: Results, node: NodeId) {
@@ -227,6 +230,36 @@ impl<R: Records> Dispatcher<R> {
                 }
             };
             delivery.fail(reason, Some(words), at, &mut notes);
+        }
+        self.hub.inbox.add(&mut notes);
+    }
+
+    /// Removes only the dead Live Activity token rows reported by APNs (`410`) and ends their
+    /// deliveries with `activity_unknown`, never touching `devices` or emitting `device.removed`.
+    async fn end_gone_activities(
+        &self,
+        gone: Vec<GoneActivity>,
+        node: NodeId,
+        abort: &CancellationToken,
+    ) {
+        if gone.is_empty() {
+            return;
+        }
+        let remove = || {
+            let tokens = gone.iter().map(|item| item.token.clone()).collect();
+            self.records.remove_activity_tokens(tokens)
+        };
+        if self.insist(node, abort, remove).await.is_err() {
+            return;
+        }
+        let mut notes = Vec::with_capacity(gone.len());
+        for item in gone {
+            item.delivery.fail(
+                Reason::ActivityUnknown,
+                Some(item.answer),
+                item.at,
+                &mut notes,
+            );
         }
         self.hub.inbox.add(&mut notes);
     }

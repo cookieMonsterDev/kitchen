@@ -17,6 +17,7 @@ use super::{
 
 const MAX_PAYLOAD_BYTES: usize = 4096;
 const MAX_VOIP_PAYLOAD_BYTES: usize = 5120;
+const MAX_BROADCAST_PAYLOAD_BYTES: usize = 5120;
 const MAX_COLLAPSE_ID_BYTES: usize = 64;
 const TOKEN_LIFETIME_SECONDS: i64 = 60 * 60;
 const TOKEN_UPDATE_INTERVAL: Duration = Duration::from_secs(20 * 60);
@@ -85,6 +86,20 @@ const ALERT_KEYS: [&str; 10] = [
     "loc-args",
 ];
 
+const LIVEACTIVITY_ALERT_KEYS: [&str; 11] = [
+    "title",
+    "subtitle",
+    "body",
+    "sound",
+    "launch-image",
+    "title-loc-key",
+    "title-loc-args",
+    "subtitle-loc-key",
+    "subtitle-loc-args",
+    "loc-key",
+    "loc-args",
+];
+
 /// What APNs remembers about a connection.
 #[derive(Default)]
 pub struct Session {
@@ -101,7 +116,7 @@ pub struct Signed {
     issued_at: i64,
 }
 
-struct Refused(u16, &'static str);
+pub(super) struct Refused(pub(super) u16, pub(super) &'static str);
 
 pub(super) fn check(
     shared: &Shared,
@@ -115,12 +130,42 @@ pub(super) fn check(
         connection.allow_streams(behaviour.streams);
     }
     if let Err(Refused(status, reason)) =
-        authorized.and_then(|()| check_request(request, &mut checked))
+        authorized.and_then(|()| check_request(shared, request, &mut checked))
     {
         checked.notes.push(format!("answered {status} {reason}"));
         checked.refused = Some(refused(status, reason));
     }
     checked
+}
+
+/// Validates an APNs ES256 JWT for the channel management host (accepting either production or
+/// sandbox keys) and returns `"production"` or `"sandbox"`.
+pub(super) fn authorize_channel_request(
+    shared: &Shared,
+    headers: &HeaderMap,
+) -> Result<&'static str, (u16, &'static str)> {
+    let value = headers
+        .get(AUTHORIZATION)
+        .ok_or((403, "MissingProviderToken"))?;
+    let token = value.to_str().ok().and_then(|value| {
+        let (scheme, token) = value.split_once(' ')?;
+        scheme.eq_ignore_ascii_case("bearer").then_some(token)
+    });
+    let token = token.ok_or((403, "InvalidProviderToken"))?;
+    let signed = shared.apns_tokens.get(token, || signed(shared, token));
+    let signed = signed.ok_or((403, "InvalidProviderToken"))?;
+    let age = Timestamp::now().as_second() - signed.issued_at;
+    if age > TOKEN_LIFETIME_SECONDS {
+        return Err((403, "ExpiredProviderToken"));
+    }
+    if age < -TOKEN_LIFETIME_SECONDS {
+        return Err((403, "InvalidProviderToken"));
+    }
+    Ok(if signed.key_id == SANDBOX_KEY_ID {
+        "sandbox"
+    } else {
+        "production"
+    })
 }
 
 pub(super) fn refused(status: u16, reason: &str) -> Answer {
@@ -139,6 +184,23 @@ pub(super) fn finish(
     request: &Arrived,
     mut answer: Answer,
 ) -> Answer {
+    let is_broadcast = request.path.starts_with("/4/broadcasts/");
+    if is_broadcast {
+        let has_req_id = answer
+            .headers
+            .iter()
+            .any(|(name, _)| name == "apns-request-id");
+        if !has_req_id {
+            let sent = request.headers.get("apns-request-id");
+            let id = match sent.and_then(|id| id.to_str().ok()) {
+                Some(id) => id.to_owned(),
+                None => Uuid::now_v7().to_string(),
+            };
+            answer = answer.header("apns-request-id", id);
+        }
+        answer = answer.header("apns-unique-id", Uuid::now_v7().to_string());
+        return answer;
+    }
     let has_id = answer.headers.iter().any(|(name, _)| name == "apns-id");
     if !has_id {
         let sent = request.headers.get("apns-id");
@@ -237,9 +299,12 @@ impl Session {
     }
 }
 
-fn check_request(request: &Arrived, checked: &mut Checked) -> Result<(), Refused> {
+fn check_request(shared: &Shared, request: &Arrived, checked: &mut Checked) -> Result<(), Refused> {
     if request.method != Method::POST {
         return Err(Refused(405, "MethodNotAllowed"));
+    }
+    if let Some(bundle_id) = request.path.strip_prefix("/4/broadcasts/apps/") {
+        return check_broadcast_request(shared, bundle_id, request, checked);
     }
     let device = request.path.strip_prefix("/3/device/");
     let device = device.ok_or(Refused(404, "BadPath"))?;
@@ -251,7 +316,90 @@ fn check_request(request: &Arrived, checked: &mut Checked) -> Result<(), Refused
         return Err(Refused(400, "BadDeviceToken"));
     }
     let push_type = check_headers(&request.headers, &mut checked.notes)?;
-    check_payload(&request.body, push_type, checked)
+    check_payload(&request.body, push_type, MAX_PAYLOAD_BYTES, checked)
+}
+
+fn check_broadcast_request(
+    shared: &Shared,
+    bundle_id: &str,
+    request: &Arrived,
+    checked: &mut Checked,
+) -> Result<(), Refused> {
+    if bundle_id.is_empty() || bundle_id.contains('/') {
+        return Err(Refused(404, "BadPath"));
+    }
+    if !TOPICS.contains(&bundle_id) {
+        return Err(Refused(400, "TopicDisallowed"));
+    }
+    let headers = &request.headers;
+    if headers.contains_key("apns-topic") {
+        checked
+            .notes
+            .push("broadcast push must not include apns-topic".to_owned());
+    }
+    if headers.contains_key("content-encoding") {
+        checked.notes.push("a compressed body".to_owned());
+    }
+    const BROADCAST_HEADERS: [&str; 5] = [
+        "apns-channel-id",
+        "apns-push-type",
+        "apns-expiration",
+        "apns-priority",
+        "apns-request-id",
+    ];
+    let mut values = [None; BROADCAST_HEADERS.len()];
+    for (name, value) in BROADCAST_HEADERS.iter().zip(&mut values) {
+        let mut found = headers.get_all(*name).iter();
+        *value = found.next().map(|v| v.to_str().unwrap_or_default());
+        if found.next().is_some() {
+            return Err(Refused(400, "DuplicateHeaders"));
+        }
+    }
+    let [channel_id, push_type, expiration, priority, request_id] = values;
+    let channel_id = channel_id.ok_or(Refused(400, "MissingChannelId"))?;
+    if channel_id.is_empty() {
+        return Err(Refused(400, "BadChannelId"));
+    }
+    checked.device = channel_id.to_owned();
+    let push_type = push_type.ok_or(Refused(400, "MissingPushType"))?;
+    if push_type != "liveactivity" {
+        return Err(Refused(400, "InvalidPushType"));
+    }
+    let expiration = expiration.ok_or(Refused(400, "BadExpirationDate"))?;
+    let exp_secs = expiration
+        .parse::<u64>()
+        .ok()
+        .filter(|&s| s < LATEST_EXPIRATION)
+        .ok_or(Refused(400, "BadExpirationDate"))?;
+    let priority = priority.ok_or(Refused(400, "BadPriority"))?;
+    if !matches!(priority, "10" | "5" | "1") {
+        return Err(Refused(400, "BadPriority"));
+    }
+    if request_id.is_some_and(|id| !is_canonical_uuid(id)) {
+        return Err(Refused(400, "BadMessageId"));
+    }
+
+    let Some(channel) = shared.apns_channels.get(channel_id) else {
+        return Err(Refused(400, "ChannelNotRegistered"));
+    };
+    if channel.bundle_id != bundle_id {
+        return Err(Refused(403, "TopicMismatch"));
+    }
+    if channel.stores == 0 && exp_secs != 0 {
+        return Err(Refused(400, "BadExpirationDate"));
+    }
+    check_payload(
+        &request.body,
+        push_type,
+        MAX_BROADCAST_PAYLOAD_BYTES,
+        checked,
+    )?;
+    if checked.content["aps"]["event"].as_str() == Some("start") {
+        checked
+            .notes
+            .push("broadcast push cannot start a Live Activity".to_owned());
+    }
+    Ok(())
 }
 
 /// Returns the push type, `alert` when there is none.
@@ -310,16 +458,21 @@ fn check_headers<'a>(headers: &'a HeaderMap, notes: &mut Vec<String>) -> Result<
     Ok(push_type)
 }
 
-fn is_canonical_uuid(id: &str) -> bool {
+pub(super) fn is_canonical_uuid(id: &str) -> bool {
     Uuid::try_parse(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id)
 }
 
 /// Apple refuses little of a payload, and shows nothing or something else when it is wrong. So most
 /// problems are only noted.
-fn check_payload(body: &[u8], push_type: &str, checked: &mut Checked) -> Result<(), Refused> {
+fn check_payload(
+    body: &[u8],
+    push_type: &str,
+    default_limit: usize,
+    checked: &mut Checked,
+) -> Result<(), Refused> {
     let limit = match push_type {
         "voip" => MAX_VOIP_PAYLOAD_BYTES,
-        _ => MAX_PAYLOAD_BYTES,
+        _ => default_limit,
     };
     if body.len() > limit {
         return Err(Refused(413, "PayloadTooLarge"));
@@ -377,11 +530,53 @@ pub(super) fn check_aps(aps: &Value, push_type: &str, notes: &mut Vec<String>) {
         notes.push(format!("the unknown key aps.{key}"));
     }
     if let Some(alert) = aps["alert"].as_object() {
+        let allowed_alert_keys: &[&str] = if push_type == "liveactivity" {
+            &LIVEACTIVITY_ALERT_KEYS
+        } else {
+            &ALERT_KEYS
+        };
         for key in alert
             .keys()
-            .filter(|key| !ALERT_KEYS.contains(&key.as_str()))
+            .filter(|key| !allowed_alert_keys.contains(&key.as_str()))
         {
             notes.push(format!("the unknown key aps.alert.{key}"));
+        }
+    }
+    if push_type == "liveactivity" {
+        if !aps["timestamp"].is_i64() && !aps["timestamp"].is_u64() {
+            notes.push("liveactivity missing aps.timestamp".to_owned());
+        }
+        let event = aps["event"].as_str();
+        if !matches!(event, Some("start" | "update" | "end")) {
+            notes.push("liveactivity invalid aps.event".to_owned());
+        }
+        if !aps["content-state"].is_object() {
+            notes.push("liveactivity missing aps.content-state object".to_owned());
+        }
+        if event == Some("start") {
+            if aps["attributes-type"].as_str().is_none_or(str::is_empty) {
+                notes.push("liveactivity start missing aps.attributes-type".to_owned());
+            }
+            if !aps["attributes"].is_object() {
+                notes.push("liveactivity start missing aps.attributes object".to_owned());
+            }
+        }
+        if let Some(channel) = keys.get("input-push-channel")
+            && channel.as_str().is_none_or(str::is_empty)
+        {
+            notes.push("invalid aps.input-push-channel".to_owned());
+        }
+        if let Some(stale) = keys.get("stale-date")
+            && !stale.is_i64()
+            && !stale.is_u64()
+        {
+            notes.push("invalid aps.stale-date".to_owned());
+        }
+        if let Some(dismissal) = keys.get("dismissal-date")
+            && !dismissal.is_i64()
+            && !dismissal.is_u64()
+        {
+            notes.push("invalid aps.dismissal-date".to_owned());
         }
     }
     let is_shown = ["alert", "badge", "sound"]

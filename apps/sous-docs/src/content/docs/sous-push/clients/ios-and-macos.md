@@ -259,3 +259,102 @@ The `data` of a message is in `userInfo` too, beside `sous_push`: with `"data": 
 - **The registration fails.** The printed answer of sous-push says what is wrong, such as an expired client token.
 - **sous-push says `address_invalid` or `address_of_other_app`.** The `environment` or the `topic` is wrong. See [the problems with Apple](../../providers/apns/#problems).
 - **sous-push says that Apple accepted the message.** Accepted means that Apple has it, not that the phone has shown it. Look at the permission and the Focus of the phone. Apple's [Push Notifications Console](https://developer.apple.com/documentation/usernotifications/testing-notifications-using-the-push-notification-console) can send a message to a device token without sous-push.
+
+## Live Activities
+
+To receive remote Live Activity starts (iOS 17.2+) and updates (iOS 16.1+), add **NSSupportsLiveActivities** (`YES`) to `Info.plist`, turn on `[<app>.live_activities]` in sous-push, and forward ActivityKit's start and update tokens using the same `deviceID()` and `clientToken()`.
+
+```swift
+// LiveActivities.swift
+#if canImport(ActivityKit) && !os(macOS)
+import ActivityKit
+import Foundation
+import UIKit
+
+struct DeliveryAttributes: ActivityAttributes {
+    struct ContentState: Codable, Hashable {
+        var status: String
+        var etaMinutes: Int
+    }
+
+    var orderId: String
+}
+
+enum LiveActivities {
+    static let base = URL(string: "https://push.example.com/v1/client/devices")!
+
+    /// Call once at app launch to upload the push-to-start token and track every started activity.
+    static func startObserving() {
+        Task {
+            for await tokenData in Activity<DeliveryAttributes>.pushToStartTokenUpdates {
+                let token = tokenData.map { String(format: "%02x", $0) }.joined()
+                try? await send(
+                    "PUT",
+                    path: "activity-start-tokens/DeliveryAttributes",
+                    body: ["token": token]
+                )
+            }
+        }
+        Task {
+            for await activity in Activity<DeliveryAttributes>.activityUpdates {
+                observe(activity)
+            }
+        }
+    }
+
+    /// Observe update-token rotations and clean up when the activity ends.
+    static func observe(_ activity: Activity<DeliveryAttributes>) {
+        let name = "order-\(activity.attributes.orderId)"
+        Task {
+            for await tokenData in activity.pushTokenUpdates {
+                let token = tokenData.map { String(format: "%02x", $0) }.joined()
+                try? await send(
+                    "PUT",
+                    path: "activities/\(name)",
+                    body: ["kind": "DeliveryAttributes", "token": token]
+                )
+            }
+        }
+        Task {
+            for await state in activity.activityStateUpdates where state == .ended || state == .dismissed {
+                try? await send("DELETE", path: "activities/\(name)")
+                break
+            }
+        }
+    }
+
+    /// Start a Live Activity locally on the device subscribed to an Apple broadcast channel (iOS 18+).
+    @available(iOS 18.0, *)
+    static func joinChannel(_ channelID: String, orderId: String) throws {
+        let attributes = DeliveryAttributes(orderId: orderId)
+        let state = DeliveryAttributes.ContentState(status: "preparing", etaMinutes: 15)
+        _ = try Activity.request(
+            attributes: attributes,
+            content: .init(state: state, staleDate: nil),
+            pushType: .channel(channelID)
+        )
+    }
+
+    private static func send(
+        _ method: String,
+        path: String,
+        body: [String: String]? = nil
+    ) async throws {
+        let deviceID = await MainActor.run {
+            UIDevice.current.identifierForVendor?.uuidString ?? ""
+        }
+        guard !deviceID.isEmpty else { return }
+        var request = URLRequest(url: base.appending(path: "\(deviceID)/\(path)"))
+        request.httpMethod = method
+        request.setValue("Bearer \(try await Push.clientToken())", forHTTPHeaderField: "Authorization")
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        _ = try await URLSession.shared.data(for: request)
+    }
+}
+#endif
+```
+
+Call `LiveActivities.startObserving()` in `AppDelegate.start()`. Do not reuse the device APNs token as a Live Activity token — ActivityKit issues separate tokens for starts and for each running activity.

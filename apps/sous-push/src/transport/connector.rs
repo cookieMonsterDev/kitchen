@@ -7,7 +7,13 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use http::{
+    Request, Uri, Version,
+    header::CONTENT_LENGTH,
+    uri::{Authority, Scheme},
+};
 use rustls::AlertDescription;
 use rustls_pki_types::ServerName;
 use tokio::{
@@ -17,10 +23,13 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
+use tokio_util::task::AbortOnDropHandle;
 
 use super::{
-    AddressPolicy, Alpn, Blocked, SendError, Target, TlsConfig, addresses::literal_address, tls,
+    AddressPolicy, Alpn, Answer, Blocked, ConnectionLimits, MAX_ANSWER_BYTES, SendError, Target,
+    TlsConfig, addresses::literal_address, tls,
 };
+use crate::{model::ProviderKind, providers::TargetKey};
 
 /// The time for everything together.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -86,6 +95,97 @@ impl Connector {
             dns,
             strangers: Arc::new(Semaphore::new(MAX_LOOKUPS_OF_STRANGERS)),
         }
+    }
+
+    /// Sends a single HTTP/2 request over a dedicated TLS connection (used for Apple's broadcast
+    /// channel management host).
+    pub async fn send_h2(
+        &self,
+        authority: Authority,
+        request: Request<Bytes>,
+        request_timeout: Duration,
+    ) -> Result<Answer, SendError> {
+        let target = Target {
+            key: TargetKey {
+                app: "".into(),
+                provider: ProviderKind::Apns,
+                scope: authority.as_str().into(),
+            },
+            authority: authority.clone(),
+            alpn: Alpn::H2,
+            is_from_device: false,
+            limits: ConnectionLimits {
+                max_connections: 1,
+                starts_with_one: true,
+            },
+        };
+        let work = async {
+            let (stream, _) = self.open(&target).await?;
+            let (sender, connection) = h2::client::Builder::new()
+                .enable_push(false)
+                .initial_max_send_streams(1)
+                .initial_window_size(MAX_ANSWER_BYTES as u32)
+                .handshake::<_, Bytes>(stream)
+                .await
+                .map_err(|_| SendError::Unreachable("HTTP/2 handshake failed"))?;
+            let _driver = AbortOnDropHandle::new(tokio::spawn(async move {
+                let _ = connection.await;
+            }));
+            let mut sender = sender
+                .ready()
+                .await
+                .map_err(|_| SendError::Unreachable("HTTP/2 connection closed"))?;
+            let (mut parts, body) = request.into_parts();
+            let path = parts
+                .uri
+                .path_and_query()
+                .cloned()
+                .unwrap_or_else(|| http::uri::PathAndQuery::from_static("/"));
+            parts.uri = Uri::builder()
+                .scheme(Scheme::HTTPS)
+                .authority(authority)
+                .path_and_query(path)
+                .build()
+                .map_err(|_| SendError::Unreachable("invalid HTTP/2 URI"))?;
+            parts.version = Version::HTTP_2;
+            parts.headers.insert(
+                CONTENT_LENGTH,
+                body.len().to_string().parse().expect("digits"),
+            );
+            let head = Request::from_parts(parts, ());
+            let (response_future, mut send_stream) = sender
+                .send_request(head, body.is_empty())
+                .map_err(|_| SendError::NotProcessed)?;
+            if !body.is_empty() {
+                send_stream
+                    .send_data(body, true)
+                    .map_err(|_| SendError::NoAnswer)?;
+            }
+            let response = response_future.await.map_err(|_| SendError::NoAnswer)?;
+            let status = response.status();
+            let headers = response.headers().clone();
+            let mut body_stream = response.into_body();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = body_stream.data().await {
+                let chunk = chunk.map_err(|_| SendError::NoAnswer)?;
+                let remaining = MAX_ANSWER_BYTES.saturating_sub(bytes.len());
+                if remaining > 0 {
+                    bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                }
+                let _ = body_stream.flow_control().release_capacity(chunk.len());
+                if bytes.len() >= MAX_ANSWER_BYTES {
+                    break;
+                }
+            }
+            Ok(Answer {
+                status,
+                headers,
+                body: bytes.into(),
+            })
+        };
+        timeout(request_timeout, work)
+            .await
+            .unwrap_or(Err(SendError::NoAnswer))
     }
 
     /// The addresses of a target. When a device named the host, one blocked address refuses all.

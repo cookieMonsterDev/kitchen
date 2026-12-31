@@ -4,8 +4,8 @@ use reqwest::Url;
 
 use crate::{
     api::error::ApiError,
-    message::{Action, Content},
-    model::ProviderKind,
+    message::{Action, Content, Device},
+    model::{Platform, ProviderKind},
 };
 
 /// Maximum URL length in bytes for `image` and action `link`.
@@ -105,6 +105,31 @@ pub fn is_supported(content: &Content, provider: Option<ProviderKind>) -> bool {
         .as_deref()
         .is_some_and(|extras| extras.is_silent);
     !(is_silent && provider == Some(ProviderKind::WebPush))
+}
+
+/// Rule 13 (`is_supported`) with full device and encryption context: handles both silent updates
+/// and iOS/macOS Live Activities (including the rule that Live Activities cannot be encrypted).
+pub fn is_supported_for(content: &Content, device: &Device, encryption_required: bool) -> bool {
+    let provider = device.provider();
+    if let Some(activity) = content
+        .extras
+        .as_deref()
+        .and_then(|extras| extras.activity.as_ref())
+    {
+        if encryption_required {
+            return false;
+        }
+        let is_broadcast =
+            activity.event != crate::message::ActivityEvent::Start && activity.channel.is_some();
+        return match provider {
+            Some(ProviderKind::Apns) => true,
+            Some(ProviderKind::Fcm) if !is_broadcast => {
+                matches!(device.platform, Platform::Ios | Platform::Macos)
+            }
+            _ => false,
+        };
+    }
+    is_supported(content, provider)
 }
 
 fn check_image(url: &str) -> Result<Box<str>, ApiError> {

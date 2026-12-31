@@ -18,9 +18,10 @@ use crate::{
     },
     reason::Reason,
     store::{
-        ActivityToken, Alert, Asked, AskedActivity, Counter, CounterAsk, DueWait, GoneDevice,
-        GoneOutcome, HandledBefore, Held, Lease, LoadedCounters, LoadedUsers, NewWait, NextDue,
-        Obsolete, Partial, Recorded, Results, StoreError, Stuck, UserRow,
+        ActivityToken, Alert, Asked, AskedActivity, Counter, CounterAsk, DueWait,
+        GoneActivityToken, GoneDevice, GoneOutcome, HandledBefore, Held, Lease, LoadedCounters,
+        LoadedUsers, NewWait, NextDue, Obsolete, Partial, Recorded, Results, StoreError, Stuck,
+        UserRow,
     },
     story::{Entry, Story},
     testing::ended,
@@ -521,7 +522,7 @@ impl Records for FakeRecords {
                         token.app == *asked.app
                             && &*token.user == asked.user
                             && asked.device.is_none_or(|device| &*token.device == device)
-                            && &*token.kind == asked.kind
+                            && (asked.kind.is_empty() || &*token.kind == asked.kind)
                             && &*token.name == asked.name
                     })
                 })
@@ -691,6 +692,25 @@ impl Records for FakeRecords {
             outcomes.collect()
         };
         self.call("remove_gone", remove).await
+    }
+
+    async fn remove_activity_tokens(
+        &self,
+        tokens: Vec<GoneActivityToken>,
+    ) -> Result<(), StoreError> {
+        let remove = |tables: &mut Tables, _| {
+            tables.activities.retain(|entry| {
+                !tokens.iter().any(|gone| {
+                    entry.app == gone.app
+                        && entry.user == gone.user
+                        && entry.device == gone.device
+                        && entry.kind == gone.kind
+                        && entry.name == gone.name
+                        && entry.token == gone.token
+                })
+            });
+        };
+        self.call("remove_activity_tokens", remove).await
     }
 
     async fn next_due(&self) -> Result<NextDue, StoreError> {
