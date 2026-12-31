@@ -15,8 +15,8 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, GroupedText, Outcome, Personal, Prepared, Provider, Scope, TargetKey,
-    Variant, address_of, authority, check_limit, documented, header,
+    About, Access, Backoff, GroupedText, Needed, Outcome, Personal, Prepared, Provider, Scope,
+    TargetKey, Variant, address_of, authority, check_limit, documented, header,
     json::{push_field, push_fields, push_i64, push_name, push_number},
     push_sous_push, unshared, words_of,
 };
@@ -94,6 +94,7 @@ pub struct Apns {
     macos_liveactivity_topic: HeaderValue,
     retry_after: Duration,
     grouped_text: GroupedText,
+    needed: Needed,
     production: Target,
     sandbox: Target,
 }
@@ -125,6 +126,7 @@ impl Apns {
             )),
             retry_after: config.retry_after,
             grouped_text: GroupedText::from_app(app),
+            needed: Needed::of(app),
             production: target(PRODUCTION, &config.url),
             sandbox: target(SANDBOX, &config.sandbox_url),
         }
@@ -193,8 +195,9 @@ impl Provider for Apns {
             about,
             variant.language.as_deref(),
             grouped_body.as_deref(),
+            self.needed.runs_code,
         );
-        let size = body.len();
+        let size = body.len() + self.needed.token_len;
         check_limit(size, LIMIT)?;
         let topic = match variant.platform {
             Platform::Macos => &self.macos_topic,
@@ -410,7 +413,7 @@ pub fn activity_payload(content: &Content, about: &About<'_>, activity: &Activit
 /// The JSON for an Apple device. FCM passes the same on to Apple.
 #[cfg(test)]
 pub fn payload(content: &Content, about: &About<'_>) -> Vec<u8> {
-    payload_with_insert(content, about, None, None).0
+    payload_with_insert(content, about, None, None, false).0
 }
 
 pub fn payload_with_insert(
@@ -418,6 +421,7 @@ pub fn payload_with_insert(
     about: &About<'_>,
     language: Option<&str>,
     grouped_body: Option<&str>,
+    runs_code: bool,
 ) -> (Vec<u8>, usize) {
     let extras = content.extras.as_deref();
     let is_silent = extras.is_some_and(|extras| extras.is_silent);
@@ -465,7 +469,7 @@ pub fn payload_with_insert(
     if let Some(badge) = extras.and_then(|extras| extras.badge) {
         push_number(&mut body, "badge", badge);
     }
-    if extras.is_some_and(|extras| extras.image.is_some()) {
+    if runs_code || extras.is_some_and(|extras| extras.image.is_some()) {
         push_number(&mut body, "mutable-content", 1);
     }
     let level = match about.urgency {

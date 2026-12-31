@@ -361,7 +361,7 @@ Call `LiveActivities.startObserving()` in `AppDelegate.start()`. Do not reuse th
 
 ## Tracking
 
-When `[<app>.tracking]` is enabled in sous-push, each notification carries a signed 48-character token in `userInfo["sous_push"]["token"]`. Report `"opened"` from `userNotificationCenter(_:didReceive:withCompletionHandler:)`, and report `"delivered"` from a Notification Service Extension (which runs for alerts with `mutable-content: 1`). No client token is needed:
+When `[<app>.tracking]` is enabled in sous-push, each notification carries a signed 48-character token in `userInfo["sous_push"]["token"]`. Report `"opened"` from `userNotificationCenter(_:didReceive:withCompletionHandler:)`, and report `"delivered"` from a Notification Service Extension (which runs for alerts with `mutable-content: 1`, as sous-push sends them when tracking is on). No client token is needed:
 
 ```swift
 // Tracking.swift

@@ -21,8 +21,8 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, GroupedText, Outcome, Personal, Prepared, Provider, Scope, TargetKey,
-    Variant, address_of, check_limit, header,
+    About, Access, Backoff, GroupedText, Needed, Outcome, Personal, Prepared, Provider, Scope,
+    TargetKey, Variant, address_of, check_limit, header,
     json::{push_field, push_fields, push_name},
     push_sous_push, seconds_left, text_with_subtitle_of, unshared, words_of,
 };
@@ -47,6 +47,7 @@ pub struct WebPush {
     /// The public ones of the app.
     vapid_keys: Vec<[u8; 65]>,
     grouped_text: GroupedText,
+    needed: Needed,
 }
 
 impl WebPush {
@@ -56,6 +57,7 @@ impl WebPush {
             default_link: config.default_link.clone(),
             vapid_keys: config.keys.iter().map(|key| key.public_key()).collect(),
             grouped_text: GroupedText::from_app(app),
+            needed: Needed::of(app),
         }
     }
 
@@ -135,7 +137,7 @@ impl WebPush {
         }
         body.extend_from_slice(b"}}");
         // The service worker sees the data before the notification is shown.
-        if content.data.is_some() {
+        if content.data.is_some() || self.needed.runs_code {
             body.extend_from_slice(br#","mutable":true"#);
         }
         body.push(b'}');
@@ -170,7 +172,7 @@ impl Provider for WebPush {
             variant.language.as_deref(),
             grouped_body.as_deref(),
         );
-        let size = body.len();
+        let size = body.len() + self.needed.token_len;
         check_limit(size, LIMIT)?;
         let urgency = match about.urgency {
             Urgency::Low => "low",

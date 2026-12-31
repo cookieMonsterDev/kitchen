@@ -203,4 +203,4 @@ self.addEventListener('notificationclick', (event) => {
 })
 ```
 
-Browsers that handle [Declarative Web Push](https://www.w3.org/TR/push-api/#declarative-push-message) natively without waking the service worker do not run the `push` handler, so those deliveries stay unknown unless opened. See [Delivery and open tracking](../../guides/tracking/).
+A browser with [Declarative Web Push](https://www.w3.org/TR/push-api/#declarative-push-message) shows the notification itself when your service worker does not. Those deliveries stay unknown unless opened. See [Delivery and open tracking](../../guides/tracking/).

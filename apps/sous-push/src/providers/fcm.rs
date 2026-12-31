@@ -19,8 +19,8 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, GroupedText, Outcome, Personal, Prepared, Provider, Scope, TargetKey,
-    Variant, address_of, apns, authority, check_limit, documented,
+    About, Access, Backoff, GroupedText, Needed, Outcome, Personal, Prepared, Provider, Scope,
+    TargetKey, Variant, address_of, apns, authority, check_limit, documented,
     json::{push_comma, push_field, push_fields, push_name, push_number, push_string},
     push_sous_push, seconds_left, text_with_subtitle_of, words_of,
 };
@@ -75,6 +75,7 @@ pub struct Fcm {
     path: PathAndQuery,
     messages_per_minute: NonZeroU32,
     grouped_text: GroupedText,
+    needed: Needed,
     target: Target,
 }
 
@@ -85,6 +86,7 @@ impl Fcm {
             path: path.parse().expect("a project ID fits in a path"),
             messages_per_minute: config.messages_per_minute,
             grouped_text: GroupedText::from_app(app),
+            needed: Needed::of(app),
             target: Target {
                 key: target_key(app),
                 authority: authority(&config.url),
@@ -138,11 +140,16 @@ impl Provider for Fcm {
             .grouped
             .map(|count| self.grouped_text.render(language, count));
         let (body, size, insert_at) = match variant.platform {
-            Platform::Ios | Platform::Macos => {
-                for_apple(content, about, language, grouped_body.as_deref())
-            }
+            Platform::Ios | Platform::Macos => for_apple(
+                content,
+                about,
+                language,
+                grouped_body.as_deref(),
+                self.needed.runs_code,
+            ),
             _ => for_android(content, about, language, grouped_body.as_deref()),
         };
+        let size = size + self.needed.token_len;
         check_limit(size, LIMIT)?;
         let json = HeaderValue::from_static("application/json");
         Ok(Prepared {
@@ -440,11 +447,12 @@ fn for_apple(
     about: &About<'_>,
     language: Option<&str>,
     grouped_body: Option<&str>,
+    runs_code: bool,
 ) -> (Vec<u8>, usize, usize) {
     let extras = content.extras.as_deref();
     let is_silent = extras.is_some_and(|extras| extras.is_silent);
     let (payload, payload_insert_at) =
-        apns::payload_with_insert(content, about, language, grouped_body);
+        apns::payload_with_insert(content, about, language, grouped_body, runs_code);
     let mut body = Vec::with_capacity(payload.len() + 200);
     body.extend_from_slice(START.as_bytes());
     push_name(&mut body, "apns");

@@ -24,13 +24,14 @@ use kitchen_webhooks::parse_retry_after;
 use reqwest::{Response, Url};
 
 use crate::{
-    config::{ApnsConfig, App, Apps},
+    config::{ApnsConfig, App, Apps, Feature},
     message::{ActivityEvent, Address, Content, Device, Environment, MAX_LIFE, Message, Origin},
     model::{AppName, MessageId, Millis, Platform, ProviderKind, ReplaceId, Urgency, timestamp},
     reason::{Reason, Refusal},
     shutdown::Shutdown,
     story::Words,
     telemetry::Metrics,
+    tracking::TOKEN_LEN,
     transport::{Answer, Connector, PushRequest, SendError, Target},
 };
 
@@ -673,6 +674,30 @@ fn text_with_subtitle_of<'a>(
     }
 }
 
+/// What the optional features of an app need in all its notifications.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Needed {
+    /// The bytes of the tracking token that [`Personal::write`] adds.
+    token_len: usize,
+    /// Whether code of the app has to see a notification before it is shown.
+    runs_code: bool,
+}
+
+impl Needed {
+    fn of(app: &App) -> Self {
+        const FIELD: &str = r#","token":""#;
+        let has_tracking = app.is_on(Feature::Tracking);
+        Self {
+            token_len: if has_tracking {
+                FIELD.len() + TOKEN_LEN + 1
+            } else {
+                0
+            },
+            runs_code: has_tracking,
+        }
+    }
+}
+
 /// Configured `[<app>.grouping].text` templates plus optional fallback language, used by providers
 /// when rendering `Variant.grouped = Some(count)`.
 #[derive(Clone, Default)]
@@ -1107,7 +1132,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::testing::APP;
+    use crate::{config::TrackingConfig, testing::APP};
 
     #[test]
     fn a_wait_doubles_until_an_hour() {
@@ -1246,6 +1271,41 @@ mod tests {
         assert_eq!(check(&providers(App::bare(APP)), 5000), Ok(()));
     }
 
+    /// It is added for each device, after the size was checked.
+    #[test]
+    fn the_size_of_a_message_has_its_tracking_token() {
+        let plain = App::for_tests(APP);
+        let tracked = App {
+            tracking: Some(TrackingConfig {
+                key: [7; 32].into(),
+            }),
+            ..App::for_tests(APP)
+        };
+        let needed = Needed::of(&tracked);
+        let token = "t".repeat(TOKEN_LEN);
+        let personal = Personal {
+            track: Some(&token),
+            ..Personal::default()
+        };
+        let body = Bytes::from_static(b"{}");
+        let written = personal.write(&body, 1, false);
+        assert_eq!(written.len(), body.len() + needed.token_len);
+        assert_eq!(Needed::of(&plain), Needed::default());
+
+        let (plain, tracked) = (providers(plain), providers(tracked));
+        let message = message(testing::content(json!({ "text": "x" })));
+        let all = plain.enabled(&APP.into()).iter();
+        for (plain, tracked) in all.zip(tracked.enabled(&APP.into())) {
+            let size_of = |provider: &Arc<dyn Provider>| {
+                let variant = Variant::plain(provider.kind().platforms()[0]);
+                let about = About::from(&message);
+                let prepared = provider.prepare(&message.content, &about, variant);
+                prepared.unwrap().size
+            };
+            assert!(size_of(tracked) >= size_of(plain) + needed.token_len);
+        }
+    }
+
     /// Firebase passes the message on to Apple, whose limit is for the whole payload.
     #[test]
     fn a_message_of_firebase_is_also_checked_for_apple() {
@@ -1269,6 +1329,9 @@ mod tests {
         // The longest one that the configuration takes.
         let link = "x".repeat(1000);
         app.web_push.as_mut().unwrap().default_link = Some(link.into());
+        app.tracking = Some(TrackingConfig {
+            key: [7; 32].into(),
+        });
         let providers = providers(app);
         for text in ["x", "\u{fc}", "\"", "\u{1}"] {
             let mut message = message(Content::default());

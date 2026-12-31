@@ -26,6 +26,8 @@ When `[<app>.tracking]` is enabled, sous-push adds a 48-character base64url toke
 - **FCM (iOS/macOS):** `apns.payload.sous_push.token`
 - **Web Push:** `notification.data.sous_push.token`
 
+The token takes 59 bytes of the [size of a message](../../reference/api/#send-a-message). With tracking on, notifications for Apple devices have `mutable-content: 1`, and those for browsers `mutable: true`, so that your code can report them as delivered before they are shown.
+
 Each token encodes 36 bytes: a 1-byte kind/version, the 16-byte message or campaign ID, a 7-byte target tag (a 7-byte hash of `(user_id, device_id)` for a message, or `(part, batch, position)` for a campaign), and a 12-byte truncated HMAC-SHA256 signed with the app's tracking key.
 
 - **No login needed:** `POST /v1/client/track` requires no API key and no client token, so background extensions (such as an iOS Notification Service Extension or a browser service worker) can report events even when no user session is active.
