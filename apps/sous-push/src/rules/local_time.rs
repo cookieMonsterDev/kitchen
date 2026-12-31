@@ -277,6 +277,7 @@ mod tests {
             None,
             &UserCounters::new(),
             false,
+            false,
             created_at,
         );
         // Falls back to app's America/New_York -> 14:00Z.
@@ -290,6 +291,7 @@ mod tests {
             None,
             None,
             &UserCounters::new(),
+            false,
             false,
             created_at,
         );
@@ -322,6 +324,7 @@ mod tests {
             None,
             &UserCounters::new(),
             false,
+            false,
             created_at,
         );
         assert_eq!(
@@ -340,6 +343,7 @@ mod tests {
             None,
             None,
             &UserCounters::new(),
+            false,
             false,
             send_at,
         );

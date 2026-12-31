@@ -204,6 +204,11 @@ impl ReplaceId {
         Self(digest(&[app.as_bytes(), replace_key.as_bytes()]))
     }
 
+    /// Deterministic replace ID for a notification group, domain-separated from `replace_key`.
+    pub fn of_group(app: &AppName, group: &str) -> Self {
+        Self(digest(&[b"group", app.as_bytes(), group.as_bytes()]))
+    }
+
     /// 22 characters, which fit in `apns-collapse-id`, the `tag` of Android and the `Topic` of Web
     /// Push.
     pub fn text(self) -> String {

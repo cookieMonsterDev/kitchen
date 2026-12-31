@@ -1567,3 +1567,178 @@ async fn nothing_is_lost_when_threads_work_on_the_same_messages() {
     assert_eq!(tables.waiting.len(), 3_000);
     assert_eq!(tables.deliveries.len(), 27_000);
 }
+
+#[tokio::test(start_paused = true)]
+async fn frequency_limits_batch_campaign_dedup_urgent_and_preview() {
+    use crate::{
+        config::{LimitConfig, LimitPeriod},
+        message::InCampaign,
+        model::{CampaignId, Urgency},
+        rules::AppRules,
+    };
+
+    let mut app_rules = AppRules::default();
+    app_rules.limits.push(LimitConfig {
+        name: "hourly".into(),
+        category: Some("news".into()),
+        messages: NonZeroU32::new(3).unwrap(),
+        per: LimitPeriod::Hour,
+    });
+    let world = World::new(Setup {
+        rules: Rules::default().with_app(APP, app_rules),
+        ..Setup::default()
+    });
+    world.register([
+        device("ann", "phone", apns("a1")),
+        device("bob", "d1", apns("b1")),
+        device("bob", "d2", apns("b2")),
+        device("bob", "d3", apns("b3")),
+    ]);
+
+    // 1. Preview never mutates counters.
+    let mut news_ann = message([user("ann")]);
+    news_ann.category = Some("news".into());
+    for _ in 0..5 {
+        let preview = world.dispatcher.preview(&news_ann, 10).await.unwrap();
+        assert_eq!(preview.counts.send, 1);
+    }
+    assert!(world.records.tables().counters.is_empty());
+
+    // 2. 1,000 messages for one user in one batch: first 3 accepted, 997 skipped as limit_reached.
+    let batch: Vec<Message> = (0..1_000)
+        .map(|_| {
+            let mut m = message([user("ann")]);
+            m.category = Some("news".into());
+            m
+        })
+        .collect();
+    let sent = world.send(batch);
+    world.finish().await;
+    let mut accepted = 0;
+    let mut limited = 0;
+    for msg in &sent {
+        let ended = world.ended(msg.id, "ann", "phone");
+        match (ended.status, ended.reason) {
+            (Status::Accepted, None) => accepted += 1,
+            (Status::Skipped, Some(Reason::LimitReached)) => limited += 1,
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    assert_eq!(accepted, 3);
+    assert_eq!(limited, 997);
+
+    // 3. Preview now predicts limit_reached without changing the counter.
+    let preview = world.dispatcher.preview(&news_ann, 10).await.unwrap();
+    assert_eq!(preview.counts.skip, 1);
+    assert_eq!(preview.counts.reasons.get(&Reason::LimitReached), Some(&1));
+
+    // 4. Urgent message bypasses limits completely.
+    let mut urgent_news = message([user("ann")]);
+    urgent_news.urgency = Urgency::Urgent;
+    urgent_news.lane = Lane::Urgent;
+    urgent_news.category = Some("news".into());
+    let urgent_sent = world.send([urgent_news]);
+    world.finish().await;
+    assert_eq!(
+        world.ended(urgent_sent[0].id, "ann", "phone").status,
+        Status::Accepted
+    );
+
+    // 5. Campaign with 3 devices of 1 user (`bob`) counts ONCE for `bob`.
+    let mut camp = message([
+        user_device("bob", "d1"),
+        user_device("bob", "d2"),
+        user_device("bob", "d3"),
+    ]);
+    camp.lane = Lane::Campaign;
+    camp.category = Some("news".into());
+    camp.campaign = Some(InCampaign {
+        id: CampaignId::new(),
+        part: 0,
+        batch: 0,
+    });
+    world.send([camp]);
+    world.finish().await;
+    let bob_count = world.records.tables().counters
+        [&(APP.into(), Box::from("bob"), Box::from("limit:hourly"))]
+        .count;
+    assert_eq!(bob_count, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn grouping_combines_messages_replaces_earlier_waits_and_renders_multilingual_count() {
+    use crate::{config::GroupingConfig, message::Options, model::ReplaceId, rules::AppRules};
+
+    let app_rules = AppRules {
+        grouping: Some(GroupingConfig {
+            window: Duration::from_secs(30),
+            text: BTreeMap::from([
+                ("en".into(), "{{ count }} new messages".into()),
+                ("de".into(), "{{ count }} neue Nachrichten".into()),
+            ]),
+        }),
+        ..AppRules::default()
+    };
+    let world = World::new(Setup {
+        rules: Rules::default().with_app(APP, app_rules),
+        ..Setup::default()
+    });
+    let mut phone = device("ann", "phone", apns("a1"));
+    phone.language = Some("de-CH".into());
+    world.register([phone]);
+
+    let make_grouped = |text: &str| {
+        let mut msg = message([user("ann")]);
+        msg.content.text = Some(text.into());
+        msg.replace_id = Some(ReplaceId::of_group(&APP.into(), "chat-12"));
+        msg.options = Some(Box::new(Options {
+            group: Some("chat-12".into()),
+            ..Options::default()
+        }));
+        msg
+    };
+
+    // First message sends immediately with original text (no `grouped` field).
+    let m1 = world.send([make_grouped("First")]);
+    sleep(SECOND).await;
+    assert_eq!(
+        world.ended(m1[0].id, "ann", "phone").status,
+        Status::Accepted
+    );
+    let reqs = world.network.requests();
+    assert_eq!(reqs.len(), 1);
+    let first_body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert!(first_body["grouped"].is_null());
+
+    // Second message waits for the grouping window; preview agrees without mutating.
+    let preview2 = world
+        .dispatcher
+        .preview(&make_grouped("Preview"), 10)
+        .await
+        .unwrap();
+    assert_eq!(preview2.counts.wait, 1);
+    assert_eq!(preview2.counts.reasons.get(&Reason::Grouping), Some(&1));
+
+    let m2 = world.send([make_grouped("Second")]);
+    sleep(SECOND * 5).await;
+    assert!(!world.records.tables().waiting.is_empty());
+
+    // Third message replaces m2 with `Reason::Combined` and waits until the end of the window.
+    let m3 = world.send([make_grouped("Third")]);
+    sleep(SECOND).await;
+    let ended2 = world.ended(m2[0].id, "ann", "");
+    assert_eq!(ended2.status, Status::Replaced);
+    assert_eq!(ended2.reason, Some(Reason::Combined));
+
+    // When the 30 s window ends, m3 sends with grouped = 3 and German language ("de").
+    world.finish().await;
+    assert_eq!(
+        world.ended(m3[0].id, "ann", "phone").status,
+        Status::Accepted
+    );
+    let reqs = world.network.requests();
+    assert_eq!(reqs.len(), 2);
+    let grouped_body: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+    assert_eq!(grouped_body["grouped"], 3);
+    assert_eq!(grouped_body["language"], "de");
+}

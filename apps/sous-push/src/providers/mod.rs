@@ -641,6 +641,41 @@ fn text_with_subtitle_of<'a>(
     }
 }
 
+/// Configured `[<app>.grouping].text` templates plus optional fallback language, used by providers
+/// when rendering `Variant.grouped = Some(count)`.
+#[derive(Clone, Default)]
+pub(super) struct GroupedText {
+    texts: std::collections::BTreeMap<Box<str>, Box<str>>,
+    fallback_language: Option<Box<str>>,
+}
+
+impl GroupedText {
+    pub(super) fn from_app(app: &App) -> Self {
+        let texts = app
+            .grouping
+            .as_ref()
+            .map(|grouping| grouping.text.clone())
+            .unwrap_or_default();
+        let fallback_language = app
+            .templates
+            .as_ref()
+            .map(|templates| templates.fallback_language.clone());
+        Self {
+            texts,
+            fallback_language,
+        }
+    }
+
+    pub(super) fn render(&self, language: Option<&str>, count: u32) -> String {
+        crate::rules::grouping::render_text(
+            &self.texts,
+            language,
+            self.fallback_language.as_deref(),
+            count,
+        )
+    }
+}
+
 /// Appends what the app learns about a message besides its content. Returns the byte offset of the
 /// closing `}`, where [`Personal::write`] splices per-device fields.
 fn push_sous_push(
@@ -872,7 +907,16 @@ pub mod testing {
                     size: Some((size, self.max_size)),
                 });
             }
-            let body = json!({ "id": about.id, "platform": variant.platform, "content": content });
+            let body = match variant.grouped {
+                Some(count) => json!({
+                    "id": about.id,
+                    "platform": variant.platform,
+                    "content": content,
+                    "grouped": count,
+                    "language": variant.language,
+                }),
+                None => json!({ "id": about.id, "platform": variant.platform, "content": content }),
+            };
             Ok(Prepared {
                 id: about.id,
                 expires_at: about.expires_at,

@@ -19,8 +19,8 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, Outcome, Personal, Prepared, Provider, Scope, TargetKey, Variant,
-    address_of, apns, authority, check_limit, documented,
+    About, Access, Backoff, GroupedText, Outcome, Personal, Prepared, Provider, Scope, TargetKey,
+    Variant, address_of, apns, authority, check_limit, documented,
     json::{push_comma, push_field, push_fields, push_name, push_number, push_string},
     push_sous_push, seconds_left, text_with_subtitle_of, words_of,
 };
@@ -74,6 +74,7 @@ pub fn target_key(app: &App) -> TargetKey {
 pub struct Fcm {
     path: PathAndQuery,
     messages_per_minute: NonZeroU32,
+    grouped_text: GroupedText,
     target: Target,
 }
 
@@ -83,6 +84,7 @@ impl Fcm {
         Self {
             path: path.parse().expect("a project ID fits in a path"),
             messages_per_minute: config.messages_per_minute,
+            grouped_text: GroupedText::from_app(app),
             target: Target {
                 key: target_key(app),
                 authority: authority(&config.url),
@@ -132,9 +134,14 @@ impl Provider for Fcm {
         }
 
         let language = variant.language.as_deref();
+        let grouped_body = variant
+            .grouped
+            .map(|count| self.grouped_text.render(language, count));
         let (body, size, insert_at) = match variant.platform {
-            Platform::Ios | Platform::Macos => for_apple(content, about, language),
-            _ => for_android(content, about, language),
+            Platform::Ios | Platform::Macos => {
+                for_apple(content, about, language, grouped_body.as_deref())
+            }
+            _ => for_android(content, about, language, grouped_body.as_deref()),
         };
         check_limit(size, LIMIT)?;
         let json = HeaderValue::from_static("application/json");
@@ -278,6 +285,7 @@ fn for_android(
     content: &Content,
     about: &About<'_>,
     language: Option<&str>,
+    grouped_body: Option<&str>,
 ) -> (Vec<u8>, usize, usize) {
     let extras = content.extras.as_deref();
     let is_silent = extras.is_some_and(|extras| extras.is_silent);
@@ -341,14 +349,18 @@ fn for_android(
 
     push_name(&mut body, "notification");
     body.push(b'{');
-    if let Some(title) = resolved.title {
-        push(&mut body, "title", title);
-    }
-    if let Some(text) = text_with_subtitle_of(resolved.subtitle, resolved.text) {
-        push(&mut body, "body", &text);
-    }
-    if let Some(image) = extras.and_then(|extras| extras.image.as_deref()) {
-        push(&mut body, "image", image);
+    if let Some(grouped) = grouped_body {
+        push(&mut body, "body", grouped);
+    } else {
+        if let Some(title) = resolved.title {
+            push(&mut body, "title", title);
+        }
+        if let Some(text) = text_with_subtitle_of(resolved.subtitle, resolved.text) {
+            push(&mut body, "body", &text);
+        }
+        if let Some(image) = extras.and_then(|extras| extras.image.as_deref()) {
+            push(&mut body, "image", image);
+        }
     }
     body.push(b'}');
 
@@ -427,10 +439,12 @@ fn for_apple(
     content: &Content,
     about: &About<'_>,
     language: Option<&str>,
+    grouped_body: Option<&str>,
 ) -> (Vec<u8>, usize, usize) {
     let extras = content.extras.as_deref();
     let is_silent = extras.is_some_and(|extras| extras.is_silent);
-    let (payload, payload_insert_at) = apns::payload_with_insert(content, about, language);
+    let (payload, payload_insert_at) =
+        apns::payload_with_insert(content, about, language, grouped_body);
     let mut body = Vec::with_capacity(payload.len() + 200);
     body.extend_from_slice(START.as_bytes());
     push_name(&mut body, "apns");
@@ -1142,6 +1156,56 @@ mod tests {
         assert_eq!(
             body["message"]["apns"]["payload"]["aps"]["content-state"],
             json!({ "status": "arriving" })
+        );
+    }
+
+    #[test]
+    fn renders_grouped_notification_for_android_and_apple() {
+        let mut app = App::for_tests(testing::APP);
+        app.grouping = Some(crate::config::GroupingConfig {
+            window: Duration::from_secs(30),
+            text: BTreeMap::from([
+                ("en".into(), "{{ count }} new messages".into()),
+                ("de".into(), "{{ count }} neue Nachrichten".into()),
+            ]),
+        });
+        let fcm = Fcm::new(&app, app.fcm.as_ref().unwrap());
+        let content = Content {
+            title: Some("Original".into()),
+            text: Some("Single message".into()),
+            ..Content::default()
+        };
+
+        let android_var = Variant {
+            platform: Platform::Android,
+            language: Some("de".into()),
+            grouped: Some(4),
+            is_sealed: false,
+        };
+        let prepared = fcm.prepare(&content, &about(), android_var).unwrap();
+        let (_, shared) = fcm.shared(&prepared, CREATED_AT);
+        let body: Value = serde_json::from_slice(&shared).unwrap();
+        assert_eq!(
+            body["message"]["notification"],
+            json!({ "body": "4 neue Nachrichten" })
+        );
+        assert_eq!(
+            body["message"]["android"]["notification"]["tag"],
+            about().replace_id.text()
+        );
+
+        let ios_var = Variant {
+            platform: Platform::Ios,
+            language: Some("en".into()),
+            grouped: Some(4),
+            is_sealed: false,
+        };
+        let prepared = fcm.prepare(&content, &about(), ios_var).unwrap();
+        let (_, shared) = fcm.shared(&prepared, CREATED_AT);
+        let body: Value = serde_json::from_slice(&shared).unwrap();
+        assert_eq!(
+            body["message"]["apns"]["payload"]["aps"]["alert"],
+            json!({ "body": "4 new messages" })
         );
     }
 }

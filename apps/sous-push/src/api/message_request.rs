@@ -223,9 +223,17 @@ impl MessageRequest<'_> {
     fn check(self, context: &SendContext<'_>, id: MessageId) -> Result<Message, ApiError> {
         let app = context.app;
         let recipients = check_recipients(self.to)?;
-        if self.group.is_some() {
-            rules::grouping::check()?;
-        }
+        let group = if let Some(group) = self.group {
+            rules::grouping::check(
+                app,
+                &group,
+                self.replace_key.is_some(),
+                self.silent.unwrap_or(false),
+            )?;
+            Some(Box::<str>::from(group))
+        } else {
+            None
+        };
         if let Some(after) = self.fallback_after
             && !(MIN_FALLBACK_AFTER..=MAX_FALLBACK_AFTER).contains(&after)
         {
@@ -273,12 +281,27 @@ impl MessageRequest<'_> {
             // From the time in the ID, so that `expires_in: 0` can be seen: then both are equal.
             id.created_at() + checked.lifetime
         };
+        let replace_id = group
+            .as_deref()
+            .map(|name| ReplaceId::of_group(&app.name, name))
+            .or(checked.replace_id);
+        let options = match (checked.schedule.options(), group) {
+            (Some(mut options), group) => {
+                options.group = group;
+                Some(Box::new(options))
+            }
+            (None, Some(group)) => Some(Box::new(crate::message::Options {
+                group: Some(group),
+                ..crate::message::Options::default()
+            })),
+            (None, None) => None,
+        };
         let message = Message {
             id,
             app: app.name.clone(),
             lane: checked.urgency.lane(),
             urgency: checked.urgency,
-            replace_id: checked.replace_id,
+            replace_id,
             expires_at,
             recipients,
             category: checked.category,
@@ -287,7 +310,7 @@ impl MessageRequest<'_> {
             story: Story::default(),
             traceparent: context.trace.as_deref().map(Into::into),
             campaign: None,
-            options: checked.schedule.options().map(Box::new),
+            options,
             done: Positions::default(),
         };
         let size = context.providers.check_size(&message);
@@ -1010,5 +1033,44 @@ mod tests {
         assert_eq!(both.status(), 422);
         let too_far = crate::model::timestamp(now + 366 * 86_400_000).to_string();
         assert_eq!(refuse(&app, json!({ "send_at": too_far })).status(), 422);
+    }
+
+    #[test]
+    fn group_requires_feature_and_derives_group_replace_id() {
+        let mut app = App::for_tests(APP);
+        let off = refuse(&app, json!({ "group": "chat-12" }));
+        assert_eq!((off.status(), off.code()), (409, "feature_off"));
+        assert!(off.message().contains("apps.shop.grouping"));
+
+        app.grouping = Some(crate::config::GroupingConfig {
+            window: Duration::from_secs(30),
+            text: std::collections::BTreeMap::from([(
+                "en".into(),
+                "{{ count }} new messages".into(),
+            )]),
+        });
+        let msg = read_for(&app, json!({ "group": "chat-12" })).unwrap();
+        assert_eq!(
+            msg.options.as_deref().and_then(|o| o.group.as_deref()),
+            Some("chat-12")
+        );
+        assert_eq!(
+            msg.replace_id,
+            Some(ReplaceId::of_group(&app.name, "chat-12"))
+        );
+        assert_ne!(msg.replace_id, Some(ReplaceId::of(&app.name, "chat-12")));
+
+        assert_eq!(
+            refuse(&app, json!({ "group": "chat-12", "replace_key": "k" })).status(),
+            422
+        );
+        assert_eq!(
+            refuse(
+                &app,
+                json!({ "title": null, "silent": true, "group": "chat-12" })
+            )
+            .status(),
+            422
+        );
     }
 }

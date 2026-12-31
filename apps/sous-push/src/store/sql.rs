@@ -247,12 +247,12 @@ pub const END_WAITS: Sql = Sql {
         DELETE FROM waiting
         WHERE (message_id, user_id, device_id) IN (
             SELECT unhex(value->>0), value->>1, value->>2 FROM jsonb_each($1)) AND lease IS $2
-        RETURNING lower(hex(message_id)), user_id, device_id, provider, tries, story",
+        RETURNING lower(hex(message_id)), user_id, device_id, provider, tries, story, reason",
     postgres: "
         DELETE FROM waiting USING jsonb_array_elements($1::jsonb) r(v)
         WHERE message_id = ANY(ARRAY[decode(r.v->>0, 'hex')]) AND user_id = r.v->>1
             AND device_id = r.v->>2 AND lease IS NOT DISTINCT FROM $2
-        RETURNING encode(message_id, 'hex'), user_id, device_id, provider, tries, story",
+        RETURNING encode(message_id, 'hex'), user_id, device_id, provider, tries, story, reason",
 };
 
 /// `$1`: `[[id, more waiting, accepted, failed, stopped, 1 when nothing is left besides the rows of

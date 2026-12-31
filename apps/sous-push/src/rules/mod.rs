@@ -168,7 +168,7 @@ impl AppRules {
         }
     }
 
-    /// Evaluates per-user rule stubs into [`UserFacts`] for [`crate::decision::decide_user`].
+    /// Evaluates per-user rules into [`UserFacts`] for [`crate::decision::decide_user`].
     #[allow(clippy::too_many_arguments)]
     pub fn facts<'a>(
         &self,
@@ -178,6 +178,7 @@ impl AppRules {
         row: Option<&UserRow>,
         counters: &UserCounters,
         passed_user_rules: bool,
+        was_grouping_wait: bool,
         now: Millis,
     ) -> UserFacts<'a> {
         if passed_user_rules {
@@ -208,7 +209,13 @@ impl AppRules {
                 &zone,
                 now,
             ),
-            group_until: grouping::ask(message, self.grouping.as_ref(), counters, now),
+            group_until: grouping::ask(
+                message,
+                self.grouping.as_ref(),
+                counters,
+                was_grouping_wait,
+                now,
+            ),
             limit_reached: limits::ask(message, &self.limits, counters, now),
         }
     }

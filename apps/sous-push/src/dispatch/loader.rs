@@ -40,12 +40,13 @@ use crate::{
     },
     locks::lock,
     message::{ActivityEvent, Address, Device, Ended, Environment, Message, Recipient},
-    model::{AppName, Lane, MessageId, Millis, NodeId, Platform, ProviderKind, Status},
+    model::{AppName, Lane, MessageId, Millis, NodeId, Platform, ProviderKind, Status, Urgency},
     providers::{About, Prepared, Provider, TargetKey, Variant},
     reason::{Reason, Refusal},
-    rules::{AppRules, Needs, UserCounters},
+    rules::{AppRules, Needs, UserCounters, grouping, limits},
     store::{
-        ActivityToken, Asked, AskedActivity, HandledBefore, NewWait, Obsolete, StoreError, UserRow,
+        ActivityToken, Asked, AskedActivity, Counter, CounterAsk, HandledBefore, NewWait, Obsolete,
+        StoreError, UserRow,
     },
     story::Entry,
 };
@@ -75,6 +76,9 @@ pub struct Look<'a> {
     /// True when re-evaluating a device-level wait (`waiting.provider` is set), which has already
     /// passed user rules 4–10.
     passed_user_rules: bool,
+    /// True when this message is waking from a `Reason::Grouping` wait, so Rule 9 lets it pass
+    /// and its payload renders using `Variant.grouped = Some(count)`.
+    was_grouping_wait: bool,
     /// Those of the app.
     providers: &'a [Arc<dyn Provider>],
     prepared: Vec<(ProviderKind, Variant, Result<Arc<Prepared>, Refusal>)>,
@@ -111,9 +115,16 @@ impl<'a> Look<'a> {
             message,
             rules,
             passed_user_rules,
+            was_grouping_wait: false,
             providers: providers.unwrap_or_default(),
             prepared: Vec::new(),
         }
+    }
+
+    /// Marks this evaluation as resuming from a `Reason::Grouping` wait.
+    pub fn after_grouping_wait(mut self) -> Self {
+        self.was_grouping_wait = true;
+        self
     }
 
     /// Adds the verdict about a recipient with these devices to `decided`, or one for each device that
@@ -193,7 +204,7 @@ impl<'a> Look<'a> {
                     encryption: None,
                     is_confirmed: true,
                 };
-                decided.push(self.decide_device(device, &[], now, &mut state_of));
+                decided.push(self.decide_device(device, &[], None, now, &mut state_of));
             }
             return;
         }
@@ -205,14 +216,23 @@ impl<'a> Look<'a> {
                 user_row,
                 counters,
                 self.passed_user_rules,
+                self.was_grouping_wait,
                 now,
             );
             verdict = decide_user(&self.facts, &user, now);
         }
         if verdict == Verdict::Send {
+            let grouped = grouping::grouped_count(
+                self.message,
+                self.rules.grouping.as_ref(),
+                counters,
+                self.was_grouping_wait,
+            );
             let devices = devices.drain(..).filter(is_registered);
             decided.extend(
-                devices.map(|device| self.decide_device(device, activities, now, &mut state_of)),
+                devices.map(|device| {
+                    self.decide_device(device, activities, grouped, now, &mut state_of)
+                }),
             );
         } else {
             decided.push(Decided {
@@ -230,6 +250,7 @@ impl<'a> Look<'a> {
         &mut self,
         device: Device,
         activities: &[ActivityToken],
+        grouped: Option<u32>,
         now: Millis,
         mut state_of: impl FnMut(&Way<'a>, &Device, &MessageFacts) -> TargetState,
     ) -> Decided<'a> {
@@ -278,7 +299,7 @@ impl<'a> Look<'a> {
             .filter(|_| is_supported && !activity_unknown)
             .map(|provider| {
                 guarded(id, || {
-                    let way = self.way_to(&device, provider)?;
+                    let way = self.way_to(&device, provider, grouped)?;
                     let state = state_of(&way, &device, &self.facts);
                     Ok((way, state))
                 })
@@ -310,11 +331,12 @@ impl<'a> Look<'a> {
         &mut self,
         device: &Device,
         provider: &'a Arc<dyn Provider>,
+        grouped: Option<u32>,
     ) -> Result<Way<'a>, Refusal> {
         Ok(Way {
             provider,
             target: provider.target(device)?,
-            prepared: self.prepare(provider, device)?,
+            prepared: self.prepare(provider, device, grouped)?,
         })
     }
 
@@ -322,15 +344,28 @@ impl<'a> Look<'a> {
         &mut self,
         provider: &Arc<dyn Provider>,
         device: &Device,
+        grouped: Option<u32>,
     ) -> Result<Arc<Prepared>, Refusal> {
         let kind = provider.kind();
-        let language =
-            crate::templates::match_language(&self.message.content, device.language.as_deref());
+        let language = if grouped.is_some() {
+            self.rules.grouping.as_ref().and_then(|config| {
+                grouping::match_language(
+                    &config.text,
+                    device.language.as_deref(),
+                    self.rules
+                        .templates
+                        .as_ref()
+                        .map(|templates| templates.fallback_language.as_ref()),
+                )
+            })
+        } else {
+            crate::templates::match_language(&self.message.content, device.language.as_deref())
+        };
         let is_it = |other: &&(ProviderKind, Variant, _)| {
             other.0 == kind
                 && other.1.platform == device.platform
                 && other.1.language.as_deref() == language
-                && other.1.grouped.is_none()
+                && other.1.grouped == grouped
                 && !other.1.is_sealed
         };
         if let Some((_, _, prepared)) = self.prepared.iter().find(is_it) {
@@ -339,7 +374,7 @@ impl<'a> Look<'a> {
         let variant = Variant {
             platform: device.platform,
             language: language.map(Box::from),
-            grouped: None,
+            grouped,
             is_sealed: false,
         };
         let about = About::from(self.message);
@@ -368,11 +403,25 @@ impl Devices {
         asked: &[Asked<'_>],
         with_locale: bool,
     ) -> Result<Self, StoreError> {
+        let devices = Self::read_raw(records, lane, asked, with_locale).await?;
+        Ok(Self::from_sorted(devices))
+    }
+
+    async fn read_raw<R: Records>(
+        records: &R,
+        lane: Lane,
+        asked: &[Asked<'_>],
+        with_locale: bool,
+    ) -> Result<Vec<(u32, Device)>, StoreError> {
         let mut devices = records.load(lane, asked, with_locale).await?;
         if !devices.is_sorted_by_key(|(position, _)| *position) {
             devices.sort_by_key(|(position, _)| *position);
         }
-        Ok(Self(devices.into_iter().peekable()))
+        Ok(devices)
+    }
+
+    fn from_sorted(devices: Vec<(u32, Device)>) -> Self {
+        Self(devices.into_iter().peekable())
     }
 
     /// Moves those of a recipient into `devices`. Called for one recipient after the other.
@@ -446,9 +495,12 @@ struct Reader<'a> {
     lane: Lane,
     node: NodeId,
     stop: &'a CancellationToken,
+    batch: &'a [Item],
     asked: Vec<Asked<'a>>,
     /// Extra reads needed by each non-plain item's recipient range. Empty for plain batches.
     item_needs: Vec<(Range<usize>, Needs)>,
+    /// Recipient ranges of items that need counter updates, paired with their index in `batch`.
+    counter_items: Vec<(Range<usize>, usize)>,
     /// Live Activity items' recipient ranges and lookup keys. Empty when no Live Activity is in
     /// the batch.
     activity_items: Vec<(Range<usize>, ActivityAsk<'a>)>,
@@ -457,8 +509,8 @@ struct Reader<'a> {
     devices: Devices,
     /// Rows from `users` for the current chunk, empty when no message in the chunk needs them.
     users: HashMap<(AppName, Box<str>), UserRow>,
-    /// Counters for the current chunk, empty when no message in the chunk needs them.
-    counters: HashMap<(AppName, Box<str>), UserCounters>,
+    /// Per-position counters for the current chunk, empty when no message in the chunk needs them.
+    position_counters: HashMap<usize, UserCounters>,
     /// Live Activity tokens and channels for the current chunk, empty when unused.
     activities: Vec<ActivityToken>,
     /// Those of the current recipient.
@@ -494,12 +546,12 @@ impl Reader<'_> {
         self.users.get(&(app.clone(), Box::from(user)))
     }
 
-    fn user_counters(&self, app: &AppName, user: &str) -> &UserCounters {
-        if self.counters.is_empty() {
+    fn position_counters(&self, position: usize) -> &UserCounters {
+        if self.position_counters.is_empty() {
             return &EMPTY_COUNTERS;
         }
-        self.counters
-            .get(&(app.clone(), Box::from(user)))
+        self.position_counters
+            .get(&position)
             .unwrap_or(&EMPTY_COUNTERS)
     }
 
@@ -673,9 +725,10 @@ impl<R: Records> Dispatcher<R> {
     ) -> usize {
         let mut asked = Vec::new();
         let mut item_needs = Vec::new();
+        let mut counter_items = Vec::new();
         let mut activity_items = Vec::new();
         let mut active_counts = Vec::with_capacity(batch.len());
-        for item in batch {
+        for (item_index, item) in batch.iter().enumerate() {
             let start = asked.len();
             for (index, recipient) in item.message.recipients.iter().enumerate() {
                 if is_skipped_position(&item.message, index, recipient) {
@@ -700,6 +753,9 @@ impl<R: Records> Dispatcher<R> {
             if needs.any() {
                 item_needs.push((start..asked.len(), needs));
             }
+            if needs.counters {
+                counter_items.push((start..asked.len(), item_index));
+            }
             if needs.activities
                 && let Some(activity) = item
                     .message
@@ -722,13 +778,15 @@ impl<R: Records> Dispatcher<R> {
             lane,
             node,
             stop,
+            batch,
             asked,
             item_needs,
+            counter_items,
             activity_items,
             size,
             devices: Devices::default(),
             users: HashMap::new(),
-            counters: HashMap::new(),
+            position_counters: HashMap::new(),
             activities: Vec::new(),
             of_recipient: Vec::new(),
             read: 0..0,
@@ -818,6 +876,9 @@ impl<R: Records> Dispatcher<R> {
             hub.rules.of(&message.app),
             passed_user_rules,
         );
+        if is_grouping_wait(item) {
+            look = look.after_grouping_wait();
+        }
         let queue = self.intake.queue(message.lane);
         let loaded_late = queue.reason_since(&message.app, item.due_at);
         let mut history = item.history(loaded_late);
@@ -842,6 +903,7 @@ impl<R: Records> Dispatcher<R> {
                     read => read?,
                 }
             }
+            let position = reader.next;
             reader.go_on();
             if reader.has_all(item, recipient) {
                 continue;
@@ -861,7 +923,15 @@ impl<R: Records> Dispatcher<R> {
                 places += count;
             }
             history.explain_delay(ready.now, || loaded_late);
-            self.decide(&mut look, item, recipient, reader, ready, &mut decided);
+            self.decide(
+                &mut look,
+                item,
+                position,
+                recipient,
+                reader,
+                ready,
+                &mut decided,
+            );
             // What a recipient does not need is for the next one.
             places -= decided.len();
             tracked.add(decided.len());
@@ -887,10 +957,12 @@ impl<R: Records> Dispatcher<R> {
     }
 
     /// Adds the verdicts about the devices of the current recipient that nothing happened to yet.
+    #[allow(clippy::too_many_arguments)]
     fn decide<'a>(
         &self,
         look: &mut Look<'a>,
         item: &Item,
+        position: usize,
         recipient: &Recipient,
         reader: &mut Reader<'_>,
         ready: &mut Ready,
@@ -900,12 +972,12 @@ impl<R: Records> Dispatcher<R> {
         let state_of = |way: &Way<'_>, device: &Device, facts: &MessageFacts| {
             ready.state_of(&self.targets, way, device, facts)
         };
-        let key = (!reader.users.is_empty() || !reader.counters.is_empty())
-            .then(|| (item.message.app.clone(), recipient.user.clone()));
-        let user_row = key.as_ref().and_then(|key| reader.users.get(key));
-        let counters = key
-            .as_ref()
-            .and_then(|key| reader.counters.get(key))
+        let user_key =
+            (!reader.users.is_empty()).then(|| (item.message.app.clone(), recipient.user.clone()));
+        let user_row = user_key.as_ref().and_then(|key| reader.users.get(key));
+        let counters = reader
+            .position_counters
+            .get(&position)
             .unwrap_or(&EMPTY_COUNTERS);
         let activities = reader.activities.as_slice();
         let devices = &mut reader.of_recipient;
@@ -946,9 +1018,21 @@ impl<R: Records> Dispatcher<R> {
             activity_kind,
         } = decided;
         let now = ready.now;
+        let is_grouped = tracked
+            .message
+            .options
+            .as_deref()
+            .is_some_and(|options| options.group.is_some());
         let end = match verdict {
             Verdict::End { end, reason } => Some((end.into(), reason)),
-            _ if is_replaced => Some((Status::Replaced, Reason::ReplacedByNewer)),
+            _ if is_replaced => Some((
+                Status::Replaced,
+                if is_grouped {
+                    Reason::Combined
+                } else {
+                    Reason::ReplacedByNewer
+                },
+            )),
             _ => None,
         };
         if let Some(end) = end {
@@ -999,12 +1083,12 @@ impl<R: Records> Dispatcher<R> {
         ready.hand_over(&self.hub);
         let begin = reader.read.end;
         let mut count = (reader.asked.len() - begin).min(*reader.size);
-        let (devices, chunk_needs) = loop {
+        let (raw_devices, chunk_needs) = loop {
             let range = begin..begin + count;
             let chunk_needs = reader.needs_for(&range);
             let asked = &reader.asked[range];
             let read = || {
-                Devices::read(
+                Devices::read_raw(
                     &self.records,
                     reader.lane,
                     asked,
@@ -1057,18 +1141,280 @@ impl<R: Records> Dispatcher<R> {
         } else if !reader.activities.is_empty() {
             reader.activities.clear();
         }
+        ready.now = Time::now();
         if chunk_needs.counters {
-            let now = ready.now.millis;
-            let read = || self.records.count_users(reader.lane, &[], now);
-            let _ = self.insist(reader.node, reader.stop, read).await?;
-        } else if !reader.counters.is_empty() {
-            reader.counters.clear();
+            self.count_chunk_counters(reader, &range, &raw_devices, ready.now.millis)
+                .await?;
+        } else if !reader.position_counters.is_empty() {
+            reader.position_counters.clear();
         }
         reader.read = range;
-        reader.devices = devices;
+        reader.devices = Devices::from_sorted(raw_devices);
         let devices = reader.devices.len().max(1);
         *reader.size = (count * MAX_DEVICES / devices).clamp(1, MAX_RECIPIENTS);
-        ready.now = Time::now();
+        Ok(())
+    }
+
+    /// Runs the two batched counter passes for a chunk that uses grouping or frequency limits:
+    /// 1. Pass 1 (`group:*`): only for recipients that passed Rules 1–8.
+    /// 2. Pass 2 (`limit:*`): only for recipients that passed Rules 1–9 and were not replaced.
+    ///
+    /// Within one batch, multiple distinct messages for the same user are incremented in one
+    /// statement and reconstructed into sequential per-message counts (`start_count + k`), while
+    /// identical sources (such as 3 devices of one user in a campaign) count once.
+    async fn count_chunk_counters(
+        &self,
+        reader: &mut Reader<'_>,
+        range: &Range<usize>,
+        raw_devices: &[(u32, Device)],
+        now: Millis,
+    ) -> Result<(), Unanswered> {
+        reader.position_counters.clear();
+
+        // Build per-position device slices in O(raw_devices.len()).
+        let chunk_len = range.len();
+        let mut device_ranges: Vec<Range<usize>> = vec![0..0; chunk_len];
+        let mut cursor = 0;
+        for (rel_pos, slot) in device_ranges.iter_mut().enumerate() {
+            let start = cursor;
+            while cursor < raw_devices.len() && raw_devices[cursor].0 as usize == rel_pos {
+                cursor += 1;
+            }
+            *slot = start..cursor;
+        }
+
+        // Step A: Find all recipients in this chunk that pass Rules 1–8.
+        struct Eligible {
+            position: usize,
+            item_index: usize,
+            was_grouping_wait: bool,
+            is_replaced: bool,
+        }
+        let mut eligible = Vec::new();
+        let mut buf = Vec::new();
+        for (item_range, item_index) in &reader.counter_items {
+            let lo = range.start.max(item_range.start);
+            let hi = range.end.min(item_range.end);
+            if lo >= hi {
+                continue;
+            }
+            let item = &reader.batch[*item_index];
+            let message = &*item.message;
+            let is_app_known = self.hub.providers_of(&message.app).is_some();
+            let msg_facts = facts_of(message, is_app_known);
+            if decide_message(&msg_facts, now) != Verdict::Send {
+                continue;
+            }
+            let app_rules = self.hub.rules.of(&message.app);
+            let was_grouping = is_grouping_wait(item);
+            for pos in lo..hi {
+                let asked = &reader.asked[pos];
+                let dev_range = &device_ranges[pos - range.start];
+                buf.clear();
+                buf.extend(
+                    raw_devices[dev_range.clone()]
+                        .iter()
+                        .map(|(_, d)| d.clone()),
+                );
+                if has_all_devices(reader, item, asked.user, asked.device, &buf) {
+                    continue;
+                }
+                let user_row = reader.user_row(&message.app, asked.user);
+                let pre_facts = app_rules.facts(
+                    message,
+                    &buf,
+                    asked.device,
+                    user_row,
+                    &EMPTY_COUNTERS,
+                    false,
+                    true,
+                    now,
+                );
+                if decide_user(&msg_facts, &pre_facts, now) != Verdict::Send {
+                    continue;
+                }
+                let is_replaced = !reader.obsolete.is_empty()
+                    && (reader.obsolete.contains(&(
+                        message.id,
+                        Box::from(asked.user),
+                        Box::from(""),
+                    )) || asked.device.is_some_and(|dev| {
+                        reader.obsolete.contains(&(
+                            message.id,
+                            Box::from(asked.user),
+                            Box::from(dev),
+                        ))
+                    }));
+                eligible.push(Eligible {
+                    position: pos,
+                    item_index: *item_index,
+                    was_grouping_wait: was_grouping,
+                    is_replaced,
+                });
+            }
+        }
+        if eligible.is_empty() {
+            return Ok(());
+        }
+
+        // Step B: Pass 1 — Grouping (`group:*`).
+        let mut group_entries = Vec::new();
+        for entry in &eligible {
+            let item = &reader.batch[entry.item_index];
+            let message = &*item.message;
+            let app_rules = self.hub.rules.of(&message.app);
+            let (Some(config), Some(group)) = (
+                app_rules.grouping.as_ref(),
+                message.options.as_deref().and_then(|o| o.group.as_deref()),
+            ) else {
+                continue;
+            };
+            let asked = &reader.asked[entry.position];
+            group_entries.push(CounterEntry {
+                position: entry.position,
+                app: message.app.clone(),
+                user: Box::from(asked.user),
+                name: grouping::counter_name(group),
+                period_ms: crate::model::millis(config.window),
+                add: if entry.was_grouping_wait { 0 } else { 1 },
+                source: Some(message.id.0),
+            });
+        }
+        if !group_entries.is_empty() {
+            self.run_counter_pass(reader, &group_entries, now).await?;
+        }
+
+        // Step C: Pass 2 — Frequency limits (`limit:*`), only for recipients passing Rule 9 and
+        // not already replaced.
+        let mut limit_entries = Vec::new();
+        for entry in &eligible {
+            if entry.is_replaced {
+                continue;
+            }
+            let item = &reader.batch[entry.item_index];
+            let message = &*item.message;
+            if message.urgency == Urgency::Urgent {
+                continue;
+            }
+            let app_rules = self.hub.rules.of(&message.app);
+            if app_rules.limits.is_empty() {
+                continue;
+            }
+            // Skip recipients that will wait at Rule 9 (`grouping`).
+            let pos_counters = reader.position_counters(entry.position);
+            if grouping::ask(
+                message,
+                app_rules.grouping.as_ref(),
+                pos_counters,
+                entry.was_grouping_wait,
+                now,
+            )
+            .is_some()
+            {
+                continue;
+            }
+            let asked = &reader.asked[entry.position];
+            let source = Some(message.campaign.map_or(message.id.0, |c| c.id.0));
+            for limit in limits::matching_limits(message, &app_rules.limits) {
+                limit_entries.push(CounterEntry {
+                    position: entry.position,
+                    app: message.app.clone(),
+                    user: Box::from(asked.user),
+                    name: limits::counter_name(limit),
+                    period_ms: limits::period_ms(limit.per),
+                    add: 1,
+                    source,
+                });
+            }
+        }
+        if !limit_entries.is_empty() {
+            self.run_counter_pass(reader, &limit_entries, now).await?;
+        }
+        Ok(())
+    }
+
+    /// Executes one batched `count_users` call for `entries` and populates
+    /// `reader.position_counters` with each entry's sequential post-increment counter.
+    async fn run_counter_pass(
+        &self,
+        reader: &mut Reader<'_>,
+        entries: &[CounterEntry],
+        now: Millis,
+    ) -> Result<(), Unanswered> {
+        type CounterKey = (AppName, Box<str>, Box<str>);
+        let mut asks = Vec::with_capacity(entries.len());
+        // Track distinct non-zero sources per `(app, user, name)` in arrival order so multiple
+        // messages for one user in one batch receive `start_count + 1..=end_count`.
+        let mut key_sources: HashMap<CounterKey, Vec<Option<[u8; 16]>>> = HashMap::new();
+        let mut entry_order: Vec<Option<usize>> = Vec::with_capacity(entries.len());
+
+        for entry in entries {
+            let key = (entry.app.clone(), entry.user.clone(), entry.name.clone());
+            if entry.add == 0 {
+                entry_order.push(None);
+                asks.push(CounterAsk {
+                    app: entry.app.clone(),
+                    user: entry.user.clone(),
+                    name: entry.name.clone(),
+                    period_ms: entry.period_ms,
+                    add: 0,
+                    source: entry.source,
+                });
+                continue;
+            }
+            let sources = key_sources.entry(key).or_default();
+            let existing = entry
+                .source
+                .and_then(|src| sources.iter().position(|other| *other == Some(src)));
+            let order = match existing {
+                Some(idx) => idx,
+                None => {
+                    let idx = sources.len();
+                    sources.push(entry.source);
+                    asks.push(CounterAsk {
+                        app: entry.app.clone(),
+                        user: entry.user.clone(),
+                        name: entry.name.clone(),
+                        period_ms: entry.period_ms,
+                        add: entry.add,
+                        source: entry.source,
+                    });
+                    idx
+                }
+            };
+            entry_order.push(Some(order));
+        }
+
+        let call = || self.records.count_users(reader.lane, &asks, now);
+        let returned = self.insist(reader.node, reader.stop, call).await?;
+
+        for (entry, order) in entries.iter().zip(entry_order) {
+            let key = (entry.app.clone(), entry.user.clone(), entry.name.clone());
+            let Some(&end_counter) = returned.get(&key) else {
+                continue;
+            };
+            let counter = match order {
+                None => end_counter,
+                Some(idx) => {
+                    let total = key_sources.get(&key).map_or(1, Vec::len);
+                    if total <= 1 {
+                        end_counter
+                    } else {
+                        let start_count = end_counter.count.saturating_sub(total as u32);
+                        Counter {
+                            window_start: end_counter.window_start,
+                            count: start_count.saturating_add(idx as u32 + 1),
+                            last_source: entry.source,
+                        }
+                    }
+                }
+            };
+            reader
+                .position_counters
+                .entry(entry.position)
+                .or_default()
+                .insert(entry.name.clone(), counter);
+        }
         Ok(())
     }
 
@@ -1114,7 +1460,7 @@ impl<R: Records> Dispatcher<R> {
         let state_of = |way: &Way<'_>, device: &Device, facts: &MessageFacts| {
             ready.state_of(&self.targets, way, device, facts)
         };
-        let decided = look.decide_device(device, &[], now.millis, state_of);
+        let decided = look.decide_device(device, &[], None, now.millis, state_of);
         delivery.device = decided.device.expect("it was decided about");
         if let Verdict::End { end, reason } = decided.verdict {
             return delivery.stop(end, reason, None, now, notes);
@@ -1134,6 +1480,46 @@ impl<R: Records> Dispatcher<R> {
         }
         ready.hand_over(&self.hub);
     }
+}
+
+/// One counter update request bound to its recipient position in the current loader chunk.
+struct CounterEntry {
+    position: usize,
+    app: AppName,
+    user: Box<str>,
+    name: Box<str>,
+    period_ms: Millis,
+    add: u32,
+    source: Option<[u8; 16]>,
+}
+
+/// Whether `item` is a whole-user wait resuming after a `Reason::Grouping` window ended.
+fn is_grouping_wait(item: &Item) -> bool {
+    item.wait.as_ref().is_some_and(|wait| {
+        wait.provider.is_none()
+            && wait
+                .story
+                .entries()
+                .iter()
+                .any(|entry| entry.reason == Some(Reason::Grouping.into()))
+    })
+}
+
+/// Equivalent of [`Reader::has_all`] operating on an explicit device slice during counter pre-checks.
+fn has_all_devices(
+    reader: &Reader<'_>,
+    item: &Item,
+    user: &str,
+    asked_device: Option<&str>,
+    devices: &[Device],
+) -> bool {
+    if reader.handled.is_empty() || item.wait.is_some() {
+        return false;
+    }
+    let has = |device: &str| reader.has(item, user, device);
+    let mut registered = devices.iter().filter(|device| is_registered(device));
+    has(asked_device.unwrap_or_default())
+        || devices.iter().any(|device| has(&device.id)) && registered.all(|device| has(&device.id))
 }
 
 /// Whether a recipient slot of a campaign batch is already finished/waiting (`done`) or erased

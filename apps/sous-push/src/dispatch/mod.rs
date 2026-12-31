@@ -104,6 +104,12 @@ pub trait Records: Clone + Send + Sync + 'static {
         now: Millis,
     ) -> impl Future<Output = Result<LoadedCounters, StoreError>> + Send;
 
+    fn read_counters(
+        &self,
+        lane: Lane,
+        keys: &[(&AppName, &str, &str)],
+    ) -> impl Future<Output = Result<LoadedCounters, StoreError>> + Send;
+
     fn handled_before(
         &self,
         ids: &[MessageId],
@@ -206,6 +212,14 @@ impl Records for Store {
         now: Millis,
     ) -> Result<LoadedCounters, StoreError> {
         self.count_users(lane, asks, now).await
+    }
+
+    async fn read_counters(
+        &self,
+        lane: Lane,
+        keys: &[(&AppName, &str, &str)],
+    ) -> Result<LoadedCounters, StoreError> {
+        self.read_counters(lane, keys).await
     }
 
     async fn handled_before(&self, ids: &[MessageId]) -> Result<HandledBefore, StoreError> {

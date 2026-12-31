@@ -15,8 +15,8 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, Outcome, Personal, Prepared, Provider, Scope, TargetKey, Variant,
-    address_of, authority, check_limit, documented, header,
+    About, Access, Backoff, GroupedText, Outcome, Personal, Prepared, Provider, Scope, TargetKey,
+    Variant, address_of, authority, check_limit, documented, header,
     json::{push_field, push_fields, push_i64, push_name, push_number},
     push_sous_push, unshared, words_of,
 };
@@ -93,6 +93,7 @@ pub struct Apns {
     liveactivity_topic: HeaderValue,
     macos_liveactivity_topic: HeaderValue,
     retry_after: Duration,
+    grouped_text: GroupedText,
     production: Target,
     sandbox: Target,
 }
@@ -123,6 +124,7 @@ impl Apns {
                 config.macos_topic
             )),
             retry_after: config.retry_after,
+            grouped_text: GroupedText::from_app(app),
             production: target(PRODUCTION, &config.url),
             sandbox: target(SANDBOX, &config.sandbox_url),
         }
@@ -183,7 +185,15 @@ impl Provider for Apns {
             .extras
             .as_deref()
             .is_some_and(|extras| extras.is_silent);
-        let (body, insert_at) = payload_with_insert(content, about, variant.language.as_deref());
+        let grouped_body = variant
+            .grouped
+            .map(|count| self.grouped_text.render(variant.language.as_deref(), count));
+        let (body, insert_at) = payload_with_insert(
+            content,
+            about,
+            variant.language.as_deref(),
+            grouped_body.as_deref(),
+        );
         let size = body.len();
         check_limit(size, LIMIT)?;
         let topic = match variant.platform {
@@ -400,13 +410,14 @@ pub fn activity_payload(content: &Content, about: &About<'_>, activity: &Activit
 /// The JSON for an Apple device. FCM passes the same on to Apple.
 #[cfg(test)]
 pub fn payload(content: &Content, about: &About<'_>) -> Vec<u8> {
-    payload_with_insert(content, about, None).0
+    payload_with_insert(content, about, None, None).0
 }
 
 pub fn payload_with_insert(
     content: &Content,
     about: &About<'_>,
     language: Option<&str>,
+    grouped_body: Option<&str>,
 ) -> (Vec<u8>, usize) {
     let extras = content.extras.as_deref();
     let is_silent = extras.is_some_and(|extras| extras.is_silent);
@@ -430,16 +441,20 @@ pub fn payload_with_insert(
         return (body, insert_at);
     }
 
-    let resolved = crate::templates::resolve_texts(content, language);
     body.extend_from_slice(br#"{"aps":{"alert":{"#);
-    let texts = [
-        ("title", resolved.title),
-        ("subtitle", resolved.subtitle),
-        ("body", resolved.text),
-    ];
-    for (name, text) in texts {
-        if let Some(text) = text {
-            push_field(&mut body, name, text);
+    if let Some(grouped) = grouped_body {
+        push_field(&mut body, "body", grouped);
+    } else {
+        let resolved = crate::templates::resolve_texts(content, language);
+        let texts = [
+            ("title", resolved.title),
+            ("subtitle", resolved.subtitle),
+            ("body", resolved.text),
+        ];
+        for (name, text) in texts {
+            if let Some(text) = text {
+                push_field(&mut body, name, text);
+            }
         }
     }
     body.push(b'}');
@@ -1180,5 +1195,39 @@ mod tests {
         assert_eq!(req.headers["apns-push-type"], "liveactivity");
         assert_eq!(req.headers["apns-expiration"], "0");
         assert!(req.headers.contains_key("apns-request-id"));
+    }
+
+    #[test]
+    fn renders_grouped_notification_in_device_language() {
+        let mut app = App::for_tests(testing::APP);
+        app.grouping = Some(crate::config::GroupingConfig {
+            window: Duration::from_secs(30),
+            text: std::collections::BTreeMap::from([
+                ("en".into(), "{{ count }} new messages".into()),
+                ("de".into(), "{{ count }} neue Nachrichten".into()),
+            ]),
+        });
+        let apns = Apns::new(&app, app.apns.as_ref().unwrap());
+        let content = Content {
+            title: Some("Original".into()),
+            text: Some("Single message".into()),
+            ..Content::default()
+        };
+        let variant = Variant {
+            platform: Platform::Ios,
+            language: Some("de".into()),
+            grouped: Some(5),
+            is_sealed: false,
+        };
+        let prepared = apns.prepare(&content, &about(), variant).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&prepared.body).unwrap();
+        assert_eq!(
+            body["aps"]["alert"],
+            json!({ "body": "5 neue Nachrichten" })
+        );
+        assert_eq!(
+            prepared.headers["apns-collapse-id"],
+            about().replace_id.text().as_str()
+        );
     }
 }

@@ -243,6 +243,9 @@ async fn fill(store: &Store) {
         "INSERT INTO users (app, user_id, preferences) \
          SELECT CASE WHEN i % 2 = 0 THEN 'shop' ELSE 'blog' END, 'u' || i, \
          '{\"news\":[0,1798500000000]}' FROM n",
+        "INSERT INTO user_counters (app, user_id, name, window_start, count, last_source) \
+         SELECT CASE WHEN i % 2 = 0 THEN 'shop' ELSE 'blog' END, 'u' || i, \
+         CASE WHEN i % 2 = 0 THEN 'limit:news' ELSE 'group:chat' END, i, 1, ID FROM n",
     ] {
         insert(store, 10_000, rows).await;
     }

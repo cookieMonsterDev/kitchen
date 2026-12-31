@@ -388,7 +388,11 @@ impl Tables {
         };
         self.waiting.remove(name);
         let (id, user, device) = name;
-        let reason = Some(Reason::ReplacedByNewer);
+        let reason = Some(if row.reason == Reason::Grouping {
+            Reason::Combined
+        } else {
+            Reason::ReplacedByNewer
+        });
         let ended = Ended {
             tries: row.tries,
             finished_at: now,
@@ -539,19 +543,51 @@ impl Records for FakeRecords {
         now: Millis,
     ) -> Result<LoadedCounters, StoreError> {
         let update = |tables: &mut Tables, _| {
+            type CounterKey = (AppName, Box<str>, Box<str>);
             let mut found = HashMap::new();
+            let mut seen_sources: HashMap<CounterKey, Vec<[u8; 16]>> = HashMap::new();
             for ask in asks {
                 let key = (ask.app.clone(), ask.user.clone(), ask.name.clone());
                 let current = tables.counters.get(&key).copied();
-                let next = Counter::after(current, ask.period_ms, ask.add, ask.source, now);
-                if ask.add > 0 {
-                    tables.counters.insert(key.clone(), next);
-                }
+                let next = if ask.add == 0 {
+                    Counter::roll(current, ask.period_ms, ask.source, now)
+                } else {
+                    if let Some(source) = ask.source {
+                        let list = seen_sources.entry(key.clone()).or_default();
+                        if list.contains(&source) {
+                            if let Some(existing) = current {
+                                found.insert(key, existing);
+                            }
+                            continue;
+                        }
+                        list.push(source);
+                    }
+                    Counter::after(current, ask.period_ms, ask.add, ask.source, now)
+                };
+                tables.counters.insert(key.clone(), next);
                 found.insert(key, next);
             }
             found
         };
         self.call("count_users", update).await
+    }
+
+    async fn read_counters(
+        &self,
+        _lane: Lane,
+        keys: &[(&AppName, &str, &str)],
+    ) -> Result<LoadedCounters, StoreError> {
+        let read = |tables: &mut Tables, _| {
+            let mut found = HashMap::new();
+            for &(app, user, name) in keys {
+                let key = (app.clone(), Box::from(user), Box::from(name));
+                if let Some(&counter) = tables.counters.get(&key) {
+                    found.insert(key, counter);
+                }
+            }
+            found
+        };
+        self.call("read_counters", read).await
     }
 
     async fn handled_before(&self, ids: &[MessageId]) -> Result<HandledBefore, StoreError> {

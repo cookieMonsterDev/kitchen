@@ -23,8 +23,10 @@ use crate::{
     model::{CampaignId, Lane, MessageId, Millis, Platform, ProviderKind},
     providers::{Prepared, Provider, TargetKey},
     reason::Reason,
-    rules::UserCounters,
-    store::{Asked, AskedActivity, Audience, LoadedUsers, Store, StoreError},
+    rules::{UserCounters, grouping, limits},
+    store::{
+        Asked, AskedActivity, Audience, Counter, LoadedCounters, LoadedUsers, Store, StoreError,
+    },
 };
 
 /// What a preview keeps about the targets of its devices.
@@ -232,7 +234,21 @@ impl<R: Records> Dispatcher<R> {
         let app_rules = self.hub.rules.of(app);
         let needs = app_rules.needs(message);
         let mut look = Look::new(message, self.hub.providers_of(app), app_rules, false);
-        let empty_counters = UserCounters::new();
+        let mut simulated_counters = LoadedCounters::default();
+        let source = Some(message.campaign.map_or(message.id.0, |c| c.id.0));
+        let group_name = app_rules
+            .grouping
+            .as_ref()
+            .zip(message.options.as_deref().and_then(|o| o.group.as_deref()))
+            .map(|(cfg, name)| {
+                (
+                    grouping::counter_name(name),
+                    crate::model::millis(cfg.window),
+                )
+            });
+        let matching_limits: Vec<_> = limits::matching_limits(message, &app_rules.limits)
+            .map(|limit| (limits::counter_name(limit), limits::period_ms(limit.per)))
+            .collect();
         for recipients in message.recipients.chunks(MAX_RECIPIENTS) {
             let asked = recipients.iter().map(|recipient| Asked {
                 app,
@@ -285,7 +301,21 @@ impl<R: Records> Dispatcher<R> {
             };
             let now = time();
             if needs.counters {
-                let _ = self.records.count_users(lane, &[], now.millis).await?;
+                let mut counter_keys: Vec<(&crate::model::AppName, &str, &str)> = Vec::new();
+                for recipient in recipients {
+                    if let Some((ref name, _)) = group_name {
+                        counter_keys.push((app, &recipient.user, name));
+                    }
+                    for (name, _) in &matching_limits {
+                        counter_keys.push((app, &recipient.user, name));
+                    }
+                }
+                counter_keys.sort_unstable();
+                counter_keys.dedup();
+                let loaded = self.records.read_counters(lane, &counter_keys).await?;
+                for (key, value) in loaded {
+                    simulated_counters.entry(key).or_insert(value);
+                }
             }
             let mut state_of = |way: &Way<'_>, device: &Device, facts: &MessageFacts| {
                 let new = || {
@@ -297,21 +327,78 @@ impl<R: Records> Dispatcher<R> {
                 rehearsal.state_for(open.as_deref(), device, facts, now, &self.hub)
             };
             let (mut of_user, mut decided) = (Vec::new(), Vec::new());
+            let mut user_counters = UserCounters::new();
             for (position, recipient) in recipients.iter().enumerate() {
                 devices.take(position, &mut of_user);
                 let user_row = (!users.is_empty())
                     .then(|| users.get(&(app.clone(), recipient.user.clone())))
                     .flatten();
+                user_counters.clear();
+                if needs.counters {
+                    if let Some((ref name, period_ms)) = group_name {
+                        let key = (app.clone(), recipient.user.clone(), name.clone());
+                        let current = simulated_counters.get(&key).copied();
+                        let next = Counter::after(current, period_ms, 1, source, now.millis);
+                        user_counters.insert(name.clone(), next);
+                    }
+                    for (name, period_ms) in &matching_limits {
+                        let key = (app.clone(), recipient.user.clone(), name.clone());
+                        let current = simulated_counters.get(&key).copied();
+                        let next = Counter::after(current, *period_ms, 1, source, now.millis);
+                        user_counters.insert(name.clone(), next);
+                    }
+                }
                 look.decide(
                     recipient,
                     &mut of_user,
                     user_row,
-                    &empty_counters,
+                    &user_counters,
                     &activities,
                     now.millis,
                     &mut state_of,
                     &mut decided,
                 );
+                // Advance the in-memory preview counters only when the message actually reached
+                // the corresponding rule (matching the real two-pass counter flow).
+                if needs.counters {
+                    let reached_limits = decided.iter().any(|d| {
+                        matches!(
+                            d.verdict,
+                            Verdict::Send
+                                | Verdict::End {
+                                    reason: Reason::LimitReached,
+                                    ..
+                                }
+                        ) || (d.device.is_some())
+                    });
+                    let reached_group = reached_limits
+                        || decided.iter().any(|d| {
+                            matches!(
+                                d.verdict,
+                                Verdict::Wait {
+                                    reason: Reason::Grouping,
+                                    ..
+                                }
+                            )
+                        });
+                    if reached_group
+                        && let Some((ref name, _)) = group_name
+                        && let Some(&next) = user_counters.get(name)
+                    {
+                        simulated_counters
+                            .insert((app.clone(), recipient.user.clone(), name.clone()), next);
+                    }
+                    if reached_limits {
+                        for (name, _) in &matching_limits {
+                            if let Some(&next) = user_counters.get(name) {
+                                simulated_counters.insert(
+                                    (app.clone(), recipient.user.clone(), name.clone()),
+                                    next,
+                                );
+                            }
+                        }
+                    }
+                }
                 for decided in decided.drain(..) {
                     add(recipient, decided, now);
                 }

@@ -21,8 +21,8 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, Outcome, Personal, Prepared, Provider, Scope, TargetKey, Variant,
-    address_of, check_limit, header,
+    About, Access, Backoff, GroupedText, Outcome, Personal, Prepared, Provider, Scope, TargetKey,
+    Variant, address_of, check_limit, header,
     json::{push_field, push_fields, push_name},
     push_sous_push, seconds_left, text_with_subtitle_of, unshared, words_of,
 };
@@ -46,6 +46,7 @@ pub struct WebPush {
     default_link: Option<Box<str>>,
     /// The public ones of the app.
     vapid_keys: Vec<[u8; 65]>,
+    grouped_text: GroupedText,
 }
 
 impl WebPush {
@@ -54,6 +55,7 @@ impl WebPush {
             app: app.name.clone(),
             default_link: config.default_link.clone(),
             vapid_keys: config.keys.iter().map(|key| key.public_key()).collect(),
+            grouped_text: GroupedText::from_app(app),
         }
     }
 
@@ -64,18 +66,23 @@ impl WebPush {
         content: &Content,
         about: &About<'_>,
         language: Option<&str>,
+        grouped_body: Option<&str>,
     ) -> (Vec<u8>, usize) {
         let extras = content.extras.as_deref();
-        let resolved = crate::templates::resolve_texts(content, language);
-        let [title, subtitle, text] = [resolved.title, resolved.subtitle, resolved.text]
-            .map(|text| text.filter(|text| !text.is_empty()));
-        let (title, text) = match (title, subtitle) {
-            (Some(title), _) => (
-                title,
-                text_with_subtitle_of(resolved.subtitle, resolved.text),
-            ),
-            (None, Some(subtitle)) => (subtitle, text.map(Cow::Borrowed)),
-            (None, None) => (text.unwrap_or_default(), None),
+        let (title, text) = if let Some(grouped) = grouped_body {
+            (grouped, None)
+        } else {
+            let resolved = crate::templates::resolve_texts(content, language);
+            let [title, subtitle, text] = [resolved.title, resolved.subtitle, resolved.text]
+                .map(|text| text.filter(|text| !text.is_empty()));
+            match (title, subtitle) {
+                (Some(title), _) => (
+                    title,
+                    text_with_subtitle_of(resolved.subtitle, resolved.text),
+                ),
+                (None, Some(subtitle)) => (subtitle, text.map(Cow::Borrowed)),
+                (None, None) => (text.unwrap_or_default(), None),
+            }
         };
         let navigate = content.link.as_deref().or(self.default_link.as_deref());
         let mut body = Vec::with_capacity(content.size() + 320);
@@ -154,7 +161,15 @@ impl Provider for WebPush {
         {
             return Err(Reason::NotSupported.into());
         }
-        let (body, insert_at) = self.declaration(content, about, variant.language.as_deref());
+        let grouped_body = variant
+            .grouped
+            .map(|count| self.grouped_text.render(variant.language.as_deref(), count));
+        let (body, insert_at) = self.declaration(
+            content,
+            about,
+            variant.language.as_deref(),
+            grouped_body.as_deref(),
+        );
         let size = body.len();
         check_limit(size, LIMIT)?;
         let urgency = match about.urgency {
@@ -1098,5 +1113,38 @@ mod tests {
         for endpoint in ALL {
             assert_hides(provider(), &browser(endpoint), "hunter2", &bodies);
         }
+    }
+
+    #[test]
+    fn renders_grouped_notification_in_web_push_title() {
+        let mut app = App::for_tests(testing::APP);
+        app.grouping = Some(crate::config::GroupingConfig {
+            window: Duration::from_secs(30),
+            text: std::collections::BTreeMap::from([
+                ("en".into(), "{{ count }} new messages".into()),
+                ("de".into(), "{{ count }} neue Nachrichten".into()),
+            ]),
+        });
+        let wp = WebPush::new(&app, app.web_push.as_ref().unwrap());
+        let content = Content {
+            title: Some("Original".into()),
+            text: Some("Single message".into()),
+            ..Content::default()
+        };
+        let variant = Variant {
+            platform: Platform::Web,
+            language: Some("de".into()),
+            grouped: Some(7),
+            is_sealed: false,
+        };
+        let prepared = wp.prepare(&content, &about(), variant).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&prepared.body).unwrap();
+        assert_eq!(body["notification"]["title"], "7 neue Nachrichten");
+        assert!(body["notification"]["body"].is_null());
+        assert_eq!(body["notification"]["tag"], about().replace_id.text());
+        assert_eq!(
+            prepared.headers["topic"],
+            about().replace_id.text().as_str()
+        );
     }
 }

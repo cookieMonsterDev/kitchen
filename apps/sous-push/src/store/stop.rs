@@ -287,13 +287,21 @@ impl Stopping {
             .bind(node);
         for wait in &query.fetch_all(connection).await? {
             let id = row::message_id(wait, 0)?;
+            let wait_reason = row::optional_text(wait, 6)?;
+            let effective_end = if end.0 == Status::Replaced
+                && wait_reason.as_deref() == Some(Reason::Grouping.code())
+            {
+                (end.0, Reason::Combined, end.2)
+            } else {
+                end
+            };
             let delivery = end_of_wait(
                 row::text(wait, 1)?,
                 row::text(wait, 2)?,
                 row::optional_number(wait, 3).unwrap_or_default(),
                 row::number(wait, 4).unwrap_or_default(),
                 row::story(wait, 5, id),
-                end,
+                effective_end,
             );
             let deliveries = ended.entry(id).or_default();
             deliveries.to_mut().push(delivery);
