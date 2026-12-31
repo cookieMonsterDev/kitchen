@@ -11,8 +11,8 @@
     "pnpm": ">=12"
   },
   "dependencies": {
-    "centrifuge": "5.8.0",
-    "eventsource": "5.1.7",
+    "centrifuge": "5.9.1",
+    "eventsource": "5.1.9",
     "jscent": "1.0.0",
     "standardwebhooks": "1.4.2",
     "ws": "8.23.4"

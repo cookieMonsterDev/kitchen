@@ -186,11 +186,11 @@ importers:
   .:
     dependencies:
       centrifuge:
-        specifier: 5.8.0
-        version: 5.8.0
+        specifier: 5.9.1
+        version: 5.9.1
       eventsource:
-        specifier: 5.1.7
-        version: 5.1.7
+        specifier: 5.1.9
+        version: 5.1.9
       jscent:
         specifier: 1.0.0
         version: 1.0.0
@@ -233,19 +233,19 @@ packages:
   '@types/node@26.6.12':
     resolution: {integrity: sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg==}
 
-  centrifuge@5.8.0:
-    resolution: {integrity: sha512-ENH1jz6VeRuGb3yHNhgB0V0SqRKX+iYdtM9Du/E59m484epjNPfsgJw4UbmOmjgSXGEita1UoOXlZ6Ba1ooT1g==}
+  centrifuge@5.9.1:
+    resolution: {integrity: sha512-jl8wogLBUoCefy4HxkzJsvpRSxVvsJHxMa/9y9FGdypOAQpE15bOzfhdzcjfviL/7orQRnkIW8AhDG0s+pMOmA==}
 
   events@3.3.0:
     resolution: {integrity: sha512-mQw+2fkQbALzQ7V0MY0IqdnXNOeTtP4r0lN9z7AAawCXgqea7bDii20AYrIBrFd/Hx0M2Ocz6S111CaFkUcb0Q==}
     engines: {node: '>=0.8.x'}
 
-  eventsource-parser@4.1.3:
-    resolution: {integrity: sha512-jZVIVilXZfAx6H20ZKKEj5dabbpD9ETmMj3uHsjMmgBzBHB6tsHrmdWB4mAiy3amtN6MOoVkfXRQu4wf1n88Rw==}
+  eventsource-parser@4.1.4:
+    resolution: {integrity: sha512-oBat9MkUJyVGLgg5EKCanCi0biP4cLLVkTHJz5hkvbjNeaYsGrg7avIlq1s0HzK8CvQgmWIjUzD5rG6JvleTIQ==}
     engines: {node: '>=22.12'}
 
-  eventsource@5.1.7:
-    resolution: {integrity: sha512-MzBqNWNpfn300CFN8Cj32IJTnt43aDh/rY+cZOxW7Ph8PreCzz1RnR6otijBoUPk1oep1/H9xQggUb86FUlRTw==}
+  eventsource@5.1.9:
+    resolution: {integrity: sha512-yj9jiRHXwXZ97lgMki9w+yNctc9ijjDJHOBHCBSDQwPCE8CgXVG41tsiyxoiVl6P75CZymTTPGdGiUK8yfha5A==}
     engines: {node: '>=22.12.0'}
 
   jscent@1.0.0:
@@ -303,18 +303,18 @@ snapshots:
     dependencies:
       undici-types: 8.9.0
 
-  centrifuge@5.8.0:
+  centrifuge@5.9.1:
     dependencies:
       events: 3.3.0
       protobufjs: 7.6.6
 
   events@3.3.0: {}
 
-  eventsource-parser@4.1.3: {}
+  eventsource-parser@4.1.4: {}
 
-  eventsource@5.1.7:
+  eventsource@5.1.9:
     dependencies:
-      eventsource-parser: 4.1.3
+      eventsource-parser: 4.1.4
 
   jscent@1.0.0: {}
 
