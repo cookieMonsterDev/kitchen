@@ -22,7 +22,7 @@ use super::{
     About, Access, Backoff, Outcome, Personal, Prepared, Provider, Scope, TargetKey, Variant,
     address_of, apns, authority, check_limit, documented,
     json::{push_comma, push_field, push_fields, push_name},
-    push_reference, seconds_left, text_with_subtitle, words_of,
+    push_reference, seconds_left, text_with_subtitle_of, words_of,
 };
 
 /// Bytes of all names and values in the notification and the data. For an Apple device, bytes of its
@@ -108,9 +108,10 @@ impl Provider for Fcm {
         about: &About<'_>,
         variant: Variant,
     ) -> Result<Prepared, Refusal> {
+        let language = variant.language.as_deref();
         let (body, size, insert_at) = match variant.platform {
-            Platform::Ios | Platform::Macos => for_apple(content, about),
-            _ => for_android(content, about),
+            Platform::Ios | Platform::Macos => for_apple(content, about, language),
+            _ => for_android(content, about, language),
         };
         check_limit(size, LIMIT)?;
         let json = HeaderValue::from_static("application/json");
@@ -239,7 +240,12 @@ fn push_shared(body: &mut Vec<u8>, prepared: &Prepared, personal: &Personal<'_>,
 }
 
 /// The shared part of a body, its size as FCM counts it, and the insert offset for personal fields.
-fn for_android(content: &Content, about: &About<'_>) -> (Vec<u8>, usize, usize) {
+fn for_android(
+    content: &Content,
+    about: &About<'_>,
+    language: Option<&str>,
+) -> (Vec<u8>, usize, usize) {
+    let resolved = crate::templates::resolve_texts(content, language);
     let mut size = 0;
     let mut push = |body: &mut Vec<u8>, name: &str, text: &str| {
         push_field(body, name, text);
@@ -262,10 +268,10 @@ fn for_android(content: &Content, about: &About<'_>) -> (Vec<u8>, usize, usize) 
 
     push_name(&mut body, "notification");
     body.push(b'{');
-    if let Some(title) = &content.title {
+    if let Some(title) = resolved.title {
         push(&mut body, "title", title);
     }
-    if let Some(text) = text_with_subtitle(content) {
+    if let Some(text) = text_with_subtitle_of(resolved.subtitle, resolved.text) {
         push(&mut body, "body", &text);
     }
     body.push(b'}');
@@ -302,8 +308,12 @@ fn size_of_data(data: &str) -> usize {
 }
 
 /// The shared part of a body, the size of the payload in it, and the insert offset for personal fields.
-fn for_apple(content: &Content, about: &About<'_>) -> (Vec<u8>, usize, usize) {
-    let (payload, payload_insert_at) = apns::payload_with_insert(content, about);
+fn for_apple(
+    content: &Content,
+    about: &About<'_>,
+    language: Option<&str>,
+) -> (Vec<u8>, usize, usize) {
+    let (payload, payload_insert_at) = apns::payload_with_insert(content, about, language);
     let mut body = Vec::with_capacity(payload.len() + 160);
     body.extend_from_slice(START.as_bytes());
     push_name(&mut body, "apns");

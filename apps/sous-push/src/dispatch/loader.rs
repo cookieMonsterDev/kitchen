@@ -203,11 +203,24 @@ impl<'a> Look<'a> {
         device: &Device,
     ) -> Result<Arc<Prepared>, Refusal> {
         let kind = provider.kind();
-        let variant = Variant::plain(device.platform);
-        let is_it = |other: &&(ProviderKind, Variant, _)| other.0 == kind && other.1 == variant;
+        let language =
+            crate::templates::match_language(&self.message.content, device.language.as_deref());
+        let is_it = |other: &&(ProviderKind, Variant, _)| {
+            other.0 == kind
+                && other.1.platform == device.platform
+                && other.1.language.as_deref() == language
+                && other.1.grouped.is_none()
+                && !other.1.is_sealed
+        };
         if let Some((_, _, prepared)) = self.prepared.iter().find(is_it) {
             return prepared.clone();
         }
+        let variant = Variant {
+            platform: device.platform,
+            language: language.map(Box::from),
+            grouped: None,
+            is_sealed: false,
+        };
         let about = About::from(self.message);
         let prepare = || provider.prepare(&self.message.content, &about, variant.clone());
         // Here, so that a panic is not repeated for each device.

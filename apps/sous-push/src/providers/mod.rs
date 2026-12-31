@@ -442,16 +442,32 @@ impl Providers {
             return Ok(());
         }
         let about = About::from(message);
+        let languages: Vec<Option<Box<str>>> = match message.content.extras.as_deref() {
+            Some(extras) if !extras.translations.is_empty() => extras
+                .translations
+                .keys()
+                .map(|lang| Some(lang.clone()))
+                .collect(),
+            _ => vec![None],
+        };
         for provider in self.enabled(&message.app) {
             for &platform in provider.kind().platforms() {
-                let prepared = provider.prepare(&message.content, &about, Variant::plain(platform));
-                let size = prepared.err().and_then(|refusal| refusal.size);
-                if let Some((size, limit)) = size {
-                    return Err(TooLarge {
-                        provider: provider.kind(),
-                        size,
-                        limit,
-                    });
+                for language in &languages {
+                    let variant = Variant {
+                        platform,
+                        language: language.clone(),
+                        grouped: None,
+                        is_sealed: false,
+                    };
+                    let prepared = provider.prepare(&message.content, &about, variant);
+                    let size = prepared.err().and_then(|refusal| refusal.size);
+                    if let Some((size, limit)) = size {
+                        return Err(TooLarge {
+                            provider: provider.kind(),
+                            size,
+                            limit,
+                        });
+                    }
                 }
             }
         }
@@ -494,21 +510,56 @@ fn all_of(app: &App) -> Vec<Arc<dyn Provider>> {
 
 /// The texts and the data of a message, with the escapes that JSON may need.
 fn largest_size(message: &Message) -> usize {
+    let escaped_len = |text: &str| {
+        let needs_escape = |byte: &u8| matches!(byte, ..0x20 | b'"' | b'\\');
+        let escapes = text.bytes().filter(needs_escape).count();
+        text.len() + escapes * r"\u0000".len()
+    };
     let content = &message.content;
-    let texts = [
+    let base: usize = [
         &content.title,
         &content.subtitle,
         &content.text,
         &content.link,
         &message.category,
-    ];
-    let escaped = texts.into_iter().flatten().map(|text| {
-        let needs_escape = |byte: &u8| matches!(byte, ..0x20 | b'"' | b'\\');
-        let escapes = text.bytes().filter(needs_escape).count();
-        text.len() + escapes * r"\u0000".len()
+    ]
+    .into_iter()
+    .flatten()
+    .map(|text| escaped_len(text))
+    .sum();
+    let extras = content.extras.as_deref().map_or(0, |extras| {
+        let longest_translation = extras
+            .translations
+            .values()
+            .map(|texts| {
+                [&texts.title, &texts.subtitle, &texts.text]
+                    .into_iter()
+                    .flatten()
+                    .map(|text| escaped_len(text))
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0);
+        let rich = [&extras.image, &extras.sound]
+            .into_iter()
+            .flatten()
+            .map(|text| escaped_len(text) + 32)
+            .sum::<usize>();
+        let actions: usize = extras
+            .actions
+            .iter()
+            .map(|action| {
+                escaped_len(&action.id)
+                    + escaped_len(&action.title)
+                    + action.link.as_deref().map_or(0, escaped_len)
+                    + 48
+            })
+            .sum();
+        let clear = extras.clear.len() * 26;
+        longest_translation + rich + actions + clear
     });
     let data = content.data.as_ref().map_or(0, |data| data.get().len());
-    data + escaped.sum::<usize>()
+    data + base + extras
 }
 
 fn address_of(device: &Device) -> Result<&Address, Refusal> {
@@ -526,8 +577,11 @@ fn check_limit(size: usize, limit: usize) -> Result<(), Refusal> {
 }
 
 /// The text below the title, for platforms that show no subtitle.
-fn text_with_subtitle(content: &Content) -> Option<Cow<'_, str>> {
-    match (content.subtitle.as_deref(), content.text.as_deref()) {
+fn text_with_subtitle_of<'a>(
+    subtitle: Option<&'a str>,
+    text: Option<&'a str>,
+) -> Option<Cow<'a, str>> {
+    match (subtitle, text) {
         (Some(subtitle), Some(text)) => Some(Cow::Owned(format!("{subtitle}\n{text}"))),
         (subtitle, text) => subtitle.or(text).map(Cow::Borrowed),
     }

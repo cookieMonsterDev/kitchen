@@ -102,6 +102,7 @@ pub use stop::{Cancelled, Obsolete};
 #[allow(unused_imports)]
 pub use subscriptions::{SubscriptionCounts, SubscriptionRecord};
 pub use take::{Held, NextDue};
+pub use templates::TemplateRecord;
 pub use unreadable::Stuck;
 pub use users::{LoadedUsers, UserRow};
 pub use writer::Queue;

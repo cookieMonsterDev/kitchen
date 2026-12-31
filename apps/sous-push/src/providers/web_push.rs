@@ -24,7 +24,7 @@ use super::{
     About, Access, Backoff, Outcome, Personal, Prepared, Provider, Scope, TargetKey, Variant,
     address_of, check_limit, header,
     json::{push_field, push_fields, push_name},
-    push_reference, seconds_left, text_with_subtitle, unshared, words_of,
+    push_reference, seconds_left, text_with_subtitle_of, unshared, words_of,
 };
 
 /// Bytes of content, because push services take 4096 bytes with the encryption.
@@ -59,11 +59,20 @@ impl WebPush {
 
     /// The JSON that browsers show themselves, or hand to the service worker of the site. The format
     /// needs a title.
-    fn declaration(&self, content: &Content, about: &About<'_>) -> (Vec<u8>, usize) {
-        let [title, subtitle, text] = [&content.title, &content.subtitle, &content.text]
-            .map(|text| text.as_deref().filter(|text| !text.is_empty()));
+    fn declaration(
+        &self,
+        content: &Content,
+        about: &About<'_>,
+        language: Option<&str>,
+    ) -> (Vec<u8>, usize) {
+        let resolved = crate::templates::resolve_texts(content, language);
+        let [title, subtitle, text] = [resolved.title, resolved.subtitle, resolved.text]
+            .map(|text| text.filter(|text| !text.is_empty()));
         let (title, text) = match (title, subtitle) {
-            (Some(title), _) => (title, text_with_subtitle(content)),
+            (Some(title), _) => (
+                title,
+                text_with_subtitle_of(resolved.subtitle, resolved.text),
+            ),
             (None, Some(subtitle)) => (subtitle, text.map(Cow::Borrowed)),
             (None, None) => (text.unwrap_or_default(), None),
         };
@@ -75,6 +84,9 @@ impl WebPush {
         }
         if let Some(link) = content.link.as_ref().or(self.default_link.as_ref()) {
             push_field(&mut body, "navigate", link);
+        }
+        if let Some(lang) = language {
+            push_field(&mut body, "lang", lang);
         }
         push_field(&mut body, "tag", &about.replace_id.text());
         push_name(&mut body, "data");
@@ -103,9 +115,9 @@ impl Provider for WebPush {
         &self,
         content: &Content,
         about: &About<'_>,
-        _: Variant,
+        variant: Variant,
     ) -> Result<Prepared, Refusal> {
-        let (body, insert_at) = self.declaration(content, about);
+        let (body, insert_at) = self.declaration(content, about, variant.language.as_deref());
         let size = body.len();
         check_limit(size, LIMIT)?;
         let urgency = match about.urgency {

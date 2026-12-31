@@ -1,6 +1,6 @@
 //! Messages: sending, reading and cancelling.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use axum::{
     Extension, Json,
@@ -19,7 +19,8 @@ use super::{
     id::{Names, parse},
     lists::{MAX_LIMIT, cursor, page, page_after_id},
     message_request::{
-        MAX_BODY_BYTES, MAX_CATEGORY_BYTES, MAX_ID_BYTES, SendContext, read_batch, read_message,
+        MAX_BODY_BYTES, MAX_CATEGORY_BYTES, MAX_ID_BYTES, SendContext, batch_template_names,
+        message_template_names, read_batch, read_message,
     },
     request::{ReadBody, UnreadRequest, check_name},
 };
@@ -81,7 +82,16 @@ pub async fn send(
     Names(app): Names<String>,
     request: UnreadRequest,
 ) -> Result<Response, ApiError> {
-    let (status, id, _) = accept(&api, &caller, &app, request, "/messages", read_message).await?;
+    let (status, id, _) = accept(
+        &api,
+        &caller,
+        &app,
+        request,
+        "/messages",
+        message_template_names,
+        read_message,
+    )
+    .await?;
     Ok((status, Json(Sent { id })).into_response())
 }
 
@@ -93,7 +103,16 @@ pub async fn send_batch(
     request: UnreadRequest,
 ) -> Result<Response, ApiError> {
     let path = "/messages/batch";
-    let (status, first, count) = accept(&api, &caller, &app, request, path, read_batch).await?;
+    let (status, first, count) = accept(
+        &api,
+        &caller,
+        &app,
+        request,
+        path,
+        batch_template_names,
+        read_batch,
+    )
+    .await?;
     let messages = (0..count).map(|position| Sent {
         id: first.nth(position),
     });
@@ -110,17 +129,29 @@ async fn accept(
     app: &str,
     request: UnreadRequest,
     path: &str,
+    find_templates: impl FnOnce(&ReadBody, &crate::config::App) -> Result<Vec<Box<str>>, ApiError>,
     read: impl FnOnce(&ReadBody, &SendContext<'_>) -> Result<Vec<Message>, ApiError>,
 ) -> Result<(StatusCode, MessageId, u32), ApiError> {
     caller.require(app, Permission::MessagesSend)?;
     let app = api.app(app)?;
     let key = idempotency_key(&request.headers)?;
+    let trace = sampled_trace(&request.headers);
+    let body = request.read(MAX_BODY_BYTES).await?;
+    let names = find_templates(&body, app)?;
+    let loaded = if names.is_empty() {
+        HashMap::new()
+    } else {
+        let refs: Vec<&str> = names.iter().map(Box::as_ref).collect();
+        api.node
+            .ask(api.node.store.templates_by_name(&app.name, &refs))
+            .await?
+    };
     let context = SendContext {
         app,
         providers: &api.node.providers,
-        trace: sampled_trace(&request.headers),
+        templates: &loaded,
+        trace,
     };
-    let body = request.read(MAX_BODY_BYTES).await?;
     let messages = read(&body, &context)?;
     let key = key.map(|key| IdempotencyKey::new(&app.name, &key, path, &body));
     drop(body);

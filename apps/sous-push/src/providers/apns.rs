@@ -117,7 +117,7 @@ impl Provider for Apns {
         about: &About<'_>,
         variant: Variant,
     ) -> Result<Prepared, Refusal> {
-        let (body, insert_at) = payload_with_insert(content, about);
+        let (body, insert_at) = payload_with_insert(content, about, variant.language.as_deref());
         let size = body.len();
         check_limit(size, LIMIT)?;
         let topic = match variant.platform {
@@ -240,17 +240,23 @@ struct ErrorBody {
 }
 
 /// The JSON for an Apple device. FCM passes the same on to Apple.
+#[cfg(test)]
 pub fn payload(content: &Content, about: &About<'_>) -> Vec<u8> {
-    payload_with_insert(content, about).0
+    payload_with_insert(content, about, None).0
 }
 
-pub fn payload_with_insert(content: &Content, about: &About<'_>) -> (Vec<u8>, usize) {
+pub fn payload_with_insert(
+    content: &Content,
+    about: &About<'_>,
+    language: Option<&str>,
+) -> (Vec<u8>, usize) {
+    let resolved = crate::templates::resolve_texts(content, language);
     let mut body = Vec::with_capacity(content.size() + 320);
     body.extend_from_slice(br#"{"aps":{"alert":{"#);
     let texts = [
-        ("title", &content.title),
-        ("subtitle", &content.subtitle),
-        ("body", &content.text),
+        ("title", resolved.title),
+        ("subtitle", resolved.subtitle),
+        ("body", resolved.text),
     ];
     for (name, text) in texts {
         if let Some(text) = text {

@@ -32,6 +32,11 @@ Requests and answers are JSON. A body needs `Content-Type: application/json`. An
 | `GET /v1/apps/{app}/campaigns/{id}` | `campaigns:read` | [Read a campaign](#read-a-campaign) |
 | `GET /v1/apps/{app}/campaigns/{id}/users/{user}` | `campaigns:read` | [Ask why a user got nothing in a campaign](#ask-why-a-user-got-nothing-from-a-campaign) |
 | `POST /v1/apps/{app}/campaigns/{id}/{pause,resume,cancel}` | `campaigns:write` | [Pause, resume or cancel a campaign](#pause-resume-and-cancel) |
+| `GET /v1/apps/{app}/templates` | `content:read` | [List templates](#templates) |
+| `PUT /v1/apps/{app}/templates/{name}` | `content:write` | [Create or update a template](#templates) |
+| `GET /v1/apps/{app}/templates/{name}` | `content:read` | [Read a template](#templates) |
+| `DELETE /v1/apps/{app}/templates/{name}` | `content:write` | [Delete a template](#templates) |
+| `POST /v1/apps/{app}/templates/{name}/preview` | `content:read` | [Preview a template](#templates) |
 | `GET /v1/event-batches` | `events:read` | [List events that were not delivered](#send-events-again) |
 | `POST /v1/event-batches/{id}/redeliver` | `events:write` | [Send events again](#send-events-again) |
 | `POST /v1/client/devices` | [client token](#client-tokens) | [Register a device](#register-a-device-from-the-app) from the app |
@@ -77,7 +82,7 @@ curl https://push.example.com/v1/apps/shop/messages \
 | `title` | Optional. The first line |
 | `subtitle` | Optional. A line below the title. Only Apple has one. Elsewhere it becomes a part of the text |
 | `text` | Optional. The text. A non-silent message without a `template` needs a `title`, a `subtitle` or a `text` that is not empty |
-| `template` | Optional. Name and variables of a stored [template](#templates) |
+| `template` | Optional. `{ "name", "variables"? }` of a stored [template](#templates) when `[<app>.templates]` is configured; cannot be combined with `title`, `subtitle`, `text`, or `silent: true` |
 | `image` | Optional. HTTPS URL of an image attachment |
 | `actions` | Optional. Interactive action buttons |
 | `sound` | Optional. Sound name (`default` or a bundled sound) |
@@ -876,7 +881,19 @@ Read and update user category preferences and quiet hours from the backend (`GET
 
 ## Templates
 
-Manage localized message templates (`PUT`/`GET`/`DELETE /v1/apps/{app}/templates/{name}`, `GET /v1/apps/{app}/templates`) when `[<app>.templates]` is configured.
+Available when `[<app>.templates]` is configured; otherwise every endpoint below and any request with a `template` field answers `409 feature_off`. See [Templates](../../guides/templates/).
+
+| Method and path | Permission | Body / answer |
+| --- | --- | --- |
+| `GET /v1/apps/{app}/templates` | `content:read` | `200 { "templates": [{ "name", "version", "variables", "languages" }] }` |
+| `PUT /v1/apps/{app}/templates/{name}` | `content:write` | `{ "languages": { "en": { "title"?, "subtitle"?, "text"? } } }`. Answers `200 { "name", "version", "variables", "languages" }` with bumped `version` |
+| `GET /v1/apps/{app}/templates/{name}` | `content:read` | `200 { "name", "version", "variables", "languages" }` or `404 not_found` |
+| `DELETE /v1/apps/{app}/templates/{name}` | `content:write` | `204` or `404 not_found` |
+| `POST /v1/apps/{app}/templates/{name}/preview` | `content:read` | `{ "language"?, "variables"? }`. Answers `200 { "language", "title"?, "subtitle"?, "text"? }` |
+
+- Template names have 1 to 64 bytes without U+0000.
+- Each template has 1 to 50 BCP 47 language tags (including `apps.<app>.templates.fallback_language`) and at most 64 distinct `{{ name }}` variables across all languages.
+- Missing variables answer `422 missing_variable`; unknown variables or invalid values answer `422 invalid_request`.
 
 ## Live Activities
 

@@ -30,7 +30,7 @@ const MANY: usize = 1000;
 
 /// The tables that a message or optional feature can change or read. The others are the
 /// housekeeping of a node.
-const TABLES: [&str; 15] = [
+const TABLES: [&str; 16] = [
     "open_messages",
     "waiting",
     "deliveries",
@@ -45,6 +45,7 @@ const TABLES: [&str; 15] = [
     "campaign_tracking",
     "users",
     "user_counters",
+    "templates",
     "activities",
 ];
 

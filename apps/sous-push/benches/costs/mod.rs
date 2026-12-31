@@ -9,4 +9,5 @@ pub mod grouping;
 pub mod limits;
 pub mod quiet_hours;
 pub mod reading;
+pub mod templates;
 pub mod tracking;

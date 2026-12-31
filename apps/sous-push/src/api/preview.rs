@@ -1,6 +1,9 @@
 //! What a message would do, without sending it.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use axum::{
     Extension, Json,
@@ -15,7 +18,7 @@ use super::{
     admission::Caller,
     error::ApiError,
     id::Names,
-    message_request::{MAX_BODY_BYTES, SendContext, read_message},
+    message_request::{MAX_BODY_BYTES, SendContext, message_template_names, read_message},
     request::UnreadRequest,
 };
 use crate::{
@@ -135,12 +138,23 @@ pub async fn preview(
     request: UnreadRequest,
 ) -> Result<Response, ApiError> {
     caller.require(&app, Permission::MessagesSend)?;
+    let app = api.app(&app)?;
+    let body = request.read(MAX_BODY_BYTES).await?;
+    let names = message_template_names(&body, app)?;
+    let loaded = if names.is_empty() {
+        HashMap::new()
+    } else {
+        let refs: Vec<&str> = names.iter().map(Box::as_ref).collect();
+        api.node
+            .ask(api.node.store.templates_by_name(&app.name, &refs))
+            .await?
+    };
     let context = SendContext {
-        app: api.app(&app)?,
+        app,
         providers: &api.node.providers,
+        templates: &loaded,
         trace: None,
     };
-    let body = request.read(MAX_BODY_BYTES).await?;
     let messages = read_message(&body, &context)?;
     drop(body);
     let [message] = <[_; 1]>::try_from(messages).expect("the body has one message");

@@ -331,7 +331,7 @@ impl Dispatcher<Store> {
                 .collect(),
             ..CampaignPreview::default()
         };
-        let mut shown = Vec::<(ProviderKind, Platform)>::new();
+        let mut shown = Vec::<(ProviderKind, Platform, Option<Box<str>>)>::new();
         let mut is_uncertain = false;
         let mut parts = PartFinder::new(&plan.parts);
         let mut after = None;
@@ -371,9 +371,21 @@ impl Dispatcher<Store> {
                     let Some((way, device)) = to_send(&decided).zip(decided.device.as_ref()) else {
                         return;
                     };
-                    let kind = (way.provider.kind(), device.platform);
-                    if !shown.contains(&kind) {
-                        shown.push(kind);
+                    let language = crate::templates::match_language(
+                        &message.content,
+                        device.language.as_deref(),
+                    );
+                    let is_shown = shown.iter().any(|(provider, platform, lang)| {
+                        *provider == way.provider.kind()
+                            && *platform == device.platform
+                            && lang.as_deref() == language
+                    });
+                    if !is_shown {
+                        shown.push((
+                            way.provider.kind(),
+                            device.platform,
+                            language.map(Box::from),
+                        ));
                         let payload =
                             PreviewPayload::of(&**way.provider, &way.prepared, now.millis);
                         preview.payloads.push(payload);

@@ -1,6 +1,6 @@
 //! Campaigns: starting, previewing, reading and stopping them.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json, Router,
@@ -35,7 +35,7 @@ use crate::{
         view::CampaignView,
         why::{CampaignWhy, CampaignWhyView},
     },
-    config::{App, Permission},
+    config::{App, Feature, Permission},
     dispatch::{CampaignPartPreview, CampaignPlan, CampaignPreview},
     message::InCampaign,
     model::{
@@ -183,6 +183,17 @@ impl CampaignRequest<'_> {
         if self.speed == Some(0) {
             return Err(ApiError::invalid_request("speed must be at least 1"));
         }
+        let mut loaded_templates = HashMap::new();
+        if app.is_on(Feature::Templates)
+            && let Some(template) = &self.template
+            && crate::templates::check_template_name(&template.name).is_ok()
+            && let Some(record) = api
+                .node
+                .ask(api.node.store.template(&app.name, &template.name))
+                .await?
+        {
+            loaded_templates.insert(record.name.clone(), record);
+        }
         let shared = SharedFields {
             title: self.title,
             subtitle: self.subtitle,
@@ -210,7 +221,7 @@ impl CampaignRequest<'_> {
             replace_id,
             schedule,
             lifetime,
-        } = shared.check(app, "campaign", now)?;
+        } = shared.check(app, "campaign", now, &loaded_templates)?;
         let send = BatchContent {
             app: app.name.clone(),
             content,

@@ -1,7 +1,7 @@
 //! The bodies that ask to send messages, and their checks. They run once for each message, so they copy
 //! only what the message keeps.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use reqwest::Url;
 use serde::Deserialize;
@@ -10,15 +10,17 @@ use serde_json::value::RawValue;
 use super::{
     error::ApiError,
     request::{Entries, List, ReadBody, Text, check_name, check_text, hint},
+    templates::UNKNOWN_TEMPLATE,
     times::{self, Schedule},
 };
 use crate::{
     campaigns::moments,
-    config::App,
-    message::{Content, MAX_LIFE, Message, Positions, Recipient},
+    config::{App, Feature},
+    message::{Content, Extras, MAX_LIFE, Message, Positions, Recipient},
     model::{MessageId, Millis, ReplaceId, Urgency, millis},
     providers::Providers,
     rich, rules, sealing,
+    store::TemplateRecord,
     story::Story,
     templates,
 };
@@ -75,8 +77,8 @@ struct MessageRequest<'a> {
 #[serde(deny_unknown_fields)]
 pub struct TemplateRequest<'a> {
     #[serde(borrow)]
-    name: Text<'a>,
-    variables: Option<&'a RawValue>,
+    pub name: Text<'a>,
+    pub variables: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -118,8 +120,52 @@ struct DeviceName<'a> {
 pub struct SendContext<'a> {
     pub app: &'a App,
     pub providers: &'a Providers,
+    /// Templates pre-loaded for this request. Empty unless a request names a template and the
+    /// feature is on.
+    pub templates: &'a HashMap<Box<str>, TemplateRecord>,
     /// Goes back to the caller with the events of the message.
     pub trace: Option<String>,
+}
+
+/// Unique valid template names referenced by a single message body, without loading anything when
+/// the feature is off or no template is named.
+pub fn message_template_names(body: &ReadBody, app: &App) -> Result<Vec<Box<str>>, ApiError> {
+    if !app.is_on(Feature::Templates) {
+        return Ok(Vec::new());
+    }
+    let request: MessageRequest = body.parse()?;
+    let mut names = Vec::new();
+    if let Some(template) = &request.template
+        && templates::check_template_name(&template.name).is_ok()
+    {
+        names.push(Box::<str>::from(&*template.name));
+    }
+    Ok(names)
+}
+
+/// Unique valid template names referenced by a batch request.
+pub fn batch_template_names(body: &ReadBody, app: &App) -> Result<Vec<Box<str>>, ApiError> {
+    if !app.is_on(Feature::Templates) {
+        return Ok(Vec::new());
+    }
+    let batch: BatchRequest = body.parse().map_err(|error| match wrong_message(body) {
+        Some(index) => error.in_message(index),
+        None => error,
+    })?;
+    let mut names: Vec<Box<str>> = batch
+        .messages
+        .0
+        .iter()
+        .filter_map(|request| {
+            let name = &request.template.as_ref()?.name;
+            templates::check_template_name(name)
+                .ok()
+                .map(|()| Box::<str>::from(&**name))
+        })
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    Ok(names)
 }
 
 /// Reads one message.
@@ -211,7 +257,7 @@ impl MessageRequest<'_> {
             silent: self.silent,
             sealed: self.sealed,
         };
-        let checked = shared.check(app, "message", id.created_at())?;
+        let checked = shared.check(app, "message", id.created_at(), context.templates)?;
         let expires_at = if let Some(send_at) = checked.schedule.send_at {
             send_at.saturating_add(checked.lifetime)
         } else if let Some(local) = checked.schedule.send_at_local.as_deref() {
@@ -285,7 +331,13 @@ pub struct CheckedFields {
 
 impl SharedFields<'_> {
     /// `what` is the word for the errors: `message` or `campaign`.
-    pub fn check(self, app: &App, what: &str, now: Millis) -> Result<CheckedFields, ApiError> {
+    pub fn check(
+        self,
+        app: &App,
+        what: &str,
+        now: Millis,
+        loaded_templates: &HashMap<Box<str>, TemplateRecord>,
+    ) -> Result<CheckedFields, ApiError> {
         let urgency = match &self.urgency {
             Some(name) => name.parse().map_err(|_| {
                 ApiError::must_be_one_of("urgency", Urgency::ALL.iter().map(|known| known.name()))
@@ -303,9 +355,39 @@ impl SharedFields<'_> {
             check_name("replace_key", replace_key, MAX_REPLACE_KEY_BYTES)?;
         }
         let schedule = times::check(self.send_at.as_deref(), self.send_at_local.as_deref(), now)?;
-        if let Some(template) = &self.template {
-            templates::render(app, &template.name)?;
-        }
+        let is_silent = self.silent.unwrap_or(false);
+        let rendered_template = if let Some(template) = &self.template {
+            let Some(config) = app.templates.as_ref() else {
+                return Err(ApiError::feature_off(
+                    "templates",
+                    &app.name,
+                    Feature::Templates.setting(),
+                ));
+            };
+            if self.title.is_some() || self.subtitle.is_some() || self.text.is_some() {
+                return Err(ApiError::invalid_request(
+                    "cannot combine template with title, subtitle or text",
+                ));
+            }
+            if is_silent {
+                return Err(ApiError::invalid_request(
+                    "a silent message cannot use a template",
+                ));
+            }
+            templates::check_template_name(&template.name)?;
+            let variables = templates::parse_variables(template.variables)?;
+            let record = loaded_templates
+                .get(&*template.name)
+                .ok_or_else(|| ApiError::not_found(UNKNOWN_TEMPLATE))?;
+            Some(templates::render_all(
+                &record.languages,
+                &record.variables,
+                &variables,
+                &config.fallback_language,
+            )?)
+        } else {
+            None
+        };
         if self.image.is_some()
             || self.actions.is_some()
             || self.sound.is_some()
@@ -330,15 +412,25 @@ impl SharedFields<'_> {
             return Err(ApiError::invalid_request(message));
         }
         let replace_key = self.replace_key.as_deref();
+        let has_template = rendered_template.is_some();
+        let mut content = check_content(
+            app,
+            what,
+            [self.title, self.subtitle, self.text],
+            self.data,
+            self.link,
+            is_silent,
+            has_template,
+        )?;
+        if let Some((translations, fallback_language)) = rendered_template {
+            content.extras = Some(Box::new(Extras {
+                translations,
+                fallback_language: Some(fallback_language),
+                ..Extras::default()
+            }));
+        }
         Ok(CheckedFields {
-            content: check_content(
-                app,
-                what,
-                [self.title, self.subtitle, self.text],
-                self.data,
-                self.link,
-                self.silent.unwrap_or(false),
-            )?,
+            content,
             category: self.category.map(Into::into),
             urgency,
             replace_id: replace_key.map(|key| ReplaceId::of(&app.name, key)),
@@ -355,13 +447,14 @@ fn check_content(
     data: Option<&RawValue>,
     link: Option<Text<'_>>,
     is_silent: bool,
+    has_template: bool,
 ) -> Result<Content, ApiError> {
     let texts = [("title", &title), ("subtitle", &subtitle), ("text", &text)];
     let given = texts.map(|(name, text)| (name, text.as_deref().unwrap_or_default()));
     for (name, text) in given {
         check_text(name, text)?;
     }
-    if !is_silent && given.iter().all(|(_, text)| text.is_empty()) {
+    if !is_silent && !has_template && given.iter().all(|(_, text)| text.is_empty()) {
         let message = format!("a {what} needs a title, a subtitle or a text");
         return Err(ApiError::invalid_request(message));
     }
@@ -507,9 +600,11 @@ mod tests {
         body: impl ToString,
         read: impl FnOnce(&ReadBody, &SendContext<'_>) -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
+        let empty = HashMap::new();
         let context = SendContext {
             app,
             providers: &Providers::fake(APP, Vec::new()),
+            templates: &empty,
             trace: None,
         };
         read(&ReadBody::for_tests(body.to_string()), &context)
@@ -848,9 +943,11 @@ mod tests {
     #[test]
     fn copies_only_what_a_message_keeps() {
         let app = App::for_tests(APP);
+        let empty = HashMap::new();
         let context = SendContext {
             app: &app,
             providers: &Providers::fake(APP, Vec::new()),
+            templates: &empty,
             trace: None,
         };
         let body = request(json!({ "text": "Zürich", "data": { "order": "7" } }));
