@@ -58,7 +58,7 @@ FROM scratch AS gpl-sources
 COPY --from=gpl-download /sources /
 
 # Runs on the build machine and cross-compiles, because emulated Rust builds are slow.
-FROM --platform=${BUILDPLATFORM} rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS server
+FROM --platform=${BUILDPLATFORM} rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS server
 ARG TARGETARCH
 RUN case "${TARGETARCH}" in \
         amd64) gcc=x86-64-linux-gnu target=x86_64-unknown-linux-gnu ;; \
