@@ -1,7 +1,8 @@
 //! Per-user frequency limits rule (Rule 10, Phase 3E).
 //!
 //! Each configured limit has a rolling window that starts at the user's first message (never
-//! aligned to calendar days). Urgent messages always bypass frequency limits.
+//! aligned to calendar days). Urgent messages always bypass frequency limits, and so do silent ones,
+//! which nobody sees.
 
 use super::UserCounters;
 use crate::{
@@ -28,15 +29,15 @@ pub fn counter_name(limit: &LimitConfig) -> Box<str> {
     format!("limit:{}", limit.name).into()
 }
 
-/// Returns every configured limit that applies to `message` (empty for urgent messages).
+/// Returns every configured limit that applies to `message` (empty for urgent and silent messages).
 pub fn matching_limits<'a>(
     message: &Message,
     limits: &'a [LimitConfig],
 ) -> impl Iterator<Item = &'a LimitConfig> {
-    let is_urgent = message.urgency == Urgency::Urgent;
+    let is_free = message.urgency == Urgency::Urgent || message.content.is_silent();
     let category = message.category.as_deref();
     limits.iter().filter(move |limit| {
-        !is_urgent
+        !is_free
             && limit
                 .category
                 .as_deref()
@@ -47,16 +48,13 @@ pub fn matching_limits<'a>(
 /// Returns `true` when `message` exceeds any applicable frequency limit according to `counters`
 /// (which hold the post-increment count for this message).
 ///
-/// Urgent messages always pass.
+/// Urgent and silent messages always pass.
 pub fn ask(
     message: &Message,
     limits: &[LimitConfig],
     counters: &UserCounters,
     now: Millis,
 ) -> bool {
-    if message.urgency == Urgency::Urgent || limits.is_empty() {
-        return false;
-    }
     for limit in matching_limits(message, limits) {
         let key = counter_name(limit);
         let Some(counter) = counters.get(key.as_ref()) else {
@@ -77,7 +75,7 @@ mod tests {
     use super::*;
     use crate::{
         store::Counter,
-        testing::{message, user},
+        testing::{message, silent_message, user},
     };
 
     const NOW: Millis = 1_798_538_400_000;
@@ -155,15 +153,17 @@ mod tests {
             NOW + 1_000,
         ));
 
-        // Urgent messages always bypass limits.
+        // Urgent messages always bypass limits, and nobody sees a silent one.
         let mut urgent = message([user("ann")]);
         urgent.urgency = Urgency::Urgent;
-        urgent.category = Some("news".into());
-        assert!(!ask(
-            &urgent,
-            &limits,
-            &counters([("limit:news_day", NOW, 99), ("limit:all_hour", NOW, 99)]),
-            NOW + 1_000,
-        ));
+        for mut free in [urgent, silent_message()] {
+            free.category = Some("news".into());
+            assert!(!ask(
+                &free,
+                &limits,
+                &counters([("limit:news_day", NOW, 99), ("limit:all_hour", NOW, 99)]),
+                NOW + 1_000,
+            ));
+        }
     }
 }

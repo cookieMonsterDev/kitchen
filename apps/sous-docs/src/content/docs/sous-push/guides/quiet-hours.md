@@ -28,6 +28,7 @@ categories = ["news"]  # optional; default is all non-required categories
 
 - **Urgent messages** (`"urgency": "urgent"`) always skip quiet hours.
 - **Required categories** (`required = true`) always skip quiet hours.
+- **Silent messages** (`"silent": true`) always skip quiet hours, because they wake nobody.
 
 ## Time zones and daylight saving time
 

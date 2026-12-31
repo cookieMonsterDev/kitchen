@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use crate::{
     message::{
-        Address, Content, Device, Ended, Environment, FcmId, Message, Origin, Positions, Recipient,
-        WebPushEncoding, decode_key,
+        Address, Content, Device, Ended, Environment, Extras, FcmId, Message, Origin, Positions,
+        Recipient, WebPushEncoding, decode_key,
     },
     model::{Lane, MessageId, Millis, Platform, ProviderKind, Status, Urgency, now},
     reason::Reason,
@@ -121,6 +121,21 @@ pub fn urgent_message(recipients: impl IntoIterator<Item = Recipient>) -> Arc<Me
         urgency: Urgency::Urgent,
         ..message(recipients)
     })
+}
+
+/// An update for the app of `ann`, which shows nothing.
+pub fn silent_message() -> Message {
+    let extras = Extras {
+        is_silent: true,
+        ..Extras::default()
+    };
+    Message {
+        content: Content {
+            extras: Some(Box::new(extras)),
+            ..Content::default()
+        },
+        ..message([user("ann")])
+    }
 }
 
 /// The end of a delivery after one try, or after none when the message was stopped.

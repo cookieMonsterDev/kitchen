@@ -118,7 +118,7 @@ impl AppRules {
         let options = message.options.as_deref();
         let extras = message.content.extras.as_deref();
         let category = message.category.as_deref();
-        let is_urgent = message.urgency == Urgency::Urgent;
+        let is_free = message.urgency == Urgency::Urgent || message.content.is_silent();
 
         let has_local_time = options.is_some_and(|options| options.send_at_local.is_some());
         let has_group =
@@ -129,7 +129,7 @@ impl AppRules {
         let has_activity = self.live_activities.is_some()
             && extras.is_some_and(|extras| extras.activity.is_some());
 
-        let quiet_applies = !is_urgent
+        let quiet_applies = !is_free
             && self.quiet_hours.as_ref().is_some_and(|quiet| {
                 let is_required = category
                     .and_then(|name| self.categories.get(name))
@@ -148,13 +148,9 @@ impl AppRules {
                 .map_or(self.categories.is_empty(), |config| !config.is_required)
         });
 
-        let limit_applies = !is_urgent
-            && self.limits.iter().any(|limit| {
-                limit
-                    .category
-                    .as_deref()
-                    .is_none_or(|wanted| category == Some(wanted))
-            });
+        let limit_applies = limits::matching_limits(message, &self.limits)
+            .next()
+            .is_some();
 
         Needs {
             zone_and_language: has_local_time

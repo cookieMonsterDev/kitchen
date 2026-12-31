@@ -153,6 +153,11 @@ impl Extras {
 }
 
 impl Content {
+    /// Whether only the app gets it, and nobody sees anything.
+    pub fn is_silent(&self) -> bool {
+        self.extras.as_ref().is_some_and(|extras| extras.is_silent)
+    }
+
     /// The bytes of all texts.
     pub fn size(&self) -> usize {
         let texts = [&self.title, &self.subtitle, &self.text, &self.link];

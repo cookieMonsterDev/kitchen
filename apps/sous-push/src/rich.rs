@@ -100,11 +100,7 @@ pub fn check(input: RichInput<'_>) -> Result<CheckedRich, ApiError> {
 /// Browsers and KaiOS require a visible notification (`userVisibleOnly: true`), so silent updates
 /// are not supported on Web Push.
 pub fn is_supported(content: &Content, provider: Option<ProviderKind>) -> bool {
-    let is_silent = content
-        .extras
-        .as_deref()
-        .is_some_and(|extras| extras.is_silent);
-    !(is_silent && provider == Some(ProviderKind::WebPush))
+    !(content.is_silent() && provider == Some(ProviderKind::WebPush))
 }
 
 /// Rule 13 (`is_supported`) with full device and encryption context: handles both silent updates

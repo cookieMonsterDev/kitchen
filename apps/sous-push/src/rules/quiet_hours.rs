@@ -14,7 +14,7 @@ use crate::{
 
 /// Evaluates whether `now` falls inside the app's quiet hours in `zone`.
 ///
-/// - Urgent messages always skip quiet hours.
+/// - Urgent messages always skip quiet hours, and so do silent ones, which wake nobody.
 /// - Required categories always skip quiet hours.
 /// - If `from == to`, quiet hours never apply.
 /// - Handles both overnight (`from > to`, e.g. `22:00..07:00`) and same-day (`from < to`) ranges,
@@ -26,7 +26,7 @@ pub fn until(
     zone: &TimeZone,
     now: Millis,
 ) -> QuietState {
-    if message.urgency == Urgency::Urgent {
+    if message.urgency == Urgency::Urgent || message.content.is_silent() {
         return QuietState::None;
     }
     let Some(config) = config else {
@@ -101,7 +101,7 @@ mod tests {
     use jiff::civil::Time;
 
     use super::*;
-    use crate::testing::{message, urgent_message, user};
+    use crate::testing::{message, silent_message, urgent_message, user};
 
     fn ts(iso: &str) -> Millis {
         iso.parse::<Timestamp>().unwrap().as_millisecond()
@@ -322,6 +322,12 @@ mod tests {
         let urgent = urgent_message([user("ann")]);
         assert_eq!(
             until(&urgent, Some(&cfg), &cats, &TimeZone::UTC, night),
+            QuietState::None
+        );
+
+        // A silent update wakes nobody.
+        assert_eq!(
+            until(&silent_message(), Some(&cfg), &cats, &TimeZone::UTC, night),
             QuietState::None
         );
 

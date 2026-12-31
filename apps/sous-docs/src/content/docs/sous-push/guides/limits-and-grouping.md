@@ -27,7 +27,7 @@ per = "hour"
 
 - **Rolling window:** each user's window begins at their first message in that limit — never aligned to a calendar hour or day. Once `per` elapses (`hour`, `day`, or `week`), the next message opens a fresh window.
 - **Last user rule (Rule 10):** limits are checked after preferences, quiet hours, and grouping. Messages that are skipped (for example `category_off` or `quiet_hours_dropped`), waiting (`scheduled`, `quiet_hours`, or `grouping`), or replaced (`combined`) do not consume quota.
-- **Urgent bypass:** messages with `"urgency": "urgent"` always skip frequency limits.
+- **Urgent bypass:** messages with `"urgency": "urgent"` always skip frequency limits. Messages with `"silent": true` do too, because nobody sees them.
 - **Per user, not per device:** a message or campaign delivered to a user with three devices counts **once** for that user.
 - **Crash-safe:** counters track the last message or campaign ID (`last_source`), so retrying the same message after a node crash counts once.
 - **Over limit:** deliveries above any matching limit end as `skipped` with reason `limit_reached`.
