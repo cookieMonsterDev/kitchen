@@ -994,10 +994,14 @@ impl Work for TargetWork {
                 .of(&delivery.tracked.message.app)
                 .tracking
                 .as_ref();
-            let track =
-                crate::tracking::token_of(tracking, &delivery.tracked.message, &delivery.device);
+            let track = crate::tracking::token_of(
+                tracking,
+                &delivery.tracked.message,
+                &delivery.device,
+                delivery.position,
+            );
             let personal = Personal {
-                track: track.as_deref(),
+                track: track.as_ref().map(crate::tracking::TrackingToken::as_str),
                 clears: delivery.clears.as_deref().unwrap_or(&[]),
                 activity_token: delivery.activity_token.as_deref(),
             };

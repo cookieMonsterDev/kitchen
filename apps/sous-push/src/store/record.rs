@@ -141,7 +141,7 @@ impl Store {
     ) -> Result<Recorded, StoreError> {
         let mut recorded = Recorded::default();
         let mut closed_campaigns = BTreeSet::new();
-        let mut parts = vec![results];
+        let mut parts = vec![Arc::clone(&results)];
         while let Some(part) = parts.pop() {
             // It also panics outside of the writer, while it makes the parameters.
             let stored = AssertUnwindSafe(self.record_part(node, Arc::clone(&part))).catch_unwind();
@@ -170,6 +170,20 @@ impl Store {
         if !closed_campaigns.is_empty() {
             let ids: Vec<CampaignId> = closed_campaigns.into_iter().collect();
             let _ = self.finish_campaigns_of(&ids).await;
+        }
+        // Apply any early tracking reports that arrived before the `deliveries` rows were stored.
+        // Zero overhead on the normal path (single relaxed atomic load when empty).
+        if self.pending_tracking.has_any() {
+            let lost: BTreeSet<MessageId> = recorded.lost.iter().copied().collect();
+            let direct_ids: Vec<MessageId> = results
+                .finished
+                .iter()
+                .map(|f| &f.message)
+                .chain(results.partial.iter().map(|p| &p.message))
+                .filter(|m| m.campaign.is_none() && !lost.contains(&m.id))
+                .map(|m| m.id)
+                .collect();
+            self.flush_pending_tracking(&direct_ids).await;
         }
         Ok(recorded)
     }

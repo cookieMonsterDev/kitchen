@@ -159,43 +159,75 @@ impl Personal<'_> {
     }
 
     /// Inserts personal fields into `body` at `insert_at` (before the closing `}` of `sous_push`).
-    /// When empty, clones `body` without copying its bytes.
+    /// When empty, clones `body` without copying its bytes. Allocates a single buffer when non-empty.
     pub fn write(&self, body: &Bytes, insert_at: usize, is_escaped: bool) -> Bytes {
         if self.is_empty() {
             return body.clone();
         }
-        let mut extra = Vec::with_capacity(96 + self.clears.len() * 25);
+        use base64::Engine as _;
+        let track_cap = self.track.map_or(0, |track| 16 + track.len());
+        let clears_cap = if self.clears.is_empty() {
+            0
+        } else {
+            16 + self.clears.len() * 28
+        };
+        let mut out = Vec::with_capacity(body.len() + track_cap + clears_cap);
+        out.extend_from_slice(&body[..insert_at]);
+        let quote: &[u8] = if is_escaped { br#"\""# } else { b"\"" };
         if let Some(track) = self.track {
-            extra.extend_from_slice(br#","token":"#);
-            push_string(&mut extra, track);
+            out.push(b',');
+            out.extend_from_slice(quote);
+            out.extend_from_slice(b"token");
+            out.extend_from_slice(quote);
+            out.push(b':');
+            out.extend_from_slice(quote);
+            push_personal_text(&mut out, track, is_escaped);
+            out.extend_from_slice(quote);
         }
         if !self.clears.is_empty() {
-            extra.extend_from_slice(br#","clear":["#);
+            out.push(b',');
+            out.extend_from_slice(quote);
+            out.extend_from_slice(b"clear");
+            out.extend_from_slice(quote);
+            out.extend_from_slice(b":[");
             for (index, id) in self.clears.iter().enumerate() {
                 if index > 0 {
-                    extra.push(b',');
+                    out.push(b',');
                 }
-                push_string(&mut extra, &id.text());
+                out.extend_from_slice(quote);
+                let mut buf = [0u8; 22];
+                let len = base64::prelude::BASE64_URL_SAFE_NO_PAD
+                    .encode_slice(id.0, &mut buf)
+                    .expect("16 bytes encode to 22 base64url bytes");
+                out.extend_from_slice(&buf[..len]);
+                out.extend_from_slice(quote);
             }
-            extra.push(b']');
+            out.push(b']');
         }
-        let insert = if is_escaped {
-            let mut escaped = Vec::with_capacity(extra.len() + 16);
-            for &byte in &extra {
-                if byte == b'"' || byte == b'\\' {
-                    escaped.push(b'\\');
-                }
-                escaped.push(byte);
-            }
-            escaped
-        } else {
-            extra
-        };
-        let mut out = Vec::with_capacity(body.len() + insert.len());
-        out.extend_from_slice(&body[..insert_at]);
-        out.extend_from_slice(&insert);
         out.extend_from_slice(&body[insert_at..]);
         out.into()
+    }
+}
+
+/// Appends JSON-string text into `out`, double-escaping quotes/backslashes when nested inside an
+/// escaped JSON string (FCM `data.sous_push`).
+fn push_personal_text(out: &mut Vec<u8>, text: &str, is_escaped: bool) {
+    if text.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+        out.extend_from_slice(text.as_bytes());
+        return;
+    }
+    let mut quoted = Vec::with_capacity(text.len() + 8);
+    push_string(&mut quoted, text);
+    let inner = &quoted[1..quoted.len() - 1];
+    if is_escaped {
+        for &byte in inner {
+            if byte == b'"' || byte == b'\\' {
+                out.push(b'\\');
+            }
+            out.push(byte);
+        }
+    } else {
+        out.extend_from_slice(inner);
     }
 }
 

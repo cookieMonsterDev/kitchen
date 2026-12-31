@@ -160,3 +160,47 @@ sous-push sends web messages in the format of [Declarative Web Push](https://www
 - **The registration fails with 422.** The answer says what is wrong. Most often `VAPID_KEY` is not a public key that the app has in sous-push.
 - **sous-push says that the push service accepted the message.** Accepted means that the push service has it, not that the browser has shown it. A browser that is closed gets it at its next start, if the message has not expired. Look also at the notification settings of the system, not only of the browser.
 - **sous-push names a problem.** See [the problems with Web Push](../../providers/web-push/#problems).
+
+## Tracking
+
+When `[<app>.tracking]` is enabled in sous-push, each web notification includes a signed 48-character token in `notification.data.sous_push.token`. Your service worker can report `"delivered"` in its `push` handler and `"opened"` in its `notificationclick` handler without a client token. Make sure the site's origin is listed in `client_origins`:
+
+```js
+// Inside /push-worker.js
+const TRACK_URL = 'https://push.example.com/v1/client/track'
+
+function reportTrack(eventName, data) {
+  const token = data?.sous_push?.token
+  if (!token) return Promise.resolve()
+  return fetch(TRACK_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      events: [{ token, event: eventName, at: new Date().toISOString() }],
+    }),
+  }).catch(() => {})
+}
+
+self.addEventListener('push', (event) => {
+  if (!event.data) return
+  const { title, navigate, data, ...options } = event.data.json().notification
+  const shown = self.registration.showNotification(title, {
+    ...options,
+    icon: '/icon.png',
+    data: { ...data, link: navigate },
+  })
+  event.waitUntil(Promise.all([shown, reportTrack('delivered', data)]))
+})
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close()
+  event.waitUntil(
+    Promise.all([
+      reportTrack('opened', event.notification.data),
+      open(event.notification.data.link),
+    ]),
+  )
+})
+```
+
+Browsers that handle [Declarative Web Push](https://www.w3.org/TR/push-api/#declarative-push-message) natively without waking the service worker do not run the `push` handler, so those deliveries stay unknown unless opened. See [Delivery and open tracking](../../guides/tracking/).

@@ -33,6 +33,8 @@ pub struct Delivery {
     pub(super) prepared: Arc<Prepared>,
     /// Pending clear-everywhere IDs for this user, or `None` when empty (zero allocation).
     pub(super) clears: Option<Arc<[ReplaceId]>>,
+    /// Position of this recipient in `tracked.message.recipients` (for campaign tracking tokens).
+    pub(super) position: u16,
     /// Live Activity push token for this device (APNs path and FCM `live_activity_token`).
     pub(super) activity_token: Option<Box<str>>,
     /// Live Activity `kind` from the matched `activities` row (used to delete only that row on 410).

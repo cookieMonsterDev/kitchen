@@ -234,6 +234,8 @@ async fn fill(store: &Store) {
          SELECT ID, 0, 1, i, i, CASE WHEN i % 5 = 0 THEN 0 ELSE 2 END FROM n",
         "INSERT INTO campaign_counts (campaign_id, status, reason, count) \
          SELECT ID, 1, '', 10 FROM n",
+        "INSERT INTO campaign_tracking (campaign_id, part, batch, delivered, opened) \
+         SELECT ID, 0, 0, ID, ID FROM n",
         "INSERT INTO activities (app, user_id, device_id, kind, name, token, expires_at) \
          SELECT CASE WHEN i % 2 = 0 THEN 'shop' ELSE 'blog' END, 'u' || i, 'd', 'Delivery', \
          CASE WHEN i % 2 = 0 THEN '' ELSE 'act-' || (i % 50) END, 'aa' || i, 9999999999999 FROM n",

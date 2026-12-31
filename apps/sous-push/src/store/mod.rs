@@ -103,6 +103,7 @@ pub use stop::{Cancelled, Obsolete};
 pub use subscriptions::{SubscriptionCounts, SubscriptionRecord};
 pub use take::{Held, NextDue};
 pub use templates::TemplateRecord;
+pub use tracking::TrackingReport;
 pub use unreadable::Stuck;
 pub use users::{LoadedUsers, UserRow};
 pub use writer::Queue;
@@ -178,6 +179,8 @@ pub struct Store {
     loader: AnyPool,
     writer: Writer,
     accepts: Arc<Accepts>,
+    tracking: Arc<tracking::TrackingBatcher>,
+    pending_tracking: Arc<tracking::PendingTracking>,
     unclaimed: Unclaimed,
     lease: Lease,
     events: EventBuilder,
@@ -202,6 +205,11 @@ impl Store {
             urgent_loader: engine.loader(connect_options.clone()).await?,
             loader: engine.loader(connect_options).await?,
             accepts: Arc::new(Accepts::new(engine)),
+            tracking: Arc::new(tracking::TrackingBatcher::new(
+                engine,
+                options.events.clone(),
+            )),
+            pending_tracking: Arc::default(),
             unclaimed: Unclaimed::default(),
             writer,
             lease,

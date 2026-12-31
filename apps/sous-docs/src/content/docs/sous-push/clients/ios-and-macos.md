@@ -358,3 +358,39 @@ enum LiveActivities {
 ```
 
 Call `LiveActivities.startObserving()` in `AppDelegate.start()`. Do not reuse the device APNs token as a Live Activity token — ActivityKit issues separate tokens for starts and for each running activity.
+
+## Tracking
+
+When `[<app>.tracking]` is enabled in sous-push, each notification carries a signed 48-character token in `userInfo["sous_push"]["token"]`. Report `"opened"` from `userNotificationCenter(_:didReceive:withCompletionHandler:)`, and report `"delivered"` from a Notification Service Extension (which runs for alerts with `mutable-content: 1`). No client token is needed:
+
+```swift
+// Tracking.swift
+import Foundation
+
+enum Tracking {
+    static let endpoint = URL(string: "https://push.example.com/v1/client/track")!
+
+    static func report(_ event: String, from userInfo: [AnyHashable: Any]) async {
+        guard
+            let sousPush = userInfo["sous_push"] as? [String: Any],
+            let token = sousPush["token"] as? String
+        else { return }
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = [
+            "events": [
+                [
+                    "token": token,
+                    "event": event,
+                    "at": ISO8601DateFormatter().string(from: Date()),
+                ]
+            ]
+        ]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        _ = try? await URLSession.shared.data(for: request)
+    }
+}
+```
+
+In `AppDelegate.userNotificationCenter(_:didReceive:withCompletionHandler:)`, call `Task { await Tracking.report("opened", from: content) }` before `completionHandler()`. In a Notification Service Extension's `didReceive(_:withContentHandler:)`, report `"delivered"` before calling `contentHandler(content)`. See [Delivery and open tracking](../../guides/tracking/).

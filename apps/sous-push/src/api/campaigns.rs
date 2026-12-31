@@ -333,7 +333,8 @@ async fn list(
     query: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Response, ApiError> {
     caller.require(&app, Permission::CampaignsRead)?;
-    let app = &api.app(&app)?.name;
+    let app_config = api.app(&app)?;
+    let app = &app_config.name;
     let Query(query) = query?;
     let status = query
         .status
@@ -347,10 +348,11 @@ async fn list(
         })
         .transpose()?;
     let page = page_after_id(CAMPAIGNS, query.limit.as_deref(), query.cursor.as_deref())?;
-    let found = api
+    let mut found = api
         .node
         .ask(api.node.store.campaigns(app, status, page))
         .await?;
+    attach_tracking(&api, app_config, &mut found.campaigns).await?;
     let at = now();
     let view = CampaignListView {
         campaigns: found
@@ -369,10 +371,12 @@ async fn read(
     Names((app, id)): Names<(String, String)>,
 ) -> Result<Response, ApiError> {
     caller.require(&app, Permission::CampaignsRead)?;
-    let app = &api.app(&app)?.name;
+    let app_config = api.app(&app)?;
+    let app = &app_config.name;
     let id: CampaignId = parse(&id, UNKNOWN_CAMPAIGN)?;
     let record = api.node.ask(api.node.store.campaign(app, id)).await?;
-    let record = record.ok_or_else(|| ApiError::not_found(UNKNOWN_CAMPAIGN))?;
+    let mut record = record.ok_or_else(|| ApiError::not_found(UNKNOWN_CAMPAIGN))?;
+    attach_tracking(&api, app_config, std::slice::from_mut(&mut record)).await?;
     Ok(Json(CampaignView::new(&record, now())).into_response())
 }
 
@@ -387,13 +391,14 @@ async fn why(
     check_name("user", &user, MAX_ID_BYTES)?;
     let store = &api.node.store;
     let record = store.campaign_why_data(&app.name, id, &user);
-    let Some(record) = api.node.ask(record).await? else {
+    let Some(mut record) = api.node.ask(record).await? else {
         // Retention counts from the end of a campaign, so only an old one can be deleted already.
         if id.created_at() < now() - millis(api.retention) {
             return Ok(Json(CampaignWhyView::records_deleted(id, &user)).into_response());
         }
         return Err(ApiError::not_found(UNKNOWN_CAMPAIGN));
     };
+    attach_tracking(&api, app, std::slice::from_mut(&mut record.campaign)).await?;
     let asked = [(&app.name, &*user)];
     let users = api.node.ask(store.load_users(Lane::Direct, &asked)).await?;
     let why = CampaignWhy {
@@ -412,9 +417,11 @@ async fn pause(
     Names((app, id)): Names<(String, String)>,
 ) -> Result<Response, ApiError> {
     caller.require(&app, Permission::CampaignsWrite)?;
-    let app = &api.app(&app)?.name;
+    let app_config = api.app(&app)?;
+    let app = &app_config.name;
     let id: CampaignId = parse(&id, UNKNOWN_CAMPAIGN)?;
-    change_response(api.node.ask(api.node.store.pause_campaign(app, id)).await?)
+    let change = api.node.ask(api.node.store.pause_campaign(app, id)).await?;
+    change_response(&api, app_config, change).await
 }
 
 async fn resume(
@@ -423,7 +430,8 @@ async fn resume(
     Names((app, id)): Names<(String, String)>,
 ) -> Result<Response, ApiError> {
     caller.require(&app, Permission::CampaignsWrite)?;
-    let app = &api.app(&app)?.name;
+    let app_config = api.app(&app)?;
+    let app = &app_config.name;
     let id: CampaignId = parse(&id, UNKNOWN_CAMPAIGN)?;
     let change = api
         .node
@@ -432,7 +440,7 @@ async fn resume(
     if matches!(change, CampaignChange::Changed(_)) {
         api.node.dispatcher.wake_campaigns();
     }
-    change_response(change)
+    change_response(&api, app_config, change).await
 }
 
 async fn cancel(
@@ -441,23 +449,50 @@ async fn cancel(
     Names((app, id)): Names<(String, String)>,
 ) -> Result<Response, ApiError> {
     caller.require(&app, Permission::CampaignsWrite)?;
-    let app = &api.app(&app)?.name;
+    let app_config = api.app(&app)?;
+    let app = &app_config.name;
     let id: CampaignId = parse(&id, UNKNOWN_CAMPAIGN)?;
-    change_response(
-        api.node
-            .ask(api.node.store.cancel_campaign(app, id))
-            .await?,
-    )
+    let change = api
+        .node
+        .ask(api.node.store.cancel_campaign(app, id))
+        .await?;
+    change_response(&api, app_config, change).await
 }
 
-fn change_response(change: CampaignChange) -> Result<Response, ApiError> {
+async fn change_response(
+    api: &Api,
+    app: &App,
+    change: CampaignChange,
+) -> Result<Response, ApiError> {
     match change {
         CampaignChange::NotFound => Err(ApiError::not_found(UNKNOWN_CAMPAIGN)),
         CampaignChange::AlreadyFinished(_) => Err(ApiError::already_finished()),
-        CampaignChange::Changed(record) => {
+        CampaignChange::Changed(mut record) => {
+            attach_tracking(api, app, std::slice::from_mut(&mut record)).await?;
             Ok(Json(CampaignView::new(&record, now())).into_response())
         }
     }
+}
+
+/// Loads campaign tracking counts from `campaign_tracking` ONLY when `Feature::Tracking` is on
+/// for the app; when off, executes zero queries and leaves `delivered` and `opened` as `None`.
+async fn attach_tracking(
+    api: &Api,
+    app: &App,
+    records: &mut [crate::store::CampaignRecord],
+) -> Result<(), ApiError> {
+    if !app.is_on(Feature::Tracking) || records.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<CampaignId> = records.iter().map(|record| record.id).collect();
+    let counts = api.node.ask(api.node.store.campaign_tracking(&ids)).await?;
+    for record in records {
+        if let Some(&(delivered, opened)) = counts.get(&record.id) {
+            record.counts.delivered = delivered;
+            record.counts.opened = opened;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

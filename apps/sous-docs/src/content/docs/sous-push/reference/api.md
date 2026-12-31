@@ -939,7 +939,16 @@ Mark messages read and dismiss notifications across a user's devices (`POST /v1/
 
 ## Tracking
 
-Record anonymous delivery and open confirmations (`POST /v1/client/track`) with signed tracking tokens when `[<app>.tracking]` is configured. No client token or API key is required.
+Available when `[<app>.tracking]` is configured on at least one app; otherwise `POST /v1/client/track` answers `409 feature_off` naming `apps.<app>.tracking`. No API key or client token is required — each event is authenticated by the signed 48-character token from `sous_push.token`. CORS preflight is enabled for configured `client_origins`. See [Delivery and open tracking](../../guides/tracking/).
+
+| Method and path | Auth | Body and answer |
+| --- | --- | --- |
+| `POST /v1/client/track` | Signed tracking token per event | `{ "events": [{ "token": "<48 chars>", "event": "delivered" \| "opened", "at"?: "<RFC 3339>" }] }` (1 to 100 events, body up to 32 KiB). Answers `204`. |
+
+- Forged, malformed, foreign-app, and expired (older than [retention](../configuration/#retention)) tokens are silently ignored so they never fail valid sibling events in the same batch.
+- Repeated reports preserve the first recorded timestamp (`delivered_at` / `opened_at`) and emit `message.opened` webhooks at most once (only when a webhook explicitly subscribes to `message.opened`).
+- `GET /v1/apps/{app}/messages/{id}/deliveries` includes `"tracking": "unknown"` when tracking is off; when on, deliveries include `delivered_at` and `opened_at` once reported (and corresponding `delivered` / `opened` steps in `story`).
+- `GET /v1/apps/{app}/campaigns/{id}` reports `counts.delivered` and `counts.opened` as `null` whenever unknown (tracking off or no reports received yet), and exact unique device counts once reports arrive.
 
 ## Confirm a device
 

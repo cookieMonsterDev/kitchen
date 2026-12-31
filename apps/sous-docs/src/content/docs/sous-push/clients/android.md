@@ -338,3 +338,52 @@ Call `addActions(builder, message, content.tag.hashCode())` before `.build()` in
 - **Messages come only while the app is closed.** `onMessageReceived` is missing, or its channel does not exist.
 - **sous-push says that Google accepted the message.** Accepted means that Google has it, not that the phone has shown it. Look at the permission and the channel in the settings of the phone. An app that the user has [stopped in the settings](https://developer.android.com/about/versions/15/behavior-changes-all#enhanced-stop-states) gets nothing until it is opened again.
 - **sous-push names a problem.** See [the problems with Firebase](../../providers/fcm/#problems).
+
+## Tracking
+
+When `[<app>.tracking]` is enabled in sous-push, `data["sous_push"]` contains a JSON object with a signed 48-character `"token"` field. Report `"delivered"` in `PushService.onMessageReceived` (when the service handles the message) and `"opened"` in `MainActivity.open` on a background thread. No client token is needed:
+
+```kotlin
+// Tracking.kt
+package com.example.shop
+
+import java.net.HttpURLConnection
+import java.net.URL
+import java.time.Instant
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+
+object Tracking {
+    private const val ENDPOINT = "https://push.example.com/v1/client/track"
+
+    /** Call off the main thread with the raw `sous_push` JSON string from the message data or intent. */
+    fun report(event: String, sousPushJson: String?) {
+        val token = try {
+            sousPushJson?.let { JSONObject(it).optString("token") }
+        } catch (_: JSONException) {
+            null
+        }
+        if (token.isNullOrEmpty()) return
+        val item = JSONObject()
+            .put("token", token)
+            .put("event", event)
+            .put("at", Instant.now().toString())
+        val payload = JSONObject().put("events", JSONArray().put(item))
+        val connection = URL(ENDPOINT).openConnection() as HttpURLConnection
+        try {
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.outputStream.use { it.write(payload.toString().toByteArray()) }
+            connection.responseCode
+        } catch (_: Exception) {
+            // Best effort: never block showing or opening the notification.
+        } finally {
+            connection.disconnect()
+        }
+    }
+}
+```
+
+In `PushService.onMessageReceived`, call `Tracking.report("delivered", message.data["sous_push"])`. In `MainActivity.open`, run `Tracking.report("opened", message)` on a background executor. While the app is in the background, Android's system tray shows FCM `notification` messages without invoking `onMessageReceived`, so only `"opened"` is reported for those notifications. See [Delivery and open tracking](../../guides/tracking/).

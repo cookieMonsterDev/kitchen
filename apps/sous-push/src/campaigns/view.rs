@@ -32,8 +32,8 @@ impl From<CampaignCounts> for CampaignCountsView {
             accepted: counts.accepted,
             failed: counts.failed,
             stopped: counts.stopped,
-            delivered: None,
-            opened: None,
+            delivered: counts.delivered,
+            opened: counts.opened,
         }
     }
 }
@@ -146,6 +146,8 @@ mod tests {
             accepted: 950,
             failed: 30,
             stopped: 20,
+            delivered: None,
+            opened: None,
         };
         // 1,000 processed in 30 s = 2,000/min.
         assert_eq!(

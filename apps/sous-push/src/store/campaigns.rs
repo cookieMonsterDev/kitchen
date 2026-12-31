@@ -106,6 +106,10 @@ pub struct CampaignCounts {
     pub accepted: u64,
     pub failed: u64,
     pub stopped: u64,
+    /// `None` when tracking is off or no delivery reports have arrived (never `0` when unknown).
+    pub delivered: Option<u64>,
+    /// `None` when tracking is off or no open reports have arrived (never `0` when unknown).
+    pub opened: Option<u64>,
 }
 
 impl CampaignCounts {
