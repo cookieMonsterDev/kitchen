@@ -29,6 +29,7 @@ use super::{
     tracker::Note,
 };
 use crate::{
+    clears,
     decision::{MessageFacts, TargetState, Verdict, decide_message},
     locks,
     message::Device,
@@ -1002,7 +1003,10 @@ impl Work for TargetWork {
             );
             let personal = Personal {
                 track: track.as_ref().map(crate::tracking::TrackingToken::as_str),
-                clears: delivery.clears.as_deref().unwrap_or(&[]),
+                clears: clears::that_fit(
+                    delivery.clears.as_deref().unwrap_or_default(),
+                    &delivery.prepared,
+                ),
                 activity_token: delivery.activity_token.as_deref(),
             };
             provider.request(

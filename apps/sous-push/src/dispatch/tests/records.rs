@@ -20,8 +20,8 @@ use crate::{
     store::{
         ActivityToken, Alert, Asked, AskedActivity, Counter, CounterAsk, DueWait,
         GoneActivityToken, GoneDevice, GoneOutcome, HandledBefore, Held, Lease, LoadedCounters,
-        LoadedUsers, NewWait, NextDue, Obsolete, Partial, Recorded, Results, StoreError, Stuck,
-        UserRow,
+        LoadedUsers, NewWait, NextDue, Obsolete, Partial, Recorded, Results, ShownAgain,
+        StoreError, Stuck, UserRow,
     },
     story::{Entry, Story},
     testing::ended,
@@ -510,6 +510,17 @@ impl Records for FakeRecords {
             found
         };
         self.call("load_users", read).await
+    }
+
+    async fn forget_clears(&self, shown: &BTreeSet<ShownAgain>) -> Result<(), StoreError> {
+        let forget = |tables: &mut Tables, _| {
+            for (app, user, id, read_at) in shown {
+                if let Some(row) = tables.users.get_mut(&(app.clone(), user.clone())) {
+                    row.clears.retain(|clear| *clear != (*id, *read_at));
+                }
+            }
+        };
+        self.call("forget_clears", forget).await
     }
 
     async fn load_activities(

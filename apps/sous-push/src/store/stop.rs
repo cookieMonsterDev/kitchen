@@ -370,7 +370,7 @@ impl Stopping {
 }
 
 /// The change of a message of which only these deliveries end, so many of them after a wait.
-fn stopped(deliveries: &[Ended], waited: usize) -> Change {
+pub(super) fn stopped(deliveries: &[Ended], waited: usize) -> Change {
     Change {
         waiting: -(waited as i64),
         counts: Counts::of(deliveries),

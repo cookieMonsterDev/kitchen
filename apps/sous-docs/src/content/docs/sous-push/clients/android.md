@@ -387,3 +387,61 @@ object Tracking {
 ```
 
 In `PushService.onMessageReceived`, call `Tracking.report("delivered", message.data["sous_push"])`. In `MainActivity.open`, run `Tracking.report("opened", message)` on a background executor. While the app is in the background, Android's system tray shows FCM `notification` messages without invoking `onMessageReceived`, so only `"opened"` is reported for those notifications. See [Delivery and open tracking](../../guides/tracking/).
+
+## Clear what was read
+
+When `[<app>.clear_everywhere]` is enabled in sous-push, the app can take away notifications that the user has [read on another device](../../guides/reading-and-clearing/). `data["sous_push"]` then has a list `clear` with their tags. The same file reports what the user reads here, with a client token whose `can` has `"read"`:
+
+```kotlin
+// Reading.kt
+package com.example.shop
+
+import android.app.NotificationManager
+import android.content.Context
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import org.json.JSONException
+import org.json.JSONObject
+
+object Reading {
+    private const val ENDPOINT = "https://push.example.com/v1/client/read"
+
+    /**
+     * Tells sous-push what the user has read, such as `{"replace_key": "chat-12"}` when a chat is opened,
+     * or `{"messages": [id]}` with the `id` in `sous_push`. Not for the main thread.
+     */
+    fun report(what: JSONObject, clientToken: String) {
+        val connection = URL(ENDPOINT).openConnection() as HttpURLConnection
+        try {
+            connection.requestMethod = "POST"
+            connection.doOutput = true
+            connection.setRequestProperty("Authorization", "Bearer $clientToken")
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.outputStream.use { it.write(what.toString().toByteArray()) }
+            if (connection.responseCode != 200) {
+                throw IOException("sous-push answered ${connection.responseCode}")
+            }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /** Takes away the notifications that the user has read elsewhere. */
+    fun clear(context: Context, sousPushJson: String?) {
+        val read = try {
+            sousPushJson?.let { JSONObject(it).optJSONArray("clear") }
+        } catch (_: JSONException) {
+            null
+        } ?: return
+        val manager = context.getSystemService(NotificationManager::class.java)
+        for (index in 0 until read.length()) {
+            manager.cancel(read.optString(index), 0)
+        }
+    }
+}
+```
+
+Call `Reading.clear(this, message.data["sous_push"])` at the start of `PushService.onMessageReceived`, before the line that returns when there is nothing to show. A silent update has only `data`, so it always comes to this method, also while the app is in the background.
+
+**Turn on `silent_updates` for Android.** While the app is in the background, Android shows a normal notification without calling `onMessageReceived`, so the list in it clears nothing.

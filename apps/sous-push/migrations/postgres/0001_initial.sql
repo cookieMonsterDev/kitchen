@@ -64,6 +64,8 @@ CREATE TABLE open_messages (
 CREATE INDEX open_messages_due ON open_messages (lane, due_at)
     WHERE lease IS NULL AND due_at IS NOT NULL;
 CREATE INDEX open_messages_campaign ON open_messages (campaign_id) WHERE campaign_id IS NOT NULL;
+CREATE INDEX open_messages_replace ON open_messages (replace_id)
+    WHERE replace_id IS NOT NULL AND campaign_id IS NULL;
 
 CREATE TABLE waiting (
     message_id          BYTEA NOT NULL,

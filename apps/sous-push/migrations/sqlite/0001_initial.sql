@@ -75,6 +75,9 @@ CREATE TABLE open_messages (
 CREATE INDEX open_messages_due ON open_messages (lane, due_at, lease)
     WHERE lease IS NULL AND due_at IS NOT NULL;
 CREATE INDEX open_messages_campaign ON open_messages (campaign_id) WHERE campaign_id IS NOT NULL;
+-- Batches of campaigns have a key for all their users, so nobody looks for them here.
+CREATE INDEX open_messages_replace ON open_messages (replace_id)
+    WHERE replace_id IS NOT NULL AND campaign_id IS NULL;
 
 -- One device of an open message that has to be tried later. An empty device is the whole user.
 CREATE TABLE waiting (

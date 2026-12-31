@@ -204,3 +204,46 @@ self.addEventListener('notificationclick', (event) => {
 ```
 
 A browser with [Declarative Web Push](https://www.w3.org/TR/push-api/#declarative-push-message) shows the notification itself when your service worker does not. Those deliveries stay unknown unless opened. See [Delivery and open tracking](../../guides/tracking/).
+
+## Clear what was read
+
+When `[<app>.clear_everywhere]` is enabled in sous-push, the service worker can take away notifications that the user has [read on another device](../../guides/reading-and-clearing/). The next notification has a list `clear` with their tags in `data.sous_push`:
+
+```js
+// Inside /push-worker.js
+async function clearRead(data) {
+  const tags = data?.sous_push?.clear ?? []
+  const found = await Promise.all(tags.map((tag) => self.registration.getNotifications({ tag })))
+  for (const notification of found.flat()) notification.close()
+}
+
+self.addEventListener('push', (event) => {
+  if (!event.data) return
+  const { title, navigate, data, ...options } = event.data.json().notification
+  const shown = self.registration.showNotification(title, {
+    ...options,
+    icon: '/icon.png',
+    data: { ...data, link: navigate },
+  })
+  event.waitUntil(Promise.all([shown, clearRead(data)]))
+})
+```
+
+Use one `push` handler: if the site has [tracking](#tracking) too, put all three calls into the same `Promise.all`. Browsers get no silent updates, so a notification stays until the next one comes.
+
+The page reports what the user reads here, with a client token whose `can` has `"read"`. Add this to `push.js`:
+
+```js
+/** `what` is `{ replace_key: 'chat-12' }` when a chat is opened, or `{ messages: [id] }` with the ID in `sous_push`. */
+export async function reportRead(what) {
+  const response = await fetch('https://push.example.com/v1/client/read', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${await clientToken()}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(what),
+  })
+  if (!response.ok) throw new Error(`sous-push answered ${response.status}`)
+}
+```

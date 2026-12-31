@@ -693,7 +693,8 @@ impl Needed {
             } else {
                 0
             },
-            runs_code: has_tracking,
+            // Only such code can take a notification away that was read elsewhere.
+            runs_code: has_tracking || app.is_on(Feature::ClearEverywhere),
         }
     }
 }
@@ -925,8 +926,8 @@ pub mod testing {
     }
 
     /// Sends to `/<address>`. The status of an answer decides the outcome: 200 accepted, 410 gone, 400
-    /// failed, 403 refused, 429 later for the target, and everything else later: for the delivery, or for
-    /// the target when the answer names a time.
+    /// failed, 403 refused, 423 later for the device, 429 later for the target, and everything else later:
+    /// for the delivery, or for the target when the answer names a time.
     pub struct FakeProvider {
         pub app: AppName,
         pub kind: ProviderKind,
@@ -974,11 +975,12 @@ pub mod testing {
                 }),
                 None => json!({ "id": about.id, "platform": variant.platform, "content": content }),
             };
+            let body = body.to_string();
             Ok(Prepared {
                 id: about.id,
                 expires_at: about.expires_at,
-                body: body.to_string().into(),
-                insert_at: 0,
+                insert_at: body.len() - 1,
+                body: body.into(),
                 headers: HeaderMap::new(),
                 size,
                 limit: self.max_size,
@@ -988,7 +990,7 @@ pub mod testing {
         fn request(
             &self,
             prepared: &Prepared,
-            _: &Personal<'_>,
+            personal: &Personal<'_>,
             device: &Device,
             access: &Access,
             _: Millis,
@@ -1000,7 +1002,7 @@ pub mod testing {
             Ok(PushRequest {
                 path: format!("/{address}").parse().unwrap(),
                 headers,
-                body: prepared.body.clone(),
+                body: personal.write(&prepared.body, prepared.insert_at, false),
             })
         }
 
@@ -1022,9 +1024,14 @@ pub mod testing {
                     valid_until: None,
                     answer: words,
                 },
-                429 => {
+                status @ (423 | 429) => {
                     let wait = Backoff::doubling(Duration::from_secs(10));
-                    Outcome::later(wait, Reason::ProviderThrottled, Scope::Target, words)
+                    let (reason, scope) = if status == 423 {
+                        (Reason::DeviceThrottled, Scope::Device)
+                    } else {
+                        (Reason::ProviderThrottled, Scope::Target)
+                    };
+                    Outcome::later(wait, reason, scope, words)
                 }
                 _ => Outcome::unavailable(answer, words, now),
             }
@@ -1132,7 +1139,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{config::TrackingConfig, testing::APP};
+    use crate::{
+        config::{ClearEverywhereConfig, TrackingConfig},
+        testing::APP,
+    };
 
     #[test]
     fn a_wait_doubles_until_an_hour() {
@@ -1304,6 +1314,21 @@ mod tests {
             };
             assert!(size_of(tracked) >= size_of(plain) + needed.token_len);
         }
+    }
+
+    #[test]
+    fn code_of_the_app_sees_a_notification_that_can_clear_others() {
+        let app = App {
+            clear_everywhere: Some(ClearEverywhereConfig {
+                silent_updates: false,
+            }),
+            ..App::for_tests(APP)
+        };
+        let expected = Needed {
+            token_len: 0,
+            runs_code: true,
+        };
+        assert_eq!(Needed::of(&app), expected);
     }
 
     /// Firebase passes the message on to Apple, whose limit is for the whole payload.

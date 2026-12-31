@@ -165,7 +165,12 @@ impl TargetWork {
                         outbox.health.begin(reason, length, sent_at.instant, now)
                     }
                 };
-                if scope == Scope::Device && outbox.device_waits.len() < MAX_DEVICE_WAITS {
+                // Apple refuses frequent silent updates for a device, but still takes notifications for it.
+                let is_silent = delivery.tracked.message.content.is_silent();
+                if scope == Scope::Device
+                    && !is_silent
+                    && outbox.device_waits.len() < MAX_DEVICE_WAITS
+                {
                     let device = &delivery.device;
                     let name = (device.user.clone(), device.id.clone());
                     outbox.device_waits.insert(name, (until, reason));

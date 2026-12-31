@@ -10,7 +10,7 @@ Before you start, [set up Apple's side](../../providers/apns/) and add `client_s
 
 ## Prepare the project
 
-In Xcode, open the target of the app, then **Signing & Capabilities**, and add **Push Notifications** ([Apple](https://developer.apple.com/documentation/usernotifications/registering-your-app-with-apns)). To let urgent messages through a Focus, add **Time Sensitive Notifications** too. Nothing else is needed: sous-push sends no silent updates, so the app needs no background mode.
+In Xcode, open the target of the app, then **Signing & Capabilities**, and add **Push Notifications** ([Apple](https://developer.apple.com/documentation/usernotifications/registering-your-app-with-apns)). To let urgent messages through a Focus, add **Time Sensitive Notifications** too. Nothing else is needed for messages that are shown. Only for silent updates, such as those that [clear what was read](#clear-what-was-read), an iOS app also needs **Background Modes** with **Remote notifications**.
 
 A Mac app does not have to come from the App Store. An app that is signed with a Developer ID gets messages in the same way.
 
@@ -394,3 +394,72 @@ enum Tracking {
 ```
 
 In `AppDelegate.userNotificationCenter(_:didReceive:withCompletionHandler:)`, call `Task { await Tracking.report("opened", from: content) }` before `completionHandler()`. In a Notification Service Extension's `didReceive(_:withContentHandler:)`, report `"delivered"` before calling `contentHandler(content)`. See [Delivery and open tracking](../../guides/tracking/).
+
+## Clear what was read
+
+When `[<app>.clear_everywhere]` is enabled in sous-push, the app can take away notifications that the user has [read on another device](../../guides/reading-and-clearing/). Their identifiers are in `userInfo["sous_push"]["clear"]`. The same file reports what the user reads here, with a client token whose `can` has `"read"`:
+
+```swift
+// Reading.swift
+import Foundation
+import UserNotifications
+
+enum Reading {
+    static let server = URL(string: "https://push.example.com/v1/client/read")!
+
+    /// Tells sous-push what the user has read, such as `["replace_key": "chat-12"]` when a chat is opened,
+    /// or `["messages": [id]]` with the `id` in `sous_push`.
+    static func report(_ what: some Encodable & Sendable, clientToken: String) async throws {
+        var request = URLRequest(url: server)
+        request.httpMethod = "POST"
+        request.httpBody = try JSONEncoder().encode(what)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(clientToken)", forHTTPHeaderField: "Authorization")
+        _ = try await URLSession.shared.data(for: request)
+    }
+
+    /// Takes away the notifications that the user has read elsewhere.
+    static func clear(from userInfo: [AnyHashable: Any]) {
+        let message = userInfo["sous_push"] as? [String: Any]
+        guard let read = message?["clear"] as? [String] else { return }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: read)
+    }
+}
+```
+
+Silent updates come to the delegate of the app. Add this to the iOS part of `AppDelegate`:
+
+```swift
+func application(
+    _ application: UIApplication,
+    didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+    fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+) {
+    Reading.clear(from: userInfo)
+    completionHandler(.noData)
+}
+```
+
+On macOS, the method is `application(_:didReceiveRemoteNotification:)`, and it is only called while the app runs.
+
+Apple limits silent updates, so the next notification clears the same. To run your code when it comes, add a target of the kind **Notification Service Extension** to the app, with `Reading.swift` in it too. sous-push sends `mutable-content: 1`, which starts it:
+
+```swift
+// NotificationService.swift, in the extension
+import UserNotifications
+
+final class NotificationService: UNNotificationServiceExtension {
+    override func didReceive(
+        _ request: UNNotificationRequest,
+        withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
+    ) {
+        Reading.clear(from: request.content.userInfo)
+        // The system can stop the extension as soon as it answers, so wait until the others are gone.
+        UNUserNotificationCenter.current().getDeliveredNotifications { _ in
+            contentHandler(request.content)
+        }
+    }
+}
+```
+
+The identifiers work because sous-push sends each message with an `apns-collapse-id`, which iOS uses as the [identifier of the notification](https://developer.apple.com/documentation/usernotifications/unnotificationrequest/identifier).

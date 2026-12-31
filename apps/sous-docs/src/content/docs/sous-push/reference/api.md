@@ -39,11 +39,13 @@ Requests and answers are JSON. A body needs `Content-Type: application/json`. An
 | `POST /v1/apps/{app}/templates/{name}/preview` | `content:read` | [Preview a template](#templates) |
 | `PUT /v1/apps/{app}/users/{user}/status` | `users:write` | [Say whether a user is online](#user-status) |
 | `POST /v1/apps/{app}/user-status-events` | signature | [Take the events of sous-realtime](#user-status) |
+| `POST /v1/apps/{app}/users/{user}/read` | `users:write` | [Report what a user has read](#read-and-clear) |
 | `GET /v1/event-batches` | `events:read` | [List events that were not delivered](#send-events-again) |
 | `POST /v1/event-batches/{id}/redeliver` | `events:write` | [Send events again](#send-events-again) |
 | `POST /v1/client/devices` | [client token](#client-tokens) | [Register a device](#register-a-device-from-the-app) from the app |
 | `PUT /v1/client/devices/{device}` | [client token](#client-tokens) | The same with your own ID |
 | `DELETE /v1/client/devices/{device}` | [client token](#client-tokens) | [Remove a device](#register-a-device-from-the-app) from the app |
+| `POST /v1/client/read` | [client token](#client-tokens) | [Report what the user has read](#read-and-clear) from the app |
 | `GET /health/live`, `GET /health/ready` | none | [Check the health](#check-the-health) |
 
 A server speaks HTTP/1.1.
@@ -616,10 +618,10 @@ Every library for JWT can do the same. `secret` is one of the [`client_secrets`]
 | `sub` | Required. The ID of the user |
 | `iat`, `exp` | Required. When the token was made and when it ends, at most 24 hours later. Minutes are enough |
 | `nbf` | Optional. When it begins to be valid |
-| `device` | Optional. The ID of the only device that the token may register or remove |
+| `device` | Optional. The ID of the only device that the token may register or remove. When it [reports what was read](#read-and-clear), this device gets no silent update |
 | `can` | Optional. A list of scopes from `devices`, `topics`, `preferences`, `read`, `socket`. Without it, the token has `devices` |
 
-The clocks of the two servers may differ by 30 seconds. A token that is not valid gets `401 unauthorized`, with the claim to look at. With `device`, only `PUT` and `DELETE` for this device work, and the rest gets `403 forbidden`.
+The clocks of the two servers may differ by 30 seconds. A token that is not valid gets `401 unauthorized`, with the claim to look at. Of the endpoints for devices, a token with `device` can only use `PUT` and `DELETE` for this device, and gets `403 forbidden` from the rest.
 
 One user can make 60 requests in a minute. To change a secret, add the new one to the list, sign with it, and remove the old one when its last token has ended.
 
@@ -947,7 +949,17 @@ Available when `[<app>.only_when_needed]` is configured; otherwise both endpoint
 
 ## Read and clear
 
-Mark messages read and dismiss notifications across a user's devices (`POST /v1/apps/{app}/users/{user}/read`, `POST /v1/client/read`) when `[<app>.clear_everywhere]` is configured.
+Both endpoints stop deliveries that wait, for every app. They clear notifications on the other devices only when `[<app>.clear_everywhere]` is configured. See [Reading and clearing](../../guides/reading-and-clearing/).
+
+| Method and path | Auth / permission | Body and answer |
+| --- | --- | --- |
+| `POST /v1/apps/{app}/users/{user}/read` | `users:write` | One of `{ "messages": ["msg_…"] }`, `{ "replace_key": "…" }` and `{ "group": "…" }`. Answers `200 { "stopped", "cleared" }` |
+| `POST /v1/client/read` | client token (`read`) | The same for the user of the token |
+
+- `messages` has 1 to 100 IDs. IDs of other users and other apps are ignored. `replace_key` has up to 255 bytes and `group` up to 128, both without U+0000. The body has up to 16 KiB.
+- `stopped` is the number of deliveries that ended with `already_read`. `cleared` is the number of notifications that the devices will clear, and 0 without `clear_everywhere`.
+- `group` answers `409 feature_off` without `[<app>.grouping]`.
+- A push that clears has `sous_push.clear`, a list of up to 20 texts with 22 characters. Each is the `apns-collapse-id` or the tag of a notification.
 
 ## Tracking
 

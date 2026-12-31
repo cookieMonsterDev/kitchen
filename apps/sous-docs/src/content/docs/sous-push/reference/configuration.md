@@ -353,7 +353,9 @@ silent_updates = true
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `silent_updates` | `false` | Send silent pushes to dismiss notifications on a user's other devices |
+| `silent_updates` | `false` | Send a silent update to the user's other devices as soon as something was read. Without it, only the next notification clears |
+
+The table alone turns the feature on. The guide is [Reading and clearing](../../guides/reading-and-clearing/).
 
 #### Fallback (`[<app>.fallback]`)
 
@@ -558,6 +560,7 @@ These have other rules:
 - **The title, text and data of a message** are deleted as soon as the message is finished, whatever the setting is. Nobody can read them through the API, not even before.
 - **An `Idempotency-Key`** is kept for 24 hours.
 - **Whether a user is online** is deleted about a day after it stopped counting.
+- **What a user has read** is deleted about a day later, except for the time `read_at` of a delivery.
 - **Devices that are registered and messages that wait** are never deleted because of their age. A message waits for 28 days at most.
 
 To delete everything about one user, [erase the user](../api/#erase-a-user). [Hosting](../../guides/hosting/#plan-the-size-of-the-database) says how much space the records need.

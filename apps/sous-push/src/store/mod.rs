@@ -84,6 +84,7 @@ pub use campaigns::{
     PartState, RunningCampaign, WhyDevice,
 };
 pub use chores::{Chore, ChoreGuard};
+pub use clears::{ReadOutcome, ReadReport, ShownAgain, WhatWasRead};
 pub use counters::{Counter, CounterAsk, LoadedCounters};
 pub use devices::{DeviceRecord, GoneDevice, GoneOutcome, Registered, Registration};
 pub use events::{EventBatchFilter, EventBatchRecord, EventBatchState};

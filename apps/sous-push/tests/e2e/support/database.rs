@@ -14,7 +14,7 @@ use super::{Gate, host, is_image_tested};
 /// The URL of the PostgreSQL server in `compose.test.yaml`, if the servers under test use it.
 const SERVER_VARIABLE: &str = "TEST_DATABASE_URL";
 
-const TABLES: [&str; 11] = [
+const TABLES: [&str; 13] = [
     "nodes",
     "open_messages",
     "waiting",
@@ -26,6 +26,8 @@ const TABLES: [&str; 11] = [
     "erasures",
     "chores",
     "devices",
+    "users",
+    "user_counters",
 ];
 
 /// An empty database of its own for one test. It outlives the servers that use it.

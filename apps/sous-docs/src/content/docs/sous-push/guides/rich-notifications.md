@@ -66,6 +66,8 @@ Your `FirebaseMessagingService.onMessageReceived` can read `sous_push.actions` a
 
 ## Silent background updates
 
+A silent update shows nothing and gives data to your app. sous-push also sends them by itself to [clear what the user has read](../reading-and-clearing/), if you turn that on.
+
 ```sh
 curl https://push.example.com/v1/apps/shop/messages \
   --header "Authorization: Bearer $SOUS_PUSH_API_KEY" \

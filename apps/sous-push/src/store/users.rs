@@ -12,7 +12,10 @@ use sqlx::Row;
 use tracing::error;
 
 use super::{Queue, Store, StoreError, row, rows::Rows, sql::Sql};
-use crate::model::{AppName, Lane, Millis, ReplaceId, millis};
+use crate::{
+    clears::Clears,
+    model::{AppName, Lane, Millis, millis},
+};
 
 /// Stored per-user facts from the `users` table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,7 +28,7 @@ pub struct UserRow {
     pub status_at: Option<Millis>,
     pub online_until: Option<Millis>,
     /// Pending clears `(replace_id, read_at)` to attach to notifications for 24 h.
-    pub clears: Vec<(ReplaceId, Millis)>,
+    pub clears: Clears,
 }
 
 /// `$1`: `[[app, user_id], ...]`. Returns one JSON text:
@@ -152,9 +155,13 @@ fn format_preferences(preferences: &BTreeMap<Box<str>, (bool, Millis)>) -> Strin
     serde_json::to_string(&encoded).expect("preferences serialize to JSON")
 }
 
-fn parse_clears(app: &AppName, text: Option<&str>) -> Vec<(ReplaceId, Millis)> {
+pub(super) fn format_clears(clears: &Clears) -> String {
+    serde_json::to_string(clears).expect("IDs and numbers serialize to JSON")
+}
+
+pub(super) fn parse_clears(app: &AppName, text: Option<&str>) -> Clears {
     text.map(|text| {
-        serde_json::from_str::<Vec<(ReplaceId, Millis)>>(text).unwrap_or_else(|error| {
+        serde_json::from_str::<Clears>(text).unwrap_or_else(|error| {
             error!(%app, %error, "cannot read stored user clears");
             Vec::new()
         })

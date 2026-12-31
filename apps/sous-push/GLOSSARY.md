@@ -202,6 +202,18 @@ _Avoid_: present, active, connected (which a device with direct transport is)
 Telling the backend that a message did not reach its user or was not opened in time, so that it can use another way.
 _Avoid_: escalation, second channel
 
+**Read**:
+Said of a message that its user has seen on some device or in the app, as the app or the backend reported. It is then not needed anywhere else.
+_Avoid_: seen, opened (which is about a tap on the notification)
+
+**Clear**:
+Taking a notification away from the screen of a device because the message was read elsewhere.
+_Avoid_: dismiss, revoke, delete
+
+**Silent update**:
+A message that shows nothing and only tells the app something, such as what to clear.
+_Avoid_: background push, data message
+
 ## Webhooks
 
 **Event**:

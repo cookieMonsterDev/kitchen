@@ -5,16 +5,25 @@ use serde_json::{Value, json};
 use crate::{
     sim::behaviour::{Rule, Service},
     support::{
-        ANN, BOB, apns_token, eventually, ipad, list, message_to, only_delivery, start_server,
-        steps, unavailable, user_path, with,
+        ANN, BOB, Database, Feature, Providers, ServerConfig, WebhookReceiver, apns_token,
+        eventually, ipad, list, message_to, only_delivery, start_server, steps, unavailable,
+        user_path, with,
     },
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nothing_of_a_user_is_left() {
-    let (database, providers, receiver, server) = start_server().await;
+    let database = Database::new();
+    let providers = Providers::start().await;
+    let receiver = WebhookReceiver::start().await;
+    let config = ServerConfig::new(&database, &providers, &receiver);
+    let server = config.turn_on(Feature::ClearEverywhere).start().await;
     let api = server.api();
     api.register(ANN, "phone", &ipad(1)).await;
+    let read = format!("{}/read", user_path(ANN));
+    let what = json!({ "replace_key": "order-1" });
+    let answer = api.post(&read, &what).await.expect(200);
+    assert_eq!(answer["cleared"], 1);
     api.register(BOB, "phone", &ipad(2)).await;
     let to_both = with(message_to(ANN), json!({ "to": { "users": [ANN, BOB] } }));
     let finished = api.send(&to_both).await;

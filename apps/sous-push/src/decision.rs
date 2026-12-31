@@ -108,6 +108,9 @@ pub struct UserFacts<'a> {
     pub passed_user_rules: bool,
     /// Rule 4: local wall-clock delivery time when `send_at_local` is not reached yet.
     pub local_due_at: Option<Millis>,
+    /// The user has read what the message shows, on another device or in the app. This also counts for a
+    /// device-level wait.
+    pub is_read: bool,
     /// Rule 6: category is turned off by the user and is not required.
     pub category_off: bool,
     /// Rule 7: "only when needed" grace wait or online skip.
@@ -127,6 +130,7 @@ impl<'a> UserFacts<'a> {
             asked_device,
             passed_user_rules: false,
             local_due_at: None,
+            is_read: false,
             category_off: false,
             needed: NeededState::Send,
             quiet_hours: QuietState::None,
@@ -190,6 +194,9 @@ pub fn decide_user(message: &MessageFacts, user: &UserFacts<'_>, now: Millis) ->
             Some(_) => Reason::DeviceRemoved,
             None => Reason::AllDevicesRemoved,
         });
+    }
+    if user.is_read {
+        return skip(Reason::AlreadyRead);
     }
     if user.passed_user_rules {
         return Verdict::Send;
@@ -592,6 +599,30 @@ mod tests {
             decide_user(&facts(), &gone, NOW),
             END(End::Failed, Reason::DeviceRemoved)
         );
+    }
+
+    #[test]
+    fn what_a_user_has_read_goes_to_no_other_device() {
+        let phones = [device("ann", "phone", apns("t"))];
+        let mut user = UserFacts {
+            is_read: true,
+            category_off: true,
+            needed: NeededState::Online,
+            quiet_hours: QuietState::Drop,
+            limit_reached: true,
+            ..UserFacts::plain(&phones, None)
+        };
+        let read = END(End::Skipped, Reason::AlreadyRead);
+        assert_eq!(decide_user(&facts(), &user, NOW), read);
+        assert_eq!(decide_user(&urgent_facts(), &user, NOW), read);
+        // A device that waited for its provider can still be the only one that has not shown it.
+        user.passed_user_rules = true;
+        assert_eq!(decide_user(&facts(), &user, NOW), read);
+        // Why nothing can arrive is said first.
+        let gone = [removed("phone")];
+        user.devices = &gone;
+        let failed = END(End::Failed, Reason::AllDevicesRemoved);
+        assert_eq!(decide_user(&facts(), &user, NOW), failed);
     }
 
     #[test]

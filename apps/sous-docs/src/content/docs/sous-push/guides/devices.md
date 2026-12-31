@@ -88,7 +88,7 @@ Authorization: Bearer <token>
 Content-Type: application/json
 ```
 
-A token allows only one thing: registering and removing devices of its user. It cannot read anything or send a message. It should end soon, because nobody can call it back. The app asks your backend for a new one when it needs one.
+A token without the claim `can` allows only one thing: registering and removing devices of its user. No token can send a message. It should end soon, because nobody can call it back. The app asks your backend for a new one when it needs one.
 
 ## When the user changes
 

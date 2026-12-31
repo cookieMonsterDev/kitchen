@@ -8,10 +8,10 @@ use crate::{
     config::Config,
     decision::Verdict,
     message::Content,
-    model::ReplaceId,
+    model::{Millis, ReplaceId},
     providers::{AccessState, TargetKey},
     telemetry::Telemetry,
-    testing::ended,
+    testing::{ended, silent_message},
     transport::{SendError, Work},
 };
 
@@ -1815,4 +1815,159 @@ async fn only_when_needed_waits_and_skips_a_user_who_is_online_at_its_end() {
         assert_eq!(ended.status, Status::Accepted);
     }
     assert_eq!(world.network.requests().len(), 2);
+}
+
+/// A world whose app clears notifications everywhere, and what `ann` has read.
+fn clearing_world(clears: Vec<(ReplaceId, Millis)>) -> World {
+    use crate::{config::ClearEverywhereConfig, rules::AppRules, store::UserRow};
+
+    let app_rules = AppRules {
+        clear_everywhere: Some(ClearEverywhereConfig {
+            silent_updates: true,
+        }),
+        ..AppRules::default()
+    };
+    let world = World::new(Setup {
+        rules: Rules::default().with_app(APP, app_rules),
+        ..Setup::default()
+    });
+    let row = UserRow {
+        app: APP.into(),
+        user: "ann".into(),
+        preferences: BTreeMap::new(),
+        online: None,
+        status_at: None,
+        online_until: None,
+        clears,
+    };
+    let name = (APP.into(), "ann".into());
+    world.records.tables().users.insert(name, row);
+    world
+}
+
+/// What the notification of a request clears.
+fn cleared(request: &network::Request) -> Vec<String> {
+    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+    let list = body["clear"].as_array();
+    let ids = list.into_iter().flatten().map(|id| id.as_str().unwrap());
+    ids.map(Into::into).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_notification_clears_what_the_user_has_read() {
+    let now = Time::now().millis;
+    let read = ReplaceId([1; 16]);
+    let old = (ReplaceId([2; 16]), now - 86_400_000);
+    let world = clearing_world(vec![(read, now), old]);
+    world.register([
+        device("ann", "phone", apns("a1")),
+        device("ann", "tablet", apns("a2")),
+        device("ben", "phone", apns("b1")),
+    ]);
+    world.send([message([user("ann"), user("ben")])]);
+    world.finish().await;
+    let mut requests = world.network.requests();
+    requests.sort_by(|one, other| one.address.cmp(&other.address));
+    let ids: Vec<_> = requests.iter().map(cleared).collect();
+    assert_eq!(ids, [vec![read.text()], vec![read.text()], Vec::new()]);
+    assert_eq!(world.records.calls("load_users"), 1);
+    assert_eq!(world.records.calls("forget_clears"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn news_with_the_same_key_is_shown_and_not_cleared_again() {
+    let now = Time::now().millis;
+    let (key, other) = (ReplaceId([1; 16]), ReplaceId([2; 16]));
+    let world = clearing_world(vec![(key, now - 1), (other, now - 1)]);
+    world.register([device("ann", "phone", apns("a1"))]);
+    let news = Message {
+        replace_id: Some(key),
+        ..message([user("ann")])
+    };
+    // The second one goes out with it, so it must not take it away.
+    world.send([news, message([user("ann")])]);
+    world.finish().await;
+    let requests = world.network.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(cleared(request), [other.text()]);
+    }
+    let left = |world: &World| {
+        let tables = world.records.tables();
+        tables.users[&(APP.into(), "ann".into())].clears.clone()
+    };
+    assert_eq!(left(&world), [(other, now - 1)]);
+
+    // A failure to forget it stops nothing.
+    world
+        .records
+        .tables()
+        .users
+        .values_mut()
+        .for_each(|row| row.clears = vec![(key, now - 1)]);
+    world.records.fail("forget_clears", 1, Failure::NotStored);
+    let sent = world.send([Message {
+        replace_id: Some(key),
+        ..message([user("ann")])
+    }]);
+    world.finish().await;
+    let ended = world.ended(sent[0].id, "ann", "phone");
+    assert_eq!(ended.status, Status::Accepted);
+    assert_eq!(left(&world), [(key, now - 1)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_that_was_read_while_a_device_waited_ends() {
+    let world = clearing_world(Vec::new());
+    world.register([
+        device("ann", "phone", apns("a1")),
+        device("ann", "tablet", fcm("a2")),
+    ]);
+    world.network.reply("a2", [Reply::RetryAfter(600)]);
+    let sent = world.send([message([user("ann")])]);
+    sleep(SECOND * 5).await;
+    assert_eq!(world.records.tables().waiting.len(), 1);
+    // As when a node held the message, so that the report could not end it.
+    let clears = vec![(sent[0].replaces(), Time::now().millis)];
+    world
+        .records
+        .tables()
+        .users
+        .values_mut()
+        .for_each(|row| row.clears = clears.clone());
+    let preview = world.dispatcher.preview(&sent[0], 10).await.unwrap();
+    assert_eq!(preview.counts.reasons, [(Reason::AlreadyRead, 1)].into());
+    assert_eq!(preview.counts.send, 0);
+    world.finish().await;
+    let tablet = world.ended(sent[0].id, "ann", "tablet");
+    let end = (tablet.status, tablet.reason);
+    assert_eq!(end, (Status::Skipped, Some(Reason::AlreadyRead)));
+    assert_eq!(world.network.count_sent(sent[0].id), 2);
+}
+
+/// Apple allows few silent updates, which says nothing about notifications.
+#[tokio::test(start_paused = true)]
+async fn too_many_silent_updates_do_not_hold_back_a_notification() {
+    let world = World::new(Setup::default());
+    world.register([device("ann", "phone", apns("a1"))]);
+    world.network.reply("a1", [Reply::Status(423)]);
+    let silent = world.send([silent_message()]);
+    sleep(SECOND).await;
+    let shown = world.send([message([user("ann")])]);
+    sleep(SECOND).await;
+    let shown = world.ended(shown[0].id, "ann", "phone");
+    assert_eq!((shown.status, shown.tries), (Status::Accepted, 1));
+    assert!(waits(&shown).is_empty());
+    world.finish().await;
+    let silent = world.ended(silent[0].id, "ann", "phone");
+    assert_eq!((silent.status, silent.tries), (Status::Accepted, 2));
+
+    // One that is shown says something about the others.
+    world.network.reply("a1", [Reply::Status(423)]);
+    world.send([message([user("ann")])]);
+    sleep(SECOND).await;
+    let next = world.send([message([user("ann")])]);
+    world.finish().await;
+    let next = world.ended(next[0].id, "ann", "phone");
+    assert_eq!(waits(&next), [Reason::DeviceThrottled]);
 }

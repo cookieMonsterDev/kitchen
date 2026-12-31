@@ -74,6 +74,10 @@ Choices that are not obvious from the code, with the reason for each and what it
 
 **`message.fallback` is stored as an event with a later time.** It needs no table and no task that looks for messages that nobody opened, and it survives a restart like every event. Whoever opens the message deletes the event. Its ID comes from the message and the user, and the results of the user say whether there was one already, so there is never a second. The price is that events that may never be sent are in the list of those that wait.
 
+**What was read travels with the next notification.** Apple delivers only a few silent updates and promises none, so they cannot be the only way. sous-push does not remember which device has cleared what: that would be a row for each device and message, and clearing twice does no harm. So the user has one short list, and every notification of the next day carries it. The price is up to about 500 bytes in these notifications.
+
+**A message that is read on its way is looked at again.** The node that sends it may be another one, and its request cannot be called back. A row for each such report would need a task that looks for it all the time, so the node that got the report repeats it a few times from memory. The price is that a node that stops within these two minutes sends no silent update, and the next notification clears the message.
+
 **A message can have at most 1,000 users.** Each device gets a story, so a message has to stay small enough to be stored and read in one piece. More users are more messages, which one request can carry.
 
 ## Campaigns

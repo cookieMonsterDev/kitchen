@@ -196,7 +196,7 @@ pub fn new_device_id() -> Box<str> {
 }
 
 /// What makes a notification replace another one on a device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ReplaceId(pub Digest);
 
 impl ReplaceId {
@@ -207,6 +207,11 @@ impl ReplaceId {
     /// Deterministic replace ID for a notification group, domain-separated from `replace_key`.
     pub fn of_group(app: &AppName, group: &str) -> Self {
         Self(digest(&[b"group", app.as_bytes(), group.as_bytes()]))
+    }
+
+    /// That of the silent updates that clear notifications. Each has all that the one before had.
+    pub fn of_clears(app: &AppName) -> Self {
+        Self(digest(&[b"clear", app.as_bytes(), b""]))
     }
 
     /// 22 characters, which fit in `apns-collapse-id`, the `tag` of Android and the `Topic` of Web

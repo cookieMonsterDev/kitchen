@@ -7,6 +7,7 @@ mod fallback;
 mod load;
 mod nodes;
 mod plans;
+mod reading;
 mod record;
 mod records;
 mod sending;

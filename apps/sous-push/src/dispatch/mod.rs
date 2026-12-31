@@ -23,6 +23,7 @@ mod tests;
 mod tracker;
 
 use std::{
+    collections::BTreeSet,
     panic::resume_unwind,
     sync::{
         Arc,
@@ -50,7 +51,7 @@ use crate::{
     store::{
         ActivityToken, Alert, Asked, AskedActivity, CounterAsk, DueWait, GoneActivityToken,
         GoneDevice, GoneOutcome, HandledBefore, Held, Lease, LoadedCounters, LoadedUsers, NextDue,
-        Obsolete, Recorded, Results, Store, StoreError, Stuck,
+        Obsolete, Recorded, Results, ShownAgain, Store, StoreError, Stuck,
     },
     telemetry::{Buffer, Metrics},
     transport::{ConnectionState, Target, TargetHandle},
@@ -90,6 +91,11 @@ pub trait Records: Clone + Send + Sync + 'static {
         lane: Lane,
         asked: &[(&AppName, &str)],
     ) -> impl Future<Output = Result<LoadedUsers, StoreError>> + Send;
+
+    fn forget_clears(
+        &self,
+        shown: &BTreeSet<ShownAgain>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     fn load_activities(
         &self,
@@ -195,6 +201,10 @@ impl Records for Store {
         asked: &[(&AppName, &str)],
     ) -> Result<LoadedUsers, StoreError> {
         self.load_users(lane, asked).await
+    }
+
+    async fn forget_clears(&self, shown: &BTreeSet<ShownAgain>) -> Result<(), StoreError> {
+        self.forget_clears(shown).await
     }
 
     async fn load_activities(

@@ -19,6 +19,7 @@ use std::{
 use jiff::tz::TimeZone;
 
 use crate::{
+    clears,
     config::{
         App, Apps, CategoryConfig, ClearEverywhereConfig, EncryptionConfig, FallbackConfig,
         GroupingConfig, LimitConfig, LiveActivitiesConfig, OnlyWhenNeededConfig, QuietHoursConfig,
@@ -180,18 +181,13 @@ impl AppRules {
         if passed_user_rules {
             return UserFacts {
                 passed_user_rules: true,
+                is_read: self.is_read(message, devices, asked_device, row),
                 ..UserFacts::plain(devices, asked_device)
             };
         }
-        let zone = if message.campaign.is_some()
-            && let Some(device_id) = asked_device
-            && let Some(device) = devices.iter().find(|device| &*device.id == device_id)
-        {
-            device_zone(device, &self.time_zone)
-        } else {
-            user_zone(devices, &self.time_zone)
-        };
+        let zone = self.zone_of(message, devices, asked_device);
         UserFacts {
+            is_read: self.is_read(message, devices, asked_device, row),
             devices,
             asked_device,
             passed_user_rules: false,
@@ -214,6 +210,40 @@ impl AppRules {
             ),
             limit_reached: limits::ask(message, &self.limits, counters, now),
         }
+    }
+
+    fn zone_of(
+        &self,
+        message: &Message,
+        devices: &[Device],
+        asked_device: Option<&str>,
+    ) -> TimeZone {
+        if message.campaign.is_some()
+            && let Some(device_id) = asked_device
+            && let Some(device) = devices.iter().find(|device| &*device.id == device_id)
+        {
+            device_zone(device, &self.time_zone)
+        } else {
+            user_zone(devices, &self.time_zone)
+        }
+    }
+
+    /// Whether the user has read this message since it was due. When it has a replace key and is newer
+    /// than what the user read, it is news.
+    fn is_read(
+        &self,
+        message: &Message,
+        devices: &[Device],
+        asked_device: Option<&str>,
+        row: Option<&UserRow>,
+    ) -> bool {
+        let row = row.filter(|_| self.clear_everywhere.is_some());
+        let read_at = row.and_then(|row| clears::read_at(&row.clears, message));
+        read_at.is_some_and(|read_at| {
+            let zone = self.zone_of(message, devices, asked_device);
+            let due_at = local_time::scheduled_for(message, &zone);
+            read_at >= due_at.unwrap_or_else(|| message.id.created_at())
+        })
     }
 }
 
@@ -280,6 +310,7 @@ mod tests {
     use super::*;
     use crate::{
         message::Options,
+        model::{MessageId, ReplaceId},
         testing::{apns, device, message, user},
     };
 
@@ -333,6 +364,60 @@ mod tests {
         assert!(needs.users);
         assert!(!needs.counters);
         assert!(!needs.activities);
+    }
+
+    #[test]
+    fn a_message_is_read_unless_it_is_newer_than_what_the_user_read() {
+        const NOW: Millis = 1_798_538_400_000;
+        let mut rules = AppRules {
+            clear_everywhere: Some(ClearEverywhereConfig {
+                silent_updates: false,
+            }),
+            ..AppRules::default()
+        };
+        let key = ReplaceId::of(&"shop".into(), "order-1");
+        let mut sent = Message {
+            id: MessageId::first_at(NOW),
+            replace_id: Some(key),
+            ..message([user("ann")])
+        };
+        let mut row = UserRow {
+            app: "shop".into(),
+            user: "ann".into(),
+            preferences: BTreeMap::new(),
+            online: None,
+            status_at: None,
+            online_until: None,
+            clears: vec![(key, NOW - 1)],
+        };
+        let phones = [device("ann", "phone", apns("1"))];
+        let is_read = |rules: &AppRules, message: &Message, row: &UserRow| {
+            let counters = UserCounters::new();
+            // Also when only one device is left that waited for its provider.
+            let [first, later] = [false, true].map(|passed| {
+                let row = Some(row);
+                let facts = rules.facts(message, &phones, None, row, &counters, passed, false, NOW);
+                facts.is_read
+            });
+            assert_eq!(first, later);
+            first
+        };
+        assert!(!is_read(&rules, &sent, &row));
+        row.clears[0].1 = NOW;
+        assert!(is_read(&rules, &sent, &row));
+        // It is news from the time for which it was planned.
+        sent.options = Some(Box::new(Options {
+            send_at: Some(NOW + 1),
+            ..Options::default()
+        }));
+        assert!(!is_read(&rules, &sent, &row));
+        sent.options = None;
+        sent.replace_id = None;
+        assert!(!is_read(&rules, &sent, &row));
+        row.clears[0].0 = sent.id.into();
+        assert!(is_read(&rules, &sent, &row));
+        rules.clear_everywhere = None;
+        assert!(!is_read(&rules, &sent, &row));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! message once for all its devices of the same kind.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, HashSet},
     iter::Peekable,
     mem,
     ops::Range,
@@ -20,6 +20,7 @@ use opentelemetry::{
 };
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use super::{
     Dispatcher, Hub, Records, Unanswered,
@@ -34,19 +35,23 @@ use super::{
 };
 use crate::{
     campaigns::postponed::Postponed,
+    clears,
     decision::{
         DeviceFacts, End, MessageFacts, TargetState, Verdict, decide_device, decide_message,
         decide_user, is_registered,
     },
     locks::lock,
     message::{ActivityEvent, Address, Device, Ended, Environment, Message, Recipient},
-    model::{AppName, Lane, MessageId, Millis, NodeId, Platform, ProviderKind, Status, Urgency},
+    model::{
+        AppName, Lane, MessageId, Millis, NodeId, Platform, ProviderKind, ReplaceId, Status,
+        Urgency,
+    },
     providers::{About, Prepared, Provider, TargetKey, Variant},
     reason::{Reason, Refusal},
     rules::{AppRules, Needs, UserCounters, grouping, limits},
     store::{
         ActivityToken, Asked, AskedActivity, Counter, CounterAsk, HandledBefore, NewWait, Obsolete,
-        StoreError, UserRow,
+        ShownAgain, StoreError, UserRow,
     },
     story::Entry,
 };
@@ -119,6 +124,11 @@ impl<'a> Look<'a> {
             providers: providers.unwrap_or_default(),
             prepared: Vec::new(),
         }
+    }
+
+    /// Whether notifications of the app clear what the user has read.
+    fn clears_everywhere(&self) -> bool {
+        self.rules.clear_everywhere.is_some()
     }
 
     /// Marks this evaluation as resuming from a `Reason::Grouping` wait.
@@ -523,6 +533,8 @@ struct Reader<'a> {
     handled: HandledBefore,
     /// What newer messages replace.
     obsolete: Obsolete,
+    /// What the notifications of the batch replace, of apps that clear them everywhere.
+    shown_now: HashSet<ReplaceId>,
     /// Whether each message looks back alone, to find the one for which that can never succeed.
     looks_back_alone: bool,
 }
@@ -544,6 +556,31 @@ impl Reader<'_> {
             return None;
         }
         self.users.get(&(app.clone(), Box::from(user)))
+    }
+
+    /// What the notifications of this message clear on the devices of a user.
+    fn clears_for(&self, message: &Message, user: &str, now: Millis) -> Option<Arc<[ReplaceId]>> {
+        let row = self.user_row(&message.app, user)?;
+        let is_shown_now = |id| self.shown_now.contains(&id);
+        clears::of(&row.clears, message, is_shown_now, now)
+    }
+
+    /// Notes that a notification replaces one that the user has read. It is news, so the next
+    /// notifications must not clear it.
+    fn note_shown_again(&self, message: &Message, user: &str, ready: &mut Ready) {
+        if !self.shown_now.contains(&message.replaces()) || !is_notification(message) {
+            return;
+        }
+        let row = self.user_row(&message.app, user);
+        if let Some(read_at) = row.and_then(|row| clears::read_at(&row.clears, message)) {
+            let name = (
+                message.app.clone(),
+                user.into(),
+                message.replaces(),
+                read_at,
+            );
+            ready.shown_again.insert(name);
+        }
     }
 
     fn position_counters(&self, position: usize) -> &UserCounters {
@@ -602,6 +639,7 @@ struct Ready {
     /// The position of the target that was used last.
     last: usize,
     notes: Vec<Note>,
+    shown_again: BTreeSet<ShownAgain>,
 }
 
 impl Ready {
@@ -611,6 +649,7 @@ impl Ready {
             targets: Vec::new(),
             last: 0,
             notes: Vec::new(),
+            shown_again: BTreeSet::new(),
         }
     }
 
@@ -727,6 +766,7 @@ impl<R: Records> Dispatcher<R> {
         let mut item_needs = Vec::new();
         let mut counter_items = Vec::new();
         let mut activity_items = Vec::new();
+        let mut shown_now = HashSet::new();
         let mut active_counts = Vec::with_capacity(batch.len());
         for (item_index, item) in batch.iter().enumerate() {
             let start = asked.len();
@@ -741,6 +781,10 @@ impl<R: Records> Dispatcher<R> {
                 });
             }
             active_counts.push(asked.len() - start);
+            let rules = self.hub.rules.of(&item.message.app);
+            if rules.clear_everywhere.is_some() && is_notification(&item.message) {
+                shown_now.insert(item.message.replaces());
+            }
             let mut needs = self.hub.rules.needs(&item.message);
             // A device-level wait already passed user rules 4–10 and does not count again.
             if item
@@ -793,6 +837,7 @@ impl<R: Records> Dispatcher<R> {
             next: 0,
             handled: HandledBefore::default(),
             obsolete: Obsolete::default(),
+            shown_now,
             looks_back_alone: false,
         };
         match self.look_back(batch, &mut reader).await {
@@ -822,6 +867,11 @@ impl<R: Records> Dispatcher<R> {
             }
         }
         ready.hand_over(&self.hub);
+        if !ready.shown_again.is_empty()
+            && let Err(error) = self.records.forget_clears(&ready.shown_again).await
+        {
+            warn!(%error, "notifications that were shown again can disappear with the next ones");
+        }
         done
     }
 
@@ -935,15 +985,25 @@ impl<R: Records> Dispatcher<R> {
             // What a recipient does not need is for the next one.
             places -= decided.len();
             tracked.add(decided.len());
+            if decided
+                .iter()
+                .any(|decided| decided.verdict == Verdict::Send)
+            {
+                reader.note_shown_again(message, &recipient.user, ready);
+            }
+            // Without the feature, a row can still have what it got before.
+            let clears = look
+                .clears_everywhere()
+                .then(|| reader.clears_for(message, &recipient.user, ready.now.millis))
+                .flatten();
             for decided in decided.drain(..) {
                 let is_replaced = reader.is_replaced(item, recipient, decided.device.as_ref());
-                let user_row = reader.user_row(&message.app, &recipient.user);
                 self.put(
                     decided,
                     is_replaced,
                     recipient,
                     index as u16,
-                    user_row,
+                    clears.clone(),
                     history.clone(),
                     tracked,
                     &mut postponed,
@@ -1006,7 +1066,7 @@ impl<R: Records> Dispatcher<R> {
         is_replaced: bool,
         recipient: &Recipient,
         position: u16,
-        user_row: Option<&UserRow>,
+        clears: Option<Arc<[ReplaceId]>>,
         history: History,
         tracked: &Arc<Tracked>,
         postponed: &mut Postponed,
@@ -1055,12 +1115,11 @@ impl<R: Records> Dispatcher<R> {
         let Some(way) = way else {
             return store_unreadable_wait(tracked, device, history, verdict, ready);
         };
-        let clears = crate::clears::of(user_row);
         let delivery = Delivery {
             tracked: Arc::clone(tracked),
             device,
             prepared: way.prepared,
-            clears: (!clears.is_empty()).then(|| Arc::from(clears)),
+            clears,
             position,
             activity_token,
             activity_kind,
@@ -1494,6 +1553,12 @@ struct CounterEntry {
     period_ms: Millis,
     add: u32,
     source: Option<[u8; 16]>,
+}
+
+/// Whether a message shows something that can be cleared. A Live Activity ends in its own way.
+fn is_notification(message: &Message) -> bool {
+    let extras = message.content.extras.as_deref();
+    extras.is_none_or(|extras| !extras.is_silent && extras.activity.is_none())
 }
 
 /// Whether `item` is a whole-user wait resuming after a `Reason::Grouping` window ended.
