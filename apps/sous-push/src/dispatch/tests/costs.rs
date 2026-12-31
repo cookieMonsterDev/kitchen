@@ -248,3 +248,50 @@ fn a_campaign_batch_allocates_no_more_than_a_large_message() {
         assert!(bytes + device <= DELIVERY_BYTES, "{bytes} bytes");
     }
 }
+
+/// Phase 3A/3B allocation guard (Section 7.1): delivering a message rendered from a multilingual
+/// template with a rich image costs no more per-delivery allocations than a plain message, because
+/// payloads are prepared once per `(provider, Variant)` and shared across all matching devices.
+#[test]
+fn a_template_with_image_allocates_no_more_per_delivery_than_a_plain_message() {
+    use std::collections::BTreeMap;
+
+    use crate::message::{Content, Extras, Texts};
+
+    let rich_template = |count| {
+        let mut msg = to_all(0..count);
+        msg.content = Content {
+            extras: Some(Box::new(Extras {
+                image: Some("https://cdn.shop.example/order.png".into()),
+                translations: BTreeMap::from([
+                    (
+                        "en".into(),
+                        Texts {
+                            title: Some("Order 1042".into()),
+                            subtitle: None,
+                            text: Some("Ready for pickup.".into()),
+                        },
+                    ),
+                    (
+                        "de".into(),
+                        Texts {
+                            title: Some("Bestellung 1042".into()),
+                            subtitle: None,
+                            text: Some("Abholbereit.".into()),
+                        },
+                    ),
+                ]),
+                fallback_language: Some("en".into()),
+                ..Extras::default()
+            })),
+            ..Content::default()
+        };
+        vec![msg]
+    };
+
+    let device = 250;
+    for (allocations, bytes) in costs_of_one(rich_template) {
+        assert!(allocations <= 0.05, "{allocations} allocations");
+        assert!(bytes + device <= DELIVERY_BYTES, "{bytes} bytes");
+    }
+}

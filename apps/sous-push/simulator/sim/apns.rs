@@ -332,7 +332,40 @@ fn check_payload(body: &[u8], push_type: &str, checked: &mut Checked) -> Result<
     }
     let notes = &mut checked.notes;
     check_aps(&checked.content["aps"], push_type, notes);
+    check_sous_push(&checked.content, push_type, notes);
     Ok(())
+}
+
+fn check_sous_push(content: &Value, push_type: &str, notes: &mut Vec<String>) {
+    let Some(sous) = content.get("sous_push").and_then(Value::as_object) else {
+        return;
+    };
+    if let Some(image) = sous.get("image") {
+        if !image
+            .as_str()
+            .is_some_and(|url| url.starts_with("https://"))
+        {
+            notes.push("sous_push.image is not an https URL".to_owned());
+        }
+        if push_type == "alert" && content["aps"]["mutable-content"] != 1 {
+            notes.push("image without aps.mutable-content = 1".to_owned());
+        }
+    }
+    if let Some(actions) = sous.get("actions") {
+        let valid = actions.as_array().is_some_and(|list| {
+            !list.is_empty()
+                && list.len() <= 3
+                && list.iter().all(|action| {
+                    action["id"].as_str().is_some_and(|text| !text.is_empty())
+                        && action["title"]
+                            .as_str()
+                            .is_some_and(|text| !text.is_empty())
+                })
+        });
+        if !valid {
+            notes.push("invalid sous_push.actions".to_owned());
+        }
+    }
 }
 
 pub(super) fn check_aps(aps: &Value, push_type: &str, notes: &mut Vec<String>) {
@@ -359,6 +392,9 @@ pub(super) fn check_aps(aps: &Value, push_type: &str, notes: &mut Vec<String>) {
     }
     if push_type == "background" && (is_shown || aps["content-available"] != 1) {
         notes.push("a push of the type background that is not a silent update".to_owned());
+    }
+    if push_type == "background" && keys.contains_key("mutable-content") {
+        notes.push("mutable-content does not run for background pushes".to_owned());
     }
     let is_right = |key: &str, check: fn(&Value) -> bool| keys.get(key).is_none_or(check);
     let wrong = [

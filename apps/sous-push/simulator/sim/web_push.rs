@@ -388,4 +388,32 @@ fn check_notification(content: &Value, notes: &mut Vec<String>) {
     for (key, _) in keys.filter(|(key, _)| !NOTIFICATION_KEYS.contains(&key.as_str())) {
         notes.push(format!("the unknown key notification.{key}"));
     }
+    if let Some(image) = notification.get("image")
+        && !image
+            .as_str()
+            .is_some_and(|url| url.starts_with("https://"))
+    {
+        notes.push("notification.image is not an https URL".to_owned());
+    }
+    if let Some(lang) = notification.get("lang")
+        && !is_text(lang)
+    {
+        notes.push("notification.lang is empty".to_owned());
+    }
+    if let Some(actions) = notification.get("actions") {
+        let valid = actions.as_array().is_some_and(|list| {
+            !list.is_empty()
+                && list.len() <= 3
+                && list.iter().all(|action| {
+                    is_text(&action["action"])
+                        && is_text(&action["title"])
+                        && action["navigate"]
+                            .as_str()
+                            .is_some_and(|url| url.starts_with("https://"))
+                })
+        });
+        if !valid {
+            notes.push("invalid declarative notification.actions".to_owned());
+        }
+    }
 }

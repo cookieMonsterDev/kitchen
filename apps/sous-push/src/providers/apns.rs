@@ -17,8 +17,8 @@ use crate::{
 use super::{
     About, Access, Backoff, Outcome, Personal, Prepared, Provider, Scope, TargetKey, Variant,
     address_of, authority, check_limit, documented, header,
-    json::{push_field, push_fields, push_name},
-    push_reference, unshared, words_of,
+    json::{push_field, push_fields, push_name, push_number},
+    push_sous_push, unshared, words_of,
 };
 
 /// Bytes of a payload that Apple takes.
@@ -117,6 +117,10 @@ impl Provider for Apns {
         about: &About<'_>,
         variant: Variant,
     ) -> Result<Prepared, Refusal> {
+        let is_silent = content
+            .extras
+            .as_deref()
+            .is_some_and(|extras| extras.is_silent);
         let (body, insert_at) = payload_with_insert(content, about, variant.language.as_deref());
         let size = body.len();
         check_limit(size, LIMIT)?;
@@ -124,10 +128,15 @@ impl Provider for Apns {
             Platform::Macos => &self.macos_topic,
             _ => &self.topic,
         };
+        let (push_type, apns_priority) = if is_silent {
+            ("background", "5")
+        } else {
+            ("alert", priority(about.urgency))
+        };
         let mut headers = HeaderMap::with_capacity(8);
         headers.insert(TOPIC, topic.clone());
-        headers.insert(PUSH_TYPE, HeaderValue::from_static("alert"));
-        headers.insert(PRIORITY, HeaderValue::from_static(priority(about.urgency)));
+        headers.insert(PUSH_TYPE, HeaderValue::from_static(push_type));
+        headers.insert(PRIORITY, HeaderValue::from_static(apns_priority));
         headers.insert(EXPIRATION, unshared(expiration(about).into()));
         headers.insert(COLLAPSE_ID, unshared(header(&about.replace_id.text())));
         Ok(Prepared {
@@ -250,8 +259,29 @@ pub fn payload_with_insert(
     about: &About<'_>,
     language: Option<&str>,
 ) -> (Vec<u8>, usize) {
-    let resolved = crate::templates::resolve_texts(content, language);
+    let extras = content.extras.as_deref();
+    let is_silent = extras.is_some_and(|extras| extras.is_silent);
     let mut body = Vec::with_capacity(content.size() + 320);
+    if is_silent {
+        body.extend_from_slice(br#"{"aps":{"content-available":1}"#);
+        push_name(&mut body, "sous_push");
+        let insert_at = push_sous_push(
+            &mut body,
+            about.id,
+            content.link.as_deref(),
+            extras,
+            false,
+            false,
+            false,
+        );
+        if let Some(data) = &content.data {
+            push_fields(&mut body, data);
+        }
+        body.push(b'}');
+        return (body, insert_at);
+    }
+
+    let resolved = crate::templates::resolve_texts(content, language);
     body.extend_from_slice(br#"{"aps":{"alert":{"#);
     let texts = [
         ("title", resolved.title),
@@ -264,7 +294,16 @@ pub fn payload_with_insert(
         }
     }
     body.push(b'}');
-    push_field(&mut body, "sound", "default");
+    let sound = extras
+        .and_then(|extras| extras.sound.as_deref())
+        .unwrap_or("default");
+    push_field(&mut body, "sound", sound);
+    if let Some(badge) = extras.and_then(|extras| extras.badge) {
+        push_number(&mut body, "badge", badge);
+    }
+    if extras.is_some_and(|extras| extras.image.is_some()) {
+        push_number(&mut body, "mutable-content", 1);
+    }
     let level = match about.urgency {
         Urgency::Low => "passive",
         Urgency::Normal => "active",
@@ -274,9 +313,21 @@ pub fn payload_with_insert(
     if let Some(category) = about.category {
         push_field(&mut body, "thread-id", category);
     }
+    if extras.is_some_and(|extras| !extras.actions.is_empty()) {
+        let category = about.category.unwrap_or("sous_push");
+        push_field(&mut body, "category", category);
+    }
     body.push(b'}');
     push_name(&mut body, "sous_push");
-    let insert_at = push_reference(&mut body, about.id, content.link.as_deref());
+    let insert_at = push_sous_push(
+        &mut body,
+        about.id,
+        content.link.as_deref(),
+        extras,
+        true,
+        true,
+        false,
+    );
     if let Some(data) = &content.data {
         push_fields(&mut body, data);
     }
@@ -726,5 +777,133 @@ mod tests {
             json!({ "reason": "Unregistered", "message": "hunter2" }).to_string(),
         ];
         assert_hides(provider(), &phone(), "hunter2", &bodies);
+    }
+
+    #[test]
+    fn maps_rich_fields_for_apns() {
+        use crate::message::{Action, Extras};
+
+        let mut content = content(json!({
+            "title": "Order ready",
+            "text": "Pick it up now.",
+            "link": "https://shop.example/orders/7",
+        }));
+        content.extras = Some(Box::new(Extras {
+            image: Some("https://cdn.shop.example/order.png".into()),
+            actions: vec![
+                Action {
+                    id: "open".into(),
+                    title: "Open".into(),
+                    link: Some("https://shop.example/orders/7/open".into()),
+                },
+                Action {
+                    id: "dismiss".into(),
+                    title: "Dismiss".into(),
+                    link: None,
+                },
+            ],
+            sound: Some("chime.caf".into()),
+            badge: Some(3),
+            ..Extras::default()
+        }));
+        let request = request(&content, &about(), &phone());
+        let expected = json!({
+            "aps": {
+                "alert": { "title": "Order ready", "body": "Pick it up now." },
+                "sound": "chime.caf",
+                "badge": 3,
+                "mutable-content": 1,
+                "interruption-level": "time-sensitive",
+                "thread-id": "orders",
+                "category": "orders"
+            },
+            "sous_push": {
+                "id": "msg_01a2ce8bd40070008000000000000001",
+                "link": "https://shop.example/orders/7",
+                "image": "https://cdn.shop.example/order.png",
+                "actions": [
+                    { "id": "open", "title": "Open", "link": "https://shop.example/orders/7/open" },
+                    { "id": "dismiss", "title": "Dismiss" }
+                ]
+            }
+        });
+        let actual: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(request.headers["apns-push-type"], "alert");
+        assert_eq!(request.headers["apns-priority"], "10");
+    }
+
+    #[test]
+    fn maps_silent_update_with_clears_and_priority_5() {
+        use crate::{message::Extras, model::ReplaceId};
+
+        let clear_id = ReplaceId::of(&APP.into(), "chat-12");
+        let mut content = content(json!({ "data": { "sync": "1" } }));
+        content.extras = Some(Box::new(Extras {
+            is_silent: true,
+            clear: vec![clear_id],
+            ..Extras::default()
+        }));
+        // Even for Urgent messages, Apple requires priority 5 for background pushes.
+        let request = request(&content, &about(), &phone());
+        assert_eq!(request.headers["apns-push-type"], "background");
+        assert_eq!(request.headers["apns-priority"], "5");
+        let actual: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(
+            actual,
+            json!({
+                "aps": { "content-available": 1 },
+                "sous_push": {
+                    "id": "msg_01a2ce8bd40070008000000000000001",
+                    "clear": [clear_id.text()]
+                },
+                "sync": "1"
+            })
+        );
+    }
+
+    #[test]
+    fn selects_rendered_translation_for_variant_language() {
+        use std::collections::BTreeMap;
+
+        use crate::message::{Extras, Texts};
+
+        let content = Content {
+            extras: Some(Box::new(Extras {
+                translations: BTreeMap::from([
+                    (
+                        "en".into(),
+                        Texts {
+                            title: Some("Hello".into()),
+                            subtitle: None,
+                            text: Some("World".into()),
+                        },
+                    ),
+                    (
+                        "de".into(),
+                        Texts {
+                            title: Some("Hallo".into()),
+                            subtitle: Some("Untertitel".into()),
+                            text: Some("Welt".into()),
+                        },
+                    ),
+                ]),
+                fallback_language: Some("en".into()),
+                ..Extras::default()
+            })),
+            ..Content::default()
+        };
+        let variant = Variant {
+            platform: Platform::Ios,
+            language: Some("de".into()),
+            grouped: None,
+            is_sealed: false,
+        };
+        let prepared = provider().prepare(&content, &about(), variant).unwrap();
+        let actual: serde_json::Value = serde_json::from_slice(&prepared.body).unwrap();
+        assert_eq!(
+            actual["aps"]["alert"],
+            json!({ "title": "Hallo", "subtitle": "Untertitel", "body": "Welt" })
+        );
     }
 }

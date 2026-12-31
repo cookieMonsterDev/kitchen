@@ -157,7 +157,8 @@ impl<'a> Look<'a> {
         let mut providers = self.providers.iter();
         let provider = providers.find(|provider| Some(provider.kind()) == device.provider());
         let id = self.message.id;
-        let found = provider.map(|provider| {
+        let is_supported = crate::rich::is_supported(&self.message.content, device.provider());
+        let found = provider.filter(|_| is_supported).map(|provider| {
             guarded(id, || {
                 let way = self.way_to(&device, provider)?;
                 let state = state_of(&way, &device, &self.facts);
@@ -172,7 +173,7 @@ impl<'a> Look<'a> {
         let facts = DeviceFacts {
             device: &device,
             is_configured: provider.is_some(),
-            is_supported: true,
+            is_supported,
             activity_unknown: false,
             encryption_problem: None,
             refusal: refusal.as_ref(),

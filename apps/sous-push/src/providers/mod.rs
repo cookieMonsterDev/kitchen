@@ -34,7 +34,7 @@ use crate::{
     transport::{Answer, PushRequest, SendError, Target},
 };
 
-use json::{push_field, push_string};
+use json::{push_bool, push_field, push_name, push_string};
 
 pub use access::{Access, AccessState, AccessTokens};
 pub use alerts::{AlertChange, AlertWindow, AnswerCounts};
@@ -589,11 +589,55 @@ fn text_with_subtitle_of<'a>(
 
 /// Appends what the app learns about a message besides its content. Returns the byte offset of the
 /// closing `}`, where [`Personal::write`] splices per-device fields.
-fn push_reference(buffer: &mut Vec<u8>, id: MessageId, link: Option<&str>) -> usize {
+fn push_sous_push(
+    buffer: &mut Vec<u8>,
+    id: MessageId,
+    link: Option<&str>,
+    extras: Option<&crate::message::Extras>,
+    include_image: bool,
+    include_actions: bool,
+    include_silent: bool,
+) -> usize {
     buffer.push(b'{');
     push_field(buffer, "id", &id.to_string());
     if let Some(link) = link {
         push_field(buffer, "link", link);
+    }
+    if let Some(extras) = extras {
+        if include_silent && extras.is_silent {
+            push_bool(buffer, "silent", true);
+        }
+        if include_image && let Some(image) = &extras.image {
+            push_field(buffer, "image", image);
+        }
+        if include_actions && !extras.actions.is_empty() {
+            push_name(buffer, "actions");
+            buffer.push(b'[');
+            for (index, action) in extras.actions.iter().enumerate() {
+                if index > 0 {
+                    buffer.push(b',');
+                }
+                buffer.push(b'{');
+                push_field(buffer, "id", &action.id);
+                push_field(buffer, "title", &action.title);
+                if let Some(action_link) = &action.link {
+                    push_field(buffer, "link", action_link);
+                }
+                buffer.push(b'}');
+            }
+            buffer.push(b']');
+        }
+        if !extras.clear.is_empty() {
+            push_name(buffer, "clear");
+            buffer.push(b'[');
+            for (index, clear_id) in extras.clear.iter().enumerate() {
+                if index > 0 {
+                    buffer.push(b',');
+                }
+                push_string(buffer, &clear_id.text());
+            }
+            buffer.push(b']');
+        }
     }
     let insert_at = buffer.len();
     buffer.push(b'}');

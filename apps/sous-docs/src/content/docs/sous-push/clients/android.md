@@ -283,6 +283,48 @@ With `"data": { "order": "1042" }`, the order is `intent.getStringExtra("order")
 
 **Do not trust the extras.** Every app on the phone can start your main activity and send its own. Use the link and the data to choose a screen, never to do something for the user.
 
+## Action buttons
+
+FCM has no notification field for action buttons, so Android only shows buttons when your app builds the notification itself. sous-push places the `actions` array inside `data["sous_push"]`. Read it in `PushService.onMessageReceived` and attach each action with `addAction`:
+
+```kotlin
+import android.graphics.drawable.Icon
+import org.json.JSONException
+import org.json.JSONObject
+
+private fun addActions(
+    builder: Notification.Builder,
+    message: RemoteMessage,
+    requestBase: Int,
+) {
+    val raw = message.data["sous_push"] ?: return
+    val actions = try {
+        JSONObject(raw).optJSONArray("actions")
+    } catch (_: JSONException) {
+        null
+    } ?: return
+    val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+    for (i in 0 until actions.length()) {
+        val item = actions.optJSONObject(i) ?: continue
+        val id = item.optString("id")
+        val title = item.optString("title")
+        if (id.isEmpty() || title.isEmpty()) continue
+        val intent = Intent(this, MainActivity::class.java)
+            .putExtra("sous_push", raw)
+            .putExtra("sous_push_action", id)
+        val link = item.optString("link")
+        if (link.isNotEmpty()) {
+            intent.putExtra("sous_push_action_link", link)
+        }
+        val pending = PendingIntent.getActivity(this, requestBase + i + 1, intent, flags)
+        val action = Notification.Action.Builder(null as Icon?, title, pending).build()
+        builder.addAction(action)
+    }
+}
+```
+
+Call `addActions(builder, message, content.tag.hashCode())` before `.build()` in `onMessageReceived`. While the app is in the background, Android's system tray shows FCM `notification` messages directly without calling `onMessageReceived`, so buttons appear only for notifications that your service builds itself.
+
 ## Sign in and sign out
 
 - **At each start**, the app registers again, and `onRegistered` sends the address. This brings back a device that sous-push has [removed](../../guides/devices/), and keeps the language, the time zone and the version up to date. If nobody is signed in, your backend gives no client token, and nothing is registered.

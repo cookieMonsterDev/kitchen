@@ -21,8 +21,8 @@ use crate::{
 use super::{
     About, Access, Backoff, Outcome, Personal, Prepared, Provider, Scope, TargetKey, Variant,
     address_of, apns, authority, check_limit, documented,
-    json::{push_comma, push_field, push_fields, push_name},
-    push_reference, seconds_left, text_with_subtitle_of, words_of,
+    json::{push_comma, push_field, push_fields, push_name, push_number},
+    push_sous_push, seconds_left, text_with_subtitle_of, words_of,
 };
 
 /// Bytes of all names and values in the notification and the data. For an Apple device, bytes of its
@@ -245,7 +245,8 @@ fn for_android(
     about: &About<'_>,
     language: Option<&str>,
 ) -> (Vec<u8>, usize, usize) {
-    let resolved = crate::templates::resolve_texts(content, language);
+    let extras = content.extras.as_deref();
+    let is_silent = extras.is_some_and(|extras| extras.is_silent);
     let mut size = 0;
     let mut push = |body: &mut Vec<u8>, name: &str, text: &str| {
         push_field(body, name, text);
@@ -253,6 +254,36 @@ fn for_android(
     };
     let mut body = Vec::with_capacity(content.size() + 320);
     body.extend_from_slice(ANDROID_START.as_bytes());
+    if is_silent {
+        // FCM lowers priority for apps that send HIGH priority messages without showing a
+        // notification; silent updates always use NORMAL.
+        push_field(&mut body, "priority", "NORMAL");
+        body.push(b'}');
+
+        push_name(&mut body, "data");
+        body.push(b'{');
+        let mut reference = Vec::new();
+        push_sous_push(
+            &mut reference,
+            about.id,
+            content.link.as_deref(),
+            extras,
+            false,
+            false,
+            true,
+        );
+        let reference = str::from_utf8(&reference).expect("JSON is text");
+        push(&mut body, "sous_push", reference);
+        let insert_at = body.len() - 2;
+        if let Some(data) = &content.data {
+            push_fields(&mut body, data);
+            size += size_of_data(data.get());
+        }
+        body.extend_from_slice(b"}}}");
+        return (body, size, insert_at);
+    }
+
+    let resolved = crate::templates::resolve_texts(content, language);
     let priority = match about.urgency {
         Urgency::Low => "NORMAL",
         Urgency::Normal | Urgency::Urgent => "HIGH",
@@ -264,6 +295,14 @@ fn for_android(
     if let Some(category) = about.category {
         push(&mut body, "channel_id", category);
     }
+    if let Some(sound) = extras.and_then(|extras| extras.sound.as_deref()) {
+        push(&mut body, "sound", sound);
+    }
+    let mut badge_size = 0;
+    if let Some(badge) = extras.and_then(|extras| extras.badge) {
+        push_number(&mut body, "notification_count", badge);
+        badge_size = "notification_count".len() + badge.to_string().len();
+    }
     body.extend_from_slice(b"}}");
 
     push_name(&mut body, "notification");
@@ -274,14 +313,26 @@ fn for_android(
     if let Some(text) = text_with_subtitle_of(resolved.subtitle, resolved.text) {
         push(&mut body, "body", &text);
     }
+    if let Some(image) = extras.and_then(|extras| extras.image.as_deref()) {
+        push(&mut body, "image", image);
+    }
     body.push(b'}');
 
     push_name(&mut body, "data");
     body.push(b'{');
     let mut reference = Vec::new();
-    push_reference(&mut reference, about.id, content.link.as_deref());
+    push_sous_push(
+        &mut reference,
+        about.id,
+        content.link.as_deref(),
+        extras,
+        false,
+        true,
+        false,
+    );
     let reference = str::from_utf8(&reference).expect("JSON is text");
     push(&mut body, "sous_push", reference);
+    size += badge_size;
     // Right before `}"` at the end of the escaped JSON string value of `sous_push`.
     let insert_at = body.len() - 2;
     if let Some(data) = &content.data {
@@ -313,14 +364,21 @@ fn for_apple(
     about: &About<'_>,
     language: Option<&str>,
 ) -> (Vec<u8>, usize, usize) {
+    let extras = content.extras.as_deref();
+    let is_silent = extras.is_some_and(|extras| extras.is_silent);
     let (payload, payload_insert_at) = apns::payload_with_insert(content, about, language);
-    let mut body = Vec::with_capacity(payload.len() + 160);
+    let mut body = Vec::with_capacity(payload.len() + 200);
     body.extend_from_slice(START.as_bytes());
     push_name(&mut body, "apns");
     body.push(b'{');
     push_name(&mut body, "headers");
     body.push(b'{');
-    push_field(&mut body, "apns-priority", apns::priority(about.urgency));
+    if is_silent {
+        push_field(&mut body, "apns-push-type", "background");
+        push_field(&mut body, "apns-priority", "5");
+    } else {
+        push_field(&mut body, "apns-priority", apns::priority(about.urgency));
+    }
     push_field(
         &mut body,
         "apns-expiration",
@@ -331,6 +389,12 @@ fn for_apple(
     push_name(&mut body, "payload");
     let insert_at = body.len() + payload_insert_at;
     body.extend_from_slice(&payload);
+    if !is_silent && let Some(image) = extras.and_then(|extras| extras.image.as_deref()) {
+        push_name(&mut body, "fcm_options");
+        body.push(b'{');
+        push_field(&mut body, "image", image);
+        body.push(b'}');
+    }
     body.extend_from_slice(b"}}}");
     (body, payload.len(), insert_at)
 }
@@ -807,6 +871,131 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn maps_rich_fields_for_android_and_apple() {
+        use crate::message::{Action, Extras};
+
+        let mut content = content(json!({
+            "title": "Order ready",
+            "text": "Pick it up.",
+            "link": "https://shop.example/orders/7",
+            "data": { "order": "7" },
+        }));
+        content.extras = Some(Box::new(Extras {
+            image: Some("https://cdn.shop.example/order.png".into()),
+            actions: vec![Action {
+                id: "reply".into(),
+                title: "Reply".into(),
+                link: Some("https://shop.example/reply".into()),
+            }],
+            sound: Some("ding".into()),
+            badge: Some(5),
+            ..Extras::default()
+        }));
+
+        let android_req = request(&content, &about(), &phone(), CREATED_AT);
+        let android_body: Value = serde_json::from_slice(&android_req.body).unwrap();
+        assert_eq!(
+            android_body["message"]["notification"],
+            json!({
+                "title": "Order ready",
+                "body": "Pick it up.",
+                "image": "https://cdn.shop.example/order.png"
+            })
+        );
+        assert_eq!(
+            android_body["message"]["android"]["notification"],
+            json!({
+                "tag": "CWMFe_vx6q76TlnHhaequQ",
+                "channel_id": "orders",
+                "sound": "ding",
+                "notification_count": 5
+            })
+        );
+        let sous_push: Value = serde_json::from_str(
+            android_body["message"]["data"]["sous_push"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sous_push,
+            json!({
+                "id": "msg_01a2ce8bd40070008000000000000001",
+                "link": "https://shop.example/orders/7",
+                "actions": [{ "id": "reply", "title": "Reply", "link": "https://shop.example/reply" }]
+            })
+        );
+
+        let mut ios = phone();
+        ios.platform = Platform::Ios;
+        let ios_req = request(&content, &about(), &ios, CREATED_AT);
+        let ios_body: Value = serde_json::from_slice(&ios_req.body).unwrap();
+        assert_eq!(
+            ios_body["message"]["apns"]["fcm_options"],
+            json!({ "image": "https://cdn.shop.example/order.png" })
+        );
+        assert_eq!(
+            ios_body["message"]["apns"]["payload"]["aps"]["mutable-content"],
+            1
+        );
+        assert_eq!(ios_body["message"]["apns"]["payload"]["aps"]["badge"], 5);
+    }
+
+    #[test]
+    fn maps_silent_data_only_for_android_and_background_for_apple() {
+        use crate::{message::Extras, model::ReplaceId};
+
+        let clear_id = ReplaceId::of(&APP.into(), "chat-9");
+        let mut content = content(json!({ "data": { "sync": "true" } }));
+        content.extras = Some(Box::new(Extras {
+            is_silent: true,
+            clear: vec![clear_id],
+            ..Extras::default()
+        }));
+
+        // Android: data-only, NORMAL priority, no notification blocks.
+        let android_req = request(&content, &about(), &phone(), CREATED_AT);
+        let android_body: Value = serde_json::from_slice(&android_req.body).unwrap();
+        assert!(android_body["message"].get("notification").is_none());
+        assert!(
+            android_body["message"]["android"]
+                .get("notification")
+                .is_none()
+        );
+        assert_eq!(android_body["message"]["android"]["priority"], "NORMAL");
+        let sous_push: Value = serde_json::from_str(
+            android_body["message"]["data"]["sous_push"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            sous_push,
+            json!({
+                "id": "msg_01a2ce8bd40070008000000000000001",
+                "silent": true,
+                "clear": [clear_id.text()]
+            })
+        );
+        assert_eq!(android_body["message"]["data"]["sync"], "true");
+
+        // Apple via FCM: apns-push-type background, apns-priority 5, content-available: 1.
+        let mut ios = phone();
+        ios.platform = Platform::Ios;
+        let ios_req = request(&content, &about(), &ios, CREATED_AT);
+        let ios_body: Value = serde_json::from_slice(&ios_req.body).unwrap();
+        assert_eq!(
+            ios_body["message"]["apns"]["headers"]["apns-push-type"],
+            "background"
+        );
+        assert_eq!(ios_body["message"]["apns"]["headers"]["apns-priority"], "5");
+        assert_eq!(
+            ios_body["message"]["apns"]["payload"]["aps"],
+            json!({ "content-available": 1 })
+        );
     }
 
     #[test]

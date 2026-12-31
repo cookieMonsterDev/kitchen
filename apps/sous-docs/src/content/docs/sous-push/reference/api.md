@@ -83,11 +83,11 @@ curl https://push.example.com/v1/apps/shop/messages \
 | `subtitle` | Optional. A line below the title. Only Apple has one. Elsewhere it becomes a part of the text |
 | `text` | Optional. The text. A non-silent message without a `template` needs a `title`, a `subtitle` or a `text` that is not empty |
 | `template` | Optional. `{ "name", "variables"? }` of a stored [template](#templates) when `[<app>.templates]` is configured; cannot be combined with `title`, `subtitle`, `text`, or `silent: true` |
-| `image` | Optional. HTTPS URL of an image attachment |
-| `actions` | Optional. Interactive action buttons |
-| `sound` | Optional. Sound name (`default` or a bundled sound) |
-| `badge` | Optional. Numeric app icon badge |
-| `silent` | Optional. `true` for a background/silent update without visible alert text |
+| `image` | Optional. Complete `https://` URL (at most 2,000 bytes, no credentials) of an image attachment. Mapped per platform; see [Rich notifications](../../guides/rich-notifications/) |
+| `actions` | Optional. Up to 3 interactive action buttons `{ "id", "title", "link"? }` with unique `id` (1 to 64 bytes), `title` (1 to 128 bytes) and optional complete URL `link` (at most 2,000 bytes). See [Rich notifications](../../guides/rich-notifications/) |
+| `sound` | Optional. Sound name (1 to 128 bytes, e.g. `default` or `chime.caf`). Omitted on Web Push. See [Rich notifications](../../guides/rich-notifications/) |
+| `badge` | Optional. Non-negative 32-bit integer icon badge (`0` clears the badge on iOS). Omitted on Web Push. See [Rich notifications](../../guides/rich-notifications/) |
+| `silent` | Optional. `true` for a background/silent update (`data`-only on FCM, `background` with priority 5 on APNs, skipped as `not_supported` on Web Push). Cannot be combined with `title`, `subtitle`, `text`, `template`, `image`, `actions`, `sound`, or `badge`. See [Rich notifications](../../guides/rich-notifications/) |
 | `group` | Optional. Group key when [grouping](../configuration/#grouping-appgrouping) is enabled |
 | `send_at` | Optional. RFC 3339 timestamp with UTC offset, at most 365 days ahead. Cannot be combined with `send_at_local`. `expires_in` counts from `send_at`. See [Scheduling](../../guides/scheduling/) |
 | `send_at_local` | Optional. Wall-clock local date and time without offset (`YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`), at most 365 days ahead. Uses the user's time zone (falling back to `apps.<app>.time_zone`, then UTC) with `Disambiguation::Compatible`. See [Scheduling](../../guides/scheduling/) |

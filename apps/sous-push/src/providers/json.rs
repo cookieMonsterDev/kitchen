@@ -14,6 +14,19 @@ pub fn push_field(buffer: &mut Vec<u8>, name: &str, text: &str) {
     push_string(buffer, text);
 }
 
+/// Appends `"name":123`, and a comma before it when the object has a field already.
+pub fn push_number(buffer: &mut Vec<u8>, name: &str, value: u32) {
+    push_name(buffer, name);
+    buffer.extend_from_slice(value.to_string().as_bytes());
+}
+
+/// Appends `"name":true` or `"name":false`, and a comma before it when the object has a field
+/// already.
+pub fn push_bool(buffer: &mut Vec<u8>, name: &str, value: bool) {
+    push_name(buffer, name);
+    buffer.extend_from_slice(if value { b"true" } else { b"false" });
+}
+
 /// Appends `"name":`, and a comma before it when the object has a field already.
 pub fn push_name(buffer: &mut Vec<u8>, name: &str) {
     push_comma(buffer);

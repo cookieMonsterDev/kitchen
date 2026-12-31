@@ -406,12 +406,35 @@ fn check_content(
     if let Some(notification) = message.get("notification") {
         let notification = object(notification, "message.notification")?;
         check_fields(notification, &NOTIFICATION_FIELDS, "message.notification")?;
+        if let Some(image) = notification.get("image")
+            && !image
+                .as_str()
+                .is_some_and(|url| url.starts_with("https://"))
+        {
+            notes.push("message.notification.image is not an https URL".to_owned());
+        }
         bytes += text_bytes(notification);
     }
     if let Some(android) = message.get("android") {
-        bytes += check_android(object(android, "message.android")?)?;
+        let android_obj = object(android, "message.android")?;
+        bytes += check_android(android_obj, notes)?;
         if !android["priority"].is_string() {
             notes.push("no priority for Android".to_owned());
+        }
+        let is_data_only =
+            !message.contains_key("notification") && !android_obj.contains_key("notification");
+        let is_silent = message
+            .get("data")
+            .and_then(|data| data["sous_push"].as_str())
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .is_some_and(|sous| sous["silent"] == true);
+        if is_data_only
+            && is_silent
+            && android["priority"]
+                .as_str()
+                .is_some_and(|priority| priority.eq_ignore_ascii_case("high"))
+        {
+            notes.push("silent Android message used HIGH priority".to_owned());
         }
     }
     if let Some(apns) = message.get("apns") {
@@ -463,7 +486,7 @@ fn check_data(data: &Value, name: &str) -> Result<usize, Answer> {
     Ok(text_bytes(data))
 }
 
-fn check_android(android: &Map<String, Value>) -> Result<usize, Answer> {
+fn check_android(android: &Map<String, Value>, notes: &mut Vec<String>) -> Result<usize, Answer> {
     check_fields(android, &ANDROID_FIELDS, "message.android")?;
     if let Some(priority) = android.get("priority")
         && !["NORMAL", "HIGH", "normal", "high"].contains(&priority.as_str().unwrap_or_default())
@@ -486,6 +509,26 @@ fn check_android(android: &Map<String, Value>) -> Result<usize, Answer> {
         let name = "message.android.notification";
         let notification = object(notification, name)?;
         check_fields(notification, &ANDROID_NOTIFICATION_FIELDS, name)?;
+        if let Some(count) = notification.get("notification_count")
+            && !count.is_u64()
+        {
+            return Err(bad_request(
+                "message.android.notification.notification_count",
+                "Invalid value (TYPE_INT32)",
+            ));
+        }
+        if let Some(sound) = notification.get("sound")
+            && sound.as_str().is_none_or(str::is_empty)
+        {
+            notes.push("empty android.notification.sound".to_owned());
+        }
+        if let Some(image) = notification.get("image")
+            && !image
+                .as_str()
+                .is_some_and(|url| url.starts_with("https://"))
+        {
+            notes.push("android.notification.image is not an https URL".to_owned());
+        }
         bytes += text_bytes(notification);
     }
     Ok(bytes)
@@ -515,6 +558,10 @@ fn check_apns(
     };
     let headers = apns.get("headers");
     let push_type = headers.and_then(|headers| headers["apns-push-type"].as_str());
+    let priority = headers.and_then(|headers| headers["apns-priority"].as_str());
+    if push_type == Some("background") && !matches!(priority, Some("5" | "1")) {
+        notes.push("apns background push through FCM must use priority 5".to_owned());
+    }
     let mut aps = payload["aps"].clone();
     // Google fills in the common title and text where the payload has none.
     if let (Some(notification), Some(keys)) = (notification, aps.as_object_mut()) {

@@ -24,7 +24,7 @@ use super::{
     About, Access, Backoff, Outcome, Personal, Prepared, Provider, Scope, TargetKey, Variant,
     address_of, check_limit, header,
     json::{push_field, push_fields, push_name},
-    push_reference, seconds_left, text_with_subtitle_of, unshared, words_of,
+    push_sous_push, seconds_left, text_with_subtitle_of, unshared, words_of,
 };
 
 /// Bytes of content, because push services take 4096 bytes with the encryption.
@@ -65,6 +65,7 @@ impl WebPush {
         about: &About<'_>,
         language: Option<&str>,
     ) -> (Vec<u8>, usize) {
+        let extras = content.extras.as_deref();
         let resolved = crate::templates::resolve_texts(content, language);
         let [title, subtitle, text] = [resolved.title, resolved.subtitle, resolved.text]
             .map(|text| text.filter(|text| !text.is_empty()));
@@ -76,23 +77,52 @@ impl WebPush {
             (None, Some(subtitle)) => (subtitle, text.map(Cow::Borrowed)),
             (None, None) => (text.unwrap_or_default(), None),
         };
+        let navigate = content.link.as_deref().or(self.default_link.as_deref());
         let mut body = Vec::with_capacity(content.size() + 320);
         body.extend_from_slice(br#"{"web_push":8030,"notification":{"#);
         push_field(&mut body, "title", title);
         if let Some(text) = text {
             push_field(&mut body, "body", &text);
         }
-        if let Some(link) = content.link.as_ref().or(self.default_link.as_ref()) {
+        if let Some(link) = navigate {
             push_field(&mut body, "navigate", link);
         }
         if let Some(lang) = language {
             push_field(&mut body, "lang", lang);
         }
         push_field(&mut body, "tag", &about.replace_id.text());
+        if let Some(image) = extras.and_then(|extras| extras.image.as_deref()) {
+            push_field(&mut body, "image", image);
+        }
+        if let Some(actions) = extras
+            .map(|extras| &extras.actions)
+            .filter(|list| !list.is_empty())
+        {
+            push_name(&mut body, "actions");
+            body.push(b'[');
+            for (index, action) in actions.iter().enumerate() {
+                if index > 0 {
+                    body.push(b',');
+                }
+                body.push(b'{');
+                push_field(&mut body, "action", &action.id);
+                push_field(&mut body, "title", &action.title);
+                let action_nav = action
+                    .link
+                    .as_deref()
+                    .filter(|link| link.starts_with("https://"))
+                    .or(navigate);
+                if let Some(link) = action_nav {
+                    push_field(&mut body, "navigate", link);
+                }
+                body.push(b'}');
+            }
+            body.push(b']');
+        }
         push_name(&mut body, "data");
         body.push(b'{');
         push_name(&mut body, "sous_push");
-        let insert_at = push_reference(&mut body, about.id, None);
+        let insert_at = push_sous_push(&mut body, about.id, None, extras, false, false, false);
         if let Some(data) = &content.data {
             push_fields(&mut body, data);
         }
@@ -117,6 +147,13 @@ impl Provider for WebPush {
         about: &About<'_>,
         variant: Variant,
     ) -> Result<Prepared, Refusal> {
+        if content
+            .extras
+            .as_deref()
+            .is_some_and(|extras| extras.is_silent)
+        {
+            return Err(Reason::NotSupported.into());
+        }
         let (body, insert_at) = self.declaration(content, about, variant.language.as_deref());
         let size = body.len();
         check_limit(size, LIMIT)?;
@@ -523,6 +560,72 @@ mod tests {
             r#""name":"ü","order":"1042"}},"mutable":true}"#,
         );
         assert_eq!(declaration(&content, &about()), expected);
+    }
+
+    #[test]
+    fn maps_rich_fields_omits_sound_and_badge_and_rejects_silent() {
+        use crate::message::{Action, Extras};
+
+        let mut content = content(json!({
+            "title": "Order ready",
+            "text": "Pick it up.",
+            "link": "https://shop.example/orders/7",
+        }));
+        content.extras = Some(Box::new(Extras {
+            image: Some("https://cdn.shop.example/order.png".into()),
+            actions: vec![
+                Action {
+                    id: "open".into(),
+                    title: "Open".into(),
+                    link: Some("https://shop.example/orders/7/open".into()),
+                },
+                Action {
+                    id: "later".into(),
+                    title: "Later".into(),
+                    link: None,
+                },
+            ],
+            sound: Some("chime.caf".into()),
+            badge: Some(4),
+            ..Extras::default()
+        }));
+        let body: serde_json::Value =
+            serde_json::from_str(&declaration(&content, &about())).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "web_push": 8030,
+                "notification": {
+                    "title": "Order ready",
+                    "body": "Pick it up.",
+                    "navigate": "https://shop.example/orders/7",
+                    "tag": "CWMFe_vx6q76TlnHhaequQ",
+                    "image": "https://cdn.shop.example/order.png",
+                    "actions": [
+                        { "action": "open", "title": "Open", "navigate": "https://shop.example/orders/7/open" },
+                        { "action": "later", "title": "Later", "navigate": "https://shop.example/orders/7" }
+                    ],
+                    "data": {
+                        "sous_push": { "id": "msg_01a2ce8bd40070008000000000000001" }
+                    }
+                }
+            })
+        );
+        // Sound and numeric badge are omitted because browsers do not support them.
+        assert!(body["notification"].get("sound").is_none());
+        assert!(body["notification"].get("badge").is_none());
+
+        // Silent messages are not supported on Web Push.
+        let silent = Content {
+            extras: Some(Box::new(Extras {
+                is_silent: true,
+                ..Extras::default()
+            })),
+            ..Content::default()
+        };
+        let refusal = provider().prepare(&silent, &about(), web()).err().unwrap();
+        assert_eq!(refusal.reason, Reason::NotSupported);
+        assert_eq!(refusal.size, None);
     }
 
     #[test]

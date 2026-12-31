@@ -356,6 +356,9 @@ impl SharedFields<'_> {
         }
         let schedule = times::check(self.send_at.as_deref(), self.send_at_local.as_deref(), now)?;
         let is_silent = self.silent.unwrap_or(false);
+        let has_inline_text =
+            self.title.is_some() || self.subtitle.is_some() || self.text.is_some();
+        let has_template = self.template.is_some();
         let rendered_template = if let Some(template) = &self.template {
             let Some(config) = app.templates.as_ref() else {
                 return Err(ApiError::feature_off(
@@ -364,7 +367,7 @@ impl SharedFields<'_> {
                     Feature::Templates.setting(),
                 ));
             };
-            if self.title.is_some() || self.subtitle.is_some() || self.text.is_some() {
+            if has_inline_text {
                 return Err(ApiError::invalid_request(
                     "cannot combine template with title, subtitle or text",
                 ));
@@ -388,18 +391,28 @@ impl SharedFields<'_> {
         } else {
             None
         };
-        if self.image.is_some()
-            || self.actions.is_some()
-            || self.sound.is_some()
-            || self.badge.is_some()
-            || self.silent.is_some()
-        {
-            if self.actions.as_ref().is_some_and(List::is_too_long) {
-                let message = format!("actions can have at most {MAX_ACTIONS} entries");
-                return Err(ApiError::invalid_request(message));
-            }
-            rich::check()?;
+        if self.actions.as_ref().is_some_and(List::is_too_long) {
+            let message = format!("actions can have at most {MAX_ACTIONS} entries");
+            return Err(ApiError::invalid_request(message));
         }
+        let action_inputs: Option<Vec<rich::ActionInput<'_>>> = self.actions.as_ref().map(|list| {
+            list.0
+                .iter()
+                .map(|action| rich::ActionInput {
+                    id: &action.id,
+                    title: &action.title,
+                    link: action.link.as_deref(),
+                })
+                .collect()
+        });
+        let checked_rich = rich::check(rich::RichInput {
+            image: self.image.as_deref(),
+            actions: action_inputs.as_deref(),
+            sound: self.sound.as_deref(),
+            badge: self.badge,
+            silent: is_silent,
+            has_visible_text: has_inline_text || has_template,
+        })?;
         if self.sealed.is_some() {
             sealing::check()?;
         }
@@ -412,7 +425,6 @@ impl SharedFields<'_> {
             return Err(ApiError::invalid_request(message));
         }
         let replace_key = self.replace_key.as_deref();
-        let has_template = rendered_template.is_some();
         let mut content = check_content(
             app,
             what,
@@ -420,12 +432,21 @@ impl SharedFields<'_> {
             self.data,
             self.link,
             is_silent,
-            has_template,
+            rendered_template.is_some(),
         )?;
-        if let Some((translations, fallback_language)) = rendered_template {
+        if !checked_rich.is_empty() || rendered_template.is_some() {
+            let (translations, fallback_language) = match rendered_template {
+                Some((translations, fallback)) => (translations, Some(fallback)),
+                None => (Default::default(), None),
+            };
             content.extras = Some(Box::new(Extras {
+                image: checked_rich.image,
+                actions: checked_rich.actions,
+                sound: checked_rich.sound,
+                badge: checked_rich.badge,
+                is_silent: checked_rich.is_silent,
                 translations,
-                fallback_language: Some(fallback_language),
+                fallback_language,
                 ..Extras::default()
             }));
         }
