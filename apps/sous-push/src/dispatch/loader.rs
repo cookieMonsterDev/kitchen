@@ -33,6 +33,7 @@ use super::{
     tracker::{DELIVERY_BYTES, Note, Tracked},
 };
 use crate::{
+    campaigns::postponed::Postponed,
     decision::{
         DeviceFacts, End, MessageFacts, TargetState, Verdict, decide_device, decide_message,
         decide_user, is_registered,
@@ -824,6 +825,7 @@ impl<R: Records> Dispatcher<R> {
         // The message comes with its first deliveries, and its request is about as large.
         let mut shared_memory = 2 * message.memory();
         let mut decided = Vec::new();
+        let mut postponed = Postponed::default();
         let mut loaded = Ok(());
         for (index, recipient) in message.recipients.iter().enumerate() {
             if is_skipped_position(message, index, recipient) {
@@ -873,9 +875,13 @@ impl<R: Records> Dispatcher<R> {
                     user_row,
                     history.clone(),
                     tracked,
+                    &mut postponed,
                     ready,
                 );
             }
+        }
+        if loaded.is_ok() && !postponed.is_empty() {
+            tracked.store_postponed(postponed.into_batches(&item.message), &mut ready.notes);
         }
         loaded
     }
@@ -929,6 +935,7 @@ impl<R: Records> Dispatcher<R> {
         user_row: Option<&UserRow>,
         history: History,
         tracked: &Arc<Tracked>,
+        postponed: &mut Postponed,
         ready: &mut Ready,
     ) {
         let Decided {
@@ -952,8 +959,10 @@ impl<R: Records> Dispatcher<R> {
             let Verdict::Wait { until, reason } = verdict else {
                 unreachable!("only a wait or an end can be about a whole user");
             };
-            if let Some(campaign) = tracked.message.campaign {
-                crate::campaigns::postponed::postpone(campaign, &recipient.user, until, reason);
+            if tracked.message.campaign.is_some() {
+                postponed.add(recipient.clone(), until, reason);
+                tracked.postpone_one();
+                return;
             }
             return store_user_wait(tracked, recipient, history, until, reason, ready);
         };

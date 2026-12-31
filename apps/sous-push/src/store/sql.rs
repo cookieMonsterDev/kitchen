@@ -216,6 +216,30 @@ pub const STORE_WAITS: Sql = Sql {
         FROM jsonb_array_elements($1::jsonb) t(v)",
 };
 
+/// Inserts delayed campaign batches (one per distinct `until` wake-up time) inside the same
+/// `record` transaction that marks their positions as `done` in the original batch.
+/// `$1`: `[[id_hex, app, due_at, recipients, recipient_count, category, urgency, expires_at,
+/// content, replace_id_hex, options, campaign_id_hex, reason, postponed_at], ...]`
+pub const INSERT_POSTPONED_BATCHES: Sql = Sql {
+    sqlite: "
+        INSERT INTO open_messages (id, app, lane, lease, due_at, recipients, recipient_count,
+            category, urgency, expires_at, content, replace_id, options, campaign_id, story)
+        SELECT unhex(value->>0), value->>1, 2, NULL, value->>2, value->3, value->>4, value->>5,
+            value->>6, value->>7, value->8, unhex(value->>9), nullif(value->10, 'null'),
+            unhex(value->>11),
+            '[[\"waiting\",' || (value->>13) || ',\"' || (value->>12) || '\",'
+                || (value->>2) || ']]'
+        FROM jsonb_each($1)",
+    postgres: "
+        INSERT INTO open_messages (id, app, lane, lease, due_at, recipients, recipient_count,
+            category, urgency, expires_at, content, replace_id, options, campaign_id, story)
+        SELECT decode(v->>0, 'hex'), v->>1, 2::smallint, NULL, (v->>2)::bigint, v->>3,
+            (v->>4)::int, v->>5, (v->>6)::smallint, (v->>7)::bigint, v->>8, decode(v->>9, 'hex'),
+            nullif(v->>10, 'null'), decode(v->>11, 'hex'),
+            '[[\"waiting\",' || (v->>13) || ',\"' || (v->>12) || '\",' || (v->>2) || ']]'
+        FROM jsonb_array_elements($1::jsonb) t(v)",
+};
+
 /// Ends waits. `$1`: `[[message_id, user_id, device_id], ...]`, `$2`: the lease that they must have, or
 /// `NULL`.
 pub const END_WAITS: Sql = Sql {
@@ -680,6 +704,7 @@ pub(super) const PLANS: &[(PlanKind, Sql)] = &[
     (PlanKind::Batch, HISTORY),
     (PlanKind::Batch, RESULTS),
     (PlanKind::Batch, STORE_WAITS),
+    (PlanKind::Batch, INSERT_POSTPONED_BATCHES),
     (PlanKind::Batch, END_WAITS),
     (PlanKind::Batch, COUNT_RESULTS),
     (PlanKind::Batch, ENDS),

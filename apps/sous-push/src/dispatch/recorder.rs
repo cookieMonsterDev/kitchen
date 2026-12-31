@@ -150,6 +150,7 @@ impl<R: Records> Dispatcher<R> {
                     results.waits.push(wait);
                     results.events.extend(event);
                 }
+                What::Postponed(batches) => results.postponed.extend(batches),
                 What::GivenBack(held, reason) => {
                     let others = given_back.entry(reason).or_default();
                     others.messages.extend(held.messages);
@@ -177,15 +178,23 @@ impl<R: Records> Dispatcher<R> {
     }
 
     async fn store_results(&self, mut results: Results, node: NodeId) {
-        if results.finished.is_empty() && results.partial.is_empty() && results.waits.is_empty() {
+        if results.finished.is_empty()
+            && results.partial.is_empty()
+            && results.waits.is_empty()
+            && results.postponed.is_empty()
+        {
             return;
         }
+        let has_postponed = !results.postponed.is_empty();
         results.keeps_events = self.event_sender.has_room();
         let results = Arc::new(results);
         match self.records.record(node, Arc::clone(&results)).await {
             Ok(recorded) => {
                 self.count_finished(&results, &recorded.lost);
                 self.event_sender.send(recorded.events);
+                if has_postponed {
+                    self.wake();
+                }
             }
             Err(error) => self.database_outages.record_failure(&error),
         }

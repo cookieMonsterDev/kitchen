@@ -240,6 +240,9 @@ async fn fill(store: &Store) {
         "INSERT INTO activity_channels (app, name, environment, channel_id, stores, created_at) \
          SELECT CASE WHEN i % 2 = 0 THEN 'shop' ELSE 'blog' END, 'chan-' || i, 0, \
          'Y2hhbi0' || i, i % 2, i FROM n",
+        "INSERT INTO users (app, user_id, preferences) \
+         SELECT CASE WHEN i % 2 = 0 THEN 'shop' ELSE 'blog' END, 'u' || i, \
+         '{\"news\":[0,1798500000000]}' FROM n",
     ] {
         insert(store, 10_000, rows).await;
     }

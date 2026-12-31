@@ -269,12 +269,46 @@ fn a_preview_says_what_sending_does() {
         let is_small = preview.counts.send as usize <= world.setup.streams;
         let assumptions = &preview.assumptions;
         let is_uncertain = assumptions.contains(&Assumption::TargetStateOfThisNode);
+        let mut expected_deliveries = 0_usize;
         for expected in &preview.devices {
             let user = &expected.user;
             let mut recipients = sent[0].recipients.iter();
             let asked = recipients.find(|recipient| recipient.user == *user);
             let device = expected.device.clone();
             let device = device.or_else(|| asked.unwrap().device.clone());
+            // A whole-user wait (such as quiet hours) has `device == None` in the preview, and
+            // fans out to every registered device of the user once it wakes up.
+            if device.is_none()
+                && let Verdict::Wait { until, reason } = expected.verdict
+            {
+                let tables = world.records.tables();
+                let user_deliveries: Vec<_> = tables
+                    .deliveries
+                    .iter()
+                    .filter(|((id, u, _), _)| *id == sent[0].id && u == user)
+                    .map(|(_, ended)| ended.clone())
+                    .collect();
+                assert!(
+                    !user_deliveries.is_empty(),
+                    "whole-user wait produced deliveries"
+                );
+                expected_deliveries += user_deliveries.len();
+                for ended in &user_deliveries {
+                    let first = ended
+                        .story
+                        .entries()
+                        .first()
+                        .filter(|entry| entry.at == now && entry.step == Step::Waiting)
+                        .expect("whole-user wait entry in story")
+                        .clone();
+                    assert_eq!(
+                        first.with_answer(None),
+                        Entry::waiting(now, reason, Some(until))
+                    );
+                }
+                continue;
+            }
+            expected_deliveries += 1;
             let ended = world.ended(sent[0].id, user, &device.unwrap_or_default());
             let address = format!("{user}-{}", ended.device);
             let is_it = |request: &&network::Request| {
@@ -327,7 +361,7 @@ fn a_preview_says_what_sending_does() {
         let tables = world.records.tables();
         let ended = tables.deliveries.keys();
         let count = ended.filter(|(id, ..)| *id == sent[0].id).count();
-        assert_eq!(count, preview.devices.len());
+        assert_eq!(count, expected_deliveries);
     });
 }
 

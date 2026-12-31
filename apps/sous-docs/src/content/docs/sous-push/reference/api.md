@@ -877,7 +877,18 @@ Reading topics can take long, and ends after 20 seconds. The answer is then `503
 
 ## Preferences
 
-Read and update user category preferences and quiet hours from the backend (`GET`/`PATCH /v1/apps/{app}/users/{user}/preferences`) or from the app with the `preferences` scope (`GET`/`PATCH /v1/client/preferences`).
+Always available for every app. See [Preferences](../../guides/preferences/).
+
+| Method and path | Auth / permission | Body / answer |
+| --- | --- | --- |
+| `GET /v1/apps/{app}/users/{user}/preferences` | `users:read` | `200 { "categories": { "<key>": { "name", "is_on", "is_required" } } }` |
+| `PATCH /v1/apps/{app}/users/{user}/preferences` | `users:write` | `{ "<key>": true \| false, ... }`. Merges updates and answers `200 { "categories": ... }` |
+| `GET /v1/client/preferences` | client token (`preferences`) | `200 { "categories": ... }` for the token's user |
+| `PATCH /v1/client/preferences` | client token (`preferences`) | `{ "<key>": true \| false, ... }` for the token's user. Answers `200 { "categories": ... }` |
+
+- At most 100 categories per `PATCH` request; category names must be 1 to 64 bytes without U+0000 and must not be duplicated.
+- When `apps.<app>.categories` is configured, unknown categories answer `422 unknown_category`.
+- Turning off a category marked `required = true` answers `422 invalid_request`.
 
 ## Templates
 

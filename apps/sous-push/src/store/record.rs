@@ -23,7 +23,7 @@ use super::{
     sql,
 };
 use crate::{
-    campaigns::compact_positions,
+    campaigns::{compact_positions, postponed::PostponedBatch},
     locks::lock,
     message::{Counts, Ended, Message, Positions, end_of},
     model::{
@@ -42,6 +42,9 @@ pub struct Results {
     pub finished: Vec<Finished>,
     pub partial: Vec<Partial>,
     pub waits: Vec<NewWait>,
+    /// Delayed campaign batches grouped by wake-up time (inserted into `open_messages` in the
+    /// same transaction that marks their positions as `done` in the original batch).
+    pub postponed: Vec<PostponedBatch>,
     /// Those that the dispatcher knows of, such as `message.delayed`.
     pub events: Vec<Event>,
     /// Whether this node sends the events at once. Otherwise they are stored without a lease.
@@ -236,7 +239,8 @@ impl Results {
         let finished = self.finished.iter().map(|finished| &finished.message);
         let partial = self.partial.iter().map(|partial| &partial.message);
         let waits = self.waits.iter().map(|wait| &wait.message);
-        let messages = finished.chain(partial).chain(waits);
+        let postponed = self.postponed.iter().map(|batch| &batch.source);
+        let messages = finished.chain(partial).chain(waits).chain(postponed);
         messages.map(|message| message.id).collect()
     }
 
@@ -259,10 +263,12 @@ impl Results {
             let finished = self.finished.iter().filter(|it| has(&it.message));
             let partial = self.partial.iter().filter(|it| has(&it.message));
             let waits = self.waits.iter().filter(|it| has(&it.message));
+            let postponed = self.postponed.iter().filter(|it| has(&it.source));
             parts.push(Self {
                 finished: finished.cloned().collect(),
                 partial: partial.cloned().collect(),
                 waits: waits.cloned().collect(),
+                postponed: postponed.cloned().collect(),
                 events: Vec::new(),
                 ..*self
             });
@@ -341,6 +347,8 @@ struct Changes {
     messages: BTreeMap<MessageId, Change>,
     ended_waits: Rows,
     new_waits: Rows,
+    /// Postponed campaign batches to insert into `open_messages`.
+    postponed: Rows,
     /// Aggregated counts for campaign batches (no rows in `deliveries` or `messages`).
     campaign_counts: BTreeMap<(CampaignId, Status, Option<Reason>), u64>,
     /// Campaigns whose `Finished` batch is closed by `closed`.
@@ -365,6 +373,7 @@ impl Changes {
         let mut messages: BTreeMap<MessageId, Change> = BTreeMap::new();
         let mut ended_waits = BTreeSet::new();
         let mut new_waits = Rows::default();
+        let mut postponed_rows = Rows::default();
         let mut campaign_counts: BTreeMap<(CampaignId, Status, Option<Reason>), u64> =
             BTreeMap::new();
         let mut closed_campaigns = BTreeSet::new();
@@ -501,6 +510,57 @@ impl Changes {
                 ));
             }
         }
+        let postponed_at = now();
+        let first_postponed = (!results.postponed.is_empty()).then(MessageId::new);
+        let mut postponed_seq = 0_u32;
+        for batch in results.postponed.iter().filter(|it| is_held(&it.source)) {
+            let Some(campaign) = batch.source.campaign else {
+                continue;
+            };
+            let id = batch.source.id;
+            let positions = pos_maps
+                .entry(id)
+                .or_insert_with(|| recipient_positions(&batch.source));
+            let mut kept = Vec::with_capacity(batch.recipients.len());
+            for recipient in &batch.recipients {
+                let device = recipient.device.as_deref().unwrap_or_default();
+                let pos = positions.get(&(&*recipient.user, device)).copied();
+                if pos.is_some_and(|pos| batch.source.done.contains(pos)) {
+                    continue;
+                }
+                if is_new(id, &recipient.user, device) {
+                    if let Some(pos) = pos {
+                        done_positions.entry(id).or_default().push(pos);
+                        campaign_probe.get_or_insert(CampaignProbe::DonePosition(id, pos));
+                    }
+                    kept.push(recipient);
+                }
+            }
+            if kept.is_empty() {
+                continue;
+            }
+            messages.entry(id).or_default().is_held = true;
+            let new_id = first_postponed
+                .expect("non-empty postponed list")
+                .nth(postponed_seq);
+            postponed_seq += 1;
+            postponed_rows.push(&(
+                new_id.hex(),
+                &batch.source.app,
+                batch.due_at,
+                &kept,
+                kept.len(),
+                &batch.source.category,
+                batch.source.urgency.number(),
+                batch.source.expires_at,
+                &batch.source.content,
+                batch.source.replace_id.map(|rid| Hex::of(&rid.0)),
+                batch.source.options.as_deref(),
+                campaign.id.hex(),
+                batch.reason.code(),
+                postponed_at,
+            ));
+        }
         for (id, positions) in done_positions {
             let compact = compact_positions(positions);
             if !compact.is_empty() {
@@ -523,6 +583,7 @@ impl Changes {
             messages,
             ended_waits: Rows::of_waits(&ended_waits),
             new_waits,
+            postponed: postponed_rows,
             campaign_counts,
             closed_campaigns,
             campaign_probe,
@@ -629,9 +690,11 @@ impl Recording {
             .waits
             .iter()
             .map(|it| (&it.message, !it.was_waiting));
+        let postponed = results.postponed.iter().map(|it| (&it.source, true));
         let mut lost: BTreeSet<_> = finished
             .chain(partial)
             .chain(waits)
+            .chain(postponed)
             .filter(|(message, needs_lease)| match open.get(&message.id) {
                 Some(is_held) => *needs_lease && !is_held,
                 None => true,
@@ -777,6 +840,12 @@ impl Recording {
             &changes.new_waits,
         )
         .await?;
+        finish::insert(
+            connection,
+            sql::INSERT_POSTPONED_BATCHES.text(engine),
+            &changes.postponed,
+        )
+        .await?;
         finish::insert(connection, sql::RESULTS.text(engine), &changes.results).await?;
         upsert_campaign_counts(connection, engine, &changes.campaign_counts).await?;
 
@@ -814,7 +883,10 @@ impl Recording {
         Ok((
             recorded,
             closed_campaigns,
-            changes.results.count() + changes.new_waits.count() + changes.campaign_counts.len(),
+            changes.results.count()
+                + changes.new_waits.count()
+                + changes.postponed.count()
+                + changes.campaign_counts.len(),
         ))
     }
 }

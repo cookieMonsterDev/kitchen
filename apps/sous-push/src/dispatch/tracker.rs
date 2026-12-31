@@ -11,6 +11,7 @@ use super::{
     recorder::Inbox,
 };
 use crate::{
+    campaigns::postponed::PostponedBatch,
     locks,
     message::{Ended, Message},
     model::{NodeId, now},
@@ -39,6 +40,8 @@ pub enum What {
     Finished(Finished),
     Partial(Partial),
     Wait(NewWait, Option<Event>),
+    /// Campaign recipients postponed to delayed `open_messages` batches grouped by wake-up time.
+    Postponed(Vec<PostponedBatch>),
     /// The provider says that the address of a delivery does not exist any more.
     Gone(Box<Gone>),
     /// APNs reported a dead Live Activity token (`410`). Deletes only the `activities` row.
@@ -74,6 +77,7 @@ impl Note {
         match &self.what {
             What::Finished(finished) => finished.deliveries.len() + 1,
             What::Partial(partial) => partial.deliveries.len() + 1,
+            What::Postponed(batches) => batches.len().max(1),
             What::Wait(..)
             | What::Gone(_)
             | What::GoneActivity(_)
@@ -191,6 +195,26 @@ impl Tracked {
         let wait = self.note(What::Wait(wait, event), portion);
         self.inbox.add(&mut vec![wait]);
         self.conclude_if_over(&mut progress, notes);
+    }
+
+    /// Accounts for one campaign recipient that has been collected into a postponed batch during
+    /// loading. The memory portion stays held until [`Self::store_postponed`] flushes all batches.
+    pub fn postpone_one(&self) {
+        self.lock().open -= 1;
+    }
+
+    /// Flushes grouped postponed campaign batches into `notes` (before `loaded` concludes the
+    /// batch), marking the original batch partial so its lease is only released after the
+    /// postponed rows are inserted.
+    pub fn store_postponed(&self, batches: Vec<PostponedBatch>, notes: &mut Vec<Note>) {
+        if batches.is_empty() {
+            return;
+        }
+        let recipients: usize = batches.iter().map(|batch| batch.recipients.len()).sum();
+        let mut progress = self.lock();
+        progress.is_partial = true;
+        let portion = split(&mut progress, recipients);
+        notes.push(self.note(What::Postponed(batches), portion));
     }
 
     /// A delivery is not sent by this node, because it stops.
@@ -405,6 +429,7 @@ mod tests {
                 partial.gives_up_lease
             ),
             What::Wait(..) => "wait".into(),
+            What::Postponed(batches) => format!("postponed {}", batches.len()),
             What::Gone(_) => "gone".into(),
             What::GoneActivity(_) => "gone_activity".into(),
             What::GivenBack(held, reason) => {

@@ -135,15 +135,18 @@ impl AppRules {
                     .and_then(|name| self.categories.get(name))
                     .is_some_and(|config| config.is_required);
                 !is_required
+                    && quiet.from != quiet.to
                     && quiet
                         .categories
                         .as_ref()
                         .is_none_or(|listed| category.is_some_and(|name| listed.contains(name)))
             });
 
-        let category_can_be_off = category
-            .and_then(|name| self.categories.get(name))
-            .is_some_and(|config| !config.is_required);
+        let category_can_be_off = category.is_some_and(|name| {
+            self.categories
+                .get(name)
+                .map_or(self.categories.is_empty(), |config| !config.is_required)
+        });
 
         let limit_applies = !is_urgent
             && self.limits.iter().any(|limit| {
@@ -183,7 +186,14 @@ impl AppRules {
                 ..UserFacts::plain(devices, asked_device)
             };
         }
-        let zone = user_zone(devices, &self.time_zone);
+        let zone = if message.campaign.is_some()
+            && let Some(device_id) = asked_device
+            && let Some(device) = devices.iter().find(|device| &*device.id == device_id)
+        {
+            device_zone(device, &self.time_zone)
+        } else {
+            user_zone(devices, &self.time_zone)
+        };
         UserFacts {
             devices,
             asked_device,
@@ -320,5 +330,44 @@ mod tests {
         assert!(needs.users);
         assert!(!needs.counters);
         assert!(!needs.activities);
+    }
+
+    #[test]
+    fn preferences_needs_users_only_for_toggleable_categories() {
+        let app_rules = AppRules {
+            categories: BTreeMap::from([
+                (
+                    "news".into(),
+                    CategoryConfig {
+                        name: Some("News".into()),
+                        is_required: false,
+                        default_on: true,
+                    },
+                ),
+                (
+                    "security".into(),
+                    CategoryConfig {
+                        name: Some("Security".into()),
+                        is_required: true,
+                        default_on: true,
+                    },
+                ),
+            ]),
+            ..AppRules::default()
+        };
+
+        // Plain message (no category) must NOT query `users`.
+        let plain = message([user("ann")]);
+        assert!(!app_rules.needs(&plain).users);
+
+        // Required category must NOT query `users`.
+        let mut required = message([user("ann")]);
+        required.category = Some("security".into());
+        assert!(!app_rules.needs(&required).users);
+
+        // Toggleable category sets `needs.users = true`.
+        let mut toggleable = message([user("ann")]);
+        toggleable.category = Some("news".into());
+        assert!(app_rules.needs(&toggleable).users);
     }
 }

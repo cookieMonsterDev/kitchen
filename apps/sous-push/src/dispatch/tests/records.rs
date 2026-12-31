@@ -600,7 +600,8 @@ impl Records for FakeRecords {
             let deliveries = |partial: &Partial| partial.deliveries.len().max(1);
             let ends = results.finished.iter().map(|ended| ended.deliveries.len());
             let parts = results.partial.iter().map(deliveries);
-            let rows = ends.chain(parts).sum::<usize>() + results.waits.len();
+            let rows =
+                ends.chain(parts).sum::<usize>() + results.waits.len() + results.postponed.len();
             assert!((1..=2_000).contains(&rows), "{rows} rows");
             for finished in &results.finished {
                 let id = finished.message.id;
@@ -639,6 +640,28 @@ impl Records for FakeRecords {
                 } else {
                     recorded.lost.push(id);
                 }
+            }
+            for batch in &results.postponed {
+                let id = batch.source.id;
+                if !tables.holds(id, node) {
+                    recorded.lost.push(id);
+                    continue;
+                }
+                let mut msg = tables.read(id, Some(batch.recipients.clone()));
+                msg.id = MessageId::new();
+                msg.done = Default::default();
+                msg.is_partial = false;
+                let mut story = Story::default();
+                story.push(Entry::waiting(now, batch.reason, Some(batch.due_at)));
+                tables.open.insert(
+                    msg.id,
+                    OpenMessage {
+                        message: Arc::new(msg),
+                        lease: None,
+                        due_at: Some(batch.due_at),
+                        story,
+                    },
+                );
             }
             for partial in &results.partial {
                 let id = partial.message.id;
