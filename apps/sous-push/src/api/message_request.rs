@@ -16,7 +16,7 @@ use super::{
 use crate::{
     campaigns::moments,
     config::{App, Feature},
-    message::{Content, Extras, MAX_LIFE, Message, Positions, Recipient},
+    message::{Content, Extras, MAX_LIFE, Message, Options, Positions, Recipient},
     model::{MessageId, Millis, ReplaceId, Urgency, millis},
     providers::Providers,
     rich, rules, sealing,
@@ -242,9 +242,7 @@ impl MessageRequest<'_> {
             );
             return Err(ApiError::invalid_request(message));
         }
-        if self.only_when_needed.is_some() || self.fallback_after.is_some() {
-            rules::needed::check()?;
-        }
+        let is_only_when_needed = self.only_when_needed.unwrap_or(false);
         let shared = SharedFields {
             title: self.title,
             subtitle: self.subtitle,
@@ -266,6 +264,8 @@ impl MessageRequest<'_> {
             sealed: self.sealed,
         };
         let checked = shared.check(app, "message", id.created_at(), context.templates)?;
+        let has_fallback = self.fallback_after.is_some();
+        rules::needed::check(app, is_only_when_needed, has_fallback, checked.lifetime)?;
         let expires_at = if let Some(send_at) = checked.schedule.send_at {
             send_at.saturating_add(checked.lifetime)
         } else if let Some(local) = checked.schedule.send_at_local.as_deref() {
@@ -285,17 +285,13 @@ impl MessageRequest<'_> {
             .as_deref()
             .map(|name| ReplaceId::of_group(&app.name, name))
             .or(checked.replace_id);
-        let options = match (checked.schedule.options(), group) {
-            (Some(mut options), group) => {
-                options.group = group;
-                Some(Box::new(options))
-            }
-            (None, Some(group)) => Some(Box::new(crate::message::Options {
-                group: Some(group),
-                ..crate::message::Options::default()
-            })),
-            (None, None) => None,
+        let options = Options {
+            group,
+            only_when_needed: is_only_when_needed,
+            fallback_after: self.fallback_after,
+            ..checked.schedule.options().unwrap_or_default()
         };
+        let has_options = options != Options::default();
         let message = Message {
             id,
             app: app.name.clone(),
@@ -310,7 +306,7 @@ impl MessageRequest<'_> {
             story: Story::default(),
             traceparent: context.trace.as_deref().map(Into::into),
             campaign: None,
-            options,
+            options: has_options.then(|| Box::new(options)),
             done: Positions::default(),
         };
         let size = context.providers.check_size(&message);
@@ -1072,5 +1068,40 @@ mod tests {
             .status(),
             422
         );
+    }
+
+    #[test]
+    fn a_message_can_wait_for_its_user_and_name_another_way() {
+        let mut app = App::for_tests(APP);
+        for (fields, setting) in [
+            (json!({ "only_when_needed": true }), "only_when_needed"),
+            (json!({ "fallback_after": 300 }), "fallback"),
+        ] {
+            let off = refuse(&app, fields);
+            assert_eq!((off.status(), off.code()), (409, "feature_off"));
+            assert!(off.message().contains(&format!("apps.shop.{setting}`")));
+        }
+        // Nothing is asked for.
+        let plain = read_for(&app, json!({ "only_when_needed": false })).unwrap();
+        assert_eq!(plain.options, None);
+
+        app.only_when_needed = Some(crate::config::OnlyWhenNeededConfig {
+            wait: Duration::from_secs(10),
+            online_for: Duration::from_secs(120),
+            realtime_secrets: None,
+        });
+        app.fallback = Some(crate::config::FallbackConfig {});
+        let fields = json!({ "only_when_needed": true, "fallback_after": 300, "expires_in": 11 });
+        let options = read_for(&app, fields).unwrap().options.unwrap();
+        assert!(options.only_when_needed);
+        assert_eq!(options.fallback_after, Some(300));
+        for wrong in [
+            json!({ "fallback_after": 59 }),
+            json!({ "fallback_after": 86_401 }),
+            // It would expire before the end of the wait.
+            json!({ "only_when_needed": true, "expires_in": 10 }),
+        ] {
+            assert_eq!(refuse(&app, wrong).status(), 422);
+        }
     }
 }

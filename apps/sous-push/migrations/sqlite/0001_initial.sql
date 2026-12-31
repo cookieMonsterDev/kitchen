@@ -295,8 +295,12 @@ CREATE TABLE users (
     status_at           INTEGER,
     online_until        INTEGER,
     clears              TEXT,
+    -- When all but the preferences means nothing any more.
+    old_at              INTEGER,
     PRIMARY KEY (app, user_id)
 ) STRICT, WITHOUT ROWID;
+
+CREATE INDEX users_old ON users (old_at) WHERE old_at IS NOT NULL;
 
 -- Frequency limit and grouping windows.
 CREATE TABLE user_counters (

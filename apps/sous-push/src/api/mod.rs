@@ -126,7 +126,7 @@ pub fn router(config: ApiConfig) -> Router {
         // Covers only the routes above: probes and custom-signed/tokenless routes sit outside it.
         .route_layer(from_fn_with_state(Arc::clone(&api), admit))
         .merge(client_routes().route_layer(from_fn_with_state(Arc::clone(&api), admit_client)))
-        .merge(public_routes())
+        .merge(public_routes(&api))
         .merge(preflight_routes());
     let health = Router::new()
         .route("/health/live", get(health::live))
@@ -186,10 +186,10 @@ fn client_routes() -> Router<Arc<Api>> {
 
 /// Endpoints authenticated by tracking tokens or external provider signatures, mounted outside API
 /// key and client-token middleware.
-fn public_routes() -> Router<Arc<Api>> {
+fn public_routes(api: &Arc<Api>) -> Router<Arc<Api>> {
     Router::new()
         .merge(track::public_routes())
-        .merge(status::public_routes())
+        .merge(status::public_routes(Arc::clone(api)))
         .merge(receipts::public_routes())
 }
 

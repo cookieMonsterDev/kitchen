@@ -8,13 +8,13 @@ use std::{
 
 use sqlx::{AnyConnection, Row, any::AnyRow};
 
-use super::{engine::Engine, row, rows::Rows, sql};
+use super::{engine::Engine, fallback, row, rows::Rows, sql};
 use crate::{
-    message::{Counts, Ended, end_of},
+    message::{Counts, Ended, Options, end_of},
     model::{CampaignId, Hex, Lane, MessageId, Millis, NodeId, ReplaceId, Status, Urgency},
     reason::{Reason, StoredReason},
     story::Story,
-    webhooks::{Event, EventBuilder, MessageEnded},
+    webhooks::{Event, EventBuilder, EventKind, MessageEnded},
 };
 
 /// How the row of an open message changes.
@@ -53,6 +53,7 @@ pub struct Complete {
     unlisted: Option<(Status, Reason)>,
     story: Story,
     traceparent: Option<Box<str>>,
+    has_fallback: bool,
 }
 
 /// What completes in a transaction.
@@ -224,6 +225,11 @@ pub async fn count(
             unlisted: changes.get(&id).and_then(|change| change.unlisted),
             story: row::story(message, 10, id),
             traceparent: row::optional_text(message, 11)?,
+            // Without it, the event only comes later.
+            has_fallback: row::optional_json::<Options>(message, 13)
+                .ok()
+                .flatten()
+                .is_some_and(|options| options.fallback_after.is_some()),
         });
     }
     Ok(Counted {
@@ -245,7 +251,7 @@ pub(super) fn read_campaign_id(
 }
 
 /// Reads a status, and the reason in the next column. `None` when only a newer version knows the status.
-fn read_end(row: &AnyRow, column: usize) -> Option<(Status, Option<Reason>)> {
+pub fn read_end(row: &AnyRow, column: usize) -> Option<(Status, Option<Reason>)> {
     let status = row::number(row, column).ok()?;
     let reason = match row::reason(row, column + 1) {
         Ok(Some(StoredReason::Known(reason))) => Some(reason),
@@ -302,6 +308,12 @@ pub async fn complete(
             let ends = ends.entry(row::message_id(end, 0)?).or_default();
             ends.extend(read_end(end, 1));
         }
+        let with_fallback = direct_msgs.iter().filter(|message| {
+            message.has_fallback && builder.wants(&message.app, EventKind::MessageFallback)
+        });
+        let with_fallback = with_fallback.map(|message| (message.id, &*message.app));
+        let with_fallback = with_fallback.collect();
+        fallback::hurry(connection, engine, builder, &with_fallback, now).await?;
         for message in direct_msgs {
             let mut ends = ends.remove(&message.id).unwrap_or_default();
             ends.extend(

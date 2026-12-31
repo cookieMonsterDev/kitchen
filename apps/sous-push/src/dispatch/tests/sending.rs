@@ -1742,3 +1742,77 @@ async fn grouping_combines_messages_replaces_earlier_waits_and_renders_multiling
     assert_eq!(grouped_body["grouped"], 3);
     assert_eq!(grouped_body["language"], "de");
 }
+
+#[tokio::test(start_paused = true)]
+async fn only_when_needed_waits_and_skips_a_user_who_is_online_at_its_end() {
+    use crate::{
+        config::OnlyWhenNeededConfig, decision::Verdict, message::Options, rules::AppRules,
+        store::UserRow,
+    };
+
+    let app_rules = AppRules {
+        only_when_needed: Some(OnlyWhenNeededConfig {
+            wait: SECOND * 10,
+            online_for: SECOND * 120,
+            realtime_secrets: None,
+        }),
+        ..AppRules::default()
+    };
+    let world = World::new(Setup {
+        rules: Rules::default().with_app(APP, app_rules),
+        ..Setup::default()
+    });
+    world.register([
+        device("ann", "phone", apns("a1")),
+        device("bob", "phone", apns("b1")),
+        device("cat", "phone", apns("c1")),
+    ]);
+    let online = |user: &str, holds_until| {
+        let row = UserRow {
+            app: APP.into(),
+            user: user.into(),
+            preferences: BTreeMap::new(),
+            online: Some(true),
+            status_at: Some(0),
+            online_until: Some(holds_until),
+            clears: Vec::new(),
+        };
+        let name = (APP.into(), user.into());
+        world.records.tables().users.insert(name, row);
+    };
+    let mut asked = message(["ann", "bob", "cat"].map(user));
+    asked.options = Some(Box::new(Options {
+        only_when_needed: true,
+        ..Options::default()
+    }));
+    let now = Time::now().millis;
+    // What was said about the last one is too old when the wait ends.
+    online("cat", now + 5_000);
+
+    let asked = now_accepted(asked);
+    let preview = world.dispatcher.preview(&asked, 10).await.unwrap();
+    let until = asked.id.created_at() + 10_000;
+    for device in &preview.devices {
+        let reason = Reason::WaitingForUser;
+        assert_eq!(device.verdict, Verdict::Wait { until, reason });
+    }
+    let sent = world.send_accepted([asked].into_iter());
+    sleep(SECOND * 5).await;
+    assert!(world.network.requests().is_empty());
+    assert_eq!(world.records.tables().waiting.len(), 3);
+    // Comes while the message waits.
+    online("ann", now + 60_000);
+    let preview = world.dispatcher.preview(&sent[0], 10).await.unwrap();
+    assert_eq!(preview.counts.wait, 3);
+
+    world.finish().await;
+    let ann = world.ended(sent[0].id, "ann", "");
+    let end = (ann.status, ann.reason);
+    assert_eq!(end, (Status::Skipped, Some(Reason::UserOnline)));
+    assert!(ann.finished_at >= until);
+    for user in ["bob", "cat"] {
+        let ended = world.ended(sent[0].id, user, "phone");
+        assert_eq!(ended.status, Status::Accepted);
+    }
+    assert_eq!(world.network.requests().len(), 2);
+}

@@ -30,7 +30,7 @@ use super::{
     Queue, Store, StoreError,
     engine::Engine,
     events::insert_events,
-    row,
+    fallback, row,
     rows::{MAX_ROWS, Rows},
     sql::Sql,
     writer::{Write, Writer, crashed},
@@ -40,7 +40,7 @@ use crate::{
     model::{AppName, CampaignId, MessageId, Millis, now},
     telemetry::CommitKind,
     tracking::{Target, TrackingEventKind, device_hash},
-    webhooks::{Event, EventBuilder, OpenedEvent, batches},
+    webhooks::{Event, EventBuilder, EventKind, OpenedEvent, batches},
 };
 
 /// Maximum queued tracking events waiting for a writer turn before returning `503`.
@@ -195,8 +195,6 @@ pub(super) const PLANS: &[(super::sql::PlanKind, Sql)] = &[
 /// What one committed tracking batch needs after the transaction finishes.
 #[derive(Default)]
 struct BatchOutcome {
-    /// Newly opened `(message_id, user_id)` pairs to notify `fallback::answered`.
-    opened_users: Vec<(MessageId, Box<str>)>,
     /// Unmatched reports whose message is still in `open_messages`.
     early_reports: Vec<TrackingReport>,
     /// Number of SQL statements executed in the transaction (used by tests).
@@ -219,9 +217,6 @@ struct TrackingWaiting {
     has_group: bool,
 }
 
-/// Newly opened `(message_id, user_id)` pairs returned by a committed tracking batch.
-type OpenedUsers = Vec<(MessageId, Box<str>)>;
-
 /// `(campaign_id, part, batch)` key for `campaign_tracking`.
 type CampaignBatchKey = (CampaignId, u16, u32);
 
@@ -230,7 +225,7 @@ type CampaignBitsets = (Option<Vec<u8>>, Option<Vec<u8>>);
 
 struct TrackCall {
     reports: Vec<TrackingReport>,
-    reply: oneshot::Sender<Result<OpenedUsers, StoreError>>,
+    reply: oneshot::Sender<Result<(), StoreError>>,
 }
 
 impl TrackingBatcher {
@@ -354,16 +349,9 @@ impl Write for TrackGroup {
         if result.is_ok() && !outcome.early_reports.is_empty() {
             self.pending.insert_early(outcome.early_reports);
         }
-        let mut opened = outcome.opened_users;
         for call in calls {
-            let reply = match &result {
-                Ok(()) => Ok(std::mem::take(&mut opened)),
-                Err(error) => Err(error.clone()),
-            };
-            if let Err(Ok(returned)) = call.reply.send(reply) {
-                // Caller disconnected; hand `opened` to the next live caller in this batch.
-                opened = returned;
-            }
+            // Nobody may be waiting any more.
+            let _ = call.reply.send(result.clone());
         }
     }
 }
@@ -630,7 +618,9 @@ async fn apply_batch(
                 }) {
                     emitted.push(event);
                 }
-                opened_users.insert((id, user_id));
+                if events.wants(&agg.app, EventKind::MessageFallback) {
+                    opened_users.insert((id, user_id));
+                }
             }
         }
 
@@ -649,7 +639,11 @@ async fn apply_batch(
             outcome.statements += 1;
         }
 
-        outcome.opened_users = opened_users.into_iter().collect();
+        if !opened_users.is_empty() {
+            let users = opened_users.iter().map(|(id, user)| (*id, &**user));
+            fallback::forget(connection, engine, users).await?;
+            outcome.statements += 1;
+        }
 
         // Check if any unmatched reports belong to messages still in `open_messages`.
         let unmatched_ids: BTreeSet<MessageId> = message_map
@@ -846,7 +840,6 @@ impl Store {
         }
 
         let mut remaining = reports;
-        let mut all_opened = Vec::new();
         while !remaining.is_empty() {
             let split_at = remaining.len().min(MAX_ROWS);
             let rest = remaining.split_off(split_at);
@@ -860,12 +853,7 @@ impl Store {
                     reply,
                 },
             )?;
-            let opened = result.await.map_err(|_| crashed())??;
-            all_opened.extend(opened);
-        }
-
-        for (message_id, user_id) in all_opened {
-            let _ = super::fallback::answered(self, message_id, &user_id).await;
+            result.await.map_err(|_| crashed())??;
         }
 
         Ok(())

@@ -3,6 +3,7 @@
 
 mod accept;
 mod campaigns;
+mod fallback;
 mod load;
 mod nodes;
 mod plans;

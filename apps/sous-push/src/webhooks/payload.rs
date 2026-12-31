@@ -261,10 +261,20 @@ impl EventBuilder {
             .collect();
         let of_apps = apps.iter().filter_map(|(name, app)| {
             let webhook = webhooks.get(app.webhook.as_ref()?)?;
-            let filter = webhook.events.clone();
+            let mut filter = webhook.events.clone();
+            if app.fallback.is_none() {
+                filter.0.remove(&EventKind::MessageFallback);
+            }
             Some((name.clone(), (Arc::clone(&webhook.name), filter)))
         });
         Self(Arc::new(of_apps.collect()))
+    }
+
+    /// Whether some webhook gets such events of this app.
+    pub fn wants(&self, app: &str, kind: EventKind) -> bool {
+        self.0
+            .get(app)
+            .is_some_and(|(_, filter)| filter.wants(kind))
     }
 
     pub fn message_ended(&self, ended: &MessageEnded<'_>) -> Option<Event> {

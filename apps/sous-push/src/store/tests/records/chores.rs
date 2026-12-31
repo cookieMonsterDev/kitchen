@@ -204,3 +204,23 @@ async fn event_batches_go_when_nobody_wants_them_any_more() {
     let left: Vec<i64> = rows.iter().map(|row| row.get(0)).collect();
     assert_eq!(left, expected);
 }
+
+#[tokio::test]
+async fn users_keep_only_their_preferences() {
+    let mut setup = Setup::new().await;
+    let users = "INSERT INTO users (app, user_id, preferences, online, status_at, online_until, clears, \
+                 old_at) SELECT 'shop', 'u' || i, CASE WHEN i % 2 = 0 THEN '{}' END, 1, 1, 1, '[]', $2 \
+                 FROM n";
+    setup.insert_many(500, now() - HOUR, users).await;
+    let new = "INSERT INTO users (app, user_id, online, status_at, online_until, old_at) \
+               SELECT 'blog', 'u' || i, 1, 1, 1, $2 FROM n";
+    setup.insert_many(3, now() + HOUR, new).await;
+    // Rows of the same time go together: 250 are deleted, and 250 are changed.
+    assert_eq!(setup.prune(now() - 30 * DAY).await, [500]);
+    let count = "SELECT count(*) FROM users";
+    assert_eq!(setup.number(count).await, 253);
+    let left = "SELECT count(*) FROM users WHERE app = 'shop' AND preferences IS NOT NULL \
+                AND online IS NULL AND status_at IS NULL AND online_until IS NULL \
+                AND clears IS NULL AND old_at IS NULL";
+    assert_eq!(setup.number(left).await, 250);
+}

@@ -242,6 +242,22 @@ pub async fn admit(
     run(request, next).await
 }
 
+/// Runs a request whose handler checks a signature of its body. Until then, anybody can have sent it, so it
+/// shares the slots of the apps.
+pub async fn admit_signed(
+    State(api): State<Arc<Api>>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let entered = api.admission.enter(&mut request)?;
+    let slot = api.admission.client_slots.take(1, entered.is_small);
+    let _client_slot = slot.ok_or_else(|| {
+        let message = "there are too many open requests without an API key";
+        ApiError::rate_limited(message, OPEN_REQUESTS_RETRY_AFTER)
+    })?;
+    run(request, next).await
+}
+
 /// Runs a request of an app, whose token names the app and the user. The handler gets the
 /// [`Client`](super::client_tokens::Client) as an `Extension`.
 pub async fn admit_client(State(api): State<Arc<Api>>, request: Request, next: Next) -> Response {

@@ -1,8 +1,10 @@
-//! Per-user preferences, online status and pending clears persistence (S2, Phases 3D, 4B).
+//! What is stored about users: their preferences, whether they are online, and what they have read.
 
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Duration,
 };
 
 use serde::Deserialize;
@@ -10,7 +12,7 @@ use sqlx::Row;
 use tracing::error;
 
 use super::{Queue, Store, StoreError, row, rows::Rows, sql::Sql};
-use crate::model::{AppName, Lane, Millis, ReplaceId};
+use crate::model::{AppName, Lane, Millis, ReplaceId, millis};
 
 /// Stored per-user facts from the `users` table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,12 +63,60 @@ pub(super) const UPSERT_USER_PREFS: Sql = Sql::same(
         ON CONFLICT (app, user_id) DO UPDATE SET preferences = excluded.preferences",
 );
 
+/// No status counts longer than this. An event that comes later than this means nothing any more, so then
+/// the time of the last status can be forgotten too.
+pub const STATUS_LIFE: Duration = Duration::from_hours(24);
+
+/// `$1`: `[[app, user_id, online, status_at, online_until, old_at], ...]` with each user once. A status
+/// that is not newer than the stored one changes nothing.
+macro_rules! report_status {
+    ($greatest:literal, $select:literal) => {
+        concat!(
+            "
+        INSERT INTO users (app, user_id, online, status_at, online_until, old_at)",
+            $select,
+            "
+        ON CONFLICT (app, user_id) DO UPDATE SET online = excluded.online,
+            status_at = excluded.status_at, online_until = excluded.online_until,
+            old_at = ",
+            $greatest,
+            "(coalesce(users.old_at, 0), excluded.old_at)
+        WHERE users.status_at IS NULL OR users.status_at < excluded.status_at"
+        )
+    };
+}
+
+pub(super) const REPORT_STATUS: Sql = Sql {
+    sqlite: report_status!(
+        "max",
+        "
+        SELECT value->>0, value->>1, value->>2, value->>3, value->>4, value->>5
+        FROM jsonb_each($1) WHERE true"
+    ),
+    postgres: report_status!(
+        "greatest",
+        "
+        SELECT v->>0, v->>1, (v->>2)::smallint, (v->>3)::bigint, (v->>4)::bigint, (v->>5)::bigint
+        FROM jsonb_array_elements($1::jsonb) t(v)"
+    ),
+};
+
+/// Whether a user is online, as somebody said at this time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub is_online: bool,
+    pub at: Millis,
+    /// Afterwards nobody knows, and the user counts as offline. At most [`STATUS_LIFE`] later.
+    pub holds_until: Millis,
+}
+
 #[cfg(test)]
 pub(super) const PLANS: &[(super::sql::PlanKind, Sql)] = &[
     (super::sql::PlanKind::Batch, LOAD_USERS),
     (super::sql::PlanKind::Reader, GET_USER),
     (super::sql::PlanKind::Batch, LOCK_USER_PREFS),
     (super::sql::PlanKind::Batch, UPSERT_USER_PREFS),
+    (super::sql::PlanKind::Batch, REPORT_STATUS),
 ];
 
 #[derive(Deserialize)]
@@ -183,6 +233,40 @@ impl Store {
         }))
     }
 
+    /// Stores the status of users, unless something newer is known.
+    pub async fn report_status(
+        &self,
+        app: &AppName,
+        users: &BTreeMap<&str, Status>,
+    ) -> Result<(), StoreError> {
+        if users.is_empty() {
+            return Ok(());
+        }
+        // Sorted, so that two nodes never wait for each other.
+        let rows = Rows::of(users.iter().map(|(user, status)| {
+            let is_online = u8::from(status.is_online);
+            let old_at = status.at + millis(STATUS_LIFE);
+            (
+                &**app,
+                user,
+                is_online,
+                status.at,
+                status.holds_until,
+                old_at,
+            )
+        }));
+        let text = self.text(REPORT_STATUS);
+        let report = self
+            .writer
+            .run(Queue::Other, Arc::new(rows), move |rows, connection| {
+                Box::pin(async move {
+                    let report = sqlx::query(text).bind(rows.text());
+                    report.execute(connection).await.map(|_| ())
+                })
+            });
+        report.await
+    }
+
     /// Merges category preference updates into `users.preferences` with timestamp `now`, preserving
     /// unchanged categories and their earlier timestamps.
     pub async fn update_preferences(
@@ -280,11 +364,52 @@ mod tests {
         let row = &loaded[&(app.clone(), Box::from("ann"))];
         assert_eq!(row.preferences, updated);
 
+        // A new status changes no preference.
+        let status = Status {
+            is_online: true,
+            at: t2,
+            holds_until: t2 + 60_000,
+        };
+        let online = BTreeMap::from([("ann", status)]);
+        store.report_status(&app, &online).await.unwrap();
+
         // Empty update does not mutate timestamps.
         let unchanged = store
             .update_preferences(&app, "ann", &BTreeMap::new(), t2 + 10_000)
             .await
             .unwrap();
         assert_eq!(unchanged, updated);
+    }
+
+    #[tokio::test]
+    async fn the_newest_status_counts_whichever_comes_last() {
+        let database = TestDatabase::new();
+        let store = database.open().await;
+        let app = AppName::from(APP);
+        const AT: Millis = 1_798_538_400_000;
+        for (is_online, at, expected) in [
+            (true, AT, (true, AT)),
+            // Late, and the same again.
+            (false, AT - 1, (true, AT)),
+            (false, AT, (true, AT)),
+            (false, AT + 1, (false, AT + 1)),
+            (true, AT, (false, AT + 1)),
+        ] {
+            let status = Status {
+                is_online,
+                at,
+                holds_until: at + 1_000,
+            };
+            let users = BTreeMap::from([("ann", status), ("bob", status)]);
+            store.report_status(&app, &users).await.unwrap();
+            for user in ["ann", "bob"] {
+                let row = store.user(&app, user).await.unwrap().unwrap();
+                assert_eq!(
+                    (row.online, row.status_at),
+                    (Some(expected.0), Some(expected.1))
+                );
+                assert_eq!(row.online_until, Some(expected.1 + 1_000));
+            }
+        }
     }
 }

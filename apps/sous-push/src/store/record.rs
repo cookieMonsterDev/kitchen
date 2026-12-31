@@ -16,6 +16,7 @@ use super::{
     campaigns::upsert_campaign_counts,
     engine::Engine,
     events::insert_events,
+    fallback,
     finish::{self, Change, Complete, Completed, Counted, Deliveries, push_result},
     load::read_ids,
     row,
@@ -370,6 +371,7 @@ struct Changes {
     /// Probe for lost-answer retry when a transaction carries only campaign results.
     campaign_probe: Option<CampaignProbe>,
     events: Vec<EventBatch>,
+    fallbacks: fallback::Starts,
 }
 
 impl Changes {
@@ -392,6 +394,7 @@ impl Changes {
             BTreeMap::new();
         let mut closed_campaigns = BTreeSet::new();
         let mut campaign_probe = None;
+        let mut fallbacks = fallback::Starts::default();
         let mut done_positions: BTreeMap<MessageId, Vec<u16>> = BTreeMap::new();
         let mut pos_maps: HashMap<MessageId, HashMap<(&str, &str), u16>> = HashMap::new();
         let mut is_new = |id: MessageId, user: &str, device: &str| {
@@ -415,6 +418,7 @@ impl Changes {
                 }
                 continue;
             }
+            fallbacks.add_finished(builder, message, &finished.deliveries);
             let (status, reason) = finished.end();
             for ended in &finished.deliveries {
                 if is_new(message.id, &ended.user, &ended.device) {
@@ -489,6 +493,7 @@ impl Changes {
                 if is_new(id, &ended.user, &ended.device) {
                     change.counts.add(ended.status);
                     push_result(&mut rows, id, ended, replaces(&partial.message, ended));
+                    fallbacks.add_ended(builder, &partial.message, ended);
                 }
             }
         }
@@ -502,6 +507,10 @@ impl Changes {
             }
             if is_new(id, &wait.user, &wait.device) {
                 change.waiting += 1;
+                // The time to open a message does not begin before a rule lets it go.
+                if wait.provider.is_some() {
+                    fallbacks.add_wait(builder, &wait.message, &wait.user, now());
+                }
                 if wait.message.campaign.is_some() && !wait.was_waiting {
                     let positions = pos_maps
                         .entry(id)
@@ -602,6 +611,7 @@ impl Changes {
             closed_campaigns,
             campaign_probe,
             events: batches(events, now()),
+            fallbacks,
         }
     }
 }
@@ -841,6 +851,10 @@ impl Recording {
         finish::close(connection, engine, &changes.closed, Some(node)).await?;
         let Counted { complete, .. } =
             finish::count(connection, engine, &changes.messages, Some(node)).await?;
+        changes
+            .fallbacks
+            .store(connection, engine, &self.builder)
+            .await?;
         if !changes.ended_waits.is_empty() {
             let query = sqlx::query(sql::END_WAITS.text(engine))
                 .bind(changes.ended_waits.text())

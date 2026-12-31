@@ -18,7 +18,7 @@ use crate::{
     },
     decision::{End, Verdict, is_registered},
     dispatch::{Assumption, Records, delivery::SILENT_DELAY},
-    message::Recipient,
+    message::{Options, Recipient},
     model::{Millis, ReplaceId},
     rules::{AppRules, Rules},
     story::{Entry, Story},
@@ -110,6 +110,12 @@ fn random_message() -> Message {
     }
     if is_one_of(10) {
         message.content.text = Some("a".repeat(5_000).into());
+    }
+    if is_one_of(4) {
+        message.options = Some(Box::new(Options {
+            only_when_needed: true,
+            ..Options::default()
+        }));
     }
     let lifetime = fastrand::choice([0, 3_000, 30_000, 600_000, 86_400_000]).unwrap();
     message.expires_at = message.id.created_at() + lifetime;

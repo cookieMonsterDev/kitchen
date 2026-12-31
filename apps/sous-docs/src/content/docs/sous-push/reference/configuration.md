@@ -338,9 +338,11 @@ realtime_secrets_file = "/run/secrets/realtime-secret"
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `wait` | `10` | Seconds to wait while the user is online (1 to 300) |
-| `online_for` | `120` | Seconds a user stays online after a status event (1 to 86400) |
-| `realtime_secrets` or `realtime_secrets_file` | none | Signing secrets (`whsec_…`) for signed `sous-realtime` user-status webhooks |
+| `wait` | `10` | Seconds that each message with `only_when_needed` waits, 1 to 300 |
+| `online_for` | `120` | For how many seconds a report through the API that a user is online counts, 1 to 86400. It does not count for the events of sous-realtime, which hold until the next one, for at most 24 hours |
+| `realtime_secrets` or `realtime_secrets_file` | none | The secrets (`whsec_…`) with which sous-realtime signs its events, with spaces between them. Without one, its events are refused |
+
+The guide is [Only when needed](../../guides/only-when-needed/).
 
 #### Clear everywhere (`[<app>.clear_everywhere]`)
 
@@ -364,7 +366,7 @@ webhook = "main"
 [shop.fallback]
 ```
 
-Turns on `fallback_after` on messages, sending a `message.fallback` webhook event when a message is not delivered or opened in time.
+Turns on the field `fallback_after` of messages, and the event `message.fallback` when a message did not arrive or was not opened in time. See [Fallback](../../guides/fallback/).
 
 #### Tracking (`[<app>.tracking]`)
 
@@ -555,6 +557,7 @@ These have other rules:
 
 - **The title, text and data of a message** are deleted as soon as the message is finished, whatever the setting is. Nobody can read them through the API, not even before.
 - **An `Idempotency-Key`** is kept for 24 hours.
+- **Whether a user is online** is deleted about a day after it stopped counting.
 - **Devices that are registered and messages that wait** are never deleted because of their age. A message waits for 28 days at most.
 
 To delete everything about one user, [erase the user](../api/#erase-a-user). [Hosting](../../guides/hosting/#plan-the-size-of-the-database) says how much space the records need.

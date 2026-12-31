@@ -201,7 +201,7 @@ impl AppRules {
             passed_user_rules: false,
             local_due_at: local_time::due_at(message, &zone, now),
             category_off: preferences::is_off(message, &self.categories, row),
-            needed: needed::state(message, self.only_when_needed.as_ref(), row, now),
+            needed: needed::state(message, self.only_when_needed.as_ref(), row, &zone, now),
             quiet_hours: quiet_hours::until(
                 message,
                 self.quiet_hours.as_ref(),

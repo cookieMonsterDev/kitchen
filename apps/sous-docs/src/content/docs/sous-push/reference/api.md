@@ -37,6 +37,8 @@ Requests and answers are JSON. A body needs `Content-Type: application/json`. An
 | `GET /v1/apps/{app}/templates/{name}` | `content:read` | [Read a template](#templates) |
 | `DELETE /v1/apps/{app}/templates/{name}` | `content:write` | [Delete a template](#templates) |
 | `POST /v1/apps/{app}/templates/{name}/preview` | `content:read` | [Preview a template](#templates) |
+| `PUT /v1/apps/{app}/users/{user}/status` | `users:write` | [Say whether a user is online](#user-status) |
+| `POST /v1/apps/{app}/user-status-events` | signature | [Take the events of sous-realtime](#user-status) |
 | `GET /v1/event-batches` | `events:read` | [List events that were not delivered](#send-events-again) |
 | `POST /v1/event-batches/{id}/redeliver` | `events:write` | [Send events again](#send-events-again) |
 | `POST /v1/client/devices` | [client token](#client-tokens) | [Register a device](#register-a-device-from-the-app) from the app |
@@ -91,8 +93,8 @@ curl https://push.example.com/v1/apps/shop/messages \
 | `group` | Optional. Group key (1 to 128 bytes, no U+0000) when [`[<app>.grouping]`](../configuration/#grouping-appgrouping) is enabled (`409 feature_off` when off). Cannot be combined with `replace_key` or `silent: true`, and is not supported on campaigns (`422`). See [Frequency limits and grouping](../../guides/limits-and-grouping/) |
 | `send_at` | Optional. RFC 3339 timestamp with UTC offset, at most 365 days ahead. Cannot be combined with `send_at_local`. `expires_in` counts from `send_at`. See [Scheduling](../../guides/scheduling/) |
 | `send_at_local` | Optional. Wall-clock local date and time without offset (`YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`), at most 365 days ahead. Uses the user's time zone (falling back to `apps.<app>.time_zone`, then UTC) with `Disambiguation::Compatible`. See [Scheduling](../../guides/scheduling/) |
-| `only_when_needed` | Optional. Delay and skip if the user is active online (`only_when_needed` feature) |
-| `fallback_after` | Optional. Seconds before emitting `message.fallback` if not delivered/opened (`fallback` feature) |
+| `only_when_needed` | Optional. `true` waits a moment, and sends only if the user is not online then. Needs [`[<app>.only_when_needed]`](../configuration/#only-when-needed-apponly_when_needed) (`409 feature_off`), and a message that lives longer than the wait. Not in campaigns (`422`). See [Only when needed](../../guides/only-when-needed/) |
+| `fallback_after` | Optional. 60 to 86400 seconds in which the user can open the message before the event `message.fallback` is sent. Needs [`[<app>.fallback]`](../configuration/#fallback-appfallback) (`409 feature_off`). Not in campaigns (`422`). See [Fallback](../../guides/fallback/) |
 | `sealed` | Optional. Map of device IDs to backend-encrypted payloads (`encryption` feature) |
 | `data` | Optional. An object with at most 100 texts for your app. The names `aps`, `from`, `message_type`, `gcm` and `sous_push`, and those that begin with `google` or `gcm.`, are reserved |
 | `link` | Optional. A complete URL of at most 2,000 bytes that opens after a click. Required when the app has Web Push without a [`default_link`](../configuration/#web-push) |
@@ -667,6 +669,7 @@ These limits protect a node. Each node has its own:
 | Time for a request | 30 seconds | `503` |
 | Body when you send messages or import devices | 4 MiB | `413` |
 | Body of a registration | 128 KiB | `413` |
+| Body with events of sous-realtime | 256 KiB | `413` |
 | Memory for all bodies together | 16 MiB | `503` |
 
 The last quarter of the open requests and of the memory is only for bodies of at most 16 KiB. So a login code still gets through while large batches fill the node.
@@ -931,7 +934,16 @@ Available when `[<app>.live_activities]` is configured; otherwise every endpoint
 
 ## User status
 
-Report user online/offline presence (`POST /v1/apps/{app}/users/{user}/status`) or receive signed `sous-realtime` presence webhooks (`POST /v1/apps/{app}/user-status-events`) when `[<app>.only_when_needed]` is configured.
+Available when `[<app>.only_when_needed]` is configured; otherwise both endpoints answer `409 feature_off`. See [Only when needed](../../guides/only-when-needed/).
+
+| Method and path | Auth / permission | Body and answer |
+| --- | --- | --- |
+| `PUT /v1/apps/{app}/users/{user}/status` | `users:write` | `{ "online": true \| false }`. Counts for `online_for` seconds. Answers `204` |
+| `POST /v1/apps/{app}/user-status-events` | Signature of sous-realtime | The [body of its webhooks](../../../sous-realtime/guides/webhooks/#body), up to 256 KiB. Answers `204` |
+
+- The newest status of a user counts, by the time of the report or the `timestamp` of the event.
+- Without `realtime_secrets`, `user-status-events` answers `409 feature_off`. A signature that is wrong or older than five minutes, and an unknown app, get `401 unauthorized`.
+- Events other than `user.online` and `user.offline`, and those whose user or time cannot be read, are ignored.
 
 ## Read and clear
 

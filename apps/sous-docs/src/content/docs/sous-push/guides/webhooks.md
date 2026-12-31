@@ -46,7 +46,7 @@ An app without `webhook` has no events. Several apps can name the same webhook. 
 | `message.replaced` | It is finished, because a newer message with the same `replace_key` came before a provider took it |
 | `message.skipped` | It is finished, no provider took it and nothing failed, but its deliveries stopped in different ways: one was replaced and another cancelled, for example |
 | `message.delayed` | A provider makes a delivery wait for more than 30 seconds. Once for each delivery |
-| `message.fallback` | A message with `fallback_after` was not delivered or opened in time |
+| `message.fallback` | A message with [`fallback_after`](../fallback/) did not reach a user, or was not opened in time |
 | `campaign.started` | A campaign began sending |
 | `campaign.paused` | A campaign was paused |
 | `campaign.resumed` | A paused campaign resumed sending |
@@ -118,8 +118,8 @@ The `data` of an event depends on its type:
 | --- | --- |
 | `message.accepted`, `.failed`, `.expired`, `.cancelled`, `.replaced`, `.skipped` | `id`, `reason`, `recipients`, `accepted`, `failed`, `stopped`, `problems`, `more_problems`, `traceparent` |
 | `message.delayed` | `id`, `user`, `device`, `reason`, `until` |
-| `message.fallback` | `id`, `user`, `category`, `reason`, `waited_seconds` |
-| `message.opened` | `id`, `campaign`, `user`, `device`, `opened_at` |
+| `message.fallback` | `id`, `user`, `reason` |
+| `message.opened` | `id`, `user`, `device` |
 | `campaign.started`, `.paused`, `.resumed`, `.finished`, `.cancelled` | `id`, `name`, `reason`, `scanned`, `devices`, `accepted`, `failed`, `stopped`, `reasons` |
 | `campaign.progress` | `id`, `name`, `scanned`, `devices`, `accepted`, `failed`, `stopped`, `per_minute` |
 | `device.removed` | `user`, `device`, `platform`, `reason` |

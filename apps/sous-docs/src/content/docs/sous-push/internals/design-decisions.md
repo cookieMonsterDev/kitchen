@@ -68,6 +68,12 @@ Choices that are not obvious from the code, with the reason for each and what it
 
 **A wait that would end after the expiry is a failure now.** The outcome is certain, and the backend can still send an email. The price is that a message fails although the provider might have recovered earlier than it said.
 
+**"Only when needed" always waits.** A message for a user who is online could end at once, but then nobody would see it when the user closes the app a second later. One for a user who is offline could go at once, but then an app that is just being opened shows it twice. So the question is asked once, at the end of a wait, for the user and not for each device. The price is a delay for everybody.
+
+**What sous-realtime says holds until it says something else.** It tells only when a user comes or goes. With the short time that counts for reports of a backend, everyone would be offline after two minutes. The limit of 24 hours is for an event that is lost. The price is that such a user gets no push of this kind for a day.
+
+**`message.fallback` is stored as an event with a later time.** It needs no table and no task that looks for messages that nobody opened, and it survives a restart like every event. Whoever opens the message deletes the event. Its ID comes from the message and the user, and the results of the user say whether there was one already, so there is never a second. The price is that events that may never be sent are in the list of those that wait.
+
 **A message can have at most 1,000 users.** Each device gets a story, so a message has to stay small enough to be stored and read in one piece. More users are more messages, which one request can carry.
 
 ## Campaigns

@@ -190,6 +190,18 @@ _Avoid_: throttle, rate limit (which a provider has)
 Combining the messages that a user gets within a short time into one.
 _Avoid_: digest, batching
 
+**Only when needed**:
+A message that waits a moment, and is sent only if its user is not online then.
+_Avoid_: smart delivery, suppression
+
+**Online**:
+Said of a user of whom the backend or sous-realtime reported that they are using the app. It ends with a newer report, or when the report is too old to count.
+_Avoid_: present, active, connected (which a device with direct transport is)
+
+**Fallback**:
+Telling the backend that a message did not reach its user or was not opened in time, so that it can use another way.
+_Avoid_: escalation, second channel
+
 ## Webhooks
 
 **Event**:

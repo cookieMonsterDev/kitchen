@@ -110,14 +110,17 @@ pub fn resolve_local(local: DateTime, zone: &TimeZone, reference: Millis) -> Mil
 /// Returns the UTC timestamp when a scheduled message (`send_at` or `send_at_local`) becomes due
 /// in `zone`, or `None` when not scheduled or already due at `now`.
 pub fn due_at(message: &Message, zone: &TimeZone, now: Millis) -> Option<Millis> {
+    scheduled_for(message, zone).filter(|&at| at > now)
+}
+
+/// The time for which a message is scheduled in `zone`, also when it has passed.
+pub fn scheduled_for(message: &Message, zone: &TimeZone) -> Option<Millis> {
     let options = message.options.as_deref()?;
-    if let Some(send_at) = options.send_at {
-        return (send_at > now).then_some(send_at);
+    if options.send_at.is_some() {
+        return options.send_at;
     }
-    let local = options.send_at_local.as_deref()?;
-    let dt = parse_local(local)?;
-    let target = resolve_local(dt, zone, message.id.created_at());
-    (target > now).then_some(target)
+    let local = parse_local(options.send_at_local.as_deref()?)?;
+    Some(resolve_local(local, zone, message.id.created_at()))
 }
 
 #[cfg(test)]

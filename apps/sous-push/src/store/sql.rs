@@ -272,7 +272,7 @@ pub const COUNT_RESULTS: Sql = Sql {
         RETURNING lower(hex(id)),
             CASE WHEN waiting = 0 AND lease IS NULL AND due_at IS NULL THEN 1 ELSE 0 END, app, lane,
             category, urgency, recipient_count, accepted, failed, stopped, story, traceparent,
-            lower(hex(campaign_id))",
+            lower(hex(campaign_id)), options",
     postgres: "
         UPDATE open_messages SET waiting = waiting + (r.v->>1)::int, accepted = accepted + (r.v->>2)::int,
             failed = failed + (r.v->>3)::int, stopped = stopped + (r.v->>4)::int,
@@ -285,7 +285,7 @@ pub const COUNT_RESULTS: Sql = Sql {
         RETURNING encode(id, 'hex'),
             CASE WHEN waiting = 0 AND lease IS NULL AND due_at IS NULL THEN 1 ELSE 0 END, app, lane,
             category, urgency, recipient_count, accepted, failed, stopped, story, traceparent,
-            encode(campaign_id, 'hex')",
+            encode(campaign_id, 'hex'), options",
 };
 
 /// `$1`: `[message_id, ...]`. The different ends of the deliveries of each.

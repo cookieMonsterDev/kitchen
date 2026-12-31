@@ -87,8 +87,6 @@ pub use chores::{Chore, ChoreGuard};
 pub use counters::{Counter, CounterAsk, LoadedCounters};
 pub use devices::{DeviceRecord, GoneDevice, GoneOutcome, Registered, Registration};
 pub use events::{EventBatchFilter, EventBatchRecord, EventBatchState};
-#[allow(unused_imports)]
-pub use fallback::answered as fallback_answered;
 pub use idempotency::IdempotencyKey;
 pub use import::{ImportOutcome, NewImport};
 pub use lease::Lease;
@@ -105,7 +103,7 @@ pub use take::{Held, NextDue};
 pub use templates::TemplateRecord;
 pub use tracking::TrackingReport;
 pub use unreadable::Stuck;
-pub use users::{LoadedUsers, UserRow};
+pub use users::{LoadedUsers, STATUS_LIFE, Status as UserStatus, UserRow};
 pub use writer::Queue;
 
 /// Time for a read, or for a transaction that writes, with the wait for its turn. When the network

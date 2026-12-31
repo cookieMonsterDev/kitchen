@@ -181,6 +181,7 @@ async fn check_plan(connection: &mut AnyConnection, engine: Engine, statement: &
             "nodes",
             "idempotency_keys_age",
             "devices_removed",
+            "users_old",
         ];
         sources.iter().any(|other| source.contains(other))
     };
@@ -242,9 +243,9 @@ async fn fill(store: &Store) {
         "INSERT INTO activity_channels (app, name, environment, channel_id, stores, created_at) \
          SELECT CASE WHEN i % 2 = 0 THEN 'shop' ELSE 'blog' END, 'chan-' || i, 0, \
          'Y2hhbi0' || i, i % 2, i FROM n",
-        "INSERT INTO users (app, user_id, preferences) \
+        "INSERT INTO users (app, user_id, preferences, old_at) \
          SELECT CASE WHEN i % 2 = 0 THEN 'shop' ELSE 'blog' END, 'u' || i, \
-         '{\"news\":[0,1798500000000]}' FROM n",
+         '{\"news\":[0,1798500000000]}', CASE WHEN i % 3 = 0 THEN i END FROM n",
         "INSERT INTO user_counters (app, user_id, name, window_start, count, last_source) \
          SELECT CASE WHEN i % 2 = 0 THEN 'shop' ELSE 'blog' END, 'u' || i, \
          CASE WHEN i % 2 = 0 THEN 'limit:news' ELSE 'group:chat' END, i, 1, ID FROM n",

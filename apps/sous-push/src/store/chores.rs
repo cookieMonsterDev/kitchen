@@ -80,6 +80,8 @@ pub enum PrunePlace {
     EventBatches(EventBatchId),
     Devices,
     IdempotencyKeys,
+    /// What is only stored for a time about users.
+    Users,
     /// The next page begins after `(app, user_id, name)`.
     UserCounters(Box<CounterCursor>),
     /// The next page begins after `(app, user_id, device_id, kind, name)`.
@@ -311,6 +313,46 @@ pub(super) const DELETE_KEYS: Sql = Sql {
     postgres: delete_keys!("least"),
 };
 
+/// `$1`: now, `$2`: the limit. The order of the two statements does not matter.
+macro_rules! first_old_users {
+    ($change:literal, $least:literal, $filter:literal) => {
+        concat!(
+            "
+        ",
+            $change,
+            " WHERE old_at IS NOT NULL AND old_at <= ",
+            $least,
+            "($1, coalesce((SELECT old_at FROM users WHERE old_at IS NOT NULL",
+            $filter,
+            "
+                ORDER BY old_at LIMIT 1 OFFSET $2 - 1), $1))",
+            $filter
+        )
+    };
+}
+
+/// Users without preferences.
+pub(super) const DELETE_OLD_USERS: Sql = Sql {
+    sqlite: first_old_users!("DELETE FROM users", "min", " AND preferences IS NULL"),
+    postgres: first_old_users!("DELETE FROM users", "least", " AND preferences IS NULL"),
+};
+
+/// Users who keep their preferences.
+pub(super) const FORGET_OLD_FACTS: Sql = Sql {
+    sqlite: first_old_users!(
+        "UPDATE users SET online = NULL, status_at = NULL, online_until = NULL, clears = NULL,
+            old_at = NULL",
+        "min",
+        " AND preferences IS NOT NULL"
+    ),
+    postgres: first_old_users!(
+        "UPDATE users SET online = NULL, status_at = NULL, online_until = NULL, clears = NULL,
+            old_at = NULL",
+        "least",
+        " AND preferences IS NOT NULL"
+    ),
+};
+
 #[cfg(test)]
 pub(super) const PLANS: &[(super::sql::PlanKind, Sql)] = &[
     (super::sql::PlanKind::Batch, TAKE_CHORE),
@@ -324,6 +366,8 @@ pub(super) const PLANS: &[(super::sql::PlanKind, Sql)] = &[
     (super::sql::PlanKind::Batch, DELETE_EVENT_BATCHES),
     (super::sql::PlanKind::Batch, DELETE_DEVICES),
     (super::sql::PlanKind::Batch, DELETE_KEYS),
+    (super::sql::PlanKind::Batch, DELETE_OLD_USERS),
+    (super::sql::PlanKind::Batch, FORGET_OLD_FACTS),
     (super::sql::PlanKind::Batch, DELETE_COUNTERS),
     (super::sql::PlanKind::Batch, DELETE_ACTIVITIES),
     (super::sql::PlanKind::Batch, DELETE_SOCKET_CONNECTIONS),
@@ -470,11 +514,22 @@ impl Store {
                 let end = MessageId::first_at(now() - millis(KEY_LIFETIME));
                 let (rows, is_done) = self.delete_first(DELETE_KEYS, end.0.to_vec()).await?;
                 let next = if is_done {
-                    PrunePlace::UserCounters(Box::default())
+                    PrunePlace::Users
                 } else {
                     PrunePlace::IdempotencyKeys
                 };
                 (rows, Some(next))
+            }
+            PrunePlace::Users => {
+                let at = now();
+                let (deleted, all_deleted) = self.delete_first(DELETE_OLD_USERS, at).await?;
+                let (changed, all_changed) = self.delete_first(FORGET_OLD_FACTS, at).await?;
+                let next = if all_deleted && all_changed {
+                    PrunePlace::UserCounters(Box::default())
+                } else {
+                    PrunePlace::Users
+                };
+                (deleted + changed, Some(next))
             }
             PrunePlace::UserCounters(after) => {
                 let (rows, next) = self.prune_counters(&after).await?;
@@ -775,7 +830,7 @@ impl Store {
         Ok((delete.await?, next))
     }
 
-    /// Deletes the first rows of an index, up to this value. Returns their number, and whether there are
+    /// Deletes the first rows of an index, or what they have, up to this value. Returns their number, and whether there are
     /// no more.
     async fn delete_first<T>(&self, statement: Sql, last: T) -> Result<(u64, bool), StoreError>
     where

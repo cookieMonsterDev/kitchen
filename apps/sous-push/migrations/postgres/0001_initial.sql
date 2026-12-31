@@ -262,8 +262,11 @@ CREATE TABLE users (
     status_at           BIGINT,
     online_until        BIGINT,
     clears              TEXT,
+    old_at              BIGINT,
     PRIMARY KEY (app, user_id)
 );
+
+CREATE INDEX users_old ON users (old_at) WHERE old_at IS NOT NULL;
 
 CREATE TABLE user_counters (
     app                 TEXT COLLATE "C" NOT NULL,
