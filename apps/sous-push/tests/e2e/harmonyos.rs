@@ -320,9 +320,8 @@ async fn refuses_harmonyos_and_receipts_when_feature_is_off() {
         .refused(409, "feature_off");
     assert!(message.contains("apps.shop.harmonyos"), "{message}");
 
-    let message = public
+    let _ = public
         .post(RECEIPTS_PATH, &json!({ "statuses": [] }))
         .await
-        .refused(409, "feature_off");
-    assert!(message.contains("apps.shop.harmonyos"), "{message}");
+        .refused(401, "unauthorized");
 }

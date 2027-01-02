@@ -798,9 +798,7 @@ mod tests {
     #[test]
     fn splices_personal_fields_safely_in_toast_and_builds_raw_notifications() {
         let mut app = wns_app(None);
-        app.tracking = Some(TrackingConfig {
-            key: [4; 32].into(),
-        });
+        app.tracking = Some(TrackingConfig::new(&[4; 32]));
         let provider = Wns::new(&app, app.wns.as_ref().unwrap());
         let clear = [ReplaceId::of(&APP.into(), "old-1")];
         let track = "t".repeat(crate::tracking::TOKEN_LEN);

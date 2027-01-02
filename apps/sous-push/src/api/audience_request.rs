@@ -24,12 +24,28 @@ struct AudienceObject<'a> {
     filter: Option<&'a RawValue>,
 }
 
-/// Reads it, and looks up the filter of a segment.
-pub async fn read_audience(
-    api: &Api,
-    app: &AppName,
-    audience: &RawValue,
-) -> Result<Audience, ApiError> {
+/// An audience parsed from JSON, with segment lookup deferred until after the request body is
+/// dropped.
+pub enum ParsedAudience {
+    Resolved(Audience),
+    Segment(Box<str>),
+}
+
+impl ParsedAudience {
+    pub async fn resolve(self, api: &Api, app: &AppName) -> Result<Audience, ApiError> {
+        match self {
+            Self::Resolved(audience) => Ok(audience),
+            Self::Segment(segment) => {
+                let found = api.node.ask(api.node.store.segment(app, &segment)).await?;
+                let segment = found.ok_or_else(|| ApiError::not_found(UNKNOWN_SEGMENT))?;
+                Ok(Audience::Filter(Box::new(segment.filter)))
+            }
+        }
+    }
+}
+
+/// Validates and parses an audience without accessing the database.
+pub fn parse_audience(audience: &RawValue) -> Result<ParsedAudience, ApiError> {
     let wrong = || {
         ApiError::invalid_request(
             "audience must be \"everyone\", or an object with exactly one of `topic`, `segment` and \
@@ -39,28 +55,35 @@ pub async fn read_audience(
     // An untagged enum could not have the filter as it was written.
     if audience.get().starts_with('"') {
         let word: Text = serde_json::from_str(audience.get()).map_err(|_| wrong())?;
-        let everyone = (&*word == EVERYONE).then_some(Audience::Everyone);
+        let everyone = (&*word == EVERYONE).then_some(ParsedAudience::Resolved(Audience::Everyone));
         return everyone.ok_or_else(wrong);
     }
     let named: AudienceObject = serde_json::from_str(audience.get()).map_err(|_| wrong())?;
     match (named.topic, named.segment, named.filter) {
         (Some(topic), None, None) => {
             check_name("topic", &topic, MAX_TOPIC_BYTES)?;
-            Ok(Audience::Topic(topic.into()))
+            Ok(ParsedAudience::Resolved(Audience::Topic(topic.into())))
         }
         (None, Some(segment), None) => {
             check_name("segment", &segment, MAX_SEGMENT_NAME_BYTES)?;
-            let found = api.node.ask(api.node.store.segment(app, &segment)).await?;
-            let segment = found.ok_or_else(|| ApiError::not_found(UNKNOWN_SEGMENT))?;
-            Ok(Audience::Filter(Box::new(segment.filter)))
+            Ok(ParsedAudience::Segment(segment.into()))
         }
         (None, None, Some(filter)) => {
             let filter = Filter::from_json(filter.get());
             let filter = filter.map_err(|error| ApiError::invalid_request(error.to_string()))?;
-            Ok(Audience::Filter(Box::new(filter)))
+            Ok(ParsedAudience::Resolved(Audience::Filter(Box::new(filter))))
         }
         _ => Err(wrong()),
     }
+}
+
+/// Reads it, and looks up the filter of a segment.
+pub async fn read_audience(
+    api: &Api,
+    app: &AppName,
+    audience: &RawValue,
+) -> Result<Audience, ApiError> {
+    parse_audience(audience)?.resolve(api, app).await
 }
 
 #[cfg(test)]

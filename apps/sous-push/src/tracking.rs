@@ -161,11 +161,17 @@ pub fn token_of(
             device_hash: device_hash(&device.user, &device.id),
         },
     };
-    Some(sign_target(&config.key, target))
+    Some(sign_target_with(&config.hmac_key, target))
 }
 
-/// Signs an explicit target into a 48-character tracking token.
+/// Signs an explicit target into a 48-character tracking token using raw key bytes.
 pub fn sign_target(key: &[u8], target: Target) -> TrackingToken {
+    let mac_key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    sign_target_with(&mac_key, target)
+}
+
+/// Signs an explicit target into a 48-character tracking token using a precomputed HMAC key.
+pub fn sign_target_with(mac_key: &hmac::Key, target: Target) -> TrackingToken {
     let mut raw = [0u8; RAW_LEN];
     match target {
         Target::Message { id, device_hash } => {
@@ -186,8 +192,7 @@ pub fn sign_target(key: &[u8], target: Target) -> TrackingToken {
             raw[22..24].copy_from_slice(&position.to_be_bytes());
         }
     }
-    let mac_key = hmac::Key::new(hmac::HMAC_SHA256, key);
-    let tag = hmac::sign(&mac_key, &raw[..24]);
+    let tag = hmac::sign(mac_key, &raw[..24]);
     raw[24..36].copy_from_slice(&tag.as_ref()[..12]);
 
     let mut encoded = [0u8; TOKEN_LEN];
@@ -258,8 +263,7 @@ pub fn verify(
             continue;
         };
         had_enabled_app = true;
-        let mac_key = hmac::Key::new(hmac::HMAC_SHA256, &tracking.key);
-        let tag = hmac::sign(&mac_key, &raw[..24]);
+        let tag = hmac::sign(&tracking.hmac_key, &raw[..24]);
         if verify_slices_are_equal(&tag.as_ref()[..12], &raw[24..36]).is_ok() {
             matched_app = Some(name.clone());
             break;
@@ -301,7 +305,7 @@ mod tests {
         let mut map: BTreeMap<AppName, Arc<App>> = BTreeMap::new();
         for &(name, key) in entries {
             let mut app = App::bare(name);
-            app.tracking = key.map(|bytes| TrackingConfig { key: bytes.into() });
+            app.tracking = key.map(TrackingConfig::new);
             map.insert(AppName::from(name), Arc::new(app));
         }
         map
@@ -310,7 +314,7 @@ mod tests {
     #[test]
     fn round_trips_message_and_campaign_tokens() {
         let apps = apps_with(&[(APP, Some(KEY_A))]);
-        let config = TrackingConfig { key: KEY_A.into() };
+        let config = TrackingConfig::new(KEY_A);
         let dev = device("ann", "phone-1", apns("aa"));
         let msg = message([user("ann")]);
         let at = now();
@@ -355,8 +359,8 @@ mod tests {
     fn rejects_forged_foreign_malformed_and_old_tokens() {
         let apps_a = apps_with(&[(APP, Some(KEY_A))]);
         let apps_off = apps_with(&[(APP, None)]);
-        let config_a = TrackingConfig { key: KEY_A.into() };
-        let config_b = TrackingConfig { key: KEY_B.into() };
+        let config_a = TrackingConfig::new(KEY_A);
+        let config_b = TrackingConfig::new(KEY_B);
         let dev = device("ann", "phone-1", apns("aa"));
         let msg = message([user("ann")]);
         let at = now();
@@ -426,7 +430,7 @@ mod tests {
         let msg = message([user("ann")]);
         assert_eq!(token_of(None, &msg, &dev, 0), None);
 
-        let config = TrackingConfig { key: KEY_A.into() };
+        let config = TrackingConfig::new(KEY_A);
         let token = token_of(Some(&config), &msg, &dev, 0).unwrap();
         assert_eq!(format!("{token:?}"), "TrackingToken(hidden)");
         assert!(!format!("{token:?}").contains(token.as_str()));
@@ -435,7 +439,7 @@ mod tests {
 
     #[test]
     fn token_of_performs_zero_heap_allocations() {
-        let config = TrackingConfig { key: KEY_A.into() };
+        let config = TrackingConfig::new(KEY_A);
         let dev = device("ann", "phone-1", apns("aa"));
         let msg = message([user("ann")]);
         // Warm up any one-time crypto initialization before measuring.

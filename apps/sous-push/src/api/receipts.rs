@@ -20,10 +20,10 @@ use super::{
     admission::admit_signed,
     error::ApiError,
     id::Names,
-    request::{Text, UnreadRequest},
+    request::{List, Text, UnreadRequest},
 };
 use crate::{
-    config::{App, Feature, HarmonyosReceipts},
+    config::HarmonyosReceipts,
     message::address_hash,
     model::{Millis, ProviderKind, now},
     providers::AnswerCounts,
@@ -56,7 +56,7 @@ pub fn public_routes(api: Arc<Api>) -> Router<Arc<Api>> {
 #[derive(Deserialize)]
 struct ReceiptBatch<'a> {
     #[serde(borrow)]
-    statuses: Vec<StatusEntry<'a>>,
+    statuses: List<StatusEntry<'a>, MAX_STATUSES>,
 }
 
 #[derive(Deserialize)]
@@ -82,24 +82,22 @@ async fn receive(
     Names(app): Names<String>,
     request: UnreadRequest,
 ) -> Result<Response, ApiError> {
-    // Unknown apps get 401 so unauthenticated callers cannot probe configured app names.
+    // Unknown apps and unconfigured features both answer 401 so unauthenticated callers cannot
+    // probe app names or enabled features. Verify the header signature before reading any body.
     let app = api.apps.get(&*app).ok_or_else(wrong_signature)?;
-    let Some(harmonyos) = &app.harmonyos else {
-        return Err(feature_off(app, Feature::Harmonyos.setting()));
-    };
-    let Some(receipts) = &harmonyos.receipts else {
-        return Err(feature_off(app, "harmonyos.receipts"));
-    };
-
-    let headers = request.headers.clone();
-    let body = request.read(MAX_BODY_BYTES).await?;
+    let receipts = app
+        .harmonyos
+        .as_ref()
+        .and_then(|harmonyos| harmonyos.receipts.as_ref())
+        .ok_or_else(wrong_signature)?;
     let at = now();
-    if !is_signed(receipts, &headers, at) {
+    if !is_signed(receipts, &request.headers, at) {
         return Err(wrong_signature());
     }
 
+    let body = request.read(MAX_BODY_BYTES).await?;
     let batch: ReceiptBatch<'_> = body.parse()?;
-    if batch.statuses.len() > MAX_STATUSES {
+    if batch.statuses.is_too_long() {
         return Err(ApiError::invalid_request(format!(
             "statuses can have at most {MAX_STATUSES} entries"
         )));
@@ -107,7 +105,7 @@ async fn receive(
 
     let mut dead: BTreeMap<&str, Millis> = BTreeMap::new();
     let mut counts = AnswerCounts::default();
-    for entry in &batch.statuses {
+    for entry in &batch.statuses.0 {
         let Some(result) = entry
             .delivery_status
             .map(|status| status.result)
@@ -150,7 +148,9 @@ async fn receive(
         }
     }
 
-    if !dead.is_empty() {
+    let addresses = if dead.is_empty() {
+        Vec::new()
+    } else {
         let mut addresses = Vec::with_capacity(dead.len() * (1 + usize::from(app.hms.is_some())));
         for (token, not_after) in dead {
             addresses.push((
@@ -161,6 +161,11 @@ async fn receive(
                 addresses.push((address_hash(&app.name, ProviderKind::Hms, token), not_after));
             }
         }
+        addresses
+    };
+    drop(body);
+
+    if !addresses.is_empty() {
         api.node
             .ask(api.node.store.remove_gone_by_hash(addresses))
             .await?;
@@ -173,10 +178,6 @@ async fn receive(
     }
 
     Ok(Json(json!({ "code": "0", "message": "success" })).into_response())
-}
-
-fn feature_off(app: &App, setting: &str) -> ApiError {
-    ApiError::feature_off("Huawei delivery receipts", &app.name, setting)
 }
 
 fn wrong_signature() -> ApiError {
@@ -237,24 +238,12 @@ fn is_signed(config: &HarmonyosReceipts, headers: &HeaderMap, now: Millis) -> bo
     };
 
     let message = format!("{timestamp_str}{nonce}{}", config.user);
-    let key_text = config.key.expose();
-    if let Ok(decoded_key) = BASE64_STANDARD.decode(key_text)
-        && !decoded_key.is_empty()
-        && hmac::verify(
-            &hmac::Key::new(hmac::HMAC_SHA256, &decoded_key),
-            message.as_bytes(),
-            &signature,
-        )
-        .is_ok()
+    if let Some(decoded_key) = &config.decoded_key
+        && hmac::verify(decoded_key, message.as_bytes(), &signature).is_ok()
     {
         return true;
     }
-    hmac::verify(
-        &hmac::Key::new(hmac::HMAC_SHA256, key_text.as_bytes()),
-        message.as_bytes(),
-        &signature,
-    )
-    .is_ok()
+    hmac::verify(&config.raw_key, message.as_bytes(), &signature).is_ok()
 }
 
 #[cfg(test)]
@@ -272,7 +261,7 @@ mod tests {
     use super::*;
     use crate::{
         api::testing::{TestAnswer, TestApi},
-        config::HarmonyosConfig,
+        config::{App, HarmonyosConfig},
         crypto::jwt::RsaKey,
         message::Address,
         model::Platform,
@@ -349,35 +338,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refuses_when_harmonyos_or_receipts_is_off() {
+    async fn refuses_with_401_when_harmonyos_or_receipts_is_off() {
         let api = TestApi::new().await;
         let answer = post_receipt(&api, None, json!({ "statuses": [] })).await;
-        assert_eq!(answer.status, StatusCode::CONFLICT);
-        assert_eq!(answer.code(), "feature_off");
-        assert!(answer.message().contains("apps.shop.harmonyos"));
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(answer.code(), "unauthorized");
 
         let api = api_with_receipts(None).await;
         let answer = post_receipt(&api, None, json!({ "statuses": [] })).await;
-        assert_eq!(answer.status, StatusCode::CONFLICT);
-        assert_eq!(answer.code(), "feature_off");
-        assert!(answer.message().contains("apps.shop.harmonyos.receipts"));
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(answer.code(), "unauthorized");
     }
 
     #[tokio::test]
     async fn rejects_missing_invalid_or_expired_signatures() {
         let key_str = b64_key();
         let raw_key = BASE64_STANDARD.decode(&key_str).unwrap();
-        let api = api_with_receipts(Some(HarmonyosReceipts {
-            user: USER.into(),
-            key: Secret::new(&key_str),
-        }))
+        let api = api_with_receipts(Some(HarmonyosReceipts::new(
+            USER.into(),
+            &Secret::new(&key_str),
+        )))
         .await;
         let at = now();
         let body = json!({ "statuses": [] });
 
-        // Missing header.
+        // Missing header (even with non-JSON Content-Type -> 401 before reading body, not 415).
         let answer = post_receipt(&api, None, body.clone()).await;
         assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+        let non_json = Request::post(PATH)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from("not json"))
+            .unwrap();
+        assert_eq!(api.send(non_json).await.status, StatusCode::UNAUTHORIZED);
 
         // Wrong key.
         let bad_sig = sign_header(b"wrong-key", USER, at, "n1");
@@ -403,10 +395,10 @@ mod tests {
     async fn removes_dead_tokens_idempotently_and_keeps_reregistered_devices() {
         let key_str = b64_key();
         let raw_key = BASE64_STANDARD.decode(&key_str).unwrap();
-        let api = api_with_receipts(Some(HarmonyosReceipts {
-            user: USER.into(),
-            key: Secret::new(&key_str),
-        }))
+        let api = api_with_receipts(Some(HarmonyosReceipts::new(
+            USER.into(),
+            &Secret::new(&key_str),
+        )))
         .await;
 
         let t1 = register_harmonyos(&api, "ann", "d1", "tok-uninstalled").await;
@@ -485,10 +477,10 @@ mod tests {
     #[tokio::test]
     async fn accepts_raw_legacy_key_and_rejects_too_many_statuses() {
         let raw_key = "legacy-plain-receipt-key!";
-        let api = api_with_receipts(Some(HarmonyosReceipts {
-            user: USER.into(),
-            key: Secret::new(raw_key),
-        }))
+        let api = api_with_receipts(Some(HarmonyosReceipts::new(
+            USER.into(),
+            &Secret::new(raw_key),
+        )))
         .await;
 
         let sig = sign_header(raw_key.as_bytes(), USER, now() / 1000, "nonce-raw");

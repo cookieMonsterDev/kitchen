@@ -521,9 +521,47 @@ fn trusts_more_certificates() {
         &format!("{two}{broken}"),
     ] {
         let ConfigError(problems) = load(wrong).err().unwrap();
-        let expected = "SOUS_PUSH_EXTRA_CA_FILE must have certificates in PEM";
+        let expected = "SOUS_PUSH_EXTRA_CA must have certificates in PEM";
         assert!(problems[0].starts_with(expected), "{problems:?}");
         assert!(!problems[0].contains("hunter2"), "{problems:?}");
+    }
+    let ConfigError(problems) = self::load(&[("EXTRA_CA", "hunter2")]).err().unwrap();
+    assert!(
+        problems[0].starts_with("SOUS_PUSH_EXTRA_CA must have certificates in PEM"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn validates_quiet_hours_limits_categories_and_path_ids() {
+    // quiet_hours rejects from == to and invalid category names even when categories is empty.
+    for (toml, needle) in [
+        (
+            "[shop.quiet_hours]\nfrom = \"22:00\"\nto = \"22:00\"",
+            "different times",
+        ),
+        (
+            "[shop.quiet_hours]\nfrom = \"22:00\"\nto = \"07:00\"\ncategories = [\"BAD CAT!\"]",
+            "categories must have names",
+        ),
+        (
+            "[[shop.limits]]\nname = \"cap\"\ncategory = \"BAD CAT!\"\nmessages = 1\nper = \"day\"",
+            "category must have",
+        ),
+        (
+            "[shop.wns]\ntenant_id = \"..\"\nclient_id = \"cid\"\nclient_secret = \"sec\"",
+            "tenant_id",
+        ),
+        (
+            "[shop.hms]\nclient_id = \".\"\nclient_secret = \"sec\"",
+            "client_id",
+        ),
+    ] {
+        let ConfigError(problems) = load(&[("APPS", toml)]).err().unwrap();
+        assert!(
+            problems.iter().any(|p| p.contains(needle)),
+            "expected `{needle}` in {problems:?}"
+        );
     }
 }
 

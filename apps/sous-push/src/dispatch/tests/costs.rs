@@ -430,9 +430,9 @@ fn tracking_adds_at_most_two_allocations_per_delivery_and_zero_when_off() {
 
     let on = per_delivery(&|| {
         let app_rules = AppRules {
-            tracking: Some(TrackingConfig {
-                key: b"cost-guard-tracking-secret-0123456789abcdef"[..].into(),
-            }),
+            tracking: Some(TrackingConfig::new(
+                b"cost-guard-tracking-secret-0123456789abcdef",
+            )),
             ..AppRules::default()
         };
         Rules::default().with_app(APP, app_rules)

@@ -606,9 +606,7 @@ mod tests {
     #[test]
     fn builds_silent_data_message_and_personal_fields() {
         let mut app = hms_app();
-        app.tracking = Some(TrackingConfig {
-            key: [9; 32].into(),
-        });
+        app.tracking = Some(TrackingConfig::new(&[9; 32]));
         let provider = Hms::new(&app, app.hms.as_ref().unwrap());
         let mut msg = content(json!({ "data": { "sync": "inbox" } }));
         msg.extras = Some(Box::new(Extras {

@@ -188,7 +188,7 @@ fn client_routes() -> Router<Arc<Api>> {
 /// key and client-token middleware.
 fn public_routes(api: &Arc<Api>) -> Router<Arc<Api>> {
     Router::new()
-        .merge(track::public_routes())
+        .merge(track::public_routes(Arc::clone(api)))
         .merge(status::public_routes(Arc::clone(api)))
         .merge(receipts::public_routes(Arc::clone(api)))
 }

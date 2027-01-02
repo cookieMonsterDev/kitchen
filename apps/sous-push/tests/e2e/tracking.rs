@@ -1,5 +1,6 @@
 //! End-to-end tests for delivery and open tracking (Phase 4A).
 
+use jiff::Timestamp;
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -56,6 +57,17 @@ async fn tracks_delivered_and_opened_across_providers_and_emits_opened_once() {
     assert_eq!(wp_token.len(), 48);
 
     // Report without any API key or client token, including CORS Origin and a forged sibling token.
+    let base_sec = Timestamp::now().as_second() - 30;
+    let ts = |offset: i64| {
+        Timestamp::from_second(base_sec + offset)
+            .unwrap()
+            .to_string()
+    };
+    let t_apns_del = ts(1);
+    let t_fcm_del = ts(2);
+    let t_wp_open = ts(3);
+    let t_apns_open = ts(10);
+    let t_later = ts(20);
     let forged = format!(
         "{}{}",
         &apns_token[..47],
@@ -69,10 +81,10 @@ async fn tracks_delivered_and_opened_across_providers_and_emits_opened_once() {
             Some(
                 json!({
                     "events": [
-                        { "token": forged, "event": "opened", "at": "2026-12-29T09:00:00Z" },
-                        { "token": apns_token, "event": "delivered", "at": "2026-12-29T10:00:01Z" },
-                        { "token": fcm_token, "event": "delivered", "at": "2026-12-29T10:00:02Z" },
-                        { "token": wp_token, "event": "opened", "at": "2026-12-29T10:00:03Z" },
+                        { "token": forged, "event": "opened", "at": ts(0) },
+                        { "token": apns_token, "event": "delivered", "at": t_apns_del },
+                        { "token": fcm_token, "event": "delivered", "at": t_fcm_del },
+                        { "token": wp_token, "event": "opened", "at": t_wp_open },
                     ]
                 })
                 .to_string(),
@@ -91,9 +103,9 @@ async fn tracks_delivered_and_opened_across_providers_and_emits_opened_once() {
             "/v1/client/track",
             &json!({
                 "events": [
-                    { "token": apns_token, "event": "delivered", "at": "2026-12-29T11:00:00Z" },
-                    { "token": apns_token, "event": "opened", "at": "2026-12-29T10:00:10Z" },
-                    { "token": wp_token, "event": "opened", "at": "2026-12-29T11:00:00Z" },
+                    { "token": apns_token, "event": "delivered", "at": t_later },
+                    { "token": apns_token, "event": "opened", "at": t_apns_open },
+                    { "token": wp_token, "event": "opened", "at": t_later },
                 ]
             }),
         )
@@ -113,16 +125,16 @@ async fn tracks_delivered_and_opened_across_providers_and_emits_opened_once() {
             .find(|row| row["device"] == name)
             .expect("device delivery")
     };
-    assert_eq!(by_device("ios")["delivered_at"], "2026-12-29T10:00:01Z");
-    assert_eq!(by_device("ios")["opened_at"], "2026-12-29T10:00:10Z");
+    assert_eq!(by_device("ios")["delivered_at"], t_apns_del);
+    assert_eq!(by_device("ios")["opened_at"], t_apns_open);
     let ios_steps = steps(by_device("ios"));
     assert!(ios_steps.ends_with(&["delivered".to_owned(), "opened".to_owned()]));
 
-    assert_eq!(by_device("android")["delivered_at"], "2026-12-29T10:00:02Z");
+    assert_eq!(by_device("android")["delivered_at"], t_fcm_del);
     assert_eq!(by_device("android")["opened_at"], Value::Null);
 
     assert_eq!(by_device("browser")["delivered_at"], Value::Null);
-    assert_eq!(by_device("browser")["opened_at"], "2026-12-29T10:00:03Z");
+    assert_eq!(by_device("browser")["opened_at"], t_wp_open);
 
     // Exactly two `message.opened` webhooks (ios + browser), never duplicated.
     eventually("two message.opened events", async || {

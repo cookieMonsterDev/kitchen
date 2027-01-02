@@ -1,5 +1,6 @@
 //! Feature tour hook for `tracking` (Phase 4A).
 
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::TourContext;
@@ -25,14 +26,17 @@ pub async fn when_on(ctx: &TourContext<'_>) {
     assert_eq!(token.len(), 48);
 
     // Public unauthenticated client tracking endpoint.
+    let now_sec = Timestamp::now().as_second();
+    let t_delivered = Timestamp::from_second(now_sec - 10).unwrap().to_string();
+    let t_opened = Timestamp::from_second(now_sec - 5).unwrap().to_string();
     let res = ctx
         .api
         .post(
             "/v1/client/track",
             &json!({
                 "events": [
-                    { "token": token, "event": "delivered", "at": "2026-12-29T10:00:05Z" },
-                    { "token": token, "event": "opened", "at": "2026-12-29T10:00:10Z" },
+                    { "token": token, "event": "delivered", "at": t_delivered },
+                    { "token": token, "event": "opened", "at": t_opened },
                 ]
             }),
         )
@@ -45,14 +49,8 @@ pub async fn when_on(ctx: &TourContext<'_>) {
         .await
         .expect(200);
     assert!(deliveries.get("tracking").is_none(), "{deliveries}");
-    assert_eq!(
-        deliveries["deliveries"][0]["delivered_at"],
-        "2026-12-29T10:00:05Z"
-    );
-    assert_eq!(
-        deliveries["deliveries"][0]["opened_at"],
-        "2026-12-29T10:00:10Z"
-    );
+    assert_eq!(deliveries["deliveries"][0]["delivered_at"], t_delivered);
+    assert_eq!(deliveries["deliveries"][0]["opened_at"], t_opened);
 
     eventually("tour message.opened webhook", async || {
         ctx.receiver

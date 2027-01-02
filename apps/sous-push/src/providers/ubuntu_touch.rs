@@ -635,9 +635,7 @@ mod tests {
     #[test]
     fn builds_silent_message_with_personal_fields_and_no_notification_card() {
         let mut app = ut_app(false);
-        app.tracking = Some(TrackingConfig {
-            key: [3; 32].into(),
-        });
+        app.tracking = Some(TrackingConfig::new(&[3; 32]));
         let provider = UbuntuTouch::new(&app, app.ubuntu_touch.as_ref().unwrap());
         let mut msg = content(json!({ "data": { "sync": "inbox" } }));
         msg.extras = Some(Box::new(Extras {

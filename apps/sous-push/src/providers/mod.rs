@@ -1420,9 +1420,7 @@ mod tests {
     fn the_size_of_a_message_has_its_tracking_token() {
         let plain = App::for_tests(APP);
         let tracked = App {
-            tracking: Some(TrackingConfig {
-                key: [7; 32].into(),
-            }),
+            tracking: Some(TrackingConfig::new(&[7; 32])),
             ..App::for_tests(APP)
         };
         let needed = Needed::of(&tracked);
@@ -1488,9 +1486,7 @@ mod tests {
         // The longest one that the configuration takes.
         let link = "x".repeat(1000);
         app.web_push.as_mut().unwrap().default_link = Some(link.into());
-        app.tracking = Some(TrackingConfig {
-            key: [7; 32].into(),
-        });
+        app.tracking = Some(TrackingConfig::new(&[7; 32]));
         let providers = providers(app);
         for text in ["x", "\u{fc}", "\"", "\u{1}"] {
             let mut message = message(Content::default());

@@ -684,9 +684,7 @@ mod tests {
     #[test]
     fn builds_background_message_and_personal_fields() {
         let mut app = harmony_app();
-        app.tracking = Some(TrackingConfig {
-            key: [5; 32].into(),
-        });
+        app.tracking = Some(TrackingConfig::new(&[5; 32]));
         let provider = Harmonyos::new(&app, app.harmonyos.as_ref().unwrap());
         let mut msg = content(json!({ "data": { "sync": "inbox" } }));
         msg.extras = Some(Box::new(Extras {

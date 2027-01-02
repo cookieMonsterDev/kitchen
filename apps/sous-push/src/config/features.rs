@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use aws_lc_rs::hmac;
 use jiff::civil::Time;
 use kitchen_config::Secret;
 use kitchen_webhooks::SigningKeys;
@@ -190,7 +191,15 @@ pub struct FallbackConfig {}
 /// `[<app>.tracking]`
 #[derive(Clone)]
 pub struct TrackingConfig {
-    pub key: Arc<[u8]>,
+    pub hmac_key: Arc<hmac::Key>,
+}
+
+impl TrackingConfig {
+    pub fn new(bytes: &[u8]) -> Self {
+        Self {
+            hmac_key: Arc::new(hmac::Key::new(hmac::HMAC_SHA256, bytes)),
+        }
+    }
 }
 
 impl Debug for TrackingConfig {
@@ -388,6 +397,9 @@ pub(super) fn quiet_hours(
 ) -> Result<QuietHoursConfig, String> {
     let from = parse_clock("from", &entry.from)?;
     let to = parse_clock("to", &entry.to)?;
+    if from == to {
+        return Err("from and to must be different times of day".to_owned());
+    }
     let then = match entry.then.as_deref() {
         None | Some("postpone") => QuietAction::Postpone,
         Some("drop") => QuietAction::Drop,
@@ -401,6 +413,12 @@ pub(super) fn quiet_hours(
             }
             let mut set = BTreeSet::new();
             for category in list {
+                if !is_name(&category, "_") {
+                    return Err(
+                        "categories must have names of 1 to 32 characters from a-z, 0-9, - and _"
+                            .to_owned(),
+                    );
+                }
                 if !known_categories.is_empty() && !known_categories.contains_key(category.as_str())
                 {
                     return Err(
@@ -439,13 +457,17 @@ pub(super) fn limits(
         if !names.insert(entry.name.clone()) {
             return Err(format!("limits at position {pos}: duplicate limit name"));
         }
-        if let Some(category) = &entry.category
-            && !known_categories.is_empty()
-            && !known_categories.contains_key(category.as_str())
-        {
-            return Err(format!(
-                "limits at position {pos}: category is not in `categories`"
-            ));
+        if let Some(category) = &entry.category {
+            if !is_name(category, "_") {
+                return Err(format!(
+                    "limits at position {pos}: category must have 1 to 32 characters from a-z, 0-9, - and _"
+                ));
+            }
+            if !known_categories.is_empty() && !known_categories.contains_key(category.as_str()) {
+                return Err(format!(
+                    "limits at position {pos}: category is not in `categories`"
+                ));
+            }
         }
         let per = match entry.per.as_str() {
             "hour" => LimitPeriod::Hour,
@@ -524,7 +546,7 @@ pub(super) fn tracking(entry: TrackingEntry) -> Result<TrackingConfig, String> {
     if bytes.len() < 32 {
         return Err("key must have at least 32 bytes".to_owned());
     }
-    Ok(TrackingConfig { key: bytes.into() })
+    Ok(TrackingConfig::new(bytes))
 }
 
 pub(super) fn encryption(

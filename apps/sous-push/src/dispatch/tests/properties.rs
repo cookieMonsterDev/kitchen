@@ -191,9 +191,7 @@ fn random_rules() -> Rules {
         });
     }
     if is_one_of(4) {
-        app.tracking = Some(TrackingConfig {
-            key: Arc::from([0u8; 32]),
-        });
+        app.tracking = Some(TrackingConfig::new(&[0u8; 32]));
     }
     Rules::default().with_app(APP, app)
 }

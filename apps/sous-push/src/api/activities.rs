@@ -20,7 +20,7 @@ use super::{
     device_request::MAX_TOKEN_BYTES,
     error::ApiError,
     id::Names,
-    message_request::{MAX_BODY_BYTES, MAX_ID_BYTES, check_recipients},
+    message_request::{MAX_ID_BYTES, check_recipients},
     messages::{find_repeated, idempotency_key, sampled_trace, submit},
     preview,
     request::{Text, UnreadRequest, check_name, check_text},
@@ -41,6 +41,15 @@ const MAX_ACTIVITY_NAME_BYTES: usize = 128;
 const MAX_ACTIVITY_KIND_BYTES: usize = 128;
 const MAX_SOUND_BYTES: usize = 128;
 const MAX_DEVICES_WITHOUT_CHANNEL: u32 = 1_000;
+
+/// Client token registration bodies carry only a hex token (and optional 128-byte kind).
+const MAX_TOKEN_BODY_BYTES: usize = 8 * 1024;
+/// Channel creation bodies carry only name, stores, and optional environment.
+const MAX_CHANNEL_BODY_BYTES: usize = 4 * 1024;
+/// Activity start/update/end bodies hold up to 1,000 recipients plus a <= 5 KiB APNs payload.
+const MAX_ACTIVITY_BODY_BYTES: usize = 512 * 1024;
+/// Upper bound on raw `attributes`/`state` JSON objects before cloning (APNs caps payloads at 5 KiB).
+const MAX_ACTIVITY_JSON_BYTES: usize = 16 * 1024;
 
 /// Live Activities run up to 8 hours and remain on the Lock Screen up to 4 more hours.
 const UPDATE_TOKEN_TTL_MS: Millis = 12 * 3_600 * 1_000;
@@ -231,12 +240,15 @@ fn check_json_object(field: &str, raw: &RawValue) -> Result<Box<RawValue>, ApiEr
             "{field} must not have U+0000"
         )));
     }
-    let parsed: serde_json::Value = serde_json::from_str(text)
-        .map_err(|_| ApiError::invalid_request(format!("{field} must be a JSON object")))?;
-    if !parsed.is_object() {
+    // `raw` was already syntax-validated by `serde_json` during `body.parse()`, so checking the
+    // leading byte verifies it is a JSON object without allocating a `serde_json::Value` DOM.
+    if !text.trim_start().starts_with('{') {
         return Err(ApiError::invalid_request(format!(
             "{field} must be a JSON object"
         )));
+    }
+    if text.len() > MAX_ACTIVITY_JSON_BYTES {
+        return Err(ApiError::body_too_large(MAX_ACTIVITY_JSON_BYTES));
     }
     Ok(raw.to_owned())
 }
@@ -348,7 +360,7 @@ async fn put_start_token(
     let app = api.app(&client.app)?;
     require_live_activities(app)?;
     check_name("kind", &kind, MAX_ACTIVITY_KIND_BYTES)?;
-    let body = request.read(MAX_BODY_BYTES).await?;
+    let body = request.read(MAX_TOKEN_BODY_BYTES).await?;
     let req: StartTokenRequest = body.parse()?;
     let token = check_hex_token(&req.token)?;
     drop(body);
@@ -378,7 +390,7 @@ async fn put_activity_token(
     let app = api.app(&client.app)?;
     require_live_activities(app)?;
     check_name("name", &name, MAX_ACTIVITY_NAME_BYTES)?;
-    let body = request.read(MAX_BODY_BYTES).await?;
+    let body = request.read(MAX_TOKEN_BODY_BYTES).await?;
     let req: ActivityTokenRequest = body.parse()?;
     check_name("kind", &req.kind, MAX_ACTIVITY_KIND_BYTES)?;
     let token = check_hex_token(&req.token)?;
@@ -419,19 +431,28 @@ async fn delete_activity_token(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn build_start_message(
-    api: &Api,
-    app: &App,
-    body: &super::request::ReadBody,
-    trace: Option<String>,
-) -> Result<Message, ApiError> {
+struct ParsedStart {
+    recipients: Vec<Recipient>,
+    kind: Box<str>,
+    name: Box<str>,
+    attributes: Box<RawValue>,
+    state: Box<RawValue>,
+    alert: CheckedAlert,
+    stale_at: Option<Millis>,
+    urgency: Urgency,
+    lifetime: Millis,
+    channel_name: Option<Box<str>>,
+    environment: Option<Environment>,
+}
+
+fn parse_start(app: &App, body: &super::request::ReadBody) -> Result<ParsedStart, ApiError> {
     let req: StartActivityRequest = body.parse()?;
     let recipients = check_recipients(req.to)?;
     check_name("kind", &req.kind, MAX_ACTIVITY_KIND_BYTES)?;
     check_name("name", &req.name, MAX_ACTIVITY_NAME_BYTES)?;
     let attributes = check_json_object("attributes", req.attributes)?;
     let state = check_json_object("state", req.state)?;
-    let CheckedAlert { title, text, sound } = check_alert(req.alert)?;
+    let alert = check_alert(req.alert)?;
     let stale_at = check_timestamp("stale_at", req.stale_at.as_deref())?;
     let urgency = check_urgency(req.urgency.as_deref())?;
     let lifetime = check_lifetime(app, req.expires_in)?;
@@ -442,9 +463,40 @@ async fn build_start_message(
         }
         None => None,
     };
-    let environment = req.environment;
-    let kind: Box<str> = req.kind.into();
-    let name: Box<str> = req.name.into();
+    Ok(ParsedStart {
+        recipients,
+        kind: req.kind.into(),
+        name: req.name.into(),
+        attributes,
+        state,
+        alert,
+        stale_at,
+        urgency,
+        lifetime,
+        channel_name,
+        environment: req.environment,
+    })
+}
+
+async fn build_start_message(
+    api: &Api,
+    app: &App,
+    parsed: ParsedStart,
+    trace: Option<String>,
+) -> Result<Message, ApiError> {
+    let ParsedStart {
+        recipients,
+        kind,
+        name,
+        attributes,
+        state,
+        alert: CheckedAlert { title, text, sound },
+        stale_at,
+        urgency,
+        lifetime,
+        channel_name,
+        environment,
+    } = parsed;
 
     let channel_id = if let Some(channel_name) = channel_name {
         let found = match environment {
@@ -520,9 +572,20 @@ async fn build_start_message(
     Ok(message)
 }
 
+struct ParsedUpdateOrEnd {
+    event: ActivityEvent,
+    state: Box<RawValue>,
+    alert: CheckedAlert,
+    stale_at: Option<Millis>,
+    dismiss_at: Option<Millis>,
+    urgency: Urgency,
+    lifetime: Millis,
+    environment: Option<Environment>,
+    explicit_recipients: Option<Vec<Recipient>>,
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn build_update_or_end_message(
-    api: &Api,
+fn parse_update_or_end(
     app: &App,
     name: &str,
     event: ActivityEvent,
@@ -534,16 +597,39 @@ async fn build_update_or_end_message(
     expires_in: Option<u32>,
     environment: Option<Environment>,
     to: Option<&RawValue>,
+) -> Result<ParsedUpdateOrEnd, ApiError> {
+    check_name("name", name, MAX_ACTIVITY_NAME_BYTES)?;
+    Ok(ParsedUpdateOrEnd {
+        event,
+        state: check_json_object("state", state_raw)?,
+        alert: check_alert(alert)?,
+        stale_at: check_timestamp("stale_at", stale_at)?,
+        dismiss_at: check_timestamp("dismiss_at", dismiss_at)?,
+        urgency: check_urgency(urgency)?,
+        lifetime: check_lifetime(app, expires_in)?,
+        environment,
+        explicit_recipients: to.map(check_recipients).transpose()?,
+    })
+}
+
+async fn build_update_or_end_message(
+    api: &Api,
+    app: &App,
+    name: &str,
+    parsed: ParsedUpdateOrEnd,
     trace: Option<String>,
 ) -> Result<Message, ApiError> {
-    check_name("name", name, MAX_ACTIVITY_NAME_BYTES)?;
-    let state = check_json_object("state", state_raw)?;
-    let CheckedAlert { title, text, sound } = check_alert(alert)?;
-    let stale_at = check_timestamp("stale_at", stale_at)?;
-    let dismiss_at = check_timestamp("dismiss_at", dismiss_at)?;
-    let urgency = check_urgency(urgency)?;
-    let lifetime = check_lifetime(app, expires_in)?;
-    let explicit_recipients = to.map(check_recipients).transpose()?;
+    let ParsedUpdateOrEnd {
+        event,
+        state,
+        alert: CheckedAlert { title, text, sound },
+        stale_at,
+        dismiss_at,
+        urgency,
+        lifetime,
+        environment,
+        explicit_recipients,
+    } = parsed;
 
     let (recipients, channel_id, stores) = if let Some(recipients) = explicit_recipients {
         (recipients, None, None)
@@ -650,13 +736,9 @@ async fn build_update_or_end_message(
 async fn submit_one(
     api: &Api,
     caller: &Caller,
-    app: &App,
     message: Message,
-    key: Option<String>,
-    path: &str,
-    body: &super::request::ReadBody,
+    key: Option<IdempotencyKey>,
 ) -> Result<Response, ApiError> {
-    let key = key.map(|key| IdempotencyKey::new(&app.name, &key, path, body));
     let id = message.id;
     let messages = vec![message];
     let accepted = match api.admission.count(caller, &messages) {
@@ -684,9 +766,12 @@ async fn start(
     require_live_activities(app)?;
     let key = idempotency_key(&request.headers)?;
     let trace = sampled_trace(&request.headers);
-    let body = request.read(MAX_BODY_BYTES).await?;
-    let message = build_start_message(&api, app, &body, trace).await?;
-    submit_one(&api, &caller, app, message, key, "/activities", &body).await
+    let body = request.read(MAX_ACTIVITY_BODY_BYTES).await?;
+    let key = key.map(|key| IdempotencyKey::new(&app.name, &key, "/activities", &body));
+    let parsed = parse_start(app, &body)?;
+    drop(body);
+    let message = build_start_message(&api, app, parsed, trace).await?;
+    submit_one(&api, &caller, message, key).await
 }
 
 /// `POST /v1/apps/{app}/activities/preview`
@@ -699,9 +784,10 @@ async fn preview_start(
     caller.require(&app, Permission::MessagesSend)?;
     let app = api.app(&app)?;
     require_live_activities(app)?;
-    let body = request.read(MAX_BODY_BYTES).await?;
-    let message = build_start_message(&api, app, &body, None).await?;
+    let body = request.read(MAX_ACTIVITY_BODY_BYTES).await?;
+    let parsed = parse_start(app, &body)?;
     drop(body);
+    let message = build_start_message(&api, app, parsed, None).await?;
     let result = api.node.preview(&message, preview::MAX_DEVICES).await?;
     Ok(Json(preview::view(&result)).into_response())
 }
@@ -718,10 +804,11 @@ async fn update(
     require_live_activities(app)?;
     let key = idempotency_key(&request.headers)?;
     let trace = sampled_trace(&request.headers);
-    let body = request.read(MAX_BODY_BYTES).await?;
+    let body = request.read(MAX_ACTIVITY_BODY_BYTES).await?;
+    let path = format!("/activities/{name}/updates");
+    let key = key.map(|key| IdempotencyKey::new(&app.name, &key, &path, &body));
     let req: UpdateActivityRequest = body.parse()?;
-    let message = build_update_or_end_message(
-        &api,
+    let parsed = parse_update_or_end(
         app,
         &name,
         ActivityEvent::Update,
@@ -733,11 +820,10 @@ async fn update(
         req.expires_in,
         req.environment,
         req.to,
-        trace,
-    )
-    .await?;
-    let path = format!("/activities/{name}/updates");
-    submit_one(&api, &caller, app, message, key, &path, &body).await
+    )?;
+    drop(body);
+    let message = build_update_or_end_message(&api, app, &name, parsed, trace).await?;
+    submit_one(&api, &caller, message, key).await
 }
 
 /// `POST /v1/apps/{app}/activities/{name}/updates/preview`
@@ -750,10 +836,9 @@ async fn preview_update(
     caller.require(&app, Permission::MessagesSend)?;
     let app = api.app(&app)?;
     require_live_activities(app)?;
-    let body = request.read(MAX_BODY_BYTES).await?;
+    let body = request.read(MAX_ACTIVITY_BODY_BYTES).await?;
     let req: UpdateActivityRequest = body.parse()?;
-    let message = build_update_or_end_message(
-        &api,
+    let parsed = parse_update_or_end(
         app,
         &name,
         ActivityEvent::Update,
@@ -765,10 +850,9 @@ async fn preview_update(
         req.expires_in,
         req.environment,
         req.to,
-        None,
-    )
-    .await?;
+    )?;
     drop(body);
+    let message = build_update_or_end_message(&api, app, &name, parsed, None).await?;
     let result = api.node.preview(&message, preview::MAX_DEVICES).await?;
     Ok(Json(preview::view(&result)).into_response())
 }
@@ -785,10 +869,11 @@ async fn end(
     require_live_activities(app)?;
     let key = idempotency_key(&request.headers)?;
     let trace = sampled_trace(&request.headers);
-    let body = request.read(MAX_BODY_BYTES).await?;
+    let body = request.read(MAX_ACTIVITY_BODY_BYTES).await?;
+    let path = format!("/activities/{name}/end");
+    let key = key.map(|key| IdempotencyKey::new(&app.name, &key, &path, &body));
     let req: EndActivityRequest = body.parse()?;
-    let message = build_update_or_end_message(
-        &api,
+    let parsed = parse_update_or_end(
         app,
         &name,
         ActivityEvent::End,
@@ -800,11 +885,10 @@ async fn end(
         req.expires_in,
         req.environment,
         req.to,
-        trace,
-    )
-    .await?;
-    let path = format!("/activities/{name}/end");
-    submit_one(&api, &caller, app, message, key, &path, &body).await
+    )?;
+    drop(body);
+    let message = build_update_or_end_message(&api, app, &name, parsed, trace).await?;
+    submit_one(&api, &caller, message, key).await
 }
 
 /// `POST /v1/apps/{app}/activities/{name}/end/preview`
@@ -817,10 +901,9 @@ async fn preview_end(
     caller.require(&app, Permission::MessagesSend)?;
     let app = api.app(&app)?;
     require_live_activities(app)?;
-    let body = request.read(MAX_BODY_BYTES).await?;
+    let body = request.read(MAX_ACTIVITY_BODY_BYTES).await?;
     let req: EndActivityRequest = body.parse()?;
-    let message = build_update_or_end_message(
-        &api,
+    let parsed = parse_update_or_end(
         app,
         &name,
         ActivityEvent::End,
@@ -832,10 +915,9 @@ async fn preview_end(
         req.expires_in,
         req.environment,
         req.to,
-        None,
-    )
-    .await?;
+    )?;
     drop(body);
+    let message = build_update_or_end_message(&api, app, &name, parsed, None).await?;
     let result = api.node.preview(&message, preview::MAX_DEVICES).await?;
     Ok(Json(preview::view(&result)).into_response())
 }
@@ -873,7 +955,7 @@ async fn create_channel(
         .apns
         .as_ref()
         .ok_or_else(|| ApiError::feature_off("apns", &app.name, "apns"))?;
-    let body = request.read(MAX_BODY_BYTES).await?;
+    let body = request.read(MAX_CHANNEL_BODY_BYTES).await?;
     let req: CreateChannelRequest = body.parse()?;
     check_name("name", &req.name, MAX_ACTIVITY_NAME_BYTES)?;
     if req.stores > 1 {
@@ -1144,5 +1226,31 @@ mod tests {
         assert_eq!(too_many.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(too_many.code(), "too_many_recipients");
         assert!(too_many.message().contains("broadcast channel"));
+
+        // Client Live Activity token endpoints cap request bodies at 8 KiB.
+        let client = Client {
+            app: APP.into(),
+            user: "ann".into(),
+            device: Some("phone".into()),
+            can_register: true,
+            scopes: [ClientScope::Devices].into(),
+        };
+        let client_api = TestApi::for_client_with(client, |config| {
+            let app = App {
+                live_activities: Some(LiveActivitiesConfig {}),
+                ..App::for_tests(APP)
+            };
+            config.apps.insert(AppName::from(APP), Arc::new(app));
+        })
+        .await;
+        let big = format!(r#"{{"token":"{}"}}"#, "aa".repeat(MAX_TOKEN_BODY_BYTES));
+        for path in [
+            "/v1/client/devices/phone/activity-start-tokens/Delivery",
+            "/v1/client/devices/phone/activities/order-1",
+        ] {
+            let answer = client_api.send_json("PUT", path, &big).await;
+            assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+            assert_eq!(answer.code(), "body_too_large");
+        }
     }
 }

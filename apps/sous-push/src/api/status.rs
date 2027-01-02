@@ -21,7 +21,7 @@ use super::{
     error::ApiError,
     id::Names,
     message_request::MAX_ID_BYTES,
-    request::{Text, UnreadRequest, check_name},
+    request::{List, Text, UnreadRequest, check_name},
 };
 use crate::{
     config::{App, Feature, Permission},
@@ -33,6 +33,9 @@ const MAX_BODY_BYTES: usize = 1024;
 
 /// Plenty for the 100 events that sous-realtime sends at most at once.
 const MAX_EVENTS_BODY_BYTES: usize = 256 * 1024;
+
+/// Upper bound on events deserialized from one status batch (sous-realtime sends at most 100).
+const MAX_EVENTS: usize = 500;
 
 /// How much the clocks of the two servers may differ, with the way of the request.
 const MAX_AGE_SECONDS: u64 = 5 * 60;
@@ -68,6 +71,7 @@ async fn report(
     check_name("the ID of the user", &user, MAX_ID_BYTES)?;
     let body = request.read(MAX_BODY_BYTES).await?;
     let StatusRequest { online } = body.parse()?;
+    drop(body);
     let at = now();
     let status = UserStatus {
         is_online: online,
@@ -94,7 +98,7 @@ struct Batch<'a> {
 #[derive(Deserialize)]
 struct BatchData<'a> {
     #[serde(borrow)]
-    events: Vec<&'a RawValue>,
+    events: List<&'a RawValue, MAX_EVENTS>,
 }
 
 #[derive(Deserialize)]
@@ -120,20 +124,28 @@ async fn receive(
     Names(app): Names<String>,
     request: UnreadRequest,
 ) -> Result<StatusCode, ApiError> {
-    // Whoever asks is not known yet, and learns nothing about apps.
+    // Whoever asks is not known yet, and learns nothing about apps or configured features.
     let app = api.apps.get(&*app).ok_or_else(wrong_signature)?;
-    let config = app.only_when_needed.as_ref();
-    let Some(keys) = config.and_then(|config| config.realtime_secrets.as_ref()) else {
-        return Err(feature_off(app, "only_when_needed.realtime_secrets"));
-    };
-    let headers = request.headers.clone();
-    let body = request.read(MAX_EVENTS_BODY_BYTES).await?;
+    let keys = app
+        .only_when_needed
+        .as_ref()
+        .and_then(|config| config.realtime_secrets.as_ref())
+        .ok_or_else(wrong_signature)?;
     let at = now();
-    if !is_signed(keys, &headers, &body, at) {
+    let (id, timestamp, signatures) =
+        parse_signature_headers(&request.headers, at).ok_or_else(wrong_signature)?;
+    let body = request.read(MAX_EVENTS_BODY_BYTES).await?;
+    if !verify_signature(keys, &id, timestamp, &signatures, &body) {
         return Err(wrong_signature());
     }
     let batch: Batch<'_> = body.parse()?;
-    let users = statuses(&batch.data.events, at);
+    if batch.data.events.is_too_long() {
+        return Err(ApiError::invalid_request(format!(
+            "events can have at most {MAX_EVENTS} entries"
+        )));
+    }
+    let users = statuses(&batch.data.events.0, at);
+    drop(body);
     let users = users.iter().map(|(user, status)| (&**user, *status));
     api.node
         .ask(api.node.store.report_status(&app.name, &users.collect()))
@@ -145,23 +157,28 @@ fn wrong_signature() -> ApiError {
     ApiError::unauthorized("the request has no valid signature of the last five minutes")
 }
 
-/// Checks the headers of Standard Webhooks. Any of our keys fits, so that they can be replaced.
-fn is_signed(keys: &SigningKeys, headers: &HeaderMap, body: &[u8], now: Millis) -> bool {
+/// Validates presence and freshness of Standard Webhooks headers before reading the request body.
+fn parse_signature_headers(headers: &HeaderMap, now: Millis) -> Option<(Box<str>, i64, Box<str>)> {
     let header = |name| headers.get(name).and_then(|value| value.to_str().ok());
-    let signed = (|| {
-        let timestamp: i64 = header("webhook-timestamp")?.parse().ok()?;
-        Some((
-            header("webhook-id")?,
-            timestamp,
-            header("webhook-signature")?,
-        ))
-    })();
-    let Some((id, timestamp, signatures)) = signed else {
-        return false;
-    };
+    let timestamp: i64 = header("webhook-timestamp")?.parse().ok()?;
     if timestamp.abs_diff(now / 1000) > MAX_AGE_SECONDS {
-        return false;
+        return None;
     }
+    Some((
+        header("webhook-id")?.into(),
+        timestamp,
+        header("webhook-signature")?.into(),
+    ))
+}
+
+/// Checks the Standard Webhooks signature against any configured key, so keys can rotate.
+fn verify_signature(
+    keys: &SigningKeys,
+    id: &str,
+    timestamp: i64,
+    signatures: &str,
+    body: &[u8],
+) -> bool {
     let ours = keys.sign(id, timestamp, body);
     signatures.split(' ').any(|theirs| {
         let is_equal =
@@ -308,12 +325,8 @@ mod tests {
         assert!(answer.message().contains("apps.shop.only_when_needed`"));
         for api in [api, api_with(None).await] {
             let answer = send(&api, SECRET, now(), json!([])).await;
-            assert_eq!(answer.code(), "feature_off");
-            assert!(
-                answer
-                    .message()
-                    .contains("only_when_needed.realtime_secrets")
-            );
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+            assert_eq!(answer.code(), "unauthorized");
         }
     }
 
@@ -383,9 +396,9 @@ mod tests {
             assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
             assert_eq!(answer.code(), "unauthorized");
         }
-        // Not signed at all, or for another app.
+        // Not signed at all (even non-JSON -> 401 before body read, not 415), or for another app.
         for path in [EVENTS, "/v1/apps/unknown/user-status-events"] {
-            let request = Request::post(path).header(header::CONTENT_TYPE, "application/json");
+            let request = Request::post(path).header(header::CONTENT_TYPE, "text/plain");
             let answer = api.send(request.body(Body::from("{}")).unwrap()).await;
             assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{path}");
         }

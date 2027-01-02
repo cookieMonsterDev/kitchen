@@ -7,25 +7,25 @@ use std::sync::Arc;
 
 use axum::{
     Router,
-    body::HttpBody,
     extract::{Request, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{StatusCode, header},
+    middleware::{Next, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::post,
 };
-use bytes::{Bytes, BytesMut};
-use http_body_util::BodyExt;
 use jiff::Timestamp;
 use serde::Deserialize;
 
 use super::{
-    Api, CLIENT_TRACK, cors,
+    Api, CLIENT_TRACK,
+    admission::admit_signed,
+    cors,
     error::ApiError,
-    request::{List, Text, hint},
+    request::{List, Text, UnreadRequest},
 };
 use crate::{
     config::Feature,
-    model::{AppName, now},
+    model::{AppName, millis, now},
     store::TrackingReport,
     tracking::{self, TrackingEventKind},
 };
@@ -54,13 +54,31 @@ struct TrackEventRequest<'a> {
     at: Option<Text<'a>>,
 }
 
-/// Mounted outside client-token middleware because tracking tokens authenticate each event.
-pub fn public_routes() -> Router<Arc<Api>> {
-    Router::new().route(CLIENT_TRACK, post(record))
+/// Mounted outside client-token middleware because tracking tokens authenticate each event, while
+/// still enforcing node admission slots, `BodyMemory`, and `REQUEST_TIMEOUT` via `admit_signed`.
+pub fn public_routes(api: Arc<Api>) -> Router<Arc<Api>> {
+    Router::new()
+        .route(CLIENT_TRACK, post(record))
+        .route_layer(from_fn_with_state(Arc::clone(&api), admit_signed))
+        .route_layer(from_fn_with_state(api, allow_cors_on_error))
 }
 
-async fn record(State(api): State<Arc<Api>>, request: Request) -> Response {
+/// Adds CORS headers when `admit_signed` rejects a request before reaching `record`.
+async fn allow_cors_on_error(
+    State(api): State<Arc<Api>>,
+    request: Request,
+    next: Next,
+) -> Response {
     let origin = request.headers().get(header::ORIGIN).cloned();
+    let mut response = next.run(request).await;
+    if !response.headers().contains_key(header::VARY) {
+        cors::allow(&api, origin.as_ref(), None, response.headers_mut());
+    }
+    response
+}
+
+async fn record(State(api): State<Arc<Api>>, request: UnreadRequest) -> Response {
+    let origin = request.headers.get(header::ORIGIN).cloned();
     let mut matched_app: Option<AppName> = None;
     let outcome = handle(&api, request, &mut matched_app).await;
     let mut response = match outcome {
@@ -78,7 +96,7 @@ async fn record(State(api): State<Arc<Api>>, request: Request) -> Response {
 
 async fn handle(
     api: &Api,
-    request: Request,
+    request: UnreadRequest,
     matched_app: &mut Option<AppName>,
 ) -> Result<(), ApiError> {
     if !api.apps.values().any(|app| app.is_on(Feature::Tracking)) {
@@ -89,21 +107,8 @@ async fn handle(
         ));
     }
 
-    let (parts, body) = request.into_parts();
-    if !is_json(&parts.headers) {
-        return Err(ApiError::unsupported_media_type());
-    }
-    let bytes = read_body(body, MAX_TRACK_BODY_BYTES).await?;
-    let text =
-        str::from_utf8(&bytes).map_err(|_| ApiError::malformed_json("the body is not UTF-8"))?;
-    let parsed: TrackRequest<'_> = serde_json::from_str(text).map_err(|error| {
-        let position = format!("line {} column {}", error.line(), error.column());
-        if error.is_data() {
-            ApiError::invalid_request(format!("{position}: {}", hint(&error)))
-        } else {
-            ApiError::malformed_json(error.to_string())
-        }
-    })?;
+    let body = request.read(MAX_TRACK_BODY_BYTES).await?;
+    let parsed: TrackRequest<'_> = body.parse()?;
 
     if parsed.events.0.is_empty() || parsed.events.is_too_long() {
         return Err(ApiError::invalid_request(format!(
@@ -112,6 +117,7 @@ async fn handle(
     }
 
     let received_at = now();
+    let oldest_allowed = received_at.saturating_sub(millis(api.retention));
     let mut reports = Vec::with_capacity(parsed.events.0.len());
     let mut single_app: Option<AppName> = None;
     let mut multiple_apps = false;
@@ -128,7 +134,8 @@ async fn handle(
                         "at must be a time such as 2026-12-29T10:00:00Z".to_owned(),
                     )
                 })?
-                .as_millisecond(),
+                .as_millisecond()
+                .clamp(oldest_allowed, received_at),
             None => received_at,
         };
         // Forged, malformed, foreign-app, and expired tokens are silently ignored so they never
@@ -149,6 +156,7 @@ async fn handle(
             at,
         });
     }
+    drop(body);
 
     if !multiple_apps {
         *matched_app = single_app;
@@ -160,50 +168,6 @@ async fn handle(
             .await?;
     }
     Ok(())
-}
-
-fn is_json(headers: &HeaderMap) -> bool {
-    let content_type = headers.get(header::CONTENT_TYPE);
-    let content_type = content_type.and_then(|value| value.to_str().ok());
-    content_type.is_some_and(|value| {
-        let kind = value.split(';').next().unwrap_or_default();
-        kind.trim().eq_ignore_ascii_case("application/json")
-    })
-}
-
-async fn read_body(mut body: axum::body::Body, max_bytes: usize) -> Result<Bytes, ApiError> {
-    let too_large = || ApiError::body_too_large(max_bytes);
-    let known_size = body.size_hint().exact();
-    if known_size.is_some_and(|size| size > max_bytes as u64) {
-        return Err(too_large());
-    }
-    let mut size = 0;
-    let mut first = Bytes::new();
-    let mut joined = BytesMut::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| ApiError::malformed_json("the body ended early"))?;
-        let Ok(piece) = frame.into_data() else {
-            continue;
-        };
-        size += piece.len();
-        if size > max_bytes {
-            return Err(too_large());
-        }
-        if size == piece.len() {
-            first = piece;
-            continue;
-        }
-        if joined.is_empty() {
-            joined.reserve(known_size.map_or(size, |size| size as usize));
-            joined.extend_from_slice(&first);
-        }
-        joined.extend_from_slice(&piece);
-    }
-    Ok(if joined.is_empty() {
-        first
-    } else {
-        joined.freeze()
-    })
 }
 
 #[cfg(test)]
@@ -238,9 +202,7 @@ mod tests {
     async fn api_with_tracking() -> TestApi {
         TestApi::with(|config| {
             let mut shop = crate::config::App::for_tests(APP);
-            shop.tracking = Some(TrackingConfig {
-                key: TRACK_KEY.into(),
-            });
+            shop.tracking = Some(TrackingConfig::new(TRACK_KEY));
             config.apps.insert(APP.into(), shop.into());
         })
         .await
@@ -333,8 +295,8 @@ mod tests {
             },
         );
 
-        let t1 = msg.id.created_at() + 1_000;
-        let t2 = msg.id.created_at() + 2_000;
+        let t1 = now() - 2_000;
+        let t2 = now() - 1_000;
         let answer = track(
             &api,
             json!({
@@ -511,5 +473,83 @@ mod tests {
             .send(Request::post(CLIENT_TRACK).body(Body::from("{}")).unwrap())
             .await;
         assert_eq!(no_ct.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        // Admission rejection (oversized > 4 MiB) still returns CORS headers.
+        let huge = "x".repeat(crate::api::message_request::MAX_BODY_BYTES + 1);
+        let rejected = api
+            .send(
+                Request::post(CLIENT_TRACK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ORIGIN, "https://shop.example")
+                    .body(Body::from(huge))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(rejected.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            rejected.headers[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "https://shop.example"
+        );
+    }
+
+    #[tokio::test]
+    async fn clamps_far_future_and_far_past_at_timestamps() {
+        let api = api_with_tracking().await;
+        let msg = api.accept(message([user("ann")]), true).await;
+        api.node
+            .store
+            .record_now(Results {
+                finished: vec![Finished {
+                    message: Arc::clone(&msg),
+                    finished_at: now(),
+                    deliveries: vec![ended("ann", "phone", Status::Accepted, None)],
+                }],
+                ..Results::default()
+            })
+            .await
+            .unwrap();
+        let token = tracking::sign_target(
+            TRACK_KEY,
+            tracking::Target::Message {
+                id: msg.id,
+                device_hash: tracking::device_hash("ann", "phone"),
+            },
+        );
+        let before = now();
+        let answer = track(
+            &api,
+            json!({
+                "events": [
+                    { "token": token.as_str(), "event": "delivered", "at": "1970-01-01T00:00:00Z" },
+                    { "token": token.as_str(), "event": "opened", "at": "2099-01-01T00:00:00Z" },
+                ]
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::NO_CONTENT);
+        let after = now();
+
+        let deliveries = api
+            .call(
+                "GET",
+                &format!("/v1/apps/shop/messages/{}/deliveries", msg.id),
+            )
+            .await;
+        let delivered_at = deliveries.body["deliveries"][0]["delivered_at"]
+            .as_str()
+            .unwrap()
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let opened_at = deliveries.body["deliveries"][0]["opened_at"]
+            .as_str()
+            .unwrap()
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let retention = crate::config::Config::for_tests("/unused".as_ref()).retention;
+        assert!(delivered_at >= before - millis(retention));
+        assert!(opened_at >= before && opened_at <= after);
     }
 }

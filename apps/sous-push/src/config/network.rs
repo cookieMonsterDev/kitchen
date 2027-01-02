@@ -16,7 +16,7 @@ pub fn read_policy(env: &mut EnvReader) -> AddressPolicy {
         .unwrap_or_default()
 }
 
-/// The certificates of `EXTRA_CA_FILE`, in PEM.
+/// The certificates of `EXTRA_CA` or `EXTRA_CA_FILE`, in PEM.
 pub fn read_roots(env: &mut EnvReader) -> Vec<CertificateDer<'static>> {
     let Some(pem) = env.optional("EXTRA_CA") else {
         return Vec::new();
@@ -28,7 +28,7 @@ pub fn read_roots(env: &mut EnvReader) -> Vec<CertificateDer<'static>> {
         .all(|root| RootCertStore::empty().add(root.clone()).is_ok());
     if roots.is_empty() || !are_usable {
         env.problem(
-            "EXTRA_CA_FILE",
+            "EXTRA_CA",
             "must have certificates in PEM, each with the lines BEGIN CERTIFICATE and END \
              CERTIFICATE",
         );

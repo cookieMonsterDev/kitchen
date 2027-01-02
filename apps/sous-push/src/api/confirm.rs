@@ -62,20 +62,21 @@ async fn confirm(
 
     let body = request.read(MAX_BODY_BYTES).await?;
     let parsed: ConfirmRequest<'_> = body.parse()?;
-    let code: &str = &parsed.code;
-    if code.is_empty()
-        || code.len() > MAX_CODE_BYTES
-        || !code.bytes().all(|byte| byte.is_ascii_graphic())
+    if parsed.code.is_empty()
+        || parsed.code.len() > MAX_CODE_BYTES
+        || !parsed.code.bytes().all(|byte| byte.is_ascii_graphic())
     {
         return Err(ApiError::invalid_request(
             "code must be a non-empty confirmation code",
         ));
     }
+    let code: Box<str> = parsed.code.into();
+    drop(body);
 
     let store = &api.node.store;
     match api
         .node
-        .ask(store.confirm_device(&app.name, &client.user, &device, code))
+        .ask(store.confirm_device(&app.name, &client.user, &device, &code))
         .await?
     {
         ConfirmOutcome::Confirmed => Ok(StatusCode::NO_CONTENT),

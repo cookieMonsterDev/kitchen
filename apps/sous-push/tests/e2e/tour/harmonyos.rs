@@ -59,10 +59,9 @@ pub async fn when_off(ctx: &TourContext<'_>) {
         .refused(409, "feature_off");
     assert!(message.contains("apps.shop.harmonyos"), "{message}");
 
-    let message = ctx
+    let _ = ctx
         .api
         .post(RECEIPTS_PATH, &json!({ "statuses": [] }))
         .await
-        .refused(409, "feature_off");
-    assert!(message.contains("apps.shop.harmonyos"), "{message}");
+        .refused(401, "unauthorized");
 }

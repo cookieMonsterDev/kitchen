@@ -90,6 +90,16 @@ pub struct ActionRequest<'a> {
     link: Option<Text<'a>>,
 }
 
+impl ActionRequest<'_> {
+    pub fn into_owned(self) -> ActionRequest<'static> {
+        ActionRequest {
+            id: self.id.into_owned(),
+            title: self.title.into_owned(),
+            link: self.link.map(Text::into_owned),
+        }
+    }
+}
+
 /// The body of `POST /messages/batch`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

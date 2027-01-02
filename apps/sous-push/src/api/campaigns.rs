@@ -16,7 +16,7 @@ use serde_json::value::RawValue;
 use super::{
     Api,
     admission::Caller,
-    audience_request::read_audience,
+    audience_request::{ParsedAudience, parse_audience},
     error::ApiError,
     id::{Names, parse},
     lists::{cursor, page_after_id},
@@ -26,7 +26,7 @@ use super::{
     },
     messages::idempotency_key,
     preview::{AssumptionView, CountsView, PayloadView},
-    request::{List, Text, UnreadRequest, check_name},
+    request::{List, ReadBody, Text, UnreadRequest, check_name},
     times::Schedule,
 };
 use crate::{
@@ -165,94 +165,241 @@ struct CheckedCampaign {
     parts: Vec<Part>,
 }
 
-impl CampaignRequest<'_> {
-    async fn check(self, api: &Api, app: &App, now: Millis) -> Result<CheckedCampaign, ApiError> {
-        for (field, is_set) in [
-            ("group", self.group.is_some()),
-            ("only_when_needed", self.only_when_needed.is_some()),
-            ("fallback_after", self.fallback_after.is_some()),
-        ] {
-            if is_set {
-                let message = format!("{field} is only for messages, and not for campaigns");
-                return Err(ApiError::invalid_request(message));
+/// Owned fields extracted when a template lookup must happen after dropping [`ReadBody`].
+struct PendingTemplateCampaign {
+    name: Option<Box<str>>,
+    audience: ParsedAudience,
+    speed: Option<u32>,
+    title: Option<Text<'static>>,
+    subtitle: Option<Text<'static>>,
+    text: Option<Text<'static>>,
+    data: Option<Box<RawValue>>,
+    link: Option<Text<'static>>,
+    category: Option<Text<'static>>,
+    urgency: Option<Text<'static>>,
+    replace_key: Option<Text<'static>>,
+    expires_in: Option<u32>,
+    send_at: Option<Text<'static>>,
+    send_at_local: Option<Text<'static>>,
+    template_name: Text<'static>,
+    template_variables: Option<Box<RawValue>>,
+    image: Option<Text<'static>>,
+    actions: Option<List<ActionRequest<'static>, MAX_ACTIONS>>,
+    sound: Option<Text<'static>>,
+    badge: Option<u32>,
+    silent: Option<bool>,
+    sealed: Option<Box<RawValue>>,
+}
+
+/// Parsed campaign ready to resolve against the database without holding `ReadBody`.
+enum ParsedCampaign {
+    Checked {
+        name: Option<Box<str>>,
+        audience: ParsedAudience,
+        send: Box<BatchContent>,
+        speed: Option<u32>,
+        schedule: Schedule,
+        parts: Vec<Part>,
+    },
+    NeedsTemplate(Box<PendingTemplateCampaign>),
+}
+
+fn parse_campaign(
+    api: &Api,
+    app: &App,
+    body: &ReadBody,
+    now: Millis,
+) -> Result<ParsedCampaign, ApiError> {
+    let request: CampaignRequest = body.parse()?;
+    for (field, is_set) in [
+        ("group", request.group.is_some()),
+        ("only_when_needed", request.only_when_needed.is_some()),
+        ("fallback_after", request.fallback_after.is_some()),
+    ] {
+        if is_set {
+            let message = format!("{field} is only for messages, and not for campaigns");
+            return Err(ApiError::invalid_request(message));
+        }
+    }
+    if let Some(name) = &request.name {
+        check_name("name", name, MAX_NAME_BYTES)?;
+    }
+    if request.speed == Some(0) {
+        return Err(ApiError::invalid_request("speed must be at least 1"));
+    }
+    let audience = parse_audience(request.audience)?;
+
+    if app.is_on(Feature::Templates)
+        && let Some(template) = request.template
+    {
+        return Ok(ParsedCampaign::NeedsTemplate(Box::new(
+            PendingTemplateCampaign {
+                name: request.name.map(Into::into),
+                audience,
+                speed: request.speed,
+                title: request.title.map(Text::into_owned),
+                subtitle: request.subtitle.map(Text::into_owned),
+                text: request.text.map(Text::into_owned),
+                data: request.data.map(ToOwned::to_owned),
+                link: request.link.map(Text::into_owned),
+                category: request.category.map(Text::into_owned),
+                urgency: request.urgency.map(Text::into_owned),
+                replace_key: request.replace_key.map(Text::into_owned),
+                expires_in: request.expires_in,
+                send_at: request.send_at.map(Text::into_owned),
+                send_at_local: request.send_at_local.map(Text::into_owned),
+                template_name: template.name.into_owned(),
+                template_variables: template.variables.map(ToOwned::to_owned),
+                image: request.image.map(Text::into_owned),
+                actions: request
+                    .actions
+                    .map(|list| List(list.0.into_iter().map(ActionRequest::into_owned).collect())),
+                sound: request.sound.map(Text::into_owned),
+                badge: request.badge,
+                silent: request.silent,
+                sealed: request.sealed.map(ToOwned::to_owned),
+            },
+        )));
+    }
+
+    let shared = SharedFields {
+        title: request.title,
+        subtitle: request.subtitle,
+        text: request.text,
+        data: request.data,
+        link: request.link,
+        category: request.category,
+        urgency: request.urgency,
+        replace_key: request.replace_key,
+        expires_in: request.expires_in,
+        send_at: request.send_at,
+        send_at_local: request.send_at_local,
+        template: request.template,
+        image: request.image,
+        actions: request.actions,
+        sound: request.sound,
+        badge: request.badge,
+        silent: request.silent,
+        sealed: request.sealed,
+    };
+    let (send, schedule, parts) = finalize_shared(api, app, shared, &HashMap::new(), now)?;
+    Ok(ParsedCampaign::Checked {
+        name: request.name.map(Into::into),
+        audience,
+        send: Box::new(send),
+        speed: request.speed,
+        schedule,
+        parts,
+    })
+}
+
+fn finalize_shared(
+    api: &Api,
+    app: &App,
+    shared: SharedFields<'_>,
+    loaded_templates: &HashMap<Box<str>, crate::store::TemplateRecord>,
+    now: Millis,
+) -> Result<(BatchContent, Schedule, Vec<Part>), ApiError> {
+    let CheckedFields {
+        content,
+        category,
+        urgency,
+        replace_id,
+        schedule,
+        lifetime,
+    } = shared.check(app, "campaign", now, loaded_templates, false)?;
+    let send = BatchContent {
+        app: app.name.clone(),
+        content,
+        category,
+        urgency,
+        replace_id,
+        lifetime,
+    };
+    let place = InCampaign {
+        id: CampaignId::first_at(now),
+        part: 0,
+        batch: 0,
+    };
+    let sample = send.message(MessageId::first_at(now), place, now, Vec::new());
+    let size = api.node.providers.check_size(&sample);
+    size.map_err(ApiError::payload_too_large)?;
+    let times = CampaignSchedule {
+        send_at: schedule.send_at,
+        send_at_local: schedule.send_at_local.as_deref(),
+    };
+    let parts = parts_of(&times, app, now);
+    Ok((send, schedule, parts))
+}
+
+impl ParsedCampaign {
+    async fn resolve(self, api: &Api, app: &App, now: Millis) -> Result<CheckedCampaign, ApiError> {
+        match self {
+            Self::Checked {
+                name,
+                audience,
+                send,
+                speed,
+                schedule,
+                parts,
+            } => {
+                let audience = audience.resolve(api, &app.name).await?;
+                Ok(CheckedCampaign {
+                    name,
+                    audience,
+                    send: *send,
+                    speed,
+                    schedule,
+                    parts,
+                })
+            }
+            Self::NeedsTemplate(pending) => {
+                let pending = *pending;
+                let mut loaded_templates = HashMap::new();
+                if crate::templates::check_template_name(&pending.template_name).is_ok()
+                    && let Some(record) = api
+                        .node
+                        .ask(api.node.store.template(&app.name, &pending.template_name))
+                        .await?
+                {
+                    loaded_templates.insert(record.name.clone(), record);
+                }
+                let shared = SharedFields {
+                    title: pending.title,
+                    subtitle: pending.subtitle,
+                    text: pending.text,
+                    data: pending.data.as_deref(),
+                    link: pending.link,
+                    category: pending.category,
+                    urgency: pending.urgency,
+                    replace_key: pending.replace_key,
+                    expires_in: pending.expires_in,
+                    send_at: pending.send_at,
+                    send_at_local: pending.send_at_local,
+                    template: Some(TemplateRequest {
+                        name: pending.template_name,
+                        variables: pending.template_variables.as_deref(),
+                    }),
+                    image: pending.image,
+                    actions: pending.actions,
+                    sound: pending.sound,
+                    badge: pending.badge,
+                    silent: pending.silent,
+                    sealed: pending.sealed.as_deref(),
+                };
+                let (send, schedule, parts) =
+                    finalize_shared(api, app, shared, &loaded_templates, now)?;
+                let audience = pending.audience.resolve(api, &app.name).await?;
+                Ok(CheckedCampaign {
+                    name: pending.name,
+                    audience,
+                    send,
+                    speed: pending.speed,
+                    schedule,
+                    parts,
+                })
             }
         }
-        if let Some(name) = &self.name {
-            check_name("name", name, MAX_NAME_BYTES)?;
-        }
-        if self.speed == Some(0) {
-            return Err(ApiError::invalid_request("speed must be at least 1"));
-        }
-        let mut loaded_templates = HashMap::new();
-        if app.is_on(Feature::Templates)
-            && let Some(template) = &self.template
-            && crate::templates::check_template_name(&template.name).is_ok()
-            && let Some(record) = api
-                .node
-                .ask(api.node.store.template(&app.name, &template.name))
-                .await?
-        {
-            loaded_templates.insert(record.name.clone(), record);
-        }
-        let shared = SharedFields {
-            title: self.title,
-            subtitle: self.subtitle,
-            text: self.text,
-            data: self.data,
-            link: self.link,
-            category: self.category,
-            urgency: self.urgency,
-            replace_key: self.replace_key,
-            expires_in: self.expires_in,
-            send_at: self.send_at,
-            send_at_local: self.send_at_local,
-            template: self.template,
-            image: self.image,
-            actions: self.actions,
-            sound: self.sound,
-            badge: self.badge,
-            silent: self.silent,
-            sealed: self.sealed,
-        };
-        let CheckedFields {
-            content,
-            category,
-            urgency,
-            replace_id,
-            schedule,
-            lifetime,
-        } = shared.check(app, "campaign", now, &loaded_templates, false)?;
-        let send = BatchContent {
-            app: app.name.clone(),
-            content,
-            category,
-            urgency,
-            replace_id,
-            lifetime,
-        };
-        let place = InCampaign {
-            id: CampaignId::first_at(now),
-            part: 0,
-            batch: 0,
-        };
-        let sample = send.message(MessageId::first_at(now), place, now, Vec::new());
-        let size = api.node.providers.check_size(&sample);
-        size.map_err(ApiError::payload_too_large)?;
-        // Last, because it can ask the database.
-        let audience = read_audience(api, &app.name, self.audience).await?;
-        let times = CampaignSchedule {
-            send_at: schedule.send_at,
-            send_at_local: schedule.send_at_local.as_deref(),
-        };
-        let parts = parts_of(&times, app, now);
-        Ok(CheckedCampaign {
-            name: self.name.map(Into::into),
-            audience,
-            send,
-            speed: self.speed,
-            schedule,
-            parts,
-        })
     }
 }
 
@@ -267,12 +414,12 @@ async fn create(
     let app = api.app(&app)?;
     let key = idempotency_key(&request.headers)?;
     let body = request.read(MAX_BODY_BYTES).await?;
-    let request: CampaignRequest = body.parse()?;
     let id = CampaignId::new();
     let created_at = id.created_at();
-    let checked = request.check(&api, app, created_at).await?;
     let key = key.map(|key| IdempotencyKey::new(&app.name, &key, "/campaigns", &body));
+    let parsed = parse_campaign(&api, app, &body, created_at)?;
     drop(body);
+    let checked = parsed.resolve(&api, app, created_at).await?;
     let campaign = NewCampaign {
         id,
         app: checked.send.app,
@@ -310,9 +457,10 @@ async fn preview(
     }
     let app = api.app(&app)?;
     let body = request.read(MAX_BODY_BYTES).await?;
-    let request: CampaignRequest = body.parse()?;
-    let checked = request.check(&api, app, now()).await?;
+    let at = now();
+    let parsed = parse_campaign(&api, app, &body, at)?;
     drop(body);
+    let checked = parsed.resolve(&api, app, at).await?;
     let plan = CampaignPlan {
         app,
         audience: &checked.audience,

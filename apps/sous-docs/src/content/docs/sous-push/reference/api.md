@@ -972,7 +972,7 @@ Available when `[<app>.live_activities]` is configured; otherwise every endpoint
 
 ## User status
 
-Available when `[<app>.only_when_needed]` is configured; otherwise both endpoints answer `409 feature_off`. See [Only when needed](../../guides/only-when-needed/).
+Available when `[<app>.only_when_needed]` is configured; otherwise `PUT /v1/apps/{app}/users/{user}/status` answers `409 feature_off`. See [Only when needed](../../guides/only-when-needed/).
 
 | Method and path | Auth / permission | Body and answer |
 | --- | --- | --- |
@@ -980,7 +980,7 @@ Available when `[<app>.only_when_needed]` is configured; otherwise both endpoint
 | `POST /v1/apps/{app}/user-status-events` | Signature of sous-realtime | The [body of its webhooks](../../../sous-realtime/guides/webhooks/#body), up to 256 KiB. Answers `204` |
 
 - The newest status of a user counts, by the time of the report or the `timestamp` of the event.
-- Without `realtime_secrets`, `user-status-events` answers `409 feature_off`. A signature that is wrong or older than five minutes, and an unknown app, get `401 unauthorized`.
+- `user-status-events` answers `401 unauthorized` whenever the app, `[<app>.only_when_needed]`, or `realtime_secrets` is not configured, or the signature is missing, wrong, or older than five minutes (so unauthenticated callers cannot probe app names or features).
 - Events other than `user.online` and `user.offline`, and those whose user or time cannot be read, are ignored.
 
 ## Read and clear
@@ -1043,7 +1043,7 @@ Opens a persistent WebSocket for direct notification delivery when `[<app>.direc
 
 ## Huawei receipts
 
-Available when `[<app>.harmonyos]` and `[<app>.harmonyos.receipts]` are configured; otherwise `POST /v1/apps/{app}/huawei-receipts` answers `409 feature_off` naming the missing setting. Unknown app names answer `401 unauthorized`. See [HarmonyOS Next](../../providers/harmonyos/#delivery-receipts).
+Available when `[<app>.harmonyos]` and `[<app>.harmonyos.receipts]` are configured. Whenever the app, `[<app>.harmonyos]`, or `[<app>.harmonyos.receipts]` is not configured, `POST /v1/apps/{app}/huawei-receipts` answers `401 unauthorized` so unauthenticated callers cannot probe app names or features. See [HarmonyOS Next](../../providers/harmonyos/#delivery-receipts).
 
 | Method and path | Auth | Body and answer |
 | --- | --- | --- |

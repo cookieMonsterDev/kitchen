@@ -114,7 +114,9 @@ impl Drop for RefusableBody {
 
 async fn throw_away(mut body: Body, _place: Permit) {
     let size = body.size_hint().exact();
-    let mut left = size.unwrap_or(MAX_BODY_BYTES as u64);
+    let mut left = size
+        .unwrap_or(MAX_BODY_BYTES as u64)
+        .min(MAX_BODY_BYTES as u64);
     while left > 0
         && let Some(Ok(frame)) = body.frame().await
     {

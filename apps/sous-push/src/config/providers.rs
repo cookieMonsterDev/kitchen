@@ -1,7 +1,16 @@
 //! Provider credential tables under `SOUS_PUSH_APPS`.
 
-use std::{collections::BTreeSet, num::NonZeroU32, ops::RangeInclusive, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    fmt::{self, Debug, Formatter},
+    num::NonZeroU32,
+    ops::RangeInclusive,
+    sync::Arc,
+    time::Duration,
+};
 
+use aws_lc_rs::hmac;
+use base64::{Engine, prelude::BASE64_STANDARD};
 use kitchen_config::Secret;
 use reqwest::Url;
 use serde::Deserialize;
@@ -125,10 +134,38 @@ pub struct HarmonyosConfig {
     pub url: Url,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HarmonyosReceipts {
     pub user: Box<str>,
-    pub key: Secret,
+    pub raw_key: Arc<hmac::Key>,
+    pub decoded_key: Option<Arc<hmac::Key>>,
+}
+
+impl HarmonyosReceipts {
+    pub fn new(user: Box<str>, key: &Secret) -> Self {
+        let key_text = key.expose();
+        let raw_key = Arc::new(hmac::Key::new(hmac::HMAC_SHA256, key_text.as_bytes()));
+        let decoded_key = BASE64_STANDARD
+            .decode(key_text)
+            .ok()
+            .filter(|decoded| !decoded.is_empty())
+            .map(|decoded| Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &decoded)));
+        Self {
+            user,
+            raw_key,
+            decoded_key,
+        }
+    }
+}
+
+impl Debug for HarmonyosReceipts {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HarmonyosReceipts")
+            .field("user", &self.user)
+            .field("key", &"(hidden)")
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -449,10 +486,7 @@ pub(super) fn harmonyos(entry: HarmonyosEntry) -> Result<HarmonyosConfig, String
                 return Err("receipts.user must not be empty".to_owned());
             }
             let key = keys::required("receipts.key", receipts.key, receipts.key_file.as_deref())?;
-            Ok(HarmonyosReceipts {
-                user: receipts.user.into(),
-                key,
-            })
+            Ok(HarmonyosReceipts::new(receipts.user.into(), &key))
         })
         .transpose()?;
     let category = entry.category.unwrap_or_else(|| "MARKETING".to_owned());
@@ -567,12 +601,12 @@ fn provider_url(field: &str, text: &str) -> Result<Url, String> {
 /// `shop.example:push`.
 fn is_project_id(text: &str) -> bool {
     let is_allowed = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':');
-    !text.is_empty() && text.bytes().all(is_allowed)
+    !text.is_empty() && !matches!(text, "." | "..") && text.bytes().all(is_allowed)
 }
 
 fn is_path_id(text: &str) -> bool {
     let is_allowed = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.');
-    !text.is_empty() && text.bytes().all(is_allowed)
+    !text.is_empty() && !matches!(text, "." | "..") && text.bytes().all(is_allowed)
 }
 
 /// Whether Apple and Mozilla accept this as the subject of a token.
