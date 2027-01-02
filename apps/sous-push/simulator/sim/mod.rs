@@ -71,6 +71,7 @@ struct Shared {
     google: fcm::Google,
     hms: hms::Hms,
     harmonyos_tokens: CheckedTokens<Option<harmonyos::Signed>>,
+    wns: wns::Wns,
 }
 
 /// What a service thinks about a request.
@@ -98,6 +99,7 @@ impl Simulator {
             google: fcm::Google::default(),
             hms: hms::Hms::default(),
             harmonyos_tokens: CheckedTokens::default(),
+            wns: wns::Wns::default(),
         };
         Self {
             shared: Arc::new(shared),
@@ -134,10 +136,11 @@ impl Simulator {
         *place = current;
     }
 
-    /// Google and Huawei HMS do not know the access tokens any more that they gave out.
+    /// Google, Huawei HMS and WNS do not know the access tokens any more that they gave out.
     pub fn forget_access_tokens(&self) {
         self.shared.google.forget_tokens();
         self.shared.hms.forget_tokens();
+        self.shared.wns.forget_tokens();
     }
 }
 
@@ -234,7 +237,9 @@ impl Shared {
             Service::Harmonyos => harmonyos::accepted(device),
             Service::UbuntuTouch if is_gone => ubuntu_touch::gone(),
             Service::UbuntuTouch => ubuntu_touch::accepted(),
-            Service::Wns | Service::WnsLogin => Answer::new(501),
+            Service::Wns if is_gone => wns::gone(),
+            Service::Wns => wns::accepted(device),
+            Service::WnsLogin => wns::logged_in(self, &current.behaviour),
         })
     }
 

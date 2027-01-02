@@ -145,6 +145,7 @@ pub struct WnsConfig {
     pub client_id: Box<str>,
     pub client_secret: Secret,
     pub max_connections: NonZeroU32,
+    pub url: Option<Url>,
     pub token_url: Url,
 }
 
@@ -246,6 +247,7 @@ pub(super) struct WnsEntry {
     client_secret: Option<Secret>,
     client_secret_file: Option<String>,
     max_connections: Option<NonZeroU32>,
+    url: Option<String>,
     token_url: Option<String>,
 }
 
@@ -498,6 +500,11 @@ pub(super) fn wns(entry: WnsEntry, addresses: &AddressPolicy) -> Result<WnsConfi
         entry.client_secret,
         entry.client_secret_file.as_deref(),
     )?;
+    let url = entry
+        .url
+        .as_deref()
+        .map(|url| provider_url("url", url))
+        .transpose()?;
     let default_token_url = format!("{WNS_TOKEN_BASE_URL}/{}/oauth2/v2.0/token", entry.tenant_id);
     let token_url = read_url(
         "token_url",
@@ -509,6 +516,7 @@ pub(super) fn wns(entry: WnsEntry, addresses: &AddressPolicy) -> Result<WnsConfi
         client_id: entry.client_id.into(),
         client_secret,
         max_connections: entry.max_connections.unwrap_or(DEFAULT_WNS_CONNECTIONS),
+        url,
         token_url,
     })
 }

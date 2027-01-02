@@ -77,3 +77,22 @@ pub fn ubuntu_touch_device(number: u32) -> Value {
         "address": { "ubuntu_touch": { "token": ubuntu_touch_token(number) } },
     })
 }
+
+pub fn wns_channel_token(number: u32) -> String {
+    format!("{TOKEN_MARKER}-wns-{number}")
+}
+
+pub fn wns_channel_on(host: &str, number: u32) -> String {
+    format!("https://{host}/?token={}", wns_channel_token(number))
+}
+
+pub fn wns_device_on(host: &str, number: u32) -> Value {
+    json!({
+        "platform": "windows",
+        "address": { "wns": { "channel": wns_channel_on(host, number) } },
+    })
+}
+
+pub fn wns_device(number: u32) -> Value {
+    wns_device_on("wns2-db5p.notify.windows.com", number)
+}

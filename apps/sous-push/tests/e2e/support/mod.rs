@@ -25,6 +25,7 @@ pub use database::Database;
 pub use devices::{
     android, apns_token, fcm_token, harmonyos_device, harmonyos_token, hms_device, hms_token, ipad,
     iphone, on_apple_through_fcm, sandbox, ubuntu_touch_device, ubuntu_touch_token,
+    wns_channel_token, wns_device, wns_device_on,
 };
 pub use gate::Gate;
 pub use providers::Providers;

@@ -42,6 +42,7 @@ pub use activities::ChannelError;
 pub use alerts::{AlertChange, AlertWindow, AnswerCounts};
 pub use firebase_topics::{DeviceTopics, FirebaseTopics, TopicsError};
 pub use web_push::{has_fixed_host, is_known_service};
+pub use wns::is_wns_origin;
 
 /// No wait for a provider is longer, apart from the random part, unless the provider asks for it.
 const MAX_BACKOFF: Duration = Duration::from_hours(1);
@@ -595,6 +596,9 @@ fn all_of(app: &App) -> Vec<Arc<dyn Provider>> {
     }
     if let Some(config) = &app.ubuntu_touch {
         providers.push(Arc::new(ubuntu_touch::UbuntuTouch::new(app, config)));
+    }
+    if let Some(config) = &app.wns {
+        providers.push(Arc::new(wns::Wns::new(app, config)));
     }
     providers
 }

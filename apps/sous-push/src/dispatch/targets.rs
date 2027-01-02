@@ -67,8 +67,8 @@ impl Targets {
     pub fn have_room_for<'a>(&self, keys: impl Iterator<Item = &'a TargetKey> + Clone) -> bool {
         let open = self.read();
         let is_new = |key: &&TargetKey| {
-            let is_one_of_many =
-                key.provider == ProviderKind::WebPush && !has_fixed_host(&key.scope);
+            let is_one_of_many = matches!(key.provider, ProviderKind::WebPush | ProviderKind::Wns)
+                && !has_fixed_host(&key.scope);
             is_one_of_many && !open.contains_key(*key)
         };
         let new = keys.filter(is_new);

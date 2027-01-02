@@ -69,6 +69,26 @@ const GOOGLE_ERRORS: &[&str] = &[
     "unauthorized_client",
 ];
 
+/// Documented Microsoft Entra ID AADSTS error prefixes for wrong WNS credentials.
+const ENTRA_ERRORS: &[&str] = &[
+    "AADSTS7000215",
+    "AADSTS7000222",
+    "AADSTS700016",
+    "AADSTS90002",
+];
+
+/// Normalizes a target key to the token sharing scope. WNS tokens are scoped to one app across all
+/// `*.notify.windows.com` channel hosts.
+fn access_key(target: &TargetKey) -> TargetKey {
+    if target.provider == ProviderKind::Wns && !target.scope.is_empty() {
+        return TargetKey {
+            app: target.app.clone(),
+            provider: target.provider,
+            scope: "".into(),
+        };
+    }
+    target.clone()
+}
 /// The value of `authorization`, ready to be used by many requests.
 #[derive(Clone)]
 pub struct Access {
@@ -251,10 +271,11 @@ impl Renewal {
     }
 
     fn watch(&self, target: &TargetKey) -> watch::Receiver<AccessState> {
+        let key = access_key(target);
         let mut entries = self.entries();
-        let entry = entries.entry(target.clone()).or_insert_with(|| {
+        let entry = entries.entry(key.clone()).or_insert_with(|| {
             let entry = Arc::new(Entry {
-                target: target.clone(),
+                target: key,
                 state: watch::Sender::new(AccessState::Pending),
                 refused: watch::Sender::new(0),
                 forgotten: CancellationToken::new(),
@@ -268,13 +289,23 @@ impl Renewal {
     }
 
     fn refresh(&self, target: &TargetKey, sent_at: Millis) {
-        if let Some(entry) = self.entries().get(target) {
+        let key = access_key(target);
+        if let Some(entry) = self.entries().get(&key) {
             entry.refused.send_replace(sent_at);
         }
     }
 
     fn forget(&self, target: &TargetKey) {
-        if let Some(entry) = self.entries().remove(target) {
+        let key = access_key(target);
+        let mut entries = self.entries();
+        if target.provider == ProviderKind::Wns
+            && entries
+                .get(&key)
+                .is_some_and(|entry| entry.state.receiver_count() > 1)
+        {
+            return;
+        }
+        if let Some(entry) = entries.remove(&key) {
             entry.forgotten.cancel();
         }
     }
@@ -707,7 +738,11 @@ impl Failure {
         let refused: Refused = serde_json::from_slice(&answer.body).unwrap_or_default();
         let status = answer.status;
         let is_temporary = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
-        let word = documented(GOOGLE_ERRORS, &refused.error);
+        let entra = ENTRA_ERRORS
+            .iter()
+            .copied()
+            .find(|prefix| refused.error_description.starts_with(prefix));
+        let word = entra.or_else(|| documented(GOOGLE_ERRORS, &refused.error));
         let is_about_time = refused.error_description.contains("short-lived");
         Self {
             reason: if is_temporary {
@@ -1674,5 +1709,134 @@ mod tests {
         let third = next_token(&mut state).await;
         assert_ne!(text(&second), text(&third));
         shutdown.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn logs_in_at_entra_for_wns_and_accepts_string_expires_in() {
+        let (requests, mut received) = mpsc::unbounded_channel();
+        let login = async move |headers: HeaderMap, request: Request| {
+            let path = request.uri().path().to_owned();
+            let body = axum::body::to_bytes(request.into_body(), 10_000).await;
+            let _ = requests.send((path, headers, body.unwrap()));
+            // WNS documentation shows `expires_in` as a string.
+            r#"{"access_token":"wns.entra.1","expires_in":"86399","token_type":"Bearer"}"#
+        };
+        let url = serve(Router::new().route("/tenant-1/oauth2/v2.0/token", post(login))).await;
+        let mut app = app();
+        app.wns = Some(crate::config::WnsConfig {
+            tenant_id: "tenant-1".into(),
+            client_id: "client-id-1".into(),
+            client_secret: Secret::new("wns+sec"),
+            max_connections: std::num::NonZeroU32::new(8).unwrap(),
+            url: None,
+            token_url: format!("{url}/tenant-1/oauth2/v2.0/token").parse().unwrap(),
+        });
+        let http = Google::Http(reqwest::Client::new());
+        let renewal = Renewal::new(&apps(app), http, || CREATED_AT);
+        let shutdown = Shutdown::default();
+        let mut state = renewal.watch(&target(
+            ProviderKind::Wns,
+            "https://wns2-by3p.notify.windows.com",
+        ));
+        let access = select! {
+            access = next_token(&mut state) => access,
+            () = renewal.run(&shutdown) => unreachable!("nobody stops it"),
+        };
+        assert_eq!(text(&access), "Bearer wns.entra.1");
+        assert_eq!(access.valid_until, CREATED_AT + 86_399_000);
+        assert!(access.authorization.is_sensitive());
+
+        let (path, headers, body) = received.recv().await.unwrap();
+        assert_eq!(path, "/tenant-1/oauth2/v2.0/token");
+        assert_eq!(headers[CONTENT_TYPE], "application/x-www-form-urlencoded");
+        assert_eq!(
+            body,
+            "grant_type=client_credentials&client_id=client%2Did%2D1&client_secret=wns%2Bsec\
+             &scope=https%3A%2F%2Fwns%2Ewindows%2Ecom%2F%2Edefault"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wns_shares_one_entra_token_across_channel_origins_and_renews_once() {
+        let clock = clock_from(CREATED_AT);
+        let asked = Arc::new(AtomicU32::new(0));
+        let oauth = {
+            let asked = asked.clone();
+            Google::Fake(Box::new(move || {
+                let n = asked.fetch_add(1, Relaxed) + 1;
+                granted(&format!("wns-{n}"), 86_399)
+            }))
+        };
+        let mut app = app();
+        app.wns = Some(crate::config::WnsConfig {
+            tenant_id: "tenant-1".into(),
+            client_id: "client-id-1".into(),
+            client_secret: Secret::new("wns-test-secret"),
+            max_connections: std::num::NonZeroU32::new(8).unwrap(),
+            url: None,
+            token_url: "https://login.microsoftonline.com/tenant-1/oauth2/v2.0/token"
+                .parse()
+                .unwrap(),
+        });
+        let (renewal, shutdown) = start_with(app, oauth, CREATED_AT);
+        let origin_a = target(ProviderKind::Wns, "https://wns2-by3p.notify.windows.com");
+        let origin_b = target(ProviderKind::Wns, "https://wns2-par02p.notify.windows.com");
+        let mut watcher_a = renewal.watch(&origin_a);
+        let mut watcher_b = renewal.watch(&origin_b);
+        let first_a = next_token(&mut watcher_a).await;
+        let first_b = next_token(&mut watcher_b).await;
+        assert!(Arc::ptr_eq(&first_a, &first_b));
+        assert_eq!(asked.load(Relaxed), 1);
+
+        // Forgetting one channel origin keeps the shared token alive while another uses it.
+        renewal.forget(&origin_a);
+        drop(watcher_a);
+
+        advance(Duration::from_secs(2)).await;
+        let sent_at = clock();
+        advance(Duration::from_secs(1)).await;
+        renewal.refresh(&origin_b, sent_at);
+        let second_b = next_token(&mut watcher_b).await;
+        assert_eq!(text(&second_b), "Bearer wns-2");
+        assert_eq!(asked.load(Relaxed), 2);
+        shutdown.stop.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maps_entra_aadsts_errors_without_leaking_description() {
+        for code in ENTRA_ERRORS {
+            let (logs, _guards) = Logs::collect();
+            let mut app = app();
+            app.wns = Some(crate::config::WnsConfig {
+                tenant_id: "tenant-1".into(),
+                client_id: "client-id-1".into(),
+                client_secret: Secret::new("wns-test-secret"),
+                max_connections: std::num::NonZeroU32::new(8).unwrap(),
+                url: None,
+                token_url: "https://login.microsoftonline.com/tenant-1/oauth2/v2.0/token"
+                    .parse()
+                    .unwrap(),
+            });
+            let body = json!({
+                "error": "invalid_client",
+                "error_description": format!("{code}: Invalid client secret hunter2"),
+            })
+            .to_string();
+            let oauth = Google::Fake(Box::new(move || Some(answer(401, &[], body.clone()))));
+            let (renewal, shutdown) = start_with(app, oauth, CREATED_AT);
+            let mut state = renewal.watch(&target(
+                ProviderKind::Wns,
+                "https://wns2-by3p.notify.windows.com",
+            ));
+            let failed = next(&mut state).await;
+            assert!(matches!(
+                failed,
+                AccessState::Failed(Reason::CredentialsRefused)
+            ));
+            let lines = logs.lines();
+            assert!(lines[0].contains(code), "{lines:?}");
+            assert!(!lines[0].contains("hunter2"), "{lines:?}");
+            shutdown.stop.cancel();
+        }
     }
 }

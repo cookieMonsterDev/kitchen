@@ -25,6 +25,7 @@ pub struct OptionalProviderUrls {
     pub hms_login: String,
     pub harmonyos: String,
     pub ubuntu_touch: String,
+    pub wns: String,
     pub wns_login: String,
 }
 
@@ -63,6 +64,7 @@ impl OptionalProviderUrls {
         app.set("wns", "tenant_id", WNS_TENANT_ID)
             .set("wns", "client_id", WNS_CLIENT_ID)
             .set("wns", "client_secret", WNS_CLIENT_SECRET)
+            .set("wns", "url", self.wns.as_str())
             .set(
                 "wns",
                 "token_url",
@@ -126,6 +128,7 @@ impl Providers {
             hms_login: url(&self.hms_login),
             harmonyos: url(&self.harmonyos),
             ubuntu_touch: url(&self.ubuntu_touch),
+            wns: url(&self.wns),
             wns_login: url(&self.wns_login),
         }
     }

@@ -419,6 +419,7 @@ impl Service {
             "fcm.googleapis.com" | "jmt17.google.com" => Self::Google,
             _ if host.ends_with(".push.services.mozilla.com") => Self::Mozilla,
             _ if host.ends_with(".push.apple.com") => Self::Apple,
+            "notify.windows.com" => Self::Windows,
             _ if host.ends_with(".notify.windows.com") => Self::Windows,
             _ => Self::Other,
         }

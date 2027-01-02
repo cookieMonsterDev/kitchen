@@ -456,7 +456,7 @@ The answer is `201` for a new device and `200` for a known one:
 | `{ "hms": { "token" } }` | For Huawei HMS on `android` |
 | `{ "harmonyos": { "token" } }` | For Huawei Push Kit on `harmonyos` |
 | `{ "ubuntu_touch": { "token" } }` | For UBports on `ubuntu_touch` |
-| `{ "wns": { "uri" } }` | For Windows Notification Services (`*.notify.windows.com`) on `windows` |
+| `{ "wns": { "channel" } }` | For Windows Notification Services (`*.notify.windows.com`) on `windows` |
 | `{ "socket": {} }` | For [direct WebSocket delivery](#direct-connection) when `[<app>.direct]` is enabled |
 
 An address of a provider that the app does not have gets `409 feature_off`. An endpoint must have `https` and at most 1,000 bytes, and must not be in a [private network](../configuration/#private-addresses).

@@ -102,6 +102,7 @@ url = "{}"
 tenant_id = "{WNS_TENANT_ID}"
 client_id = "{WNS_CLIENT_ID}"
 client_secret_file = {:?}
+url = "{}"
 token_url = "{}/{WNS_TENANT_ID}/oauth2/v2.0/token"
 "#,
         file("apns.p8"),
@@ -121,6 +122,7 @@ token_url = "{}/{WNS_TENANT_ID}/oauth2/v2.0/token"
         local.harmonyos,
         local.ubuntu_touch,
         file("wns-secret.txt"),
+        local.wns,
         local.wns_login,
     );
     fs::write(directory.join("apps.toml"), app)?;

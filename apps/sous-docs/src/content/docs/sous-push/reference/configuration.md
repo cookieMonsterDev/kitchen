@@ -266,7 +266,9 @@ client_secret_file = "/run/secrets/wns-secret"
 | `client_id` | required | Application (client) ID |
 | `client_secret` or `client_secret_file` | required | Client secret |
 | `max_connections` | `8` | Connections of each node to WNS |
-| `token_url` | that of Microsoft | Another address, for tests with a simulated token server |
+| `url`, `token_url` | those of Microsoft | Other addresses, for tests with a simulated WNS and Entra ID server |
+
+[Windows (WNS)](../../providers/windows/) explains setup, limits, encryption and error handling.
 
 ### Optional features
 

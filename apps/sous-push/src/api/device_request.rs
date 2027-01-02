@@ -358,11 +358,9 @@ fn check_wns_channel(
             }
         })
     })?;
-    let host = origin.0.trim_start_matches("https://");
-    let is_wns_host = host == "notify.windows.com" || host.ends_with(".notify.windows.com");
-    if !is_wns_host {
+    if !crate::providers::is_wns_origin(&origin.0) {
         return Err(ApiError::invalid_request(
-            "address.wns.channel host must be notify.windows.com or a subdomain of it",
+            "address.wns.channel host must be notify.windows.com or a subdomain of it on port 443",
         ));
     }
     Ok(origin)
