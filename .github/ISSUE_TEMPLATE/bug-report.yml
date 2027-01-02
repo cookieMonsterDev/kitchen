@@ -9,6 +9,7 @@ body:
       options:
         - sous-files
         - sous-realtime
+        - sous-push
         - sous-docs
         - workspace / tooling
     validations:
@@ -31,7 +32,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: The version or commit, how you run it (Docker image or `cargo run`), the operating system, and the storage provider or client SDK.
+      description: The version or commit, how you run it (Docker image or `cargo run`), the operating system, and the storage provider, the client SDK, or the push provider and the platform of the device.
     validations:
       required: true
   - type: textarea

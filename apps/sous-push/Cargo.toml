@@ -1,0 +1,93 @@
+[package]
+name = "sous-push"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+# benches/costs.rs is a test, which Cargo would also take for a benchmark.
+autobenches = false
+
+[dependencies]
+anyhow.workspace = true
+aws-lc-rs = { workspace = true, features = ["aws-lc-sys"] }
+axum = { workspace = true, features = ["json", "query", "ws"] }
+base64.workspace = true
+bytes.workspace = true
+fastrand = "2.5.0"
+futures-util.workspace = true
+h2 = "0.4.21"
+hex.workspace = true
+http = "1.6.0"
+http-body-util = "0.1.5"
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, features = ["server-graceful", "service", "tokio"] }
+jiff = { workspace = true, features = ["std", "serde", "tzdb-zoneinfo", "tzdb-bundle-always"] }
+kitchen-config.workspace = true
+kitchen-http.workspace = true
+kitchen-telemetry.workspace = true
+kitchen-webhooks.workspace = true
+opentelemetry = { workspace = true, features = ["trace", "metrics"] }
+percent-encoding.workspace = true
+reqwest = { workspace = true, features = ["json", "rustls"] }
+rustix = { workspace = true, features = ["fs", "process"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-pki-types.workspace = true
+rustls-platform-verifier = "0.7.1"
+serde = { workspace = true, features = ["rc"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "any", "sqlite-bundled", "postgres", "migrate", "macros"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio-io-timeout.workspace = true
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+uuid = { workspace = true, features = ["v7", "fast-rng"] }
+
+[dev-dependencies]
+allocation-counter = "0.8.1"
+axum = { workspace = true, features = ["http1", "tokio"] }
+hdrhistogram.workspace = true
+kitchen-telemetry = { workspace = true, features = ["testing"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustix = { workspace = true, features = ["net"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["process", "signal", "test-util"] }
+tower = { workspace = true, features = ["util"] }
+
+# These need a `path`, because the images of other apps are built without the folders.
+[[example]]
+name = "simulator"
+path = "simulator/main.rs"
+
+[[bench]]
+name = "load"
+path = "benches/load/main.rs"
+harness = false
+
+[[bench]]
+name = "compare"
+path = "benches/compare/main.rs"
+harness = false
+
+[[test]]
+name = "e2e"
+path = "tests/e2e/main.rs"
+
+[[test]]
+name = "costs"
+path = "benches/costs.rs"
+
+# Cargo does not run the unit tests of an example, nor of benchmarks without a harness.
+[[test]]
+name = "simulator-checks"
+path = "simulator/unit_tests.rs"
+
+[[test]]
+name = "load-generator"
+path = "benches/load/unit_tests.rs"
+
+[[test]]
+name = "compare-servers"
+path = "benches/compare/unit_tests.rs"

@@ -43,6 +43,7 @@ Modern apps often rely on a patchwork of hosted third-party services for everyda
 | --- | --- | --- | --- | --- |
 | **Sous Files** ([`sous-files`](apps/sous-files)) | Managed upload & media services | Direct-to-storage uploads, verification, media processing with `ffmpeg`, and signed webhooks | [Docs](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/introduction/) · [Getting started](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/getting-started/) · [API](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/reference/api/) · [Glossary](apps/sous-files/GLOSSARY.md) | Complete |
 | **Sous Realtime** ([`sous-realtime`](apps/sous-realtime)) | Hosted pub/sub & WebSocket services | Real-time pub/sub messaging with channels, history, presence, activity, and status | [Docs](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/start/introduction/) · [Getting started](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/start/getting-started/) · [API](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/api/) · [Glossary](apps/sous-realtime/GLOSSARY.md) | Complete |
+| **Sous Push** ([`sous-push`](apps/sous-push)) | Hosted push notification services | Push notifications for phones, browsers and desktops, with campaigns, delivery rules, encryption, and the reason for each delay and failure | [Docs](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/start/introduction/) · [Getting started](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/start/getting-started/) · [API](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/reference/api/) · [Glossary](apps/sous-push/GLOSSARY.md) | Complete |
 | **Sous Docs** ([`sous-docs`](apps/sous-docs)) | — | Documentation site for all apps in this repository | [Live site](https://cookiemonsterdev.github.io/kitchen/) · [README](apps/sous-docs/README.md) · [`llms.txt`](https://cookiemonsterdev.github.io/kitchen/llms.txt) | Published from `master` |
 
 ### Sous Files at a glance
@@ -60,16 +61,23 @@ Modern apps often rely on a patchwork of hosted third-party services for everyda
 - **Measured** — [Performance](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/reference/performance/) has the throughput, the latency, and the memory per connection, and how they were measured.
 - **Standard transports** — Clients connect over [WebSocket, HTTP streaming or SSE](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/clients/) using any WebSocket library and newline-delimited JSON (or Protobuf).
 
+### Sous Push at a glance
+
+- **One request for all devices** — Your backend names users, topics or segments. Devices receive messages through [Apple](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/providers/apns/), [Firebase](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/providers/fcm/), [Web Push](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/providers/web-push/), [UnifiedPush](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/providers/unifiedpush/), [Huawei/HarmonyOS](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/providers/harmonyos/), [KaiOS](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/providers/kaios/), [Ubuntu Touch](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/providers/ubuntu-touch/), [Windows](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/providers/windows/) or [direct WebSocket](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/providers/direct/).
+- **Every message can explain itself** — A [preview](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/stories-and-preview/#preview-a-message) says what would happen before you send. The [story](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/stories-and-preview/#read-the-story) and ["why not"](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/stories-and-preview/#ask-why-a-user-got-nothing) give a [reason](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/reference/reasons/) for every delay and failure.
+- **Urgent messages first** — A login code has [its own way](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/sending/#how-urgent-it-is) through the server, and does not wait behind [campaigns](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/campaigns/).
+- **Optional rules and encryption** — Off by default with zero cost until turned on: [templates](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/templates/), [quiet hours](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/quiet-hours/), [limits and grouping](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/limits-and-grouping/), [Live Activities](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/live-activities/), [only when needed](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/only-when-needed/), [clear everywhere](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/reading-and-clearing/), [fallback](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/fallback/), [tracking](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/tracking/) and [RFC 8291 encryption](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/encryption/).
+- **Your backend hears of problems** — Signed [webhooks](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/webhooks/) report failures, campaign progress, removed devices, fallback triggers and provider alerts.
+
 ### Planned services
 
 Future `sous-*` apps will cover other common backend infrastructure pieces:
 
-- **Push notifications** — Self-hosted delivery gateway for mobile and web push notifications.
 - **Deep links** — Branch.io-like link routing, attribution, and fallback handling.
 
 ## Quick start
 
-Each [release](https://github.com/cookieMonsterDev/kitchen/releases) of an app has a Docker image and programs for Linux and macOS. The hosting guides of [`sous-files`](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/) and [`sous-realtime`](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/hosting/) run them on a server, with or without Docker.
+Each [release](https://github.com/cookieMonsterDev/kitchen/releases) of an app has a Docker image and programs for Linux and macOS. The hosting guides of [`sous-files`](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/hosting/), [`sous-realtime`](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/guides/hosting/) and [`sous-push`](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/hosting/) run them on a server, with or without Docker.
 
 To work on the code, install [rustup](https://rustup.rs). It picks up the toolchain and components from [`rust-toolchain.toml`](rust-toolchain.toml).
 
@@ -82,7 +90,7 @@ cargo clippy --all-targets -- -D warnings  # run lints
 cargo run -p sous-files                    # run a specific app
 ```
 
-To try an app on your machine, follow [Getting started with sous-files](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/getting-started/) or [Getting started with sous-realtime](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/start/getting-started/).
+To try an app on your machine, follow [Getting started with sous-files](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/getting-started/), [Getting started with sous-realtime](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/start/getting-started/) or [Getting started with sous-push](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/start/getting-started/).
 
 To run the documentation site locally (requires Node.js 24+ and pnpm 12):
 
@@ -99,6 +107,7 @@ kitchen/
 ├── apps/
 │   ├── sous-files/     # Rust crate: file uploads, verification & media processing
 │   ├── sous-realtime/  # Rust crate: real-time messaging, presence & status
+│   ├── sous-push/      # Rust crate: push notifications & the story of each message
 │   └── sous-docs/      # Astro site: user documentation for every app
 ├── packages/           # Internal Rust crates with code that apps share
 ├── Cargo.toml          # Cargo workspace (Edition 2024)
@@ -110,7 +119,7 @@ kitchen/
 ## For coding agents
 
 - **Documentation index:** [`llms.txt`](https://cookiemonsterdev.github.io/kitchen/llms.txt) lists every page's Markdown URL.
-- **App skills:** Install the skills of [`sous-files`](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/agent-skills/) and [`sous-realtime`](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/start/agent-skills/) to teach your coding agent how to integrate and host them.
+- **App skills:** Install the skills of [`sous-files`](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/start/agent-skills/), [`sous-realtime`](https://cookiemonsterdev.github.io/kitchen/docs/sous-realtime/start/agent-skills/) and [`sous-push`](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/start/agent-skills/) to teach your coding agent how to integrate and host them.
 - **Contributing with agents:** Repository rules live in [`AGENTS.md`](AGENTS.md) and each app's `AGENTS.md` and `GLOSSARY.md`.
 
 ## Contributing

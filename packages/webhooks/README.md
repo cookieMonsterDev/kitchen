@@ -2,7 +2,7 @@
 
 What the apps share to send webhooks as [Standard Webhooks](https://www.standardwebhooks.com) describes them. When they send one, and when they try again, is in the apps.
 
-Part of the [packages](../../CONTRIBUTING.md#packages) of this repository: it is not published and has no releases of its own. The apps that use it are [`sous-files`](../../apps/sous-files) and [`sous-realtime`](../../apps/sous-realtime).
+Part of the [packages](../../CONTRIBUTING.md#packages) of this repository: it is not published and has no releases of its own. The apps that use it are [`sous-files`](../../apps/sous-files), [`sous-realtime`](../../apps/sous-realtime) and [`sous-push`](../../apps/sous-push).
 
 ## What is in it
 

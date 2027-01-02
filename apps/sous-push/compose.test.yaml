@@ -1,0 +1,25 @@
+# Services for the ignored tests. scripts/test-e2e.sh starts and stops them.
+#
+# The port on the host is below 32768, because Linux gives higher ones to outgoing connections, and
+# above 29999, because the servers under test use lower ones.
+name: sous-push-test
+
+services:
+  # For the tests that use it instead of SQLite, and those with two nodes. Each test creates a
+  # database of its own.
+  postgres:
+    image: postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    command: -c max_connections=1000
+    environment:
+      POSTGRES_PASSWORD: test-database-password
+    labels:
+      sous-push: "1"
+    ports:
+      - "127.0.0.1:31954:5432"
+    tmpfs:
+      - /var/lib/postgresql
+    healthcheck:
+      # While it creates its files, it listens only on a socket.
+      test: pg_isready --host 127.0.0.1 --username postgres
+      interval: 1s
+      retries: 30

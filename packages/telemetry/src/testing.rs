@@ -278,11 +278,9 @@ impl Collector {
 }
 
 fn numbers(points: Vec<NumberDataPoint>) -> BTreeSet<String> {
-    let points = points.into_iter().map(|point| {
-        let Some(number_data_point::Value::AsInt(value)) = point.value else {
-            panic!("not a whole number: {point:?}");
-        };
-        series(point.attributes, value)
+    let points = points.into_iter().map(|point| match point.value.unwrap() {
+        number_data_point::Value::AsInt(value) => series(point.attributes, value),
+        number_data_point::Value::AsDouble(value) => series(point.attributes, value),
     });
     points.collect()
 }

@@ -1,0 +1,13 @@
+*
+!.cargo
+!Cargo.toml
+!Cargo.lock
+!apps/*/Cargo.toml
+!apps/*/src
+!apps/*/benches
+!packages/*/Cargo.toml
+!packages/*/src
+!apps/sous-push/migrations
+!apps/sous-push/simulator
+# Not a crate
+apps/sous-docs

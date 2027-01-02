@@ -10,7 +10,7 @@ Do not open a public issue, pull request or discussion for a security problem. R
 
 - the app, and its version or commit
 - how it runs: the Docker image or the plain program, and the operating system
-- the configuration that matters, such as the storage provider, without secrets
+- the configuration that matters, such as the storage or push provider, without secrets
 - steps or a small script to reproduce the problem
 - what an attacker can read, change or disrupt
 
@@ -31,5 +31,5 @@ In scope is the code of this repository, including the Docker images it builds.
 Out of scope are:
 
 - vulnerabilities in a dependency that the apps do not expose; report those to its maintainers
-- vulnerabilities of a storage provider
+- vulnerabilities of a storage or push provider
 - what the documentation already names as a limit, such as [providers without create-only uploads](https://cookiemonsterdev.github.io/kitchen/docs/sous-files/guides/storage/#without-create-only-uploads)

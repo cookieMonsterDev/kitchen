@@ -26,7 +26,7 @@ redis = { version = "1.8.5", default-features = false, features = ["aio", "tokio
 regex = "1.13.2"
 reqwest = { workspace = true, features = ["json", "rustls"] }
 rustix = { workspace = true, features = ["process", "system", "thread"] }
-rustls-pki-types = "1.16.0"
+rustls-pki-types.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha1 = "0.11.0"
@@ -42,7 +42,7 @@ uuid = { workspace = true, features = ["v4", "fast-rng", "serde"] }
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
-hdrhistogram = { version = "7.6.0", default-features = false }
+hdrhistogram.workspace = true
 hex.workspace = true
 httparse = "1.10.1"
 kitchen-telemetry = { workspace = true, features = ["testing"] }
