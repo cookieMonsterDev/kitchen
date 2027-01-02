@@ -585,6 +585,9 @@ fn all_of(app: &App) -> Vec<Arc<dyn Provider>> {
     if let Some(config) = &app.hms {
         providers.push(Arc::new(hms::Hms::new(app, config)));
     }
+    if let Some(config) = &app.harmonyos {
+        providers.push(Arc::new(harmonyos::Harmonyos::new(app, config)));
+    }
     providers
 }
 
@@ -924,6 +927,9 @@ pub mod testing {
             if let Some(Value::Object(apns)) = message.get_mut("apns") {
                 apns.remove("live_activity_token");
             }
+        }
+        if let Some(root) = expected.as_object_mut() {
+            root.remove("target");
         }
         assert_eq!(read(&shared), expected);
     }

@@ -6,7 +6,8 @@ use std::{
 };
 
 use aws_lc_rs::signature::{
-    ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey, VerificationAlgorithm,
+    ECDSA_P256_SHA256_FIXED, RSA_PKCS1_2048_8192_SHA256, RSA_PSS_2048_8192_SHA256,
+    UnparsedPublicKey, VerificationAlgorithm,
 };
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use serde_json::Value;
@@ -37,6 +38,10 @@ impl<'a> Jwt<'a> {
 
     pub fn is_rs256(&self, public_key: &[u8]) -> bool {
         self.is_signed("RS256", &RSA_PKCS1_2048_8192_SHA256, public_key)
+    }
+
+    pub fn is_ps256(&self, public_key: &[u8]) -> bool {
+        self.is_signed("PS256", &RSA_PSS_2048_8192_SHA256, public_key)
     }
 
     fn is_signed(

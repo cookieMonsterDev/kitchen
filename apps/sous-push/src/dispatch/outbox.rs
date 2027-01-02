@@ -796,6 +796,12 @@ impl TargetWork {
         mem::take(&mut self.lock().news)
     }
 
+    /// Adds external answer counts (such as Huawei delivery receipts) to this target's alert
+    /// window.
+    pub(super) fn record_answers(&self, counts: AnswerCounts) {
+        self.lock().news.answers.add(&counts);
+    }
+
     /// Since when nobody used it. `None` while it has deliveries.
     pub(super) fn idle_since(&self) -> Option<Instant> {
         let outbox = self.lock();

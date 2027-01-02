@@ -190,7 +190,7 @@ fn public_routes(api: &Arc<Api>) -> Router<Arc<Api>> {
     Router::new()
         .merge(track::public_routes())
         .merge(status::public_routes(Arc::clone(api)))
-        .merge(receipts::public_routes())
+        .merge(receipts::public_routes(Arc::clone(api)))
 }
 
 /// The questions of browsers before these requests, which have no token.

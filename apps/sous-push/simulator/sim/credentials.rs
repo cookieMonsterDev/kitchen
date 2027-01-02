@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
+use base64::{
+    Engine,
+    prelude::{BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD},
+};
 use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -36,6 +39,12 @@ pub const HMS_CLIENT_SECRET: &str = "hms-sim-secret-0123456789abcdef";
 pub const HARMONYOS_PROJECT_ID: &str = "harmony-shop-example";
 pub const HARMONYOS_KEY_ID: &str = "harmony-key-01";
 pub const HARMONYOS_SUB_ACCOUNT: &str = "100200300400";
+pub const HARMONYOS_RECEIPT_USER: &str = "harmony-receipt-user";
+
+/// Base64-encoded test key used to sign simulated Huawei delivery receipts.
+pub fn harmonyos_receipt_key() -> String {
+    BASE64_STANDARD.encode("sim-huawei-receipt-signing-key-01")
+}
 
 pub const UBUNTU_TOUCH_APP_ID: &str = "shop.example_shop";
 

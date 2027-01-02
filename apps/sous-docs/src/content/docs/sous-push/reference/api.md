@@ -984,4 +984,12 @@ Open a direct WebSocket channel (`GET /v1/client/socket`) with a client token ha
 
 ## Huawei receipts
 
-Receive signed HarmonyOS Push Kit delivery receipts (`POST /v1/apps/{app}/huawei-receipts`) when `[<app>.harmonyos.receipts]` is configured.
+Available when `[<app>.harmonyos]` and `[<app>.harmonyos.receipts]` are configured; otherwise `POST /v1/apps/{app}/huawei-receipts` answers `409 feature_off` naming the missing setting. Unknown app names answer `401 unauthorized`. See [HarmonyOS Next](../../providers/harmonyos/#delivery-receipts).
+
+| Method and path | Auth | Body and answer |
+| --- | --- | --- |
+| `POST /v1/apps/{app}/huawei-receipts` | `X-HUAWEI-CALLBACK-ID` HMAC-SHA256 header | `{ "statuses": [{ "token", "deliveryStatus": { "result", "timestamp" }, ... }] }` (up to 100 entries, body up to 256 KiB). Answers `200 { "code": "0", "message": "success" }`. |
+
+- Signature format: `X-HUAWEI-CALLBACK-ID: timestamp=<ts>; nonce=<nonce>; value=<Base64(HMAC-SHA256(key, ts + nonce + user))>`. Requests with a missing, invalid, or older-than-5-minute signature answer `401 unauthorized`.
+- Result codes `2` (app uninstalled) and `5` (token mismatch) remove matching devices that have not re-registered after the receipt's timestamp, emit `device.removed`, and ignore duplicates idempotently.
+- Recoverable codes (`6` notifications off, `10` inactive, `0` delivered, `102`/`256` frequency control) keep the device.

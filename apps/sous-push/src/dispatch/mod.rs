@@ -549,6 +549,24 @@ impl<R: Records> Dispatcher<R> {
         }
     }
 
+    /// Feeds external delivery receipt counts (such as Huawei dead-token receipts) into an open
+    /// target's alert window.
+    pub fn record_receipt_counts(
+        &self,
+        app: &AppName,
+        provider: ProviderKind,
+        counts: crate::providers::AnswerCounts,
+    ) {
+        let key = TargetKey {
+            app: app.clone(),
+            provider,
+            scope: "".into(),
+        };
+        if let Some(target) = self.targets.find(&key) {
+            target.record_answers(counts);
+        }
+    }
+
     fn give_back(&self, items: Vec<Item>) {
         let reason = Reason::ServerRestarted;
         let notes = items.into_iter().map(|item| Note {

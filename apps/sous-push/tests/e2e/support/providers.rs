@@ -10,9 +10,9 @@ use crate::sim::{
     Simulator,
     behaviour::{Behaviour, Rule, Service},
     credentials::{
-        Credentials, HMS_CLIENT_ID, HMS_CLIENT_SECRET, PRODUCTION_KEY_ID, SANDBOX_KEY_ID, TEAM_ID,
-        TOPICS, UBUNTU_TOUCH_APP_ID, WNS_CLIENT_ID, WNS_CLIENT_SECRET, WNS_TENANT_ID,
-        application_server_key,
+        Credentials, HARMONYOS_RECEIPT_USER, HMS_CLIENT_ID, HMS_CLIENT_SECRET, PRODUCTION_KEY_ID,
+        SANDBOX_KEY_ID, TEAM_ID, TOPICS, UBUNTU_TOUCH_APP_ID, WNS_CLIENT_ID, WNS_CLIENT_SECRET,
+        WNS_TENANT_ID, application_server_key, harmonyos_receipt_key,
     },
     record::{Keep, Note, Recorded},
     subscription::Subscription,
@@ -47,6 +47,8 @@ impl OptionalProviderUrls {
             CREDENTIALS.harmonyos_service_account_file(),
         )
         .set("harmonyos", "url", self.harmonyos.as_str())
+        .set("harmonyos.receipts", "user", HARMONYOS_RECEIPT_USER)
+        .set("harmonyos.receipts", "key", harmonyos_receipt_key())
     }
 
     pub fn apply_ubuntu_touch(&self, app: App) -> App {

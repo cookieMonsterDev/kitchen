@@ -55,3 +55,14 @@ pub fn hms_token(number: u32) -> String {
 pub fn hms_device(number: u32) -> Value {
     json!({ "platform": "android", "address": { "hms": { "token": hms_token(number) } } })
 }
+
+pub fn harmonyos_token(number: u32) -> String {
+    format!("{TOKEN_MARKER}-harmony-{number}")
+}
+
+pub fn harmonyos_device(number: u32) -> Value {
+    json!({
+        "platform": "harmonyos",
+        "address": { "harmonyos": { "token": harmonyos_token(number) } },
+    })
+}

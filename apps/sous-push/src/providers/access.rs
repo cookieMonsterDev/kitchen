@@ -331,7 +331,12 @@ impl Renewal {
                     )
                     .await
                 }
-                Credentials::Harmonyos { config } => harmonyos_token(config, (self.clock)()).await,
+                Credentials::Harmonyos { config } => {
+                    let mut token = harmonyos_token(config, (self.clock)()).await;
+                    // Requests sent before signing completed used the previous JWT.
+                    token.refresh_from = (self.clock)();
+                    token
+                }
                 Credentials::None => {
                     let access = Arc::new(Access {
                         authorization: HeaderValue::from_static(""),
@@ -833,7 +838,7 @@ async fn harmonyos_token(config: &HarmonyosConfig, now: Millis) -> Token {
         },
         issued_at: now,
         renew_at: now + 50 * MINUTE,
-        refresh_from: now + MINUTE,
+        refresh_from: now,
     }
 }
 
@@ -1616,5 +1621,58 @@ mod tests {
             );
             shutdown.stop.cancel();
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn signs_and_renews_harmonyos_ps256_jwt() {
+        let clock = clock_from(CREATED_AT);
+        let mut app = app();
+        let key = Arc::new(crate::crypto::jwt::RsaKey::generate());
+        app.harmonyos = Some(HarmonyosConfig {
+            project_id: "harmony-shop-example".into(),
+            key_id: "harmony-key-01".into(),
+            sub_account: "100200300400".into(),
+            key,
+            client_id: None,
+            category: "MARKETING".into(),
+            receipts: None,
+            max_connections: std::num::NonZeroU32::new(8).unwrap(),
+            url: "https://push-api.cloud.huawei.com".parse().unwrap(),
+        });
+        let (renewal, shutdown) = start_with(app, no_google(), CREATED_AT);
+        let target = target(ProviderKind::Harmonyos, "");
+        let mut state = renewal.watch(&target);
+        let first = next_token(&mut state).await;
+        let token = text(&first).strip_prefix("Bearer ").unwrap();
+        let (header, claims, ..) = parts(token);
+        assert_eq!(
+            header,
+            json!({ "alg": "PS256", "typ": "JWT", "kid": "harmony-key-01" })
+        );
+        assert_eq!(
+            claims,
+            json!({
+                "aud": "https://oauth-login.cloud.huawei.com/oauth2/v3/token",
+                "iss": "100200300400",
+                "iat": CREATED_AT / 1000,
+                "exp": CREATED_AT / 1000 + 3600,
+            })
+        );
+        assert_eq!(first.valid_until, CREATED_AT + HOUR);
+        assert!(first.authorization.is_sensitive());
+
+        // Scheduled renewal happens after 50 minutes.
+        let second = next_token(&mut state).await;
+        assert_eq!(clock() - CREATED_AT, 50 * MINUTE);
+        assert_ne!(text(&first), text(&second));
+
+        // Refusal (80200005) triggers a single immediate re-sign.
+        advance(Duration::from_secs(2)).await;
+        let sent_at = clock();
+        advance(Duration::from_secs(1)).await;
+        renewal.refresh(&target, sent_at);
+        let third = next_token(&mut state).await;
+        assert_ne!(text(&second), text(&third));
+        shutdown.stop.cancel();
     }
 }

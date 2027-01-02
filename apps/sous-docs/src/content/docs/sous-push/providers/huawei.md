@@ -6,7 +6,7 @@ order: 5
 
 Messages to Android devices with Huawei Mobile Services (HMS Core) and phones running HarmonyOS 2–4 go through Huawei's HMS Push Kit v1 API. Huawei still delivers every message on those devices, and `accepted` means Huawei accepted the request—not that the device received or showed the notification.
 
-Huawei HMS is an optional provider, off by default for each app. Devices running HarmonyOS 5+ (HarmonyOS Next) use a separate API.
+Huawei HMS is an optional provider, off by default for each app. Devices running HarmonyOS 5+ (HarmonyOS Next) use a separate API—see [HarmonyOS Next](../harmonyos/).
 
 ## Set up AppGallery Connect
 

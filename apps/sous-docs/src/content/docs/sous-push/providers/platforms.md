@@ -12,26 +12,27 @@ sous-push does not deliver messages itself. Apple, Google, Huawei and the makers
 | Android phones and tablets with Google Play | Google, Firebase Cloud Messaging | a Firebase project | [Firebase](../fcm/), then [the app](../../clients/android/) |
 | Browsers, on computers and phones | the push service of the browser: Google, Mozilla, Apple or Microsoft | a key that you create, and no account | [Web Push](../web-push/), then [the site](../../clients/web/) |
 | Android with HMS Core and HarmonyOS 2–4 | Huawei, HMS Push Kit | an AppGallery Connect app (optional) | [Huawei HMS](../huawei/) |
+| HarmonyOS 5+ (HarmonyOS Next) | Huawei, Push Kit v3 | an AppGallery Connect service account (optional) | [HarmonyOS Next](../harmonyos/), then [the app](../../clients/harmonyos/) |
 
 A provider can be used alone. An app in sous-push with only `[shop.web_push]` is complete.
 
 ## What a message can have
 
-| In the message | Apple | Android (FCM) | Huawei HMS | Browser |
-| --- | --- | --- | --- | --- |
-| `title`, `text` | yes | yes | yes | yes |
-| `subtitle` | a line of its own | first line of the text | first line of the text | first line of the text |
-| `link` | your app opens it | your app opens it | HTTPS opens URL, else app | opened by a click |
-| `data` | for your app | for your app | JSON string for your app | only for your service worker |
-| `category` | groups the messages | the notification channel | the notification channel | not used |
-| `urgency` | can break through a Focus | wakes a sleeping phone, unless it is `low` | `LOW` or `NORMAL` importance | wakes a sleeping device, unless it is `low` |
-| `replace_key` | replaces the shown message | replaces the shown message | replaces the shown message (`tag`) | replaces it, but not in Safari |
-| `expires_in` | yes | yes (up to 28 days) | yes (up to 15 days) | yes |
-| `image` | yes | yes | yes (HTTPS) | yes |
-| `actions` | yes (in app data) | yes (in app data) | up to 3 buttons | yes |
-| `sound` | yes | yes | yes | not supported |
-| `badge` | yes | yes | omitted (needs launcher `class`) | not supported |
-| `silent` | background push | data message | data message | `not_supported` |
+| In the message | Apple | Android (FCM) | Huawei HMS | HarmonyOS Next | Browser |
+| --- | --- | --- | --- | --- | --- |
+| `title`, `text` | yes | yes | yes | yes | yes |
+| `subtitle` | a line of its own | first line of the text | first line of the text | first line of the text | first line of the text |
+| `link` | your app opens it | your app opens it | HTTPS opens URL, else app | your app opens it (`clickAction.data`) | opened by a click |
+| `data` | for your app | for your app | JSON string for your app | `clickAction.data` / `extraData` | only for your service worker |
+| `category` | groups the messages | the notification channel | the notification channel | required Huawei category (default `MARKETING`) | not used |
+| `urgency` | can break through a Focus | wakes a sleeping phone, unless it is `low` | `LOW` or `NORMAL` importance | follows approved `category` | wakes a sleeping device, unless it is `low` |
+| `replace_key` | replaces the shown message | replaces the shown message | replaces the shown message (`tag`) | replaces the shown message (`notifyId`) | replaces it, but not in Safari |
+| `expires_in` | yes | yes (up to 28 days) | yes (up to 15 days) | yes (up to 15 days) | yes |
+| `image` | yes | yes | yes (HTTPS) | omitted (needs `images:verify`) | yes |
+| `actions` | yes (in app data) | yes (in app data) | up to 3 buttons | omitted (not supported) | yes |
+| `sound` | yes | yes | yes | yes (not for `MARKETING`) | not supported |
+| `badge` | yes | yes | omitted (needs launcher `class`) | yes (`setNum`, up to 99) | not supported |
+| `silent` | background push | data message | data message | background message (`push-type: 6`) | `not_supported` |
 
 [Sending](../../guides/sending/) explains the fields. The page of each provider has its limits and how the fields arrive there.
 
@@ -56,6 +57,7 @@ This is the one list of what was never tried outside of tests. The tests of sous
 - **`expires_in: 0` in Safari.** Apple's documentation leaves open whether its web push service takes a message that must not wait.
 - **The size limit of Google.** Google does not say exactly which bytes it counts. sous-push counts all names and values, so a message that it takes should fit.
 - **Huawei HMS Push Kit.** Built from Huawei's official documentation and tested only against the local simulator. HTTP status codes for business errors, `Retry-After` behaviour, exact 4,096-byte counting, and regional marketing limits were not verified with a real AppGallery Connect account or Huawei device.
+- **HarmonyOS 5+ (HarmonyOS Next) Push Kit v3 and delivery receipts.** Built from Huawei's official documentation and tested only against the local simulator. PS256 JWT acceptance, image verification rules, delivery receipt callback headers, and mainland China regional restrictions were not verified with a real AppGallery Connect account or HarmonyOS device.
 
 This is how far each example was checked:
 
@@ -67,3 +69,4 @@ This is how far each example was checked:
 | Swift and Kotlin for Flutter | compiled with the interfaces of Flutter's stable version |
 | Dart for Flutter | not compiled |
 | TypeScript for React Native | checked with the types of React Native 0.89. The native module behind it is described, not written. |
+| ArkTS for HarmonyOS Next | not compiled or tested with DevEco Studio or a real HarmonyOS device |

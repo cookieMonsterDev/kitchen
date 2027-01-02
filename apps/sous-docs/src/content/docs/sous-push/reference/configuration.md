@@ -217,16 +217,23 @@ client_secret_file = "/run/secrets/hms-secret"
 ```toml
 [shop.harmonyos]
 service_account_file = "/run/secrets/harmonyos"
+category = "MARKETING"
+
+[shop.harmonyos.receipts]
+user = "harmony-receipt-user"
+key_file = "/run/secrets/huawei-receipt-key"
 ```
 
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `service_account` or `service_account_file` | required | Huawei service account JSON (`project_id`, `key_id`, `sub_account`, `private_key`) |
-| `client_id` | none | Optional client ID header |
-| `category` | none | Default Huawei message category |
+| `client_id` | none | Optional client ID (reserved for notification revocation) |
+| `category` | `"MARKETING"` | Default Huawei notification category when a message does not specify a documented Huawei category |
 | `receipts` | none | Optional `[<app>.harmonyos.receipts]` with `user` and `key` / `key_file` for signed delivery receipts |
 | `max_connections` | `8` | Connections of each node to Huawei Push Kit |
 | `url` | that of Huawei | Another address, for tests with a simulated HarmonyOS push server |
+
+[HarmonyOS Next](../../providers/harmonyos/) explains setup, limits, delivery receipts and error handling.
 
 ### Ubuntu Touch
 

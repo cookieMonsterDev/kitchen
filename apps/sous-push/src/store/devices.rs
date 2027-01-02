@@ -749,6 +749,43 @@ impl Store {
         self.write_in_parts(devices, remove, skip).await
     }
 
+    /// Removes devices whose address hash matches and that have not re-registered after
+    /// `not_after`, emitting `device.removed` events. Returns the number of devices removed.
+    pub async fn remove_gone_by_hash(
+        &self,
+        addresses: Vec<(Digest, Millis)>,
+    ) -> Result<u32, StoreError> {
+        if addresses.is_empty() {
+            return Ok(0);
+        }
+        let rows: Vec<_> = addresses
+            .iter()
+            .map(|(hash, not_after)| (Hex::of(hash), *not_after))
+            .collect();
+        let payload = to_json(&rows);
+        let (engine, events, at) = (self.engine, self.events.clone(), now());
+        let removed = self
+            .change_devices((payload, events), move |(payload, events), connection| {
+                Box::pin(async move {
+                    let rows = sqlx::query(REMOVE.text(engine))
+                        .bind(at)
+                        .bind(Reason::DeviceGone.code())
+                        .bind(payload)
+                        .fetch_all(&mut *connection)
+                        .await?;
+                    let mut removed = Vec::new();
+                    for row in &rows {
+                        removed.extend(Removed::read(row, Reason::DeviceGone)?);
+                    }
+                    tell_removed(connection, engine, events, &removed, at).await?;
+                    Ok(removed)
+                })
+            })
+            .await?;
+        self.count_removed(&removed);
+        Ok(removed.len() as u32)
+    }
+
     /// All devices of a user, removed ones too.
     pub async fn devices(
         &self,

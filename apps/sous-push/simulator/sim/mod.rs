@@ -10,7 +10,7 @@ mod connection;
 pub mod credentials;
 mod fcm;
 mod frames;
-mod harmonyos;
+pub mod harmonyos;
 mod hms;
 mod jwt;
 pub mod local;
@@ -70,6 +70,7 @@ struct Shared {
     web_push_keys: web_push::Seen,
     google: fcm::Google,
     hms: hms::Hms,
+    harmonyos_tokens: CheckedTokens<Option<harmonyos::Signed>>,
 }
 
 /// What a service thinks about a request.
@@ -96,6 +97,7 @@ impl Simulator {
             web_push_keys: web_push::Seen::default(),
             google: fcm::Google::default(),
             hms: hms::Hms::default(),
+            harmonyos_tokens: CheckedTokens::default(),
         };
         Self {
             shared: Arc::new(shared),
@@ -228,9 +230,9 @@ impl Shared {
             Service::Hms if is_gone => hms::gone(device),
             Service::Hms => hms::accepted(device),
             Service::HmsLogin => hms::logged_in(self, &current.behaviour),
-            Service::Harmonyos | Service::UbuntuTouch | Service::Wns | Service::WnsLogin => {
-                Answer::new(501)
-            }
+            Service::Harmonyos if is_gone => harmonyos::gone(device),
+            Service::Harmonyos => harmonyos::accepted(device),
+            Service::UbuntuTouch | Service::Wns | Service::WnsLogin => Answer::new(501),
         })
     }
 
@@ -329,6 +331,19 @@ fn ours(service: Service, content: &Value) -> Ours<'_> {
             .as_str()
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .and_then(|data| data["sous_push"]["id"].as_str().map(str::to_owned));
+        return Ours { id, data: content };
+    }
+    if service == Service::Harmonyos {
+        let payload = &content["payload"];
+        let id = payload["notification"]["clickAction"]["data"]["sous_push"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| {
+                payload["extraData"]
+                    .as_str()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .and_then(|data| data["sous_push"]["id"].as_str().map(str::to_owned))
+            });
         return Ours { id, data: content };
     }
     let data = match service {
