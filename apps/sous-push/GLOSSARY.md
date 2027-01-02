@@ -81,8 +81,24 @@ _Avoid_: collapse key, tag (names of Google)
 ## Sending
 
 **Provider**:
-The service that brings messages to a kind of device: APNs, FCM or a Web Push service. Direct transport is one too.
+The service that brings messages to a kind of device: APNs, FCM, a Web Push service (including UnifiedPush and KaiOS), Huawei HMS, HarmonyOS Push Kit, Ubuntu Touch, WNS or direct transport.
 _Avoid_: platform (which is the system of the device), gateway, vendor
+
+**Direct transport**:
+A persistent WebSocket from a device to sous-push, used where there is no system push service or UnifiedPush distributor.
+_Avoid_: live channel, stream
+
+**Known server**:
+An origin of a UnifiedPush distributor named in the configuration, so it is not held to the limit for unknown push servers.
+_Avoid_: allowlisted server, trusted relay
+
+**Endpoint confirmation**:
+A one-time code sent to a new or changed UnifiedPush endpoint that the app returns to prove it owns the address.
+_Avoid_: verification push, challenge
+
+**Delivery receipt**:
+A signed callback from Huawei telling whether a HarmonyOS message reached a device or its address is gone.
+_Avoid_: webhook (which sous-push sends to your backend), ack
 
 **Target**:
 One provider with one set of credentials and one host. Connections, limits and pauses belong to it, so that one target cannot stop another.
@@ -213,6 +229,36 @@ _Avoid_: dismiss, revoke, delete
 **Silent update**:
 A message that shows nothing and only tells the app something, such as what to clear.
 _Avoid_: background push, data message
+
+## Content and privacy
+
+**Template**:
+Stored message texts with named variables in several languages and a fallback language.
+_Avoid_: layout, preset
+
+**Preference**:
+Whether a user wants messages of a category. Required categories cannot be turned off.
+_Avoid_: opt-in, subscription (which is to a topic)
+
+**Live Activity**:
+An ongoing update on the Lock Screen or Dynamic Island of an iPhone or iPad, driven through Apple with its own start and update tokens or a broadcast channel.
+_Avoid_: widget, persistent notification
+
+**Broadcast channel**:
+An Apple channel that delivers one Live Activity update to many devices at once.
+_Avoid_: topic (which is stored in sous-push), multicast group
+
+**Tracking token**:
+A signed token embedded in a notification so an app can report when it was delivered or opened without signing in.
+_Avoid_: client token (which authenticates device API calls), receipt token
+
+**Sealed payload**:
+Encrypted notification content carried inside `sous_push.sealed`, either encrypted per device by sous-push with RFC 8291 or encrypted by your backend and passed through untouched.
+_Avoid_: ciphertext blob, opaque message
+
+**Neutral text**:
+Non-sensitive placeholder text sent outside a sealed payload and shown if the app cannot decrypt it.
+_Avoid_: fallback text (fallback is an alternate channel such as email or SMS), default alert
 
 ## Webhooks
 

@@ -4,16 +4,17 @@
 
 <h1 align="center">sous-push</h1>
 
-A self-hosted server that sends push notifications to phones and browsers. Your backend makes one request for a message. sous-push finds the devices of its users, sends it through Apple, Firebase and Web Push, tries again when a provider has a problem, and can say of each message what happened to it and why.
+A self-hosted server that sends push notifications to phones, browsers and desktops. Your backend makes one request for a message or campaign. sous-push finds the devices of its users, runs delivery rules and encryption, sends through Apple, Firebase, Web Push, UnifiedPush, Huawei, HarmonyOS, KaiOS, Ubuntu Touch, Windows or direct WebSocket, tries again when a provider has a problem, and can say of each message what happened to it and why.
 
 **[Documentation](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/start/introduction/)** · [Getting started](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/start/getting-started/) · [Hosting](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/hosting/) · [API](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/reference/api/) · [Glossary](GLOSSARY.md)
 
-It is in development and has no release yet.
+Each [release](https://github.com/cookieMonsterDev/kitchen/releases) has a Docker image and programs for Linux and macOS. [Hosting](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/guides/hosting/) says how to run them.
 
 ## In this folder
 
 - [`src/`](src): the server
 - [`migrations/`](migrations): the schema of its database, for SQLite and PostgreSQL
+- [`skills/`](skills): [skills for coding agents](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/start/agent-skills/) that use or host sous-push
 - [`Dockerfile`](Dockerfile): the image
 - [`simulator/`](simulator): simulated providers for tests and benchmarks
 - [`benches/`](benches): the load generator, the [comparison with Gorush](https://cookiemonsterdev.github.io/kitchen/docs/sous-push/reference/performance/#how-it-was-measured), and the test of what a message costs

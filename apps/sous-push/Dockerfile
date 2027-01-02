@@ -38,17 +38,21 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # dependencies of the server again.
 FROM toolchain AS tools
 ARG TARGETARCH
-# Cargo gives the file of a benchmark a new name for each version, and prints it on stderr.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends jq \
+    && rm -rf /var/lib/apt/lists/*
+# Cargo gives the file of a benchmark a new name for each version, so read it from its JSON output.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target,id=sous-push-tools-${TARGETARCH},sharing=locked \
     find apps packages -type f -exec touch {} + \
     && cargo build --release --locked -p sous-push --example simulator \
         --target "$(cat /rust-target)" \
     && cp "target/$(cat /rust-target)/release/examples/simulator" /simulator \
-    && { cargo bench --no-run --locked -p sous-push --bench load \
-        --target "$(cat /rust-target)" 2> /build.log \
-        || { cat /build.log >&2; exit 1; }; } \
-    && cp "$(sed -n 's/^ *Executable .*(\(.*\))$/\1/p' /build.log)" /load
+    && cargo bench --no-run --locked -p sous-push --bench load \
+        --target "$(cat /rust-target)" --message-format=json-render-diagnostics > /build.json \
+    && load_bin="$(jq -s -er '[.[] | select(.reason == "compiler-artifact" and .target.name == "load" and (.target.kind | index("bench")) != null and .executable != null) | .executable] | if length == 1 then .[0] else error("expected 1 load benchmark executable") end' /build.json)" \
+    && cp "${load_bin}" /load \
+    && rm /build.json
 
 # Has the C library of the same Debian release, the certificates of public authorities and a user
 # without rights, but no shell or package manager.

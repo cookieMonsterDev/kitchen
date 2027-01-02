@@ -49,8 +49,8 @@ trap 'interrupt 129' HUP
 trap 'interrupt 130' INT
 trap 'interrupt 143' TERM
 
-# Two nodes cannot share a file.
-skipped="--skip nodes::with_postgres"
+# Two nodes cannot share a SQLite file.
+skipped="--skip ::with_postgres::"
 while [ $# -gt 0 ]; do
     case "$1" in
     --image)
