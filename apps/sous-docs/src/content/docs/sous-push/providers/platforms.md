@@ -15,26 +15,27 @@ sous-push does not deliver messages itself. Apple, Google, Huawei, Microsoft, UB
 | HarmonyOS 5+ (HarmonyOS Next) | Huawei, Push Kit v3 | an AppGallery Connect service account (optional) | [HarmonyOS Next](../harmonyos/), then [the app](../../clients/harmonyos/) |
 | Ubuntu Touch phones and tablets | UBports (`push.ubports.com`) | your app ID, no credentials (optional) | [Ubuntu Touch](../ubuntu-touch/) |
 | Windows desktop apps (Windows App SDK) | Microsoft, WNS | a Microsoft Entra ID app registration (optional) | [Windows (WNS)](../windows/) |
+| Linux mobile (Nura, Mobian, PureOS), Linux desktop, standalone Android | sous-push directly (WebSocket) | `[<app>.direct]` (optional) | [Direct WebSocket](../direct/), then [Linux](../../clients/linux/) or [Android](../../clients/android/#direct-connection-without-google-play-or-unifiedpush) |
 
 A provider can be used alone. An app in sous-push with only `[shop.web_push]` is complete.
 
 ## What a message can have
 
-| In the message | Apple | Android (FCM) | Huawei HMS | HarmonyOS Next | Ubuntu Touch | Windows (WNS) | Browser |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `title`, `text` | yes | yes | yes | yes | yes (`card.summary` / `body`) | yes (toast `<text>`) | yes |
-| `subtitle` | a line of its own | first line of the text | first line of the text | first line of the text | first line of `card.body` | second `<text>` line | first line of the text |
-| `link` | your app opens it | your app opens it | HTTPS opens URL, else app | your app opens it (`clickAction.data`) | `card.actions` and `data.message` | in `<toast launch>` for your app | opened by a click |
-| `data` | for your app | for your app | JSON string for your app | `clickAction.data` / `extraData` | `data.message` for your app | `<toast launch>` or raw body | only for your service worker |
-| `category` | groups the messages | the notification channel | the notification channel | required Huawei category (default `MARKETING`) | not used | Notification Center `<header>` | not used |
-| `urgency` | can break through a Focus | wakes a sleeping phone, unless it is `low` | `LOW` or `NORMAL` importance | follows approved `category` | `low` omits sound and vibrate | `X-WNS-PRIORITY` (`1`/`2`/`3`) and `scenario="urgent"` | wakes a sleeping device, unless it is `low` |
-| `replace_key` | replaces the shown message | replaces the shown message | replaces the shown message (`tag`) | replaces the shown message (`notifyId`) | `replace_tag` and `notification.tag` | omitted (needs raw + app code) | replaces it, but not in Safari |
-| `expires_in` | yes | yes (up to 28 days) | yes (up to 15 days) | yes (up to 15 days) | yes (`expire_on`, default 1 day) | yes (`X-WNS-TTL`, min 1 s) | yes |
-| `image` | yes | yes | yes (HTTPS) | omitted (needs `images:verify`) | omitted (not supported) | yes (`<image src>`) | yes |
-| `actions` | yes (in app data) | yes (in app data) | up to 3 buttons | omitted (not supported) | omitted (not supported) | up to 5 `<action>` buttons | yes |
-| `sound` | yes | yes | yes | yes (not for `MARKETING`) | yes | yes (`<audio>`) | not supported |
-| `badge` | yes | yes | omitted (needs launcher `class`) | yes (`setNum`, up to 99) | yes (`emblem-counter`) | omitted (not in Windows App SDK) | not supported |
-| `silent` | background push | data message | data message | background message (`push-type: 6`) | `data.message` only (no card) | raw notification (`wns/raw`) | `not_supported` |
+| In the message | Apple | Android (FCM) | Huawei HMS | HarmonyOS Next | Ubuntu Touch | Windows (WNS) | Browser | Direct WebSocket |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `title`, `text` | yes | yes | yes | yes | yes (`card.summary` / `body`) | yes (toast `<text>`) | yes | yes |
+| `subtitle` | a line of its own | first line of the text | first line of the text | first line of the text | first line of `card.body` | second `<text>` line | first line of the text | yes (own field) |
+| `link` | your app opens it | your app opens it | HTTPS opens URL, else app | your app opens it (`clickAction.data`) | `card.actions` and `data.message` | in `<toast launch>` for your app | opened by a click | yes (for your client) |
+| `data` | for your app | for your app | JSON string for your app | `clickAction.data` / `extraData` | `data.message` for your app | `<toast launch>` or raw body | only for your service worker | yes (JSON object) |
+| `category` | groups the messages | the notification channel | the notification channel | required Huawei category (default `MARKETING`) | not used | Notification Center `<header>` | not used | yes |
+| `urgency` | can break through a Focus | wakes a sleeping phone, unless it is `low` | `LOW` or `NORMAL` importance | follows approved `category` | `low` omits sound and vibrate | `X-WNS-PRIORITY` (`1`/`2`/`3`) and `scenario="urgent"` | wakes a sleeping device, unless it is `low` | yes (`low`, `normal`, `urgent`) |
+| `replace_key` | replaces the shown message | replaces the shown message | replaces the shown message (`tag`) | replaces the shown message (`notifyId`) | `replace_tag` and `notification.tag` | omitted (needs raw + app code) | replaces it, but not in Safari | yes (`replace_id`) |
+| `expires_in` | yes | yes (up to 28 days) | yes (up to 15 days) | yes (up to 15 days) | yes (`expire_on`, default 1 day) | yes (`X-WNS-TTL`, min 1 s) | yes | yes (`device_offline` wait) |
+| `image` | yes | yes | yes (HTTPS) | omitted (needs `images:verify`) | omitted (not supported) | yes (`<image src>`) | yes | yes (URL; client downloads) |
+| `actions` | yes (in app data) | yes (in app data) | up to 3 buttons | omitted (not supported) | omitted (not supported) | up to 5 `<action>` buttons | yes | yes (array for client) |
+| `sound` | yes | yes | yes | yes (not for `MARKETING`) | yes | yes (`<audio>`) | not supported | yes |
+| `badge` | yes | yes | omitted (needs launcher `class`) | yes (`setNum`, up to 99) | yes (`emblem-counter`) | omitted (not in Windows App SDK) | not supported | yes |
+| `silent` | background push | data message | data message | background message (`push-type: 6`) | `data.message` only (no card) | raw notification (`wns/raw`) | `not_supported` | yes (`"silent": true`) |
 
 [Sending](../../guides/sending/) explains the fields. The page of each provider has its limits and how the fields arrive there.
 
@@ -62,6 +63,7 @@ This is the one list of what was never tried outside of tests. The tests of sous
 - **HarmonyOS 5+ (HarmonyOS Next) Push Kit v3 and delivery receipts.** Built from Huawei's official documentation and tested only against the local simulator. PS256 JWT acceptance, image verification rules, delivery receipt callback headers, and mainland China regional restrictions were not verified with a real AppGallery Connect account or HarmonyOS device.
 - **Ubuntu Touch (UBports) push.** Built from the UBports developer guide and `lomiri-push-service` source code and tested only against the local simulator. The live `data` size limit (2 KB in docs vs 4,096 bytes in server code), live pending-queue cap, and QML / push-helper behaviour were not verified against `push.ubports.com` or an Ubuntu Touch device.
 - **Windows Push Notification Services (WNS).** Built from Microsoft's Windows App SDK and Entra ID documentation and tested only against the local simulator. The exact Entra scope suffix (Microsoft's pages disagree between `/.default` and `/.default/`), `410` error descriptions distinguishing channel expiry from domain blocks, offline toast caching, and real Windows App SDK desktop delivery were not verified with a real Azure account or Windows machine.
+- **Direct WebSocket transport on Linux phones and standalone Android.** Server delivery, offline queuing, ack timeouts, connection replacement, shutdown handback, and two-node PostgreSQL routing are covered by automated tests, but wake-from-sleep behaviour, Phosh/Plasma Mobile/GNOME Mobile D-Bus hint support, the systemd user service, and Android Doze / `specialUse` foreground-service behaviour were not verified on a real phone.
 
 This is how far each example was checked:
 
@@ -69,9 +71,11 @@ This is how far each example was checked:
 | --- | --- |
 | Swift for iOS and macOS | compiled for iOS 17 and macOS 14 with Xcode 27. `Push.swift` also ran on a Mac and registered a made-up device token with a real sous-push. |
 | Kotlin for Android | compiled for Android 17 with Firebase Messaging 25.1.2 and 26.0.3 |
+| Kotlin for Android (direct WebSocket) | not compiled or tested on a real Android device |
 | JavaScript for websites | ran in Chromium against a real sous-push, with a made-up subscription and a push from the developer tools. Not tried in Firefox and Safari. |
 | Swift and Kotlin for Flutter | compiled with the interfaces of Flutter's stable version |
 | Dart for Flutter | not compiled |
 | TypeScript for React Native | checked with the types of React Native 0.89. The native module behind it is described, not written. |
 | ArkTS for HarmonyOS Next | not compiled or tested with DevEco Studio or a real HarmonyOS device |
 | QML for Ubuntu Touch | not run on an Ubuntu Touch device |
+| Python + `libnotify` / `systemd` for Linux mobile and desktop | not run on a Linux phone or desktop notification daemon |

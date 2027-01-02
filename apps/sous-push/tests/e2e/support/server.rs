@@ -404,6 +404,11 @@ impl Server {
         }
     }
 
+    /// Process ID of the server when running the local binary (not a container).
+    pub fn pid(&self) -> Option<u32> {
+        (!is_image_tested()).then(|| self.process.id())
+    }
+
     /// A client with the API key that may do everything.
     pub fn api(&self) -> Api {
         self.api_of(DEFAULT_API_KEY)

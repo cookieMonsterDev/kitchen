@@ -439,6 +439,8 @@ ping = 60
 | --- | --- | --- |
 | `ping` | `60` | WebSocket keepalive interval in seconds (10 to 300) |
 
+See [Direct WebSocket](../../providers/direct/).
+
 ## API keys
 
 ```toml

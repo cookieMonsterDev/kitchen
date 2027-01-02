@@ -9,7 +9,7 @@ mod fcm;
 mod firebase_topics;
 mod harmonyos;
 mod hms;
-mod json;
+pub(crate) mod json;
 mod ubuntu_touch;
 mod web_push;
 mod wns;
@@ -600,6 +600,9 @@ fn all_of(app: &App) -> Vec<Arc<dyn Provider>> {
     if let Some(config) = &app.wns {
         providers.push(Arc::new(wns::Wns::new(app, config)));
     }
+    if app.direct.is_some() {
+        providers.push(Arc::new(crate::socket::protocol::SocketProvider::new(app)));
+    }
     providers
 }
 
@@ -671,7 +674,7 @@ fn address_of(device: &Device) -> Result<&Address, Refusal> {
     device.address.as_ref().ok_or(Reason::DeviceRemoved.into())
 }
 
-fn check_limit(size: usize, limit: usize) -> Result<(), Refusal> {
+pub(crate) fn check_limit(size: usize, limit: usize) -> Result<(), Refusal> {
     if size > limit {
         return Err(Refusal {
             reason: Reason::PayloadTooLarge,
@@ -694,15 +697,15 @@ fn text_with_subtitle_of<'a>(
 
 /// What the optional features of an app need in all its notifications.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Needed {
+pub(crate) struct Needed {
     /// The bytes of the tracking token that [`Personal::write`] adds.
-    token_len: usize,
+    pub(crate) token_len: usize,
     /// Whether code of the app has to see a notification before it is shown.
-    runs_code: bool,
+    pub(crate) runs_code: bool,
 }
 
 impl Needed {
-    fn of(app: &App) -> Self {
+    pub(crate) fn of(app: &App) -> Self {
         const FIELD: &str = r#","token":""#;
         let has_tracking = app.is_on(Feature::Tracking);
         Self {
@@ -720,13 +723,13 @@ impl Needed {
 /// Configured `[<app>.grouping].text` templates plus optional fallback language, used by providers
 /// when rendering `Variant.grouped = Some(count)`.
 #[derive(Clone, Default)]
-pub(super) struct GroupedText {
+pub(crate) struct GroupedText {
     texts: std::collections::BTreeMap<Box<str>, Box<str>>,
     fallback_language: Option<Box<str>>,
 }
 
 impl GroupedText {
-    pub(super) fn from_app(app: &App) -> Self {
+    pub(crate) fn from_app(app: &App) -> Self {
         let texts = app
             .grouping
             .as_ref()
@@ -742,7 +745,7 @@ impl GroupedText {
         }
     }
 
-    pub(super) fn render(&self, language: Option<&str>, count: u32) -> String {
+    pub(crate) fn render(&self, language: Option<&str>, count: u32) -> String {
         crate::rules::grouping::render_text(
             &self.texts,
             language,
@@ -754,7 +757,7 @@ impl GroupedText {
 
 /// Appends what the app learns about a message besides its content. Returns the byte offset of the
 /// closing `}`, where [`Personal::write`] splices per-device fields.
-fn push_sous_push(
+pub(crate) fn push_sous_push(
     buffer: &mut Vec<u8>,
     id: MessageId,
     link: Option<&str>,

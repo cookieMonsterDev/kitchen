@@ -56,6 +56,14 @@ impl Api {
         }
     }
 
+    pub fn base_url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn with_token(&self, token: &str) -> Self {
+        Self::new(&self.url, token)
+    }
+
     pub async fn call(
         &self,
         method: Method,

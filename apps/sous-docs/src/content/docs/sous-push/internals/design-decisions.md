@@ -116,6 +116,8 @@ Choices that are not obvious from the code, with the reason for each and what it
 
 **Signing and encryption use `aws-lc-rs` directly.** It is in the program for TLS anyway. The formats around it are short and come with test data in their standards, so another crate for tokens or for Web Push would add more than it saves.
 
+**Direct transport uses WebSocket, not MQTT.** `GET /v1/client/socket` shares the existing HTTP/1.1 listener, client token verification, admission limits, and reverse-proxy TLS termination with the rest of the API, and needs no separate TCP port or MQTT broker state machine. Every platform has a standard WebSocket client, and a single JSON acknowledgement (`{"received": "<id>"}`) gives exact per-message confirmation while reusing the existing `waiting` table (`device_offline`) for offline storage. The price is that clients expecting an MQTT broker cannot connect directly without a WebSocket bridge.
+
 ## Devices
 
 **The ID of a device belongs to its user.** If it were unique for the whole app, somebody who guesses the ID of another person's device could take it over, and with it their messages. The price is that an app that switches accounts registers its device again.

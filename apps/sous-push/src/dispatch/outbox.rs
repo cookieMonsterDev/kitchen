@@ -674,6 +674,9 @@ impl TargetWork {
         if !self.hub.lease.allows_tries() {
             return Some(Reason::ServerBusy);
         }
+        if self.key.provider == crate::model::ProviderKind::Socket {
+            return None;
+        }
         let mut limits = outbox.lanes.iter().filter_map(|lane| lane.limited_until);
         if limits.any(|until| until > now.instant) {
             return None;

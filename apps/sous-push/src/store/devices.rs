@@ -374,7 +374,11 @@ pub(super) struct NewRow<'a>(
 
 impl<'a> NewRow<'a> {
     /// `lost` is why the address belongs to a later registration of the same call already.
-    pub(super) fn new(registration: &'a Registration, hash: Digest, lost: Option<Reason>) -> Self {
+    pub(super) fn new(
+        registration: &'a Registration,
+        hash: Option<Digest>,
+        lost: Option<Reason>,
+    ) -> Self {
         let address = lost.is_none().then_some(&registration.address);
         let details = address.map(|address| {
             let text = address.details_with_encryption(registration.encryption.as_deref());
@@ -384,7 +388,7 @@ impl<'a> NewRow<'a> {
             &registration.app,
             &registration.user,
             &registration.device,
-            address.map(|_| Hex::of(&hash)),
+            address.and(hash).map(|hash| Hex::of(&hash)),
             registration.platform.number(),
             registration.address.provider().number(),
             address.map(Address::text),
@@ -409,7 +413,7 @@ struct Batch {
     /// The old addresses that the apps name, for [`FORGET_ADDRESSES`].
     replaced: Option<String>,
     /// The new addresses, for [`FORGET_ADDRESSES`].
-    claimed: String,
+    claimed: Option<String>,
     /// For [`REGISTER`].
     rows: String,
     /// Those that lose their address to a later registration at once.
@@ -439,22 +443,26 @@ impl Batch {
             if !devices.insert((app, user, device)) {
                 continue;
             }
-            let hash = registration.address.hash(app);
-            let reason = taken.get(&hash).copied();
+            let hash = registration.address.unique_hash(app);
+            let reason = hash.and_then(|hash| taken.get(&hash).copied());
             rows.push(NewRow::new(registration, hash, reason));
-            match reason {
-                Some(reason) => lost.push(Removed {
+            match (hash, reason) {
+                (_, Some(reason)) => lost.push(Removed {
                     key: registration.key(),
                     platform: registration.platform,
                     provider: registration.address.provider(),
                     reason,
                 }),
-                None => {
+                (Some(hash), None) => {
                     claimed.push((app, user, device, Hex::of(&hash)));
                     taken.insert(hash, Reason::RegisteredElsewhere);
                 }
+                (None, None) => {}
             }
-            for old in registration.replaced_hashes().filter(|old| *old != hash) {
+            for old in registration
+                .replaced_hashes()
+                .filter(|old| Some(*old) != hash)
+            {
                 replaced.push((app, user, device, Hex::of(&old)));
                 taken.entry(old).or_insert(Reason::ReplacedRegistration);
             }
@@ -465,7 +473,7 @@ impl Batch {
             at,
             devices: registrations.iter().map(Registration::key).collect(),
             replaced: (!replaced.is_empty()).then(|| to_json(&replaced)),
-            claimed: to_json(&claimed),
+            claimed: (!claimed.is_empty()).then(|| to_json(&claimed)),
             rows: to_json(&rows),
             lost,
         }
@@ -476,10 +484,15 @@ impl Batch {
         connection: &mut AnyConnection,
     ) -> sqlx::Result<(Vec<Registered>, Vec<Removed>)> {
         let mut forgotten = Vec::new();
-        let replaced = self.replaced.as_ref();
-        let replaced = replaced.map(|addresses| (addresses, Reason::ReplacedRegistration));
-        let claimed = (&self.claimed, Reason::RegisteredElsewhere);
-        for (addresses, reason) in replaced.into_iter().chain([claimed]) {
+        let replaced = self
+            .replaced
+            .as_ref()
+            .map(|addresses| (addresses, Reason::ReplacedRegistration));
+        let claimed = self
+            .claimed
+            .as_ref()
+            .map(|addresses| (addresses, Reason::RegisteredElsewhere));
+        for (addresses, reason) in replaced.into_iter().chain(claimed) {
             let rows = sqlx::query(FORGET_ADDRESSES.text(self.engine))
                 .bind(self.at)
                 .bind(reason.code())

@@ -26,7 +26,7 @@ use std::{
     collections::BTreeSet,
     panic::resume_unwind,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     time::Duration,
@@ -65,6 +65,7 @@ use recorder::Inbox;
 use targets::Targets;
 use tracker::{DELIVERY_BYTES, Note, What};
 
+pub use delivery::Delivery;
 #[cfg(test)]
 pub(crate) use delivery::facts_of_for_tests;
 pub use intake::Reservation;
@@ -327,7 +328,13 @@ pub struct Dispatcher<R = Store> {
     /// Something in the tables may be due.
     due: Notify,
     database_outages: Arc<OutageLog>,
+    /// Optional callback invoked after `device_offline` waits commit so a direct WebSocket that
+    /// connected during the recorder batch window wakes them immediately.
+    offline_stored: OnceLock<OfflineHook>,
 }
+
+/// Callback invoked after `device_offline` waiting rows commit to the store.
+pub type OfflineHook = Arc<dyn Fn(&AppName, &str, &str) + Send + Sync>;
 
 /// What a dispatcher shares with the connections of its targets.
 struct Hub {
@@ -419,7 +426,13 @@ impl<R: Records> Dispatcher<R> {
             campaigns: Arc::new(Notify::new()),
             due: Notify::new(),
             database_outages: parts.database_outages,
+            offline_stored: OnceLock::new(),
         })
+    }
+
+    /// Registers a hook invoked after `device_offline` waiting rows commit to the store.
+    pub fn set_offline_hook(&self, hook: OfflineHook) {
+        let _ = self.offline_stored.set(hook);
     }
 
     /// Shared notification handle woken when a campaign part is due or a campaign is created or

@@ -26,6 +26,8 @@ use crate::{
     providers::Providers,
     reason::Reason,
     rules::Rules,
+    shutdown::Shutdown,
+    socket::SocketRegistry,
     store::{MessageFilter, MessageSummary, NewMessage, Page, Store, testing::TestDatabase},
     telemetry::{Metrics, Telemetry},
     testing::APP,
@@ -85,10 +87,12 @@ fn node(store: Store, config: &Config) -> Node {
         metrics: metrics.clone(),
         database_outages: Arc::clone(&database_outages),
     });
+    let sockets = SocketRegistry::new(metrics.clone(), Shutdown::default());
     Node {
         store,
         dispatcher,
         providers,
+        sockets,
         metrics,
         database_outages,
         full_at: Arc::default(),

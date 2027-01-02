@@ -184,18 +184,22 @@ pub const HISTORY: Sql = Sql {
 
 /// `$1`: `[[message_id, user_id, device_id, provider, status, reason, tries, finished_at, took,
 /// provider_id, replace_id, story], ...]`
+/// Direct WebSocket deliveries (`provider = 8`) are accepted only after the client confirms
+/// receipt, so `delivered_at` is set to `finished_at` for accepted socket deliveries.
 pub const RESULTS: Sql = Sql {
     sqlite: "
         INSERT INTO deliveries (message_id, user_id, device_id, provider, status, reason, tries,
-            finished_at, took, provider_id, replace_id, story)
+            finished_at, took, provider_id, replace_id, story, delivered_at)
         SELECT unhex(value->>0), value->>1, value->>2, value->>3, value->>4, value->>5, value->>6,
-            value->>7, value->>8, value->>9, unhex(value->>10), value->>11
+            value->>7, value->>8, value->>9, unhex(value->>10), value->>11,
+            CASE WHEN value->>3 = 8 AND value->>4 = 1 THEN value->>7 END
         FROM jsonb_each($1)",
     postgres: "
         INSERT INTO deliveries (message_id, user_id, device_id, provider, status, reason, tries,
-            finished_at, took, provider_id, replace_id, story)
+            finished_at, took, provider_id, replace_id, story, delivered_at)
         SELECT decode(v->>0, 'hex'), v->>1, v->>2, (v->>3)::smallint, (v->>4)::smallint, v->>5,
-            (v->>6)::int, (v->>7)::bigint, (v->>8)::int, v->>9, decode(v->>10, 'hex'), v->>11
+            (v->>6)::int, (v->>7)::bigint, (v->>8)::int, v->>9, decode(v->>10, 'hex'), v->>11,
+            CASE WHEN (v->>3)::smallint = 8 AND (v->>4)::smallint = 1 THEN (v->>7)::bigint END
         FROM jsonb_array_elements($1::jsonb) t(v)",
 };
 

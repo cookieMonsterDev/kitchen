@@ -178,6 +178,13 @@ impl TargetHandle {
         }
     }
 
+    /// Updates connection and in-flight counts for targets managed outside HTTP pools (direct
+    /// WebSockets).
+    pub fn set_state(&self, connections: usize, in_flight: usize) {
+        self.0.connections.store(connections, Relaxed);
+        self.0.in_flight.store(in_flight, Relaxed);
+    }
+
     /// Replaces all connections, because the provider refused the credentials on them.
     pub fn reopen(&self) {
         self.0.reopen.notify_one();

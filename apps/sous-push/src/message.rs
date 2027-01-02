@@ -613,6 +613,12 @@ impl Address {
     pub fn hash(&self, app: &AppName) -> Digest {
         address_hash(app, self.provider(), self.text())
     }
+
+    /// Unique address hash for deduplication across devices. Direct WebSocket devices have no
+    /// external push token, so they return `None` and store `NULL` in `devices.address_hash`.
+    pub fn unique_hash(&self, app: &AppName) -> Option<Digest> {
+        (!matches!(self, Self::Socket)).then(|| self.hash(app))
+    }
 }
 
 impl Debug for Address {

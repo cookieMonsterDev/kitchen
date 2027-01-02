@@ -445,3 +445,138 @@ object Reading {
 Call `Reading.clear(this, message.data["sous_push"])` at the start of `PushService.onMessageReceived`, before the line that returns when there is nothing to show. A silent update has only `data`, so it always comes to this method, also while the app is in the background.
 
 **Turn on `silent_updates` for Android.** While the app is in the background, Android shows a normal notification without calling `onMessageReceived`, so the list in it clears nothing.
+
+## Direct connection without Google Play or UnifiedPush
+
+For Android devices without Google Play Services, **recommend UnifiedPush first**: a single distributor (such as ntfy or NextPush) keeps one shared connection for every app on the phone. Use sous-push's [direct WebSocket transport](../../providers/direct/) on Android only when neither Google Play Services nor a UnifiedPush distributor can be used (for example, standalone F-Droid or direct-download apps).
+
+### Doze and battery-optimization exemptions
+
+When Android enters **Doze**, the system cuts off network access, ignores wake locks, and defers background work—a plain WebSocket connection stops receiving messages until the next maintenance window.
+
+To stay connected in Doze:
+
+- Ask the user to exempt the app from battery optimization. Check `PowerManager.isIgnoringBatteryOptimizations(packageName)` first:
+  - `Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS` opens the system battery optimization list (allowed for all apps; the user picks your app).
+  - `Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` with data URI `package:<your.package>` prompts directly and requires `android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`.
+- **Google Play policy:** Google classifies requesting the battery-optimization exemption for chat or messaging apps that can use FCM as **Not Acceptable**. This policy applies to Google Play distribution; it does not bind apps distributed via F-Droid or direct downloads.
+- **Additional OS and vendor limits:**
+  - From Android 13, an app unused for 8 days moves to the `restricted` standby bucket unless the user sets battery usage to **Unrestricted**.
+  - After a user taps **Force stop** in system settings (stricter on Android 15), the app receives nothing and cannot restart until the user opens it again.
+  - Device manufacturers can impose additional background restrictions beyond AOSP Doze.
+
+### Foreground service (`specialUse`)
+
+Keeping a WebSocket open in the background requires an Android foreground service with a persistent notification:
+
+- Use `android:foregroundServiceType="specialUse"` with `FOREGROUND_SERVICE_SPECIAL_USE` and a `<property>` explaining why.
+- Do **not** use `dataSync` (Android 15 stops `dataSync` foreground services after 6 hours in 24 hours and blocks starting them from `BOOT_COMPLETED`) or `remoteMessaging` (reserved for transferring text messages between a user's own devices).
+- On Android 12+, starting a foreground service from the background is allowed from `BOOT_COMPLETED` and when the app is exempt from battery optimization.
+- On Android 13+, request `POST_NOTIFICATIONS` so your notifications appear in the shade.
+
+```xml
+<!-- AndroidManifest.xml (direct WebSocket standalone build) -->
+<uses-permission android:name="android.permission.INTERNET" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+<service
+    android:name=".DirectPushService"
+    android:exported="false"
+    android:foregroundServiceType="specialUse">
+    <property
+        android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+        android:value="Keeps a direct WebSocket connection to the user's sous-push server" />
+</service>
+```
+
+### Connecting and confirming messages
+
+Register the device with `"address": { "socket": {} }` (with a client token whose `can` includes `"devices"` and `"socket"` and whose `device` matches your persisted device ID), then connect from `DirectPushService` to `wss://<host>/v1/client/socket`:
+
+```kotlin
+// DirectPushService.kt (excerpt; uses OkHttp WebSocket)
+package com.example.shop
+
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONObject
+
+class DirectPushService : Service() {
+    private val client = OkHttpClient()
+    private var socket: WebSocket? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val ongoing = Notification.Builder(this, Push.DEFAULT_CHANNEL)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("Connected for notifications")
+            .setOngoing(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(1, ongoing, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(1, ongoing)
+        }
+        connect()
+        return START_STICKY
+    }
+
+    private fun connect() {
+        val token = fetchSocketClientToken() // JWT with `device` and `can: ["socket"]`
+        val request = Request.Builder()
+            .url("wss://push.example.com/v1/client/socket")
+            .header("Authorization", "Bearer $token")
+            .build()
+        socket = client.newWebSocket(request, object : WebSocketListener() {
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val frame = JSONObject(text)
+                val id = frame.optString("id")
+                if (id.isEmpty()) return
+                showNotification(frame)
+                webSocket.send(JSONObject().put("received", id).toString())
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                // Reconnect with exponential backoff and random jitter; fetch a fresh client token.
+            }
+        })
+    }
+
+    private fun showNotification(frame: JSONObject) {
+        if (frame.optBoolean("silent", false)) return
+        val manager = getSystemService(NotificationManager::class.java)
+        val tag = frame.optString("replace_id", frame.getString("id"))
+        val notification = Notification.Builder(this, Push.DEFAULT_CHANNEL)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(frame.optString("title"))
+            .setContentText(frame.optString("text"))
+            .setAutoCancel(true)
+            .build()
+        manager.notify(tag, 0, notification)
+    }
+
+    override fun onDestroy() {
+        socket?.close(1000, "service stopped")
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun fetchSocketClientToken(): String = TODO("request a short-lived socket client token from your backend")
+}
+```
+
+See [Not tested with a real device](../../providers/platforms/#not-tested-with-a-real-device) for the verification status of this Android direct WebSocket example.

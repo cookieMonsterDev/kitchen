@@ -7,7 +7,6 @@ use axum::Router;
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
-    server::graceful::GracefulShutdown,
     service::TowerToHyperService,
 };
 use tokio::{
@@ -16,6 +15,7 @@ use tokio::{
     time::sleep,
 };
 use tokio_io_timeout::TimeoutStream;
+use tokio_util::task::TaskTracker;
 use tracing::warn;
 
 use crate::shutdown::Shutdown;
@@ -64,7 +64,7 @@ pub async fn serve(listener: TcpListener, router: Router, shutdown: Shutdown) {
         .header_read_timeout(HEADER_TIMEOUT)
         .max_buf_size(MAX_BUFFER_BYTES);
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    let connections = GracefulShutdown::new();
+    let tasks = TaskTracker::new();
 
     loop {
         let accept = async {
@@ -86,17 +86,30 @@ pub async fn serve(listener: TcpListener, router: Router, shutdown: Shutdown) {
         let service = TowerToHyperService::new(router.clone());
         let mut stream = TimeoutStream::new(stream);
         stream.set_write_timeout(Some(WRITE_TIMEOUT));
-        let connection = http.serve_connection(TokioIo::new(Box::pin(stream)), service);
-        let connection = connections.watch(connection);
+        let connection = http
+            .serve_connection(TokioIo::new(Box::pin(stream)), service)
+            .with_upgrades();
+        let stop = shutdown.stop.clone();
         let abort = shutdown.abort.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let _slot = slot;
+            tokio::pin!(connection);
+            let serve = async {
+                tokio::select! {
+                    _ = &mut connection => {}
+                    () = stop.cancelled() => {
+                        connection.as_mut().graceful_shutdown();
+                        let _ = connection.await;
+                    }
+                }
+            };
             // A failure concerns only this client, who may simply have gone away.
-            let _ = abort.run_until_cancelled(connection).await;
+            let _ = abort.run_until_cancelled(serve).await;
         });
     }
     drop(listener);
-    connections.shutdown().await;
+    tasks.close();
+    tasks.wait().await;
 }
 
 #[cfg(test)]

@@ -221,6 +221,10 @@ impl Store {
         &self.lease
     }
 
+    pub fn is_postgres(&self) -> bool {
+        self.engine == Engine::Postgres
+    }
+
     /// Fails when the database cannot be read, or when its clock is too different.
     pub async fn ping(&self) -> Result<(), StoreError> {
         self.check_clock()?;

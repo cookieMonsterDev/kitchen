@@ -3,6 +3,7 @@
 //! Each package that touches the sending path adds its own `<feature>.rs` module here and calls
 //! `crate::cost_of_feature(Feature::..., count, request)` from `benches/costs.rs`.
 
+pub mod direct;
 pub mod encryption;
 pub mod fallback;
 pub mod grouping;

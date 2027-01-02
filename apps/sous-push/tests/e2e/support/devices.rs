@@ -96,3 +96,10 @@ pub fn wns_device_on(host: &str, number: u32) -> Value {
 pub fn wns_device(number: u32) -> Value {
     wns_device_on("wns2-db5p.notify.windows.com", number)
 }
+
+pub fn direct_device() -> Value {
+    json!({
+        "platform": "linux",
+        "address": { "socket": {} },
+    })
+}

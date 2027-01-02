@@ -980,7 +980,18 @@ Confirm a UnifiedPush device address (`POST /v1/client/devices/{device}/confirm`
 
 ## Direct connection
 
-Open a direct WebSocket channel (`GET /v1/client/socket`) with a client token having the `socket` scope when `[<app>.direct]` is configured.
+```http
+GET /v1/client/socket
+Authorization: Bearer <client-token>
+Upgrade: websocket
+Connection: Upgrade
+```
+
+Opens a persistent WebSocket for direct notification delivery when `[<app>.direct]` is configured.
+
+- **Authentication:** requires a [client token](#client-tokens) with `"socket"` in `can` and the device ID in `device`. The connection receives only messages for that `(app, user, device)`.
+- **Errors:** `409 feature_off` (naming `apps.<app>.direct`) when direct transport is off, `403 forbidden` when `socket` scope or `device` is missing, `401 unauthorized` for an invalid or expired token, `503 unavailable` when the node has reached its connection limit (10,000 per node).
+- **Frames:** sous-push sends one JSON notification frame per delivery and marks it `accepted` (and `delivered`) when the client replies `{"received": "<id>"}`. Unacknowledged messages time out after 30 seconds, closing the socket and parking undelivered work as `device_offline`. A second connection for the same `(app, user, device)` replaces the first cleanly. See [Direct WebSocket](../../providers/direct/).
 
 ## Huawei receipts
 

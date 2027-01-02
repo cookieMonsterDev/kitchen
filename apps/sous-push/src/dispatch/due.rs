@@ -192,6 +192,45 @@ impl<R: Records> Dispatcher<R> {
         Ok(self.take_over(lane, items.collect(), limit, typical_bytes))
     }
 
+    /// How many waiting rows can currently be claimed and enqueued for `lane`.
+    pub fn waiting_room(&self, lane: Lane, most: usize) -> usize {
+        self.limit(lane, most, TYPICAL_BYTES)
+    }
+
+    /// Enqueues `DueWait` rows already claimed under `node` (e.g. `device_offline` rows claimed
+    /// when a direct WebSocket connects or during PostgreSQL cross-node polling).
+    pub fn enqueue_waiting(&self, node: crate::model::NodeId, waits: Vec<crate::store::DueWait>) {
+        if waits.is_empty() {
+            return;
+        }
+        let now = Time::now().millis;
+        let mut by_lane: [Vec<Item>; 3] = Default::default();
+        for wait in waits {
+            let lane = wait.message.lane;
+            let last = wait.story.entries().last();
+            let waited_until = last.and_then(|entry| entry.until);
+            by_lane[lane as usize].push(Item {
+                node,
+                campaign_provider: None,
+                due_at: waited_until.map_or(now, |until| until.min(now)),
+                portion: self.room_for(&wait.message),
+                message: wait.message,
+                wait: Some(Wait {
+                    user: wait.user,
+                    device: wait.device,
+                    provider: wait.provider,
+                    tries: wait.tries,
+                    story: wait.story,
+                }),
+            });
+        }
+        for (lane, items) in Lane::ALL.iter().zip(by_lane) {
+            if !items.is_empty() {
+                self.enqueue(*lane, items);
+            }
+        }
+    }
+
     /// How many rows there is room for.
     fn limit(&self, lane: Lane, most: usize, typical_bytes: usize) -> usize {
         if !self.hub.lease.allows_tries() {

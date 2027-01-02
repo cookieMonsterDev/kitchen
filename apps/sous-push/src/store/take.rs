@@ -474,7 +474,7 @@ pub struct OfMessage {
 }
 
 /// `None` when the message is gone.
-fn read_wait(
+pub(super) fn read_wait(
     row: &AnyRow,
     (id, user, device): &DeliveryId,
     lane: Lane,

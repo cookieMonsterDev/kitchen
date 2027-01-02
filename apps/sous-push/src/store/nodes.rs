@@ -206,12 +206,17 @@ impl Store {
             count += self.release_rows(find, first, release).await?;
         }
         let release_chores = self.text(sql::RELEASE_CHORES);
+        let delete_sockets = self.text(super::socket::DELETE_NODE_CONNECTIONS);
         let end = self
             .writer
             .run(Queue::Other, node, move |node, connection| {
                 Box::pin(async move {
                     let release = sqlx::query(release_chores).bind(*node).bind(now());
                     let count = release.execute(&mut *connection).await?.rows_affected();
+                    sqlx::query(delete_sockets)
+                        .bind(*node)
+                        .execute(&mut *connection)
+                        .await?;
                     sqlx::query("DELETE FROM nodes WHERE id = $1 AND lease_until = 0")
                         .bind(*node)
                         .execute(connection)

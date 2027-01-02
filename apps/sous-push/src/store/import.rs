@@ -281,7 +281,7 @@ impl Store {
             let rows: Vec<_> = part
                 .iter()
                 .map(|NewImport { registration, .. }| {
-                    NewRow::new(registration, registration.address.hash(app), None)
+                    NewRow::new(registration, registration.address.unique_hash(app), None)
                 })
                 .collect();
             let batch = Batch {

@@ -150,6 +150,35 @@ impl TargetWork {
                 outbox.send_first(delivery);
             }
             Outcome::Later {
+                reason: Reason::DeviceOffline,
+                answer,
+                ..
+            } => {
+                let ends_at = delivery.facts().ends_at();
+                let until = crate::socket::protocol::offline_due_at(ends_at, now.millis);
+                if until >= ends_at {
+                    // Record why the delivery expired if not already captured by an earlier wait.
+                    let already_offline =
+                        delivery
+                            .history
+                            .story
+                            .entries()
+                            .last()
+                            .is_some_and(|entry| {
+                                entry.reason
+                                    == Some(crate::reason::StoredReason::from(
+                                        Reason::DeviceOffline,
+                                    ))
+                            });
+                    if !already_offline {
+                        delivery.tell_wait(now, Reason::DeviceOffline, None, answer.clone());
+                    }
+                }
+                // Always store in `waiting` (never memory) so reconnecting devices and other
+                // PostgreSQL nodes can immediately claim it.
+                delivery.store_wait(until, Reason::DeviceOffline, answer, now, hub, notes);
+            }
+            Outcome::Later {
                 wait,
                 reason,
                 scope,

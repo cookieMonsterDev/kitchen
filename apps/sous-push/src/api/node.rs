@@ -15,6 +15,7 @@ use crate::{
     outage::OutageLog,
     providers::Providers,
     reason::Reason,
+    socket::SocketRegistry,
     store::{Accepted, IdempotencyKey, NewMessage, Registered, Registration, Store, StoreError},
     telemetry::Metrics,
 };
@@ -29,6 +30,7 @@ pub struct Node {
     pub store: Store,
     pub dispatcher: Arc<Dispatcher>,
     pub providers: Arc<Providers>,
+    pub sockets: Arc<SocketRegistry>,
     pub metrics: Metrics,
     /// Shared by all parts of the node. Without it, each request would log that the database is down.
     pub database_outages: Arc<OutageLog>,

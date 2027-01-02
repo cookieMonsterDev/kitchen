@@ -195,6 +195,17 @@ impl<R: Records> Dispatcher<R> {
                 if has_postponed {
                     self.wake();
                 }
+                if !results.waits.is_empty()
+                    && let Some(hook) = self.offline_stored.get()
+                {
+                    for wait in &results.waits {
+                        if wait.reason == Reason::DeviceOffline
+                            && !recorded.lost.contains(&wait.message.id)
+                        {
+                            hook(&wait.message.app, &wait.user, &wait.device);
+                        }
+                    }
+                }
             }
             Err(error) => self.database_outages.record_failure(&error),
         }

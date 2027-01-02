@@ -91,6 +91,18 @@ pub(crate) fn facts_of_for_tests(message: &Message, is_app_known: bool) -> Messa
 }
 
 impl Delivery {
+    pub fn user(&self) -> &str {
+        &self.device.user
+    }
+
+    pub fn device(&self) -> &str {
+        &self.device.id
+    }
+
+    pub fn message_id(&self) -> crate::model::MessageId {
+        self.tracked.message.id
+    }
+
     pub(super) fn lane(&self) -> Lane {
         self.tracked.message.lane
     }
