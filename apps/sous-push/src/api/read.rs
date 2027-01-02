@@ -29,6 +29,7 @@ use crate::{
     model::{Lane, MessageId, ReplaceId, Urgency, millis, now},
     rich,
     rules::grouping::{MAX_GROUP_BYTES, counter_name},
+    shutdown::Shutdown,
     store::{ReadOutcome, ReadReport, StoreError, WhatWasRead},
     story::Story,
 };
@@ -131,10 +132,12 @@ async fn read(
         cleared: outcome.cleared,
     };
     if !outcome.held.is_empty()
+        && !api.node.shutdown.stop.is_cancelled()
         && let Ok(place) = SECOND_LOOKS.try_acquire()
     {
-        tokio::spawn(async move {
-            reader.look_again(report, outcome.held).await;
+        let shutdown = api.node.shutdown.clone();
+        api.node.tasks.spawn(async move {
+            reader.look_again(report, outcome.held, &shutdown).await;
             drop(place);
         });
     }
@@ -259,12 +262,26 @@ impl Reader {
     }
 
     /// Repeats the report for messages that were on their way, as soon as they have arrived.
-    async fn look_again(&self, mut report: ReadReport, mut held: BTreeSet<MessageId>) {
+    async fn look_again(
+        &self,
+        mut report: ReadReport,
+        mut held: BTreeSet<MessageId>,
+        shutdown: &Shutdown,
+    ) {
         for pause in PAUSES {
-            sleep(pause).await;
+            tokio::select! {
+                biased;
+                () = shutdown.stop.cancelled() => return,
+                () = sleep(pause) => {}
+            }
             report.what = WhatWasRead::Held(held.clone());
             // A failure of the database may be over the next time.
-            if let Ok(outcome) = self.record(&report).await {
+            let recorded = tokio::select! {
+                biased;
+                () = shutdown.abort.cancelled() => return,
+                outcome = self.record(&report) => outcome,
+            };
+            if let Ok(outcome) = recorded {
                 held = outcome.held;
             }
             if held.is_empty() {
@@ -515,7 +532,9 @@ mod tests {
             ..Results::default()
         };
         api.node.store.record_now(results).await.unwrap();
-        reader.look_again(report, outcome.held).await;
+        reader
+            .look_again(report, outcome.held, &Shutdown::default())
+            .await;
         assert_eq!(api.messages().await.len(), 2);
     }
 

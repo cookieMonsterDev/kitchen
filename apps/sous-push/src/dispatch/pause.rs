@@ -63,6 +63,7 @@ pub struct Health {
     /// With fewer answers, the target is not paused.
     min_answers: u32,
     pause: Option<Pause>,
+    probe_generation: u64,
     window: Window,
     /// Since when the target has work whose time is not counted yet.
     busy_since: Option<Instant>,
@@ -77,7 +78,8 @@ struct Pause {
     until: Time,
     /// How many followed each other without an answer that shows that the target works.
     times: u32,
-    is_probing: bool,
+    /// Generation of the single in-flight probe, if one is currently out.
+    probing: Option<u64>,
 }
 
 struct Window {
@@ -111,6 +113,7 @@ impl Health {
         Self {
             min_answers: MIN_ANSWERS,
             pause: None,
+            probe_generation: 0,
             window: Window::new(now),
             busy_since: None,
             worked: Duration::ZERO,
@@ -170,15 +173,28 @@ impl Health {
         match &self.pause {
             None => Allowance::All,
             Some(pause) if now < pause.until.instant => Allowance::At(pause.until.instant),
-            Some(pause) if pause.is_probing => Allowance::AfterAnswer,
+            Some(pause) if pause.probing.is_some() => Allowance::AfterAnswer,
             Some(_) => Allowance::One,
         }
     }
 
-    /// A message went out while only one was allowed.
-    pub fn probe(&mut self) {
+    /// A message went out while only one was allowed. Returns its probe generation.
+    pub fn probe(&mut self) -> u64 {
+        self.probe_generation += 1;
+        let generation = self.probe_generation;
         if let Some(pause) = &mut self.pause {
-            pause.is_probing = true;
+            pause.probing = Some(generation);
+        }
+        generation
+    }
+
+    /// Notes that the probe with `generation` has come back. Late pre-pause responses carry no
+    /// generation and therefore cannot clear an active probe.
+    pub fn end_probe(&mut self, generation: u64) {
+        if let Some(pause) = &mut self.pause
+            && pause.probing == Some(generation)
+        {
+            pause.probing = None;
         }
     }
 
@@ -193,13 +209,12 @@ impl Health {
         }
         self.count_work(now);
         self.window.answers += answers;
-        if let Some(pause) = &mut self.pause {
-            pause.is_probing = false;
-            if works.is_some_and(|sent_at| sent_at >= pause.until.instant) {
-                self.end();
-                self.window = Window::new(now);
-                self.worked = Duration::ZERO;
-            }
+        if let Some(pause) = &mut self.pause
+            && works.is_some_and(|sent_at| sent_at >= pause.until.instant)
+        {
+            self.end();
+            self.window = Window::new(now);
+            self.worked = Duration::ZERO;
         }
     }
 
@@ -252,7 +267,7 @@ impl Health {
                     reason,
                     until,
                     times,
-                    is_probing: false,
+                    probing: None,
                 });
             }
         }
@@ -274,7 +289,7 @@ impl Health {
                 millis: now.millis_at(until),
             },
             times: self.pause.as_ref().map_or(0, |pause| pause.times),
-            is_probing: false,
+            probing: None,
         });
     }
 
@@ -484,5 +499,25 @@ mod tests {
         advance(SECOND).await;
         health.answered(1, Some(Instant::now()), Instant::now());
         assert!(!health.is_warm(), "it starts again after a pause");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_pre_pause_responses_do_not_clear_active_probe() {
+        let mut health = Health::new(Instant::now());
+        let before = Instant::now();
+        fail(&mut health, 20);
+        advance(SECOND * 10).await;
+        assert_eq!(health.allowance(Instant::now()), Allowance::One);
+        let probe_gen = health.probe();
+        assert_eq!(health.allowance(Instant::now()), Allowance::AfterAnswer);
+
+        // Late responses sent before the pause must NOT allow a second concurrent probe.
+        health.answered(1, Some(before), Instant::now());
+        health.answered(1, None, Instant::now());
+        assert_eq!(health.allowance(Instant::now()), Allowance::AfterAnswer);
+
+        // Ending the actual probe (e.g., NotProcessed) re-allows a single probe.
+        health.end_probe(probe_gen);
+        assert_eq!(health.allowance(Instant::now()), Allowance::One);
     }
 }

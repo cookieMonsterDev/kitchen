@@ -16,7 +16,7 @@ use axum::extract::ws::{CloseFrame, Message, Utf8Bytes};
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     time::{Instant, MissedTickBehavior, interval_at, sleep_until, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -103,6 +103,7 @@ pub async fn drive_connection<S, E>(
     cancel: CancellationToken,
     was_replaced: Arc<AtomicBool>,
     shutdown: CancellationToken,
+    drained: Option<Arc<Notify>>,
 ) -> CloseOutcome
 where
     S: Stream<Item = Result<Message, E>> + Sink<Message, Error = E> + Unpin,
@@ -148,11 +149,17 @@ where
                 if awaiting_pong {
                     break CloseOutcome::TimedOut;
                 }
-                if send_with_timeout(&mut socket, Message::Ping(Bytes::new()), options.write_timeout)
-                    .await
-                    .is_err()
+                if let Err(close) = send_with_timeout(
+                    &mut socket,
+                    Message::Ping(Bytes::new()),
+                    options.write_timeout,
+                    &cancel,
+                    &was_replaced,
+                    &shutdown,
+                )
+                .await
                 {
-                    break CloseOutcome::Closed;
+                    break close;
                 }
                 awaiting_pong = true;
             }
@@ -161,16 +168,32 @@ where
                 let Some(outbound) = maybe_outbound else {
                     break CloseOutcome::Closed;
                 };
+                if rx.len() <= OUTBOUND_CAPACITY / 2
+                    && let Some(drained) = &drained
+                {
+                    drained.notify_one();
+                }
                 let Ok(text) = Utf8Bytes::try_from(outbound.frame) else {
                     let _ = outbound.reply.send(DeliveryOutcome::Offline);
                     continue;
                 };
-                if send_with_timeout(&mut socket, Message::Text(text), options.write_timeout)
-                    .await
-                    .is_err()
+                if let Err(close) = send_with_timeout(
+                    &mut socket,
+                    Message::Text(text),
+                    options.write_timeout,
+                    &cancel,
+                    &was_replaced,
+                    &shutdown,
+                )
+                .await
                 {
-                    let _ = outbound.reply.send(DeliveryOutcome::Offline);
-                    break CloseOutcome::Closed;
+                    let delivery_outcome = match close {
+                        CloseOutcome::ShuttingDown => DeliveryOutcome::ShuttingDown,
+                        CloseOutcome::Replaced => DeliveryOutcome::Replaced,
+                        CloseOutcome::Closed | CloseOutcome::TimedOut => DeliveryOutcome::Offline,
+                    };
+                    let _ = outbound.reply.send(delivery_outcome);
+                    break close;
                 }
                 in_flight.push_back(PendingAck {
                     id: outbound.id,
@@ -188,6 +211,11 @@ where
                             && let Some(pending) = in_flight.remove(pos)
                         {
                             let _ = pending.reply.send(DeliveryOutcome::Acked);
+                            if (in_flight.len() <= MAX_IN_FLIGHT / 2 || rx.is_empty())
+                                && let Some(drained) = &drained
+                            {
+                                drained.notify_one();
+                            }
                         }
                     }
                     Some(Ok(Message::Pong(_))) => {
@@ -195,11 +223,17 @@ where
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         awaiting_pong = false;
-                        if send_with_timeout(&mut socket, Message::Pong(payload), options.write_timeout)
-                            .await
-                            .is_err()
+                        if let Err(close) = send_with_timeout(
+                            &mut socket,
+                            Message::Pong(payload),
+                            options.write_timeout,
+                            &cancel,
+                            &was_replaced,
+                            &shutdown,
+                        )
+                        .await
                         {
-                            break CloseOutcome::Closed;
+                            break close;
                         }
                     }
                     Some(Ok(Message::Binary(_))) => {
@@ -255,13 +289,27 @@ async fn send_with_timeout<S, E>(
     socket: &mut S,
     message: Message,
     write_timeout: Duration,
-) -> Result<(), ()>
+    cancel: &CancellationToken,
+    was_replaced: &AtomicBool,
+    shutdown: &CancellationToken,
+) -> Result<(), CloseOutcome>
 where
     S: Sink<Message, Error = E> + Unpin,
 {
-    match timeout(write_timeout, socket.send(message)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) | Err(_) => Err(()),
+    tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Err(CloseOutcome::ShuttingDown),
+        () = cancel.cancelled() => {
+            if was_replaced.load(Relaxed) {
+                Err(CloseOutcome::Replaced)
+            } else {
+                Err(CloseOutcome::Closed)
+            }
+        }
+        result = timeout(write_timeout, socket.send(message)) => match result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) | Err(_) => Err(CloseOutcome::Closed),
+        }
     }
 }
 
@@ -375,6 +423,7 @@ mod tests {
             cancel,
             was_replaced,
             shutdown.clone(),
+            None,
         ));
 
         let id = MessageId::new();
@@ -421,6 +470,7 @@ mod tests {
             cancel,
             was_replaced,
             shutdown,
+            None,
         ));
 
         let id = MessageId::new();
@@ -461,6 +511,7 @@ mod tests {
             cancel.clone(),
             Arc::clone(&was_replaced),
             shutdown,
+            None,
         ));
 
         let id = MessageId::new();
@@ -496,6 +547,7 @@ mod tests {
             cancel,
             was_replaced,
             shutdown.clone(),
+            None,
         ));
 
         let id = MessageId::new();
@@ -530,6 +582,7 @@ mod tests {
             cancel,
             was_replaced,
             shutdown,
+            None,
         ));
 
         // First ping goes out at 10 s.

@@ -148,6 +148,8 @@ impl TestWork {
         let has_all = async {
             loop {
                 let returned = self.returned.notified();
+                tokio::pin!(returned);
+                returned.as_mut().enable();
                 if self.lock().results.len() >= count {
                     return;
                 }
@@ -185,6 +187,8 @@ impl Work for TestWork {
     async fn wanted(&self, only_urgent: bool) {
         loop {
             let added = self.added.notified();
+            tokio::pin!(added);
+            added.as_mut().enable();
             let has_urgent = !self.lock().urgent.is_empty();
             if has_urgent || !only_urgent && self.waiting() > 0 {
                 return;

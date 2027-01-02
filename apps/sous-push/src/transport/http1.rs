@@ -28,7 +28,11 @@ pub(super) const MAX_CONNECTIONS: usize = 8;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 
 /// Works until the connection ends or has to be replaced. Every job that it took is done then.
-pub(super) async fn run<S, W>(stream: S, connection: Connection<W>) -> Ending
+pub(super) async fn run<S, W>(
+    stream: S,
+    connection: Connection<W>,
+    max_connections: usize,
+) -> Ending
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     W: Work,
@@ -49,7 +53,11 @@ where
             Err(_) => Ending::BROKEN,
         }
     });
-    let protocol = Http1 { sender, host };
+    let protocol = Http1 {
+        sender,
+        host,
+        max_connections,
+    };
     connection
         .run(protocol, AbortOnDropHandle::new(driver))
         .await
@@ -58,6 +66,7 @@ where
 struct Http1 {
     sender: SendRequest<Full<Bytes>>,
     host: HeaderValue,
+    max_connections: usize,
 }
 
 impl Protocol for Http1 {
@@ -73,9 +82,10 @@ impl Protocol for Http1 {
         1
     }
 
-    /// The last place of the whole target is only for urgent jobs.
+    /// The last place of the whole target is only for urgent jobs (when more than one connection
+    /// is allowed).
     fn reserve(&self, _: usize, target: ConnectionState) -> usize {
-        usize::from(target.in_flight + 1 >= MAX_CONNECTIONS)
+        usize::from(self.max_connections > 1 && target.in_flight + 1 >= self.max_connections)
     }
 
     fn send(&mut self, request: PushRequest) -> Result<Self::Head, SendError> {
@@ -136,7 +146,8 @@ mod tests {
     const OK: &str = "HTTP/1.1 201 Created\r\ncontent-length: 2\r\n\r\nok";
 
     fn setup(work: &Arc<TestWork>) -> Setup {
-        let target = target(ProviderKind::WebPush, "push.example:8443");
+        let mut target = target(ProviderKind::WebPush, "push.example:8443");
+        target.is_known_server = true;
         Setup::new(work, target, Http::One)
     }
 
@@ -364,5 +375,36 @@ mod tests {
         setup.shutdown.abort.cancel();
         assert_eq!(work.wait_for(1).await[&0], Err(SendError::NoAnswer));
         assert_eq!(work.waiting(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preserves_stranger_and_configured_http1_connection_limits() {
+        // A stranger WebPush target with max_connections = 2 must not expand to 8 on HTTP/1.1,
+        // and must reserve its 2nd connection for urgent jobs.
+        let work = TestWork::new(0..10);
+        let mut stranger = target(ProviderKind::WebPush, "stranger.example:8443");
+        stranger.limits.max_connections = 2;
+        let mut setup = Setup::new(&work, stranger, Http::One);
+        let mut first = setup.accept().await;
+        request(&mut first).await;
+        answer(&mut first, OK).await;
+        request(&mut first).await;
+        let mut second = setup.accept().await;
+        sleep(Duration::from_secs(1)).await;
+        assert!(!setup.has_opened().await, "stranger must cap at 2");
+        assert_eq!(setup.handle.state().in_flight, 1);
+        work.add_urgent([99]);
+        assert!(request(&mut second).await.starts_with("POST /99 "));
+
+        // An Alpn::Http1 target with max_connections = 1 must still send non-urgent jobs.
+        let work = TestWork::new([0]);
+        let mut single = target(ProviderKind::UbuntuTouch, "push.ubports.com");
+        single.alpn = crate::transport::Alpn::Http1;
+        single.limits.max_connections = 1;
+        let mut setup = Setup::new(&work, single, Http::One);
+        let mut server = setup.accept().await;
+        assert!(request(&mut server).await.starts_with("POST /0 "));
+        answer(&mut server, OK).await;
+        work.wait_for(1).await;
     }
 }

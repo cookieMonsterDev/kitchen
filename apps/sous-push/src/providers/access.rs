@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::{self, Debug, Formatter},
     mem,
     sync::{Arc, Mutex, MutexGuard},
@@ -195,10 +195,16 @@ struct Renewal {
     google: Google,
     metrics: Metrics,
     clock: Box<dyn Fn() -> Millis + Send + Sync>,
-    entries: Mutex<HashMap<TargetKey, Arc<Entry>>>,
+    entries: Mutex<HashMap<TargetKey, TrackedEntry>>,
     added: mpsc::UnboundedSender<Arc<Entry>>,
     /// Those that [`Self::run`] has to take. Only it locks this.
     to_take: tokio::sync::Mutex<mpsc::UnboundedReceiver<Arc<Entry>>>,
+}
+
+struct TrackedEntry {
+    entry: Arc<Entry>,
+    /// Open target scopes sharing this entry (e.g. multiple WNS channel origins for one app).
+    scopes: HashSet<Arc<str>>,
 }
 
 struct Entry {
@@ -266,14 +272,14 @@ impl Renewal {
         }
     }
 
-    fn entries(&self) -> MutexGuard<'_, HashMap<TargetKey, Arc<Entry>>> {
+    fn entries(&self) -> MutexGuard<'_, HashMap<TargetKey, TrackedEntry>> {
         locks::lock(&self.entries)
     }
 
     fn watch(&self, target: &TargetKey) -> watch::Receiver<AccessState> {
         let key = access_key(target);
         let mut entries = self.entries();
-        let entry = entries.entry(key.clone()).or_insert_with(|| {
+        let tracked = entries.entry(key.clone()).or_insert_with(|| {
             let entry = Arc::new(Entry {
                 target: key,
                 state: watch::Sender::new(AccessState::Pending),
@@ -283,30 +289,33 @@ impl Renewal {
             self.added
                 .send(entry.clone())
                 .expect("the receiver is ours");
-            entry
+            TrackedEntry {
+                entry,
+                scopes: HashSet::new(),
+            }
         });
-        entry.state.subscribe()
+        tracked.scopes.insert(target.scope.clone());
+        tracked.entry.state.subscribe()
     }
 
     fn refresh(&self, target: &TargetKey, sent_at: Millis) {
         let key = access_key(target);
-        if let Some(entry) = self.entries().get(&key) {
-            entry.refused.send_replace(sent_at);
+        if let Some(tracked) = self.entries().get(&key) {
+            tracked.entry.refused.send_replace(sent_at);
         }
     }
 
     fn forget(&self, target: &TargetKey) {
         let key = access_key(target);
         let mut entries = self.entries();
-        if target.provider == ProviderKind::Wns
-            && entries
-                .get(&key)
-                .is_some_and(|entry| entry.state.receiver_count() > 1)
-        {
+        let Some(tracked) = entries.get_mut(&key) else {
             return;
-        }
-        if let Some(entry) = entries.remove(&key) {
-            entry.forgotten.cancel();
+        };
+        tracked.scopes.remove(&target.scope);
+        if tracked.scopes.is_empty()
+            && let Some(removed) = entries.remove(&key)
+        {
+            removed.entry.forgotten.cancel();
         }
     }
 
@@ -1799,6 +1808,11 @@ mod tests {
         let second_b = next_token(&mut watcher_b).await;
         assert_eq!(text(&second_b), "Bearer wns-2");
         assert_eq!(asked.load(Relaxed), 2);
+
+        // Concurrent forget of the last WNS origin removes the entry even before `watcher_b` drops.
+        renewal.forget(&origin_b);
+        assert!(renewal.entries().is_empty());
+        drop(watcher_b);
         shutdown.stop.cancel();
     }
 

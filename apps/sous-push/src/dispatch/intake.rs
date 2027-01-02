@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, futures::Notified};
 
 use super::{
     budget::{Budget, Portion, Size},
@@ -287,7 +287,7 @@ impl Queue {
     }
 
     /// Resolves the next time that something is added.
-    pub fn added(&self) -> impl Future<Output = ()> {
+    pub fn added(&self) -> Notified<'_> {
         self.added.notified()
     }
 

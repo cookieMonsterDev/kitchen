@@ -954,7 +954,10 @@ impl Work for TargetWork {
             self.settle(&mut outbox, now, &mut notes);
         }
         if allowed == 1 && taken == 1 {
-            outbox.health.probe();
+            let generation = outbox.health.probe();
+            if let Some(probe) = deliveries.last_mut() {
+                probe.probe = Some(generation);
+            }
         } else if has_more {
             self.wake_for(&outbox);
         }
@@ -970,6 +973,8 @@ impl Work for TargetWork {
         };
         loop {
             let woken = wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
             match self.next(only_urgent) {
                 Next::Now => return,
                 Next::Unknown => woken.await,
@@ -1061,6 +1066,9 @@ impl Work for TargetWork {
             ..Turn::default()
         };
         for (mut delivery, result) in deliveries.drain(..) {
+            if let Some(generation) = delivery.probe.take() {
+                turn.ended_probes.push(generation);
+            }
             if mem::take(&mut delivery.lacks_access) {
                 turn.returned.push(delivery);
                 continue;

@@ -8,7 +8,10 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU64, AtomicUsize,
+            Ordering::{AcqRel, Acquire, Relaxed},
+        },
     },
     time::Duration,
 };
@@ -17,7 +20,7 @@ use axum::extract::ws::WebSocket;
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
-    time::{MissedTickBehavior, interval},
+    time::{MissedTickBehavior, interval, sleep},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
@@ -48,6 +51,10 @@ const URGENT_RESERVE: usize = 64;
 
 /// Maximum waiting rows claimed in one batch when waking a device or polling across nodes.
 const CLAIM_BATCH: usize = 200;
+
+/// Fallback pause while waiting for claimed offline deliveries to drain through the socket
+/// (e.g. if all claimed rows expired or were skipped before reaching the connection).
+const WAKE_DRAIN_FALLBACK: Duration = Duration::from_millis(250);
 
 /// Cross-node PostgreSQL polling interval while this node holds open direct sockets.
 const CROSS_NODE_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -80,6 +87,7 @@ struct ConnectionSlot {
     tx: mpsc::Sender<Outbound>,
     cancel: CancellationToken,
     was_replaced: Arc<AtomicBool>,
+    wake: Arc<Notify>,
 }
 
 impl SocketRegistry {
@@ -107,7 +115,7 @@ impl SocketRegistry {
 
     /// Number of open direct WebSocket connections currently held by this node.
     pub fn open_count(&self) -> usize {
-        self.total_open.load(Relaxed)
+        self.total_open.load(Acquire)
     }
 
     /// Whether `(app, user, device)` currently has an open direct WebSocket on this node.
@@ -129,6 +137,7 @@ impl SocketRegistry {
         tx: mpsc::Sender<Outbound>,
         cancel: CancellationToken,
         was_replaced: Arc<AtomicBool>,
+        wake: Arc<Notify>,
     ) -> u64 {
         let id = self.next_id.fetch_add(1, Relaxed);
         let app = key.0.clone();
@@ -140,12 +149,13 @@ impl SocketRegistry {
                 tx,
                 cancel,
                 was_replaced,
+                wake,
             },
         );
         let count = if previous.is_none() {
             let entry = state.per_app.entry(app.clone()).or_insert(0);
             *entry += 1;
-            let prev_total = self.total_open.fetch_add(1, Relaxed);
+            let prev_total = self.total_open.fetch_add(1, AcqRel);
             if prev_total == 0 {
                 self.any_open.notify_waiters();
             }
@@ -186,7 +196,7 @@ impl SocketRegistry {
             }
             None => 0,
         };
-        self.total_open.fetch_sub(1, Relaxed);
+        self.total_open.fetch_sub(1, AcqRel);
         let in_flight = *state.in_flight_per_app.get(app).unwrap_or(&0);
         let handle = state.handles.get(app).cloned();
         drop(state);
@@ -198,13 +208,8 @@ impl SocketRegistry {
         true
     }
 
-    /// Looks up the active sender and cancellation token for `(app, user, device)`.
-    fn lookup(
-        &self,
-        app: &AppName,
-        user: &str,
-        device: &str,
-    ) -> Option<(mpsc::Sender<Outbound>, CancellationToken)> {
+    /// Looks up the active sender for `(app, user, device)`.
+    fn lookup(&self, app: &AppName, user: &str, device: &str) -> Option<mpsc::Sender<Outbound>> {
         if self.open_count() == 0 {
             return None;
         }
@@ -212,7 +217,7 @@ impl SocketRegistry {
         let slot = state
             .connections
             .get(&(app.clone(), Box::from(user), Box::from(device)))?;
-        Some((slot.tx.clone(), slot.cancel.clone()))
+        Some(slot.tx.clone())
     }
 
     fn set_in_flight(&self, app: &AppName, in_flight: usize) {
@@ -271,28 +276,46 @@ impl SocketRegistry {
             let (tx, rx) = mpsc::channel(OUTBOUND_CAPACITY);
             let cancel = CancellationToken::new();
             let was_replaced = Arc::new(AtomicBool::new(false));
-            let conn_id =
-                registry.register(key.clone(), tx, cancel.clone(), Arc::clone(&was_replaced));
+            let wake = Arc::new(Notify::new());
+            let drained = Arc::new(Notify::new());
+            let conn_id = registry.register(
+                key.clone(),
+                tx.clone(),
+                cancel.clone(),
+                Arc::clone(&was_replaced),
+                Arc::clone(&wake),
+            );
 
-            let node = store.lease().node();
             let (app, user, device) = (&key.0, &*key.1, &*key.2);
-            match store.register_socket(app, user, device, node).await {
-                Ok(()) => outages.record_success(),
-                Err(error) => outages.record_failure(&error),
-            }
-
-            // Immediately claim any `device_offline` waiting deliveries for this device.
-            wake_device(&store, &dispatcher, &outages, app, user, device).await;
-
-            let _ = drive_connection(
+            let drive = drive_connection(
                 socket,
                 rx,
                 options,
-                cancel,
+                cancel.clone(),
                 was_replaced,
                 registry.shutdown.stop.clone(),
-            )
-            .await;
+                Some(Arc::clone(&drained)),
+            );
+            let wake_loop = run_device_wake(
+                &store,
+                &dispatcher,
+                &outages,
+                app,
+                user,
+                device,
+                &tx,
+                &wake,
+                &drained,
+                &cancel,
+                &registry.shutdown.stop,
+            );
+            // Drive the WebSocket concurrently with DB registration and offline-queue waking so
+            // `rx` drains immediately and bursts of >32 offline messages never stall the socket.
+            tokio::select! {
+                biased;
+                _ = drive => {}
+                () = wake_loop => unreachable!("wake loop runs until cancelled"),
+            }
 
             let was_active = registry.unregister(&key, conn_id);
             if was_active {
@@ -304,26 +327,21 @@ impl SocketRegistry {
         });
     }
 
-    /// Spawns a non-blocking wake for `(app, user, device)` when a `device_offline` wait commits
-    /// while that device is already connected on this node.
-    pub fn wake_if_connected(
-        self: &Arc<Self>,
-        store: Store,
-        dispatcher: Arc<Dispatcher<Store>>,
-        outages: Arc<OutageLog>,
-        app: &AppName,
-        user: &str,
-        device: &str,
-    ) {
-        if !self.is_connected(app, user, device) || self.shutdown.stop.is_cancelled() {
+    /// Signals a connected device's wake loop when a `device_offline` wait commits on this node.
+    pub fn wake_if_connected(&self, app: &AppName, user: &str, device: &str) {
+        if self.open_count() == 0 || self.shutdown.stop.is_cancelled() {
             return;
         }
-        let app = app.clone();
-        let user: Box<str> = user.into();
-        let device: Box<str> = device.into();
-        tokio::spawn(async move {
-            wake_device(&store, &dispatcher, &outages, &app, &user, &device).await;
-        });
+        let wake = {
+            let state = lock(&self.state);
+            state
+                .connections
+                .get(&(app.clone(), Box::from(user), Box::from(device)))
+                .map(|slot| Arc::clone(&slot.wake))
+        };
+        if let Some(wake) = wake {
+            wake.notify_one();
+        }
     }
 
     /// Waits for all active WebSocket connection tasks to close cleanly during node shutdown.
@@ -342,22 +360,34 @@ async fn run_target(
 ) {
     let mut jobs: Vec<Delivery> = Vec::new();
     let mut done = Vec::new();
+    let mut in_flight_map: HashMap<u64, Delivery> = HashMap::new();
     let mut pending: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut next_seq: u64 = 0;
 
     loop {
-        let in_flight = pending.len();
+        let in_flight = in_flight_map.len();
         registry.set_in_flight(&app, in_flight);
 
         if shutdown.stop.is_cancelled() {
             // Drain remaining in-flight ack futures (connection tasks exit immediately on
             // `shutdown.stop` and resolve them with `ShuttingDown`).
-            while let Some((delivery, outcome)) = shutdown
+            while let Some((seq, outcome)) = shutdown
                 .abort
                 .run_until_cancelled(pending.next())
                 .await
                 .flatten()
             {
-                done.push((delivery, to_result(outcome)));
+                if let Some(delivery) = in_flight_map.remove(&seq) {
+                    done.push((delivery, to_result(outcome)));
+                }
+                if done.len() >= TAKE_BATCH {
+                    work.done(&mut done);
+                }
+            }
+            // If `shutdown.abort` fired before all connection tasks replied, hand every remaining
+            // delivery back via `work.done` instead of dropping it silently.
+            for (_, delivery) in in_flight_map.drain() {
+                done.push((delivery, Err(SendError::NotProcessed)));
                 if done.len() >= TAKE_BATCH {
                     work.done(&mut done);
                 }
@@ -375,8 +405,7 @@ async fn run_target(
         }
         if !jobs.is_empty() {
             for mut delivery in jobs.drain(..) {
-                let Some((tx, cancel)) = registry.lookup(&app, delivery.user(), delivery.device())
-                else {
+                let Some(tx) = registry.lookup(&app, delivery.user(), delivery.device()) else {
                     done.push((delivery, Ok(offline_answer())));
                     continue;
                 };
@@ -395,18 +424,20 @@ async fn run_target(
                 };
                 match tx.try_send(outbound) {
                     Ok(()) => {
+                        let seq = next_seq;
+                        next_seq += 1;
+                        in_flight_map.insert(seq, delivery);
                         pending.push(async move {
                             let outcome = reply_rx.await.unwrap_or(DeliveryOutcome::Offline);
-                            (delivery, outcome)
+                            (seq, outcome)
                         });
                     }
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        // Outbound queue filled: client is not reading fast enough -> close the
-                        // socket and requeue this delivery cleanly as `device_offline`.
-                        cancel.cancel();
-                        done.push((delivery, Ok(offline_answer())));
-                    }
-                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Err(
+                        mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_),
+                    ) => {
+                        // Do not kill a healthy socket on burst overflow: park excess deliveries
+                        // as `device_offline` so the connection's wake loop drains them as ACKs
+                        // arrive, while `write_timeout`/`ack_timeout` catch truly stalled clients.
                         done.push((delivery, Ok(offline_answer())));
                     }
                 }
@@ -417,13 +448,16 @@ async fn run_target(
             continue;
         }
 
+        let only_urgent = free <= URGENT_RESERVE;
         tokio::select! {
             biased;
             () = shutdown.stop.cancelled() => {}
-            Some((delivery, outcome)) = pending.next(), if !pending.is_empty() => {
-                done.push((delivery, to_result(outcome)));
+            Some((seq, outcome)) = pending.next(), if !pending.is_empty() => {
+                if let Some(delivery) = in_flight_map.remove(&seq) {
+                    done.push((delivery, to_result(outcome)));
+                }
                 // Drain any additional already-ready completions in one `work.done` turn.
-                while let Some(Some((delivery, outcome))) = futures_util::future::poll_fn(|cx| {
+                while let Some(Some((seq, outcome))) = futures_util::future::poll_fn(|cx| {
                     match pending.poll_next_unpin(cx) {
                         std::task::Poll::Ready(item) => std::task::Poll::Ready(Some(item)),
                         std::task::Poll::Pending => std::task::Poll::Ready(None),
@@ -431,14 +465,18 @@ async fn run_target(
                 })
                 .await
                 {
-                    done.push((delivery, to_result(outcome)));
+                    if let Some(delivery) = in_flight_map.remove(&seq) {
+                        done.push((delivery, to_result(outcome)));
+                    }
                     if done.len() >= TAKE_BATCH {
                         break;
                     }
                 }
-                work.done(&mut done);
+                if !done.is_empty() {
+                    work.done(&mut done);
+                }
             }
-            () = work.wanted(false), if free > 0 => {}
+            () = work.wanted(only_urgent), if free > 0 => {}
         }
     }
 }
@@ -451,38 +489,93 @@ fn to_result(outcome: DeliveryOutcome) -> Result<crate::transport::Answer, SendE
     }
 }
 
-/// Immediately claims all `device_offline` waiting deliveries for `(app, user, device)` and hands
-/// them to `dispatcher`.
-pub async fn wake_device(
+/// Registers the socket in the database, then claims `device_offline` waiting rows for this device
+/// in batches bounded by the socket's available outbound channel capacity so bursts never overflow
+/// or kill a healthy client.
+#[allow(clippy::too_many_arguments)]
+async fn run_device_wake(
     store: &Store,
     dispatcher: &Dispatcher<Store>,
     outages: &OutageLog,
     app: &AppName,
     user: &str,
     device: &str,
+    tx: &mpsc::Sender<Outbound>,
+    wake: &Notify,
+    drained: &Notify,
+    cancel: &CancellationToken,
+    shutdown: &CancellationToken,
 ) {
+    let node = store.lease().node();
+    match store.register_socket(app, user, device, node).await {
+        Ok(()) => outages.record_success(),
+        Err(error) => outages.record_failure(&error),
+    }
+
     loop {
-        let room = dispatcher.waiting_room(Lane::Direct, CLAIM_BATCH);
-        if room == 0 {
-            return;
+        if cancel.is_cancelled() || shutdown.is_cancelled() {
+            std::future::pending::<()>().await;
         }
-        let node = store.lease().node();
-        match store
-            .take_offline_for_device(node, app, user, device, room as u32)
-            .await
-        {
-            Ok(waits) => {
-                outages.record_success();
-                let count = waits.len();
-                dispatcher.enqueue_waiting(node, waits);
-                if count < room {
-                    return;
-                }
+        let cap = tx.capacity().min(CLAIM_BATCH);
+        if cap == 0 {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => std::future::pending::<()>().await,
+                () = shutdown.cancelled() => std::future::pending::<()>().await,
+                () = drained.notified() => continue,
             }
-            Err(error) => {
-                outages.record_failure(&error);
-                return;
+        }
+        let claimed = wake_device_bounded(store, dispatcher, outages, app, user, device, cap).await;
+        if claimed >= cap {
+            // More offline deliveries may remain; wait for the client to drain/ACK frames before
+            // claiming the next batch (with a short fallback in case claimed rows expired).
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => std::future::pending::<()>().await,
+                () = shutdown.cancelled() => std::future::pending::<()>().await,
+                () = drained.notified() => {}
+                () = sleep(WAKE_DRAIN_FALLBACK) => {}
             }
+        } else {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => std::future::pending::<()>().await,
+                () = shutdown.cancelled() => std::future::pending::<()>().await,
+                () = wake.notified() => {}
+            }
+        }
+    }
+}
+
+/// Claims up to `limit` `device_offline` waiting deliveries for `(app, user, device)` and hands
+/// them to `dispatcher`. Returns the number of rows claimed.
+async fn wake_device_bounded(
+    store: &Store,
+    dispatcher: &Dispatcher<Store>,
+    outages: &OutageLog,
+    app: &AppName,
+    user: &str,
+    device: &str,
+    limit: usize,
+) -> usize {
+    let room = dispatcher.waiting_room(Lane::Direct, limit);
+    if room == 0 {
+        return 0;
+    }
+    let node = store.lease().node();
+    match store
+        .take_offline_for_device(node, app, user, device, room as u32)
+        .await
+    {
+        Ok(waits) => {
+            outages.record_success();
+            let count = waits.len();
+            dispatcher.enqueue_waiting(node, waits);
+            count
+        }
+        Err(error) => {
+            outages.record_failure(&error);
+            0
         }
     }
 }
@@ -503,6 +596,8 @@ pub async fn poll_cross_node(
     loop {
         if sockets.open_count() == 0 {
             let notified = sockets.any_open.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if sockets.open_count() == 0 {
                 tokio::select! {
                     () = shutdown.stop.cancelled() => return,
@@ -564,7 +659,13 @@ mod tests {
         let (tx1, _rx1) = mpsc::channel(OUTBOUND_CAPACITY);
         let cancel1 = CancellationToken::new();
         let replaced1 = Arc::new(AtomicBool::new(false));
-        let id1 = registry.register(key.clone(), tx1, cancel1.clone(), Arc::clone(&replaced1));
+        let id1 = registry.register(
+            key.clone(),
+            tx1,
+            cancel1.clone(),
+            Arc::clone(&replaced1),
+            Arc::new(Notify::new()),
+        );
         assert_eq!(registry.open_count(), 1);
         assert!(!cancel1.is_cancelled());
         assert!(!replaced1.load(Relaxed));
@@ -574,7 +675,13 @@ mod tests {
         let (tx2, _rx2) = mpsc::channel(OUTBOUND_CAPACITY);
         let cancel2 = CancellationToken::new();
         let replaced2 = Arc::new(AtomicBool::new(false));
-        let id2 = registry.register(key.clone(), tx2, cancel2.clone(), Arc::clone(&replaced2));
+        let id2 = registry.register(
+            key.clone(),
+            tx2,
+            cancel2.clone(),
+            Arc::clone(&replaced2),
+            Arc::new(Notify::new()),
+        );
         assert_ne!(id1, id2);
         assert!(cancel1.is_cancelled());
         assert!(replaced1.load(Relaxed));

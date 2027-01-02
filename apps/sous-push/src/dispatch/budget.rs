@@ -67,6 +67,8 @@ impl Budget {
     pub async fn take(self: &Arc<Self>, lane: Lane, size: Size) -> Portion {
         loop {
             let freed = self.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
             if let Some(portion) = self.try_take(lane, size) {
                 return portion;
             }
@@ -113,6 +115,8 @@ impl Budget {
     pub async fn emptied(&self) {
         loop {
             let freed = self.freed.notified();
+            tokio::pin!(freed);
+            freed.as_mut().enable();
             if self.used() == Size::default() {
                 return;
             }

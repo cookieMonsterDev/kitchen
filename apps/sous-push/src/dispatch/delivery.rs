@@ -50,6 +50,8 @@ pub struct Delivery {
     pub(super) has_new_address: bool,
     /// Whether its request could not be made, because there was no access token any more.
     pub(super) lacks_access: bool,
+    /// Probe generation if this delivery was sent as the single post-pause probe.
+    pub(super) probe: Option<u64>,
 }
 
 /// What happened to a delivery so far.

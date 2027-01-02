@@ -15,7 +15,7 @@ use tokio::{
 use tracing::{debug, error};
 
 use super::{
-    Connector, SendError, Target, TargetHandle, Work,
+    Alpn, Connector, SendError, Target, TargetHandle, Work,
     connection::{Connection, Ending, Link},
     connector::{Dial, Http, Opened},
     h2, http1,
@@ -227,8 +227,9 @@ impl<W: Work, D: Dial> Pool<W, D> {
                 self.tasks.spawn(h2::run(stream, connection))
             }
             Http::One => {
-                self.max_connections = http1::MAX_CONNECTIONS;
-                self.tasks.spawn(http1::run(stream, connection))
+                let max = max_http1_connections(&self.target);
+                self.max_connections = max;
+                self.tasks.spawn(http1::run(stream, connection, max))
             }
         };
         self.open.push(Open {
@@ -315,6 +316,17 @@ impl<W: Work, D: Dial> Pool<W, D> {
                 error!(%app, provider, "the task of a connection failed");
             }
         }
+    }
+}
+
+/// Preserves configured limits for HTTP/1.1-native providers, fixed-host providers, and untrusted
+/// stranger targets; only known browser Web Push services falling back from HTTP/2 expand to
+/// [`http1::MAX_CONNECTIONS`].
+fn max_http1_connections(target: &Target) -> usize {
+    if target.alpn == Alpn::Http1 || target.is_stranger() || !target.is_from_device {
+        target.limits.max_connections
+    } else {
+        target.limits.max_connections.max(http1::MAX_CONNECTIONS)
     }
 }
 

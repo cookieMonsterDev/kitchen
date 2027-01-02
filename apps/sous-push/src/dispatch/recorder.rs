@@ -80,6 +80,8 @@ impl Inbox {
     async fn filled(&self, is_filled: impl Fn(&State) -> bool) {
         loop {
             let added = self.added.notified();
+            tokio::pin!(added);
+            added.as_mut().enable();
             if is_filled(&self.lock()) {
                 return;
             }

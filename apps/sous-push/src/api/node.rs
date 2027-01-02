@@ -6,6 +6,7 @@ use std::{
 };
 
 use tokio::time::Instant;
+use tokio_util::task::TaskTracker;
 
 use crate::{
     dispatch::{Dispatcher, Preview},
@@ -15,6 +16,7 @@ use crate::{
     outage::OutageLog,
     providers::Providers,
     reason::Reason,
+    shutdown::Shutdown,
     socket::SocketRegistry,
     store::{Accepted, IdempotencyKey, NewMessage, Registered, Registration, Store, StoreError},
     telemetry::Metrics,
@@ -37,6 +39,10 @@ pub struct Node {
     /// When the database last took no messages, although it answered. The lease can be renewed on a full
     /// disk, because that needs no new room.
     pub full_at: Arc<Mutex<Option<Instant>>>,
+    /// Tracks detached background tasks (such as in-flight `submit` commits and `read::look_again`)
+    /// so graceful shutdown waits for them before releasing the lease and closing the store.
+    pub tasks: TaskTracker,
+    pub shutdown: Shutdown,
 }
 
 impl Node {
@@ -163,7 +169,7 @@ impl Node {
         let node = self.clone();
         // On a task of its own, because it has to end even when the client goes away: nobody would send
         // messages that are stored with the lease of this node.
-        let work = tokio::spawn(async move {
+        let work = self.tasks.spawn(async move {
             let accepted = node.store_and_send(messages, key).await;
             node.note_room(&accepted);
             accepted

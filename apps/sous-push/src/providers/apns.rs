@@ -259,7 +259,9 @@ impl Provider for Apns {
         if !prepared.headers.contains_key(TOPIC) {
             // Broadcast Live Activity push: `/4/broadcasts/apps/<bundle_id>` with `apns-channel-id`.
             let path = ["/4/broadcasts/apps/", &self.bundle_id].concat();
-            headers.insert(CHANNEL_ID, unshared(header(token)));
+            let channel_header =
+                HeaderValue::from_str(token).map_err(|_| Reason::AddressInvalid)?;
+            headers.insert(CHANNEL_ID, unshared(channel_header));
             headers.insert(REQUEST_ID, unshared(request_id(prepared.id, device)));
             return Ok(PushRequest {
                 path: path.try_into().map_err(|_| Reason::RequestRefused)?,
@@ -1336,5 +1338,43 @@ mod tests {
         assert_eq!(plain["title"], "Private alert");
         assert_eq!(plain["text"], secret_text);
         assert_eq!(plain["data"]["patient"], "secret-id");
+    }
+
+    #[test]
+    fn non_ascii_broadcast_channel_id_returns_error_instead_of_panicking() {
+        let app = App::for_tests(testing::APP);
+        let apns = Apns::new(&app, app.apns.as_ref().unwrap());
+        let state = serde_json::value::RawValue::from_string(r#"{"score":1}"#.into()).unwrap();
+        let msg = Content {
+            extras: Some(Box::new(crate::message::Extras {
+                activity: Some(Activity {
+                    event: ActivityEvent::Update,
+                    kind: "".into(),
+                    name: "game-1".into(),
+                    channel: Some("valid-channel".into()),
+                    stores: Some(1),
+                    attributes: None,
+                    state,
+                    stale_at: None,
+                    dismiss_at: None,
+                }),
+                ..crate::message::Extras::default()
+            })),
+            ..Content::default()
+        };
+        let prepared = apns
+            .prepare(&msg, &about(), Variant::plain(Platform::Ios))
+            .unwrap();
+        let bad_channel = testing::device("", "game-1", testing::apns("bad-channel-\u{00e9}"));
+        let err = apns
+            .request(
+                &prepared,
+                &Personal::default(),
+                &bad_channel,
+                &access(),
+                CREATED_AT,
+            )
+            .unwrap_err();
+        assert_eq!(err.reason, Reason::AddressInvalid);
     }
 }

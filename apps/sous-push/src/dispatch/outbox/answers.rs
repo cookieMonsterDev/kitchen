@@ -51,6 +51,8 @@ pub(super) struct Turn {
     pub(super) has_accepted: bool,
     /// Answers since the last accepted one that refuse the credentials.
     pub(super) refusals: u32,
+    /// Probe generations that returned in this turn.
+    pub(super) ended_probes: Vec<u64>,
 }
 
 impl Turn {
@@ -251,6 +253,9 @@ impl TargetWork {
     /// Learns from the answers of a turn how the target is.
     pub(super) fn learn(&self, outbox: &mut Outbox, turn: &Turn, now: Time) {
         let health = &mut outbox.health;
+        for &generation in &turn.ended_probes {
+            health.end_probe(generation);
+        }
         health.answered(turn.requests, turn.works, now.instant);
         for (reason, sent_at) in &turn.troubles {
             health.failed(*reason, *sent_at, now);

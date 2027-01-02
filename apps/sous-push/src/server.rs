@@ -15,6 +15,7 @@ use tokio::{
     task::{JoinError, JoinSet},
     time::{MissedTickBehavior, interval, timeout},
 };
+use tokio_util::task::TaskTracker;
 use tracing::{info, warn};
 
 use crate::{
@@ -114,18 +115,8 @@ async fn run_until(
     });
     if config.apps.values().any(|app| app.is_on(Feature::Direct)) {
         let sockets_for_hook = Arc::clone(&sockets);
-        let store_for_hook = store.clone();
-        let dispatcher_for_hook = Arc::clone(&dispatcher);
-        let outages_for_hook = Arc::clone(&database_outages);
         dispatcher.set_offline_hook(Arc::new(move |app, user, device| {
-            sockets_for_hook.wake_if_connected(
-                store_for_hook.clone(),
-                Arc::clone(&dispatcher_for_hook),
-                Arc::clone(&outages_for_hook),
-                app,
-                user,
-                device,
-            );
+            sockets_for_hook.wake_if_connected(app, user, device);
         }));
     }
     let extra_tasks = optional_tasks(&config);
@@ -145,6 +136,7 @@ async fn run_until(
         dispatcher.campaigns_notify(),
         Arc::clone(&database_outages),
     );
+    let node_tasks = TaskTracker::new();
     let router = api::router(ApiConfig {
         node: Node {
             store: store.clone(),
@@ -154,6 +146,8 @@ async fn run_until(
             metrics: telemetry.metrics(),
             database_outages: Arc::clone(&database_outages),
             full_at: Arc::default(),
+            tasks: node_tasks.clone(),
+            shutdown: shutdown.clone(),
         },
         apps: config.apps,
         api_keys: config.api_keys,
@@ -214,11 +208,18 @@ async fn run_until(
     shutdown.stop.cancel();
     let stop_all = async {
         tokio::join!(finish(&mut parts), sockets.wait_closed());
+        node_tasks.close();
+        node_tasks.wait().await;
     };
     if timeout(config.shutdown_timeout, stop_all).await.is_err() {
         warn!("giving unfinished work back");
         shutdown.abort.cancel();
-        let _ = timeout(GIVE_BACK_TIMEOUT, finish(&mut parts)).await;
+        let drain_abort = async {
+            tokio::join!(finish(&mut parts), sockets.wait_closed());
+            node_tasks.close();
+            node_tasks.wait().await;
+        };
+        let _ = timeout(GIVE_BACK_TIMEOUT, drain_abort).await;
     }
     lease_shutdown.stop.cancel();
     lease_shutdown.abort.cancel();

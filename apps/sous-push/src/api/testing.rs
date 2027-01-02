@@ -11,6 +11,7 @@ use axum::{
 };
 use serde_json::Value;
 use tokio::{sync::Notify, time};
+use tokio_util::task::TaskTracker;
 use tower::ServiceExt;
 
 use super::{
@@ -87,7 +88,8 @@ fn node(store: Store, config: &Config) -> Node {
         metrics: metrics.clone(),
         database_outages: Arc::clone(&database_outages),
     });
-    let sockets = SocketRegistry::new(metrics.clone(), Shutdown::default());
+    let shutdown = Shutdown::default();
+    let sockets = SocketRegistry::new(metrics.clone(), shutdown.clone());
     Node {
         store,
         dispatcher,
@@ -96,6 +98,8 @@ fn node(store: Store, config: &Config) -> Node {
         metrics,
         database_outages,
         full_at: Arc::default(),
+        tasks: TaskTracker::new(),
+        shutdown,
     }
 }
 

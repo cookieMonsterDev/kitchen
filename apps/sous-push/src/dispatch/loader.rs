@@ -740,7 +740,11 @@ impl<R: Records> Dispatcher<R> {
         let mut size = MAX_RECIPIENTS;
         loop {
             let added = queue.added();
+            tokio::pin!(added);
+            added.as_mut().enable();
             let has_room = self.hub.room.notified();
+            tokio::pin!(has_room);
+            has_room.as_mut().enable();
             let hold = |item: &Item| match (lane, item.campaign_provider) {
                 (Lane::Campaign, Some(provider)) => {
                     self.targets
@@ -1150,6 +1154,7 @@ impl<R: Records> Dispatcher<R> {
             returns: 0,
             has_new_address: false,
             lacks_access: false,
+            probe: None,
         };
         ready.follow(&self.hub, verdict, &way.target, delivery);
     }
