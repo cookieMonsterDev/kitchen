@@ -4,34 +4,36 @@ description: Which devices sous-push reaches, who delivers the messages, what ea
 order: 1
 ---
 
-sous-push does not deliver messages itself. Only Apple, Google and the makers of browsers can wake a phone or a browser, each through a push service of their own. sous-push gives them each message in the form that they want, repeats it when they are busy, and tells you what they answered.
+sous-push does not deliver messages itself. Apple, Google, Huawei and the makers of browsers wake phones and browsers, each through a push service of their own. sous-push gives them each message in the form that they want, repeats it when they are busy, and tells you what they answered.
 
 | Device | Who delivers | You need | Set up |
 | --- | --- | --- | --- |
 | iPhone, iPad and Mac apps | Apple, APNs | membership in the Apple Developer Program | [Apple](../apns/), then [the app](../../clients/ios-and-macos/) |
 | Android phones and tablets with Google Play | Google, Firebase Cloud Messaging | a Firebase project | [Firebase](../fcm/), then [the app](../../clients/android/) |
 | Browsers, on computers and phones | the push service of the browser: Google, Mozilla, Apple or Microsoft | a key that you create, and no account | [Web Push](../web-push/), then [the site](../../clients/web/) |
-
-Everything else gets nothing from sous-push, such as an app on an Android phone without Google Play.
+| Android with HMS Core and HarmonyOS 2–4 | Huawei, HMS Push Kit | an AppGallery Connect app (optional) | [Huawei HMS](../huawei/) |
 
 A provider can be used alone. An app in sous-push with only `[shop.web_push]` is complete.
 
 ## What a message can have
 
-| In the message | Apple | Android | Browser |
-| --- | --- | --- | --- |
-| `title`, `text` | yes | yes | yes |
-| `subtitle` | a line of its own | first line of the text | first line of the text |
-| `link` | your app opens it | your app opens it | opened by a click |
-| `data` | for your app | for your app | only for your service worker |
-| `category` | groups the messages | the notification channel | not used |
-| `urgency` | can break through a Focus | wakes a sleeping phone, unless it is `low` | wakes a sleeping device, unless it is `low` |
-| `replace_key` | replaces the shown message | replaces the shown message | replaces it, but not in Safari |
-| `expires_in` | yes | yes | yes |
+| In the message | Apple | Android (FCM) | Huawei HMS | Browser |
+| --- | --- | --- | --- | --- |
+| `title`, `text` | yes | yes | yes | yes |
+| `subtitle` | a line of its own | first line of the text | first line of the text | first line of the text |
+| `link` | your app opens it | your app opens it | HTTPS opens URL, else app | opened by a click |
+| `data` | for your app | for your app | JSON string for your app | only for your service worker |
+| `category` | groups the messages | the notification channel | the notification channel | not used |
+| `urgency` | can break through a Focus | wakes a sleeping phone, unless it is `low` | `LOW` or `NORMAL` importance | wakes a sleeping device, unless it is `low` |
+| `replace_key` | replaces the shown message | replaces the shown message | replaces the shown message (`tag`) | replaces it, but not in Safari |
+| `expires_in` | yes | yes (up to 28 days) | yes (up to 15 days) | yes |
+| `image` | yes | yes | yes (HTTPS) | yes |
+| `actions` | yes (in app data) | yes (in app data) | up to 3 buttons | yes |
+| `sound` | yes | yes | yes | not supported |
+| `badge` | yes | yes | omitted (needs launcher `class`) | not supported |
+| `silent` | background push | data message | data message | `not_supported` |
 
 [Sending](../../guides/sending/) explains the fields. The page of each provider has its limits and how the fields arrive there.
-
-sous-push sends only messages that people see. It cannot send images, buttons, sounds of your own, numbers on the app icon, silent updates or Live Activities.
 
 ## What "accepted" means
 
@@ -47,12 +49,13 @@ If a message must not be missed, keep it in your app too, where the user finds i
 
 This is the one list of what was never tried outside of tests. The tests of sous-push use simulators of the push services that follow their documentation.
 
-- **No message was sent to a real push service.** This is true for Apple, Google and all browsers. Their real limits, and answers that they do not document, can differ.
+- **No message was sent to a real push service.** This is true for Apple, Google, Huawei and all browsers. Their real limits, and answers that they do not document, can differ.
 - **No example ran on a phone or in an app on a Mac**, and no browser got a message through its push service.
 - **Mac apps** use the same way as iPhone apps. Apple's documentation describes both together, with few words about the Mac.
 - **Edge on Windows** gets its messages through a service of Microsoft whose documentation is for Windows apps. How it treats the size, the expiry and the replacement of web messages is not documented.
 - **`expires_in: 0` in Safari.** Apple's documentation leaves open whether its web push service takes a message that must not wait.
 - **The size limit of Google.** Google does not say exactly which bytes it counts. sous-push counts all names and values, so a message that it takes should fit.
+- **Huawei HMS Push Kit.** Built from Huawei's official documentation and tested only against the local simulator. HTTP status codes for business errors, `Retry-After` behaviour, exact 4,096-byte counting, and regional marketing limits were not verified with a real AppGallery Connect account or Huawei device.
 
 This is how far each example was checked:
 

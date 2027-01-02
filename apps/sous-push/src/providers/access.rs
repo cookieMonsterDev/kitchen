@@ -574,11 +574,20 @@ impl Renewal {
                 let authorization = secret(&format!("Bearer {}", granted.access_token))?;
                 Some((authorization, Millis::from(granted.expires_in) * 1000))
             });
-        let (authorization, life) = granted.ok_or(Failure {
-            reason: Reason::ProviderUnavailable,
-            text: "an answer without a token".into(),
-            retry_after: Duration::ZERO,
-        })?;
+        let (authorization, life) = match granted {
+            Some(granted) => granted,
+            None => {
+                // Huawei OAuth does not document which HTTP status comes with its JSON error body,
+                // so a 200 without `access_token` can still carry a documented error/sub_error.
+                let failure = Failure::from_hms_error(&answer, issued_at).unwrap_or(Failure {
+                    reason: Reason::ProviderUnavailable,
+                    text: "an answer without a token".into(),
+                    retry_after: Duration::ZERO,
+                });
+                span.span().set_status(Status::error(failure.text.clone()));
+                return Err(failure);
+            }
+        };
         Ok(Token {
             access: Access {
                 authorization,
@@ -642,7 +651,47 @@ impl Failure {
         }
     }
 
+    /// Parses a Huawei HMS OAuth error body (`{"error": 1101, "sub_error": 12304}` or
+    /// `{"error": 1203}`). Returns `None` when the body does not carry a numeric Huawei error code.
+    fn from_hms_error(answer: &Answer, now: Millis) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct HmsOAuthError {
+            error: u32,
+            #[serde(default)]
+            sub_error: Option<u32>,
+        }
+
+        let body: HmsOAuthError = serde_json::from_slice(&answer.body).ok()?;
+        let retry_after = retry_after(&answer.headers, now).unwrap_or_default();
+        // Sub-codes 12304, 20002, 20003, 20171, 20172 are wrong credentials; error 1203 (except
+        // sub-code 12304) is a temporary internal error of Huawei's OAuth service.
+        let is_bad_credentials =
+            matches!(body.sub_error, Some(12304 | 20002 | 20003 | 20171 | 20172));
+        let (reason, text) = if is_bad_credentials {
+            let sub = body.sub_error.expect("matched Some");
+            (
+                Reason::CredentialsRefused,
+                Cow::Owned(format!("hms oauth error {}/{sub}", body.error)),
+            )
+        } else if body.error == 1203 {
+            (Reason::ProviderUnavailable, Cow::Borrowed("hms oauth 1203"))
+        } else if body.error == 1101 {
+            (Reason::CredentialsRefused, Cow::Borrowed("hms oauth 1101"))
+        } else {
+            return None;
+        };
+        Some(Self {
+            reason,
+            text,
+            retry_after,
+        })
+    }
+
     fn refused(answer: &Answer, now: Millis) -> Self {
+        if let Some(hms) = Self::from_hms_error(answer, now) {
+            return hms;
+        }
+
         #[derive(Default, Deserialize)]
         #[serde(default)]
         struct Refused {
@@ -1437,5 +1486,135 @@ mod tests {
         assert_eq!(format!("{access:?}"), "Access(hidden)");
         let value = secret("Bearer hunter2").unwrap();
         assert!(!format!("{value:?}").contains("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn logs_in_at_hms_with_client_credentials() {
+        let (requests, mut received) = mpsc::unbounded_channel();
+        let login = async move |headers: HeaderMap, request: Request| {
+            let path = request.uri().path().to_owned();
+            let body = axum::body::to_bytes(request.into_body(), 10_000).await;
+            let _ = requests.send((path, headers, body.unwrap()));
+            r#"{"access_token":"hms.access.1","expires_in":3600,"token_type":"Bearer"}"#
+        };
+        let url = serve(Router::new().route("/oauth2/v3/token", post(login))).await;
+        let mut app = app();
+        app.hms = Some(crate::config::HmsConfig {
+            client_id: "100200300".into(),
+            client_secret: Secret::new("s3cr3t+val"),
+            max_connections: std::num::NonZeroU32::new(8).unwrap(),
+            url: "https://push-api.cloud.huawei.com".parse().unwrap(),
+            token_url: format!("{url}/oauth2/v3/token").parse().unwrap(),
+        });
+        let http = Google::Http(reqwest::Client::new());
+        let renewal = Renewal::new(&apps(app), http, || CREATED_AT);
+        let shutdown = Shutdown::default();
+        let mut state = renewal.watch(&target(ProviderKind::Hms, ""));
+        let access = select! {
+            access = next_token(&mut state) => access,
+            () = renewal.run(&shutdown) => unreachable!("nobody stops it"),
+        };
+        assert_eq!(text(&access), "Bearer hms.access.1");
+        assert_eq!(access.valid_until, CREATED_AT + 3_600_000);
+        assert!(access.authorization.is_sensitive());
+
+        let (path, headers, body) = received.recv().await.unwrap();
+        assert_eq!(path, "/oauth2/v3/token");
+        assert_eq!(headers[CONTENT_TYPE], "application/x-www-form-urlencoded");
+        assert_eq!(
+            body,
+            "grant_type=client_credentials&client_id=100200300&client_secret=s3cr3t%2Bval"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hms_token_is_shared_and_renewed_once_for_concurrent_callers() {
+        let clock = clock_from(CREATED_AT);
+        let asked = Arc::new(AtomicU32::new(0));
+        let oauth = {
+            let asked = asked.clone();
+            Google::Fake(Box::new(move || {
+                let n = asked.fetch_add(1, Relaxed) + 1;
+                granted(&format!("hms-{n}"), 3600)
+            }))
+        };
+        let mut app = app();
+        app.hms = Some(crate::config::HmsConfig {
+            client_id: "100200300".into(),
+            client_secret: Secret::new("hms-test-secret"),
+            max_connections: std::num::NonZeroU32::new(8).unwrap(),
+            url: "https://push-api.cloud.huawei.com".parse().unwrap(),
+            token_url: "https://oauth-login.cloud.huawei.com/oauth2/v3/token"
+                .parse()
+                .unwrap(),
+        });
+        let (renewal, shutdown) = start_with(app, oauth, CREATED_AT);
+        let target = target(ProviderKind::Hms, "");
+        let mut watcher_a = renewal.watch(&target);
+        let mut watcher_b = renewal.watch(&target);
+        let first_a = next_token(&mut watcher_a).await;
+        let first_b = next_token(&mut watcher_b).await;
+        assert!(Arc::ptr_eq(&first_a, &first_b));
+        assert_eq!(asked.load(Relaxed), 1);
+
+        // Two concurrent requests fail with the old token -> only one refresh runs.
+        advance(Duration::from_secs(2)).await;
+        let sent_at = clock();
+        advance(Duration::from_secs(1)).await;
+        renewal.refresh(&target, sent_at);
+        renewal.refresh(&target, sent_at);
+        let second_a = next_token(&mut watcher_a).await;
+        let second_b = next_token(&mut watcher_b).await;
+        assert!(Arc::ptr_eq(&second_a, &second_b));
+        assert_eq!(text(&second_a), "Bearer hms-2");
+        sleep(Duration::from_secs(5)).await;
+        assert_eq!(asked.load(Relaxed), 2);
+        shutdown.stop.cancel();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handles_hms_oauth_error_codes() {
+        for (status, body, expected) in [
+            (
+                400,
+                r#"{"error":1101,"sub_error":12304,"error_description":"invalid client_secret"}"#,
+                Reason::CredentialsRefused,
+            ),
+            (
+                200,
+                r#"{"error":1101,"sub_error":20003,"error_description":"unknown client_id"}"#,
+                Reason::CredentialsRefused,
+            ),
+            (
+                400,
+                r#"{"error":1203,"sub_error":12304,"error_description":"bad secret"}"#,
+                Reason::CredentialsRefused,
+            ),
+            (
+                400,
+                r#"{"error":1203,"sub_error":99999,"error_description":"internal"}"#,
+                Reason::ProviderUnavailable,
+            ),
+        ] {
+            let mut app = app();
+            app.hms = Some(crate::config::HmsConfig {
+                client_id: "100200300".into(),
+                client_secret: Secret::new("hms-test-secret"),
+                max_connections: std::num::NonZeroU32::new(8).unwrap(),
+                url: "https://push-api.cloud.huawei.com".parse().unwrap(),
+                token_url: "https://oauth-login.cloud.huawei.com/oauth2/v3/token"
+                    .parse()
+                    .unwrap(),
+            });
+            let oauth = Google::Fake(Box::new(move || Some(answer(status, &[], body))));
+            let (renewal, shutdown) = start_with(app, oauth, CREATED_AT);
+            let mut state = renewal.watch(&target(ProviderKind::Hms, ""));
+            let failed = next(&mut state).await;
+            assert!(
+                matches!(failed, AccessState::Failed(actual) if actual == expected),
+                "{body}: {failed:?}"
+            );
+            shutdown.stop.cancel();
+        }
     }
 }

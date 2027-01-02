@@ -210,6 +210,8 @@ client_secret_file = "/run/secrets/hms-secret"
 | `max_connections` | `8` | Connections of each node to Huawei HMS |
 | `url`, `token_url` | those of Huawei | Other addresses, for tests with a simulated HMS |
 
+[Huawei HMS](../../providers/huawei/) explains setup, limits and error handling.
+
 ### HarmonyOS
 
 ```toml

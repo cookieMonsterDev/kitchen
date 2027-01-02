@@ -47,3 +47,11 @@ pub fn android(number: u32) -> Value {
 pub fn on_apple_through_fcm(number: u32) -> Value {
     json!({ "platform": "ios", "address": { "fcm": { "token": fcm_token(number) } } })
 }
+
+pub fn hms_token(number: u32) -> String {
+    format!("{TOKEN_MARKER}-hms-{number}")
+}
+
+pub fn hms_device(number: u32) -> Value {
+    json!({ "platform": "android", "address": { "hms": { "token": hms_token(number) } } })
+}

@@ -69,6 +69,7 @@ struct Shared {
     vapid_tokens: CheckedTokens<Option<web_push::Signed>>,
     web_push_keys: web_push::Seen,
     google: fcm::Google,
+    hms: hms::Hms,
 }
 
 /// What a service thinks about a request.
@@ -94,6 +95,7 @@ impl Simulator {
             vapid_tokens: CheckedTokens::default(),
             web_push_keys: web_push::Seen::default(),
             google: fcm::Google::default(),
+            hms: hms::Hms::default(),
         };
         Self {
             shared: Arc::new(shared),
@@ -130,9 +132,10 @@ impl Simulator {
         *place = current;
     }
 
-    /// Google does not know the access tokens any more that it gave out.
+    /// Google and Huawei HMS do not know the access tokens any more that they gave out.
     pub fn forget_access_tokens(&self) {
         self.shared.google.forget_tokens();
+        self.shared.hms.forget_tokens();
     }
 }
 
@@ -222,12 +225,12 @@ impl Shared {
             Service::WebPush if is_gone => web_push::gone(request),
             Service::WebPush => web_push::accepted(request),
             Service::ApnsChannels => apns_channels::respond(self, request),
-            Service::Hms
-            | Service::HmsLogin
-            | Service::Harmonyos
-            | Service::UbuntuTouch
-            | Service::Wns
-            | Service::WnsLogin => Answer::new(501),
+            Service::Hms if is_gone => hms::gone(device),
+            Service::Hms => hms::accepted(device),
+            Service::HmsLogin => hms::logged_in(self, &current.behaviour),
+            Service::Harmonyos | Service::UbuntuTouch | Service::Wns | Service::WnsLogin => {
+                Answer::new(501)
+            }
         })
     }
 
@@ -321,6 +324,13 @@ struct Ours<'a> {
 fn ours(service: Service, content: &Value) -> Ours<'_> {
     let message = &content["message"];
     let apple = &message["apns"]["payload"];
+    if service == Service::Hms {
+        let id = message["data"]
+            .as_str()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|data| data["sous_push"]["id"].as_str().map(str::to_owned));
+        return Ours { id, data: content };
+    }
     let data = match service {
         Service::WebPush => &content["notification"]["data"],
         // Apple devices get the common data too, so it may be in either.

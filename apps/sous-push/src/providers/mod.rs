@@ -582,6 +582,9 @@ fn all_of(app: &App) -> Vec<Arc<dyn Provider>> {
     if let Some(config) = &app.web_push {
         providers.push(Arc::new(web_push::WebPush::new(app, config)));
     }
+    if let Some(config) = &app.hms {
+        providers.push(Arc::new(hms::Hms::new(app, config)));
+    }
     providers
 }
 
