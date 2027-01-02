@@ -15,6 +15,7 @@ pub(super) const HTTP1: &[u8] = b"http/1.1";
 pub struct TlsConfig {
     h2: Arc<ClientConfig>,
     h2_or_http1: Arc<ClientConfig>,
+    http1: Arc<ClientConfig>,
 }
 
 impl TlsConfig {
@@ -31,9 +32,12 @@ impl TlsConfig {
         h2.alpn_protocols = vec![H2.to_vec()];
         let mut h2_or_http1 = h2.clone();
         h2_or_http1.alpn_protocols.push(HTTP1.to_vec());
+        let mut http1 = h2.clone();
+        http1.alpn_protocols = vec![HTTP1.to_vec()];
         Ok(Self {
             h2: Arc::new(h2),
             h2_or_http1: Arc::new(h2_or_http1),
+            http1: Arc::new(http1),
         })
     }
 
@@ -41,6 +45,7 @@ impl TlsConfig {
         Arc::clone(match alpn {
             Alpn::H2 => &self.h2,
             Alpn::H2OrHttp1 => &self.h2_or_http1,
+            Alpn::Http1 => &self.http1,
         })
     }
 }

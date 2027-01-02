@@ -66,3 +66,14 @@ pub fn harmonyos_device(number: u32) -> Value {
         "address": { "harmonyos": { "token": harmonyos_token(number) } },
     })
 }
+
+pub fn ubuntu_touch_token(number: u32) -> String {
+    format!("{TOKEN_MARKER}-ut-{number}==")
+}
+
+pub fn ubuntu_touch_device(number: u32) -> Value {
+    json!({
+        "platform": "ubuntu_touch",
+        "address": { "ubuntu_touch": { "token": ubuntu_touch_token(number) } },
+    })
+}

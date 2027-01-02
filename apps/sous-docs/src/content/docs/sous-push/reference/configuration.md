@@ -249,6 +249,8 @@ app_id = "shop.example_shop"
 | `max_connections` | `4` | Connections of each node to the UBports push server |
 | `url` | that of UBports | Another address, for tests with a simulated UBports server |
 
+[Ubuntu Touch](../../providers/ubuntu-touch/) explains setup, limits and error handling.
+
 ### Windows (WNS)
 
 ```toml

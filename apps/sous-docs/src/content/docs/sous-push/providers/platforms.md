@@ -4,7 +4,7 @@ description: Which devices sous-push reaches, who delivers the messages, what ea
 order: 1
 ---
 
-sous-push does not deliver messages itself. Apple, Google, Huawei and the makers of browsers wake phones and browsers, each through a push service of their own. sous-push gives them each message in the form that they want, repeats it when they are busy, and tells you what they answered.
+sous-push does not deliver messages itself. Apple, Google, Huawei, UBports and the makers of browsers wake phones and browsers, each through a push service of their own. sous-push gives them each message in the form that they want, repeats it when they are busy, and tells you what they answered.
 
 | Device | Who delivers | You need | Set up |
 | --- | --- | --- | --- |
@@ -13,26 +13,27 @@ sous-push does not deliver messages itself. Apple, Google, Huawei and the makers
 | Browsers, on computers and phones | the push service of the browser: Google, Mozilla, Apple or Microsoft | a key that you create, and no account | [Web Push](../web-push/), then [the site](../../clients/web/) |
 | Android with HMS Core and HarmonyOS 2–4 | Huawei, HMS Push Kit | an AppGallery Connect app (optional) | [Huawei HMS](../huawei/) |
 | HarmonyOS 5+ (HarmonyOS Next) | Huawei, Push Kit v3 | an AppGallery Connect service account (optional) | [HarmonyOS Next](../harmonyos/), then [the app](../../clients/harmonyos/) |
+| Ubuntu Touch phones and tablets | UBports (`push.ubports.com`) | your app ID, no credentials (optional) | [Ubuntu Touch](../ubuntu-touch/) |
 
 A provider can be used alone. An app in sous-push with only `[shop.web_push]` is complete.
 
 ## What a message can have
 
-| In the message | Apple | Android (FCM) | Huawei HMS | HarmonyOS Next | Browser |
-| --- | --- | --- | --- | --- | --- |
-| `title`, `text` | yes | yes | yes | yes | yes |
-| `subtitle` | a line of its own | first line of the text | first line of the text | first line of the text | first line of the text |
-| `link` | your app opens it | your app opens it | HTTPS opens URL, else app | your app opens it (`clickAction.data`) | opened by a click |
-| `data` | for your app | for your app | JSON string for your app | `clickAction.data` / `extraData` | only for your service worker |
-| `category` | groups the messages | the notification channel | the notification channel | required Huawei category (default `MARKETING`) | not used |
-| `urgency` | can break through a Focus | wakes a sleeping phone, unless it is `low` | `LOW` or `NORMAL` importance | follows approved `category` | wakes a sleeping device, unless it is `low` |
-| `replace_key` | replaces the shown message | replaces the shown message | replaces the shown message (`tag`) | replaces the shown message (`notifyId`) | replaces it, but not in Safari |
-| `expires_in` | yes | yes (up to 28 days) | yes (up to 15 days) | yes (up to 15 days) | yes |
-| `image` | yes | yes | yes (HTTPS) | omitted (needs `images:verify`) | yes |
-| `actions` | yes (in app data) | yes (in app data) | up to 3 buttons | omitted (not supported) | yes |
-| `sound` | yes | yes | yes | yes (not for `MARKETING`) | not supported |
-| `badge` | yes | yes | omitted (needs launcher `class`) | yes (`setNum`, up to 99) | not supported |
-| `silent` | background push | data message | data message | background message (`push-type: 6`) | `not_supported` |
+| In the message | Apple | Android (FCM) | Huawei HMS | HarmonyOS Next | Ubuntu Touch | Browser |
+| --- | --- | --- | --- | --- | --- | --- |
+| `title`, `text` | yes | yes | yes | yes | yes (`card.summary` / `body`) | yes |
+| `subtitle` | a line of its own | first line of the text | first line of the text | first line of the text | first line of `card.body` | first line of the text |
+| `link` | your app opens it | your app opens it | HTTPS opens URL, else app | your app opens it (`clickAction.data`) | `card.actions` and `data.message` | opened by a click |
+| `data` | for your app | for your app | JSON string for your app | `clickAction.data` / `extraData` | `data.message` for your app | only for your service worker |
+| `category` | groups the messages | the notification channel | the notification channel | required Huawei category (default `MARKETING`) | not used | not used |
+| `urgency` | can break through a Focus | wakes a sleeping phone, unless it is `low` | `LOW` or `NORMAL` importance | follows approved `category` | `low` omits sound and vibrate | wakes a sleeping device, unless it is `low` |
+| `replace_key` | replaces the shown message | replaces the shown message | replaces the shown message (`tag`) | replaces the shown message (`notifyId`) | `replace_tag` and `notification.tag` | replaces it, but not in Safari |
+| `expires_in` | yes | yes (up to 28 days) | yes (up to 15 days) | yes (up to 15 days) | yes (`expire_on`, default 1 day) | yes |
+| `image` | yes | yes | yes (HTTPS) | omitted (needs `images:verify`) | omitted (not supported) | yes |
+| `actions` | yes (in app data) | yes (in app data) | up to 3 buttons | omitted (not supported) | omitted (not supported) | yes |
+| `sound` | yes | yes | yes | yes (not for `MARKETING`) | yes | not supported |
+| `badge` | yes | yes | omitted (needs launcher `class`) | yes (`setNum`, up to 99) | yes (`emblem-counter`) | not supported |
+| `silent` | background push | data message | data message | background message (`push-type: 6`) | `data.message` only (no card) | `not_supported` |
 
 [Sending](../../guides/sending/) explains the fields. The page of each provider has its limits and how the fields arrive there.
 
@@ -50,7 +51,7 @@ If a message must not be missed, keep it in your app too, where the user finds i
 
 This is the one list of what was never tried outside of tests. The tests of sous-push use simulators of the push services that follow their documentation.
 
-- **No message was sent to a real push service.** This is true for Apple, Google, Huawei and all browsers. Their real limits, and answers that they do not document, can differ.
+- **No message was sent to a real push service.** This is true for Apple, Google, Huawei, UBports and all browsers. Their real limits, and answers that they do not document, can differ.
 - **No example ran on a phone or in an app on a Mac**, and no browser got a message through its push service.
 - **Mac apps** use the same way as iPhone apps. Apple's documentation describes both together, with few words about the Mac.
 - **Edge on Windows** gets its messages through a service of Microsoft whose documentation is for Windows apps. How it treats the size, the expiry and the replacement of web messages is not documented.
@@ -58,6 +59,7 @@ This is the one list of what was never tried outside of tests. The tests of sous
 - **The size limit of Google.** Google does not say exactly which bytes it counts. sous-push counts all names and values, so a message that it takes should fit.
 - **Huawei HMS Push Kit.** Built from Huawei's official documentation and tested only against the local simulator. HTTP status codes for business errors, `Retry-After` behaviour, exact 4,096-byte counting, and regional marketing limits were not verified with a real AppGallery Connect account or Huawei device.
 - **HarmonyOS 5+ (HarmonyOS Next) Push Kit v3 and delivery receipts.** Built from Huawei's official documentation and tested only against the local simulator. PS256 JWT acceptance, image verification rules, delivery receipt callback headers, and mainland China regional restrictions were not verified with a real AppGallery Connect account or HarmonyOS device.
+- **Ubuntu Touch (UBports) push.** Built from the UBports developer guide and `lomiri-push-service` source code and tested only against the local simulator. The live `data` size limit (2 KB in docs vs 4,096 bytes in server code), live pending-queue cap, and QML / push-helper behaviour were not verified against `push.ubports.com` or an Ubuntu Touch device.
 
 This is how far each example was checked:
 
@@ -70,3 +72,4 @@ This is how far each example was checked:
 | Dart for Flutter | not compiled |
 | TypeScript for React Native | checked with the types of React Native 0.89. The native module behind it is described, not written. |
 | ArkTS for HarmonyOS Next | not compiled or tested with DevEco Studio or a real HarmonyOS device |
+| QML for Ubuntu Touch | not run on an Ubuntu Touch device |

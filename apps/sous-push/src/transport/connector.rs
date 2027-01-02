@@ -237,6 +237,7 @@ impl Connector {
             .map_err(|error| SendError::Unreachable(tls_problem(&error)))?;
         let is_h2 = stream.get_ref().1.alpn_protocol() == Some(tls::H2);
         match target.alpn {
+            Alpn::Http1 => Ok((stream, Http::One)),
             _ if is_h2 => Ok((stream, Http::Two)),
             Alpn::H2OrHttp1 => Ok((stream, Http::One)),
             Alpn::H2 => Err(SendError::Unreachable(NO_H2)),

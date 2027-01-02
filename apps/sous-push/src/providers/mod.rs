@@ -498,7 +498,12 @@ impl Providers {
 
     /// Whether every provider of the app takes this message. Small messages are not prepared for that.
     pub fn check_size(&self, message: &Message) -> Result<(), TooLarge> {
-        if largest_size(message) <= ALWAYS_FITS {
+        let has_small_limit = self
+            .enabled(&message.app)
+            .iter()
+            .any(|provider| provider.kind() == ProviderKind::UbuntuTouch);
+        let skip_under = if has_small_limit { 1200 } else { ALWAYS_FITS };
+        if largest_size(message) <= skip_under {
             return Ok(());
         }
         let about = About::from(message);
@@ -587,6 +592,9 @@ fn all_of(app: &App) -> Vec<Arc<dyn Provider>> {
     }
     if let Some(config) = &app.harmonyos {
         providers.push(Arc::new(harmonyos::Harmonyos::new(app, config)));
+    }
+    if let Some(config) = &app.ubuntu_touch {
+        providers.push(Arc::new(ubuntu_touch::UbuntuTouch::new(app, config)));
     }
     providers
 }
@@ -930,6 +938,7 @@ pub mod testing {
         }
         if let Some(root) = expected.as_object_mut() {
             root.remove("target");
+            root.remove("token");
         }
         assert_eq!(read(&shared), expected);
     }

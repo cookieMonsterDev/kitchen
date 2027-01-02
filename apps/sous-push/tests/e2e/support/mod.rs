@@ -24,7 +24,7 @@ pub use api::{Api, all_steps, device_path, message_path, only_delivery, steps, s
 pub use database::Database;
 pub use devices::{
     android, apns_token, fcm_token, harmonyos_device, harmonyos_token, hms_device, hms_token, ipad,
-    iphone, on_apple_through_fcm, sandbox,
+    iphone, on_apple_through_fcm, sandbox, ubuntu_touch_device, ubuntu_touch_token,
 };
 pub use gate::Gate;
 pub use providers::Providers;

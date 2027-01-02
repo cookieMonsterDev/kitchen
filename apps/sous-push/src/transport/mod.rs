@@ -142,6 +142,7 @@ impl Target {
 pub enum Alpn {
     H2,
     H2OrHttp1,
+    Http1,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

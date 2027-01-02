@@ -232,7 +232,9 @@ impl Shared {
             Service::HmsLogin => hms::logged_in(self, &current.behaviour),
             Service::Harmonyos if is_gone => harmonyos::gone(device),
             Service::Harmonyos => harmonyos::accepted(device),
-            Service::UbuntuTouch | Service::Wns | Service::WnsLogin => Answer::new(501),
+            Service::UbuntuTouch if is_gone => ubuntu_touch::gone(),
+            Service::UbuntuTouch => ubuntu_touch::accepted(),
+            Service::Wns | Service::WnsLogin => Answer::new(501),
         })
     }
 
@@ -344,6 +346,12 @@ fn ours(service: Service, content: &Value) -> Ours<'_> {
                     .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
                     .and_then(|data| data["sous_push"]["id"].as_str().map(str::to_owned))
             });
+        return Ours { id, data: content };
+    }
+    if service == Service::UbuntuTouch {
+        let id = content["data"]["message"]["sous_push"]["id"]
+            .as_str()
+            .map(str::to_owned);
         return Ours { id, data: content };
     }
     let data = match service {
