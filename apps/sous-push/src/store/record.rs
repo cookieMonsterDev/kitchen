@@ -418,6 +418,10 @@ impl Changes {
                 }
                 continue;
             }
+            if message.is_confirmation() {
+                campaign_probe.get_or_insert(CampaignProbe::Deleted(message.id));
+                continue;
+            }
             fallbacks.add_finished(builder, message, &finished.deliveries);
             let (status, reason) = finished.end();
             for ended in &finished.deliveries {
@@ -485,6 +489,23 @@ impl Changes {
                                 campaign_probe.get_or_insert(CampaignProbe::DonePosition(id, pos));
                             }
                         }
+                    }
+                }
+                continue;
+            }
+            if partial.message.is_confirmation() {
+                if partial.were_waiting
+                    && let Some((mid, user, device)) = waits_of(&partial.message).next()
+                {
+                    campaign_probe.get_or_insert(CampaignProbe::DeletedWait(
+                        mid,
+                        user.into(),
+                        device.into(),
+                    ));
+                }
+                for ended in &partial.deliveries {
+                    if is_new(id, &ended.user, &ended.device) {
+                        change.counts.add(ended.status);
                     }
                 }
                 continue;

@@ -75,6 +75,7 @@ impl UbuntuTouch {
                 authority: authority(&config.url),
                 alpn: Alpn::Http1,
                 is_from_device: false,
+                is_known_server: false,
                 limits: ConnectionLimits {
                     max_connections: config.max_connections.get() as usize,
                     starts_with_one: false,

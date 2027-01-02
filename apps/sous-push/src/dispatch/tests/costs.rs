@@ -66,6 +66,7 @@ impl Provider for FreeProvider {
             authority: "push.example".parse().unwrap(),
             alpn: Alpn::H2,
             is_from_device: false,
+            is_known_server: false,
             limits: ConnectionLimits {
                 max_connections: 1,
                 starts_with_one: true,
@@ -353,6 +354,7 @@ fn tracking_adds_at_most_two_allocations_per_delivery_and_zero_when_off() {
                 authority: "push.example".parse().unwrap(),
                 alpn: Alpn::H2,
                 is_from_device: false,
+                is_known_server: false,
                 limits: ConnectionLimits {
                     max_connections: 1,
                     starts_with_one: true,

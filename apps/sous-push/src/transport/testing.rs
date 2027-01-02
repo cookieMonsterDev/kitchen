@@ -46,6 +46,7 @@ pub fn target(provider: ProviderKind, authority: &str) -> Target {
             Alpn::H2
         },
         is_from_device,
+        is_known_server: false,
         limits: ConnectionLimits {
             max_connections: 3,
             starts_with_one: provider == ProviderKind::Apns,

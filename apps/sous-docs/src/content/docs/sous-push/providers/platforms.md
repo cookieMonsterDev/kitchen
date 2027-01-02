@@ -4,13 +4,15 @@ description: Which devices sous-push reaches, who delivers the messages, what ea
 order: 1
 ---
 
-sous-push does not deliver messages itself. Apple, Google, Huawei, Microsoft, UBports and the makers of browsers wake phones, computers and browsers, each through a push service of their own. sous-push gives them each message in the form that they want, repeats it when they are busy, and tells you what they answered.
+sous-push does not deliver messages itself. Apple, Google, Huawei, Microsoft, KaiOS, UBports, UnifiedPush distributors and the makers of browsers wake phones, computers and browsers, each through a push service of their own. sous-push gives them each message in the form that they want, repeats it when they are busy, and tells you what they answered.
 
 | Device | Who delivers | You need | Set up |
 | --- | --- | --- | --- |
 | iPhone, iPad and Mac apps | Apple, APNs | membership in the Apple Developer Program | [Apple](../apns/), then [the app](../../clients/ios-and-macos/) |
 | Android phones and tablets with Google Play | Google, Firebase Cloud Messaging | a Firebase project | [Firebase](../fcm/), then [the app](../../clients/android/) |
 | Browsers, on computers and phones | the push service of the browser: Google, Mozilla, Apple or Microsoft | a key that you create, and no account | [Web Push](../web-push/), then [the site](../../clients/web/) |
+| De-Googled Android (GrapheneOS, CalyxOS, LineageOS, /e/OS) | the user's UnifiedPush distributor (ntfy, Sunup, NextPush, self-hosted) | `[<app>.web_push]` and `[<app>.unified_push]` (optional) | [UnifiedPush](../unifiedpush/), then [Android](../../clients/android/#unifiedpush-de-googled-android) |
+| KaiOS feature phones (2.5, 3.0, 4.0) | KaiOS push servers | `[<app>.web_push]` and `[<app>.kaios]` (optional) | [KaiOS](../kaios/), then [KaiOS service worker](../../clients/web/#kaios) |
 | Android with HMS Core and HarmonyOS 2–4 | Huawei, HMS Push Kit | an AppGallery Connect app (optional) | [Huawei HMS](../huawei/) |
 | HarmonyOS 5+ (HarmonyOS Next) | Huawei, Push Kit v3 | an AppGallery Connect service account (optional) | [HarmonyOS Next](../harmonyos/), then [the app](../../clients/harmonyos/) |
 | Ubuntu Touch phones and tablets | UBports (`push.ubports.com`) | your app ID, no credentials (optional) | [Ubuntu Touch](../ubuntu-touch/) |
@@ -21,7 +23,9 @@ A provider can be used alone. An app in sous-push with only `[shop.web_push]` is
 
 ## What a message can have
 
-| In the message | Apple | Android (FCM) | Huawei HMS | HarmonyOS Next | Ubuntu Touch | Windows (WNS) | Browser | Direct WebSocket |
+UnifiedPush and KaiOS use the Web Push column below (with RFC 8291 `aes128gcm` for browsers, UnifiedPush, and KaiOS 3/4, and draft-04 `aesgcm` for KaiOS 2.5 when registered with `encoding: "aesgcm"`). Note that distributors such as ntfy ignore `TTL`, `Topic`, and `Urgency` headers, and KaiOS 2.5 ignores `timestamp`.
+
+| In the message | Apple | Android (FCM) | Huawei HMS | HarmonyOS Next | Ubuntu Touch | Windows (WNS) | Browser / UnifiedPush / KaiOS | Direct WebSocket |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `title`, `text` | yes | yes | yes | yes | yes (`card.summary` / `body`) | yes (toast `<text>`) | yes | yes |
 | `subtitle` | a line of its own | first line of the text | first line of the text | first line of the text | first line of `card.body` | second `<text>` line | first line of the text | yes (own field) |
@@ -53,7 +57,7 @@ If a message must not be missed, keep it in your app too, where the user finds i
 
 This is the one list of what was never tried outside of tests. The tests of sous-push use simulators of the push services that follow their documentation.
 
-- **No message was sent to a real push service.** This is true for Apple, Google, Huawei, Microsoft, UBports and all browsers. Their real limits, and answers that they do not document, can differ.
+- **No message was sent to a real push service.** This is true for Apple, Google, Huawei, Microsoft, KaiOS, UBports, UnifiedPush distributors and all browsers. Their real limits, and answers that they do not document, can differ.
 - **No example ran on a phone or in an app on a Mac**, and no browser got a message through its push service.
 - **Mac apps** use the same way as iPhone apps. Apple's documentation describes both together, with few words about the Mac.
 - **Edge on Windows** gets its messages through a service of Microsoft whose documentation is for Windows apps. How it treats the size, the expiry and the replacement of web messages is not documented.
@@ -64,6 +68,8 @@ This is the one list of what was never tried outside of tests. The tests of sous
 - **Ubuntu Touch (UBports) push.** Built from the UBports developer guide and `lomiri-push-service` source code and tested only against the local simulator. The live `data` size limit (2 KB in docs vs 4,096 bytes in server code), live pending-queue cap, and QML / push-helper behaviour were not verified against `push.ubports.com` or an Ubuntu Touch device.
 - **Windows Push Notification Services (WNS).** Built from Microsoft's Windows App SDK and Entra ID documentation and tested only against the local simulator. The exact Entra scope suffix (Microsoft's pages disagree between `/.default` and `/.default/`), `410` error descriptions distinguishing channel expiry from domain blocks, offline toast caching, and real Windows App SDK desktop delivery were not verified with a real Azure account or Windows machine.
 - **Direct WebSocket transport on Linux phones and standalone Android.** Server delivery, offline queuing, ack timeouts, connection replacement, shutdown handback, and two-node PostgreSQL routing are covered by automated tests, but wake-from-sleep behaviour, Phosh/Plasma Mobile/GNOME Mobile D-Bus hint support, the systemd user service, and Android Doze / `specialUse` foreground-service behaviour were not verified on a real phone.
+- **UnifiedPush.** Standard RFC 8291 Web Push delivery, HTTP/1.1 distributors, `200`/`201`/`204` acceptance, `507` retries, SSRF blocking, `known_servers`, and optional endpoint confirmation are covered by automated tests against the local simulator, but live delivery through ntfy, Sunup, NextPush, Conversations, or gCompat-UP on a real de-Googled Android phone was not verified.
+- **KaiOS (2.5, 3.0, 4.0).** Draft-04 `aesgcm` encryption matches the official draft test vectors byte-for-byte and both `aesgcm` and `aes128gcm` are tested against the local simulator, but KaiOS push servers (`push.kaiostech.com:8443`, JioPhone) were unreachable from our test environment and neither VAPID header acceptance nor delivery to a real KaiOS handset was verified.
 
 This is how far each example was checked:
 
@@ -71,8 +77,10 @@ This is how far each example was checked:
 | --- | --- |
 | Swift for iOS and macOS | compiled for iOS 17 and macOS 14 with Xcode 27. `Push.swift` also ran on a Mac and registered a made-up device token with a real sous-push. |
 | Kotlin for Android | compiled for Android 17 with Firebase Messaging 25.1.2 and 26.0.3 |
+| Kotlin for Android (UnifiedPush) | not compiled or tested on a real Android device (checked against `org.unifiedpush.android:connector:3.3.6` source signatures) |
 | Kotlin for Android (direct WebSocket) | not compiled or tested on a real Android device |
 | JavaScript for websites | ran in Chromium against a real sous-push, with a made-up subscription and a push from the developer tools. Not tried in Firefox and Safari. |
+| JavaScript for KaiOS | not run on a KaiOS device or simulator |
 | Swift and Kotlin for Flutter | compiled with the interfaces of Flutter's stable version |
 | Dart for Flutter | not compiled |
 | TypeScript for React Native | checked with the types of React Native 0.89. The native module behind it is described, not written. |

@@ -187,6 +187,44 @@ impl Providers {
         browser_at(&url(&self.web_push), number)
     }
 
+    /// Origin of the simulated Web Push server (`https://<host>:<port>`).
+    pub fn web_push_origin(&self) -> String {
+        url(&self.web_push)
+    }
+
+    /// Origin of the simulated HTTP/1.1-only push server (`https://<host>:<port>`).
+    pub fn small_push_server_origin(&self) -> String {
+        url(&self.small_push_server)
+    }
+
+    /// A UnifiedPush Android registration targeting the simulated Web Push server.
+    pub fn unified_push(&self, number: u32) -> serde_json::Value {
+        web_push_device("android", &url(&self.web_push), number, None)
+    }
+
+    /// A UnifiedPush Android registration targeting the simulated HTTP/1.1-only push server.
+    pub fn unified_push_at_small_server(&self, number: u32) -> serde_json::Value {
+        web_push_device("android", &url(&self.small_push_server), number, None)
+    }
+
+    /// A UnifiedPush Android registration targeting a custom host on the simulated Web Push port.
+    pub fn unified_push_of(&self, host: &str, number: u32) -> serde_json::Value {
+        let origin = format!("https://{host}:{}", self.web_push.port());
+        web_push_device("android", &origin, number, None)
+    }
+
+    /// A KaiOS registration (`encoding`: `None` for KaiOS 3/4 `aes128gcm`, `Some("aesgcm")` for
+    /// KaiOS 2.5).
+    pub fn kaios(&self, number: u32, encoding: Option<&str>) -> serde_json::Value {
+        web_push_device("kaios", &url(&self.web_push), number, encoding)
+    }
+
+    /// A KaiOS registration targeting a custom host on the simulated Web Push port.
+    pub fn kaios_of(&self, host: &str, number: u32, encoding: Option<&str>) -> serde_json::Value {
+        let origin = format!("https://{host}:{}", self.web_push.port());
+        web_push_device("kaios", &origin, number, encoding)
+    }
+
     /// One that subscribed before the site changed its VAPID key.
     pub fn old_browser(&self, number: u32) -> serde_json::Value {
         let subscription = Subscription::with_old_vapid_key(number.into());
@@ -273,6 +311,26 @@ fn in_config<const COUNT: usize>(keys: [&KeyPair; COUNT]) -> serde_json::Value {
 
 fn browser_at(origin: &str, number: u32) -> serde_json::Value {
     registration(Subscription(number.into()), origin)
+}
+
+fn web_push_device(
+    platform: &str,
+    origin: &str,
+    number: u32,
+    encoding: Option<&str>,
+) -> serde_json::Value {
+    let subscription = Subscription(number.into()).to_json(origin);
+    let mut wp = serde_json::json!({
+        "endpoint": subscription["endpoint"],
+        "keys": subscription["keys"],
+    });
+    if let Some(encoding) = encoding {
+        wp["encoding"] = serde_json::json!(encoding);
+    }
+    serde_json::json!({
+        "platform": platform,
+        "address": { "web_push": wp },
+    })
 }
 
 fn registration(subscription: Subscription, origin: &str) -> serde_json::Value {

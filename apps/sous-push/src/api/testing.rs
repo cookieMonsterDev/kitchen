@@ -147,8 +147,13 @@ impl TestApi {
 
     /// The API for apps, for this client instead of the one of the token.
     pub async fn for_client(client: Client) -> Self {
-        let mut test = Self::new().await;
-        let api = Arc::new(Api::from(&api_config(test.node.clone(), config(|_| ()))));
+        Self::for_client_with(client, |_| ()).await
+    }
+
+    /// Like [`Self::for_client`], with custom configuration changes.
+    pub async fn for_client_with(client: Client, change: impl Fn(&mut Config)) -> Self {
+        let mut test = Self::with(&change).await;
+        let api = Arc::new(Api::from(&api_config(test.node.clone(), config(&change))));
         let admit = async |State(api): State<Arc<Api>>,
                            Extension(client): Extension<Client>,
                            request: Request,

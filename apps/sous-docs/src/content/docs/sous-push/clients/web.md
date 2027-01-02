@@ -247,3 +247,58 @@ export async function reportRead(what) {
   if (!response.ok) throw new Error(`sous-push answered ${response.status}`)
 }
 ```
+
+## KaiOS
+
+KaiOS apps use the same W3C Push API and Service Worker as websites. Enable `[<app>.web_push]` and `[<app>.kaios]` in sous-push first; see [KaiOS](../../providers/kaios/).
+
+- **KaiOS 2.5** runs Gecko 48 (2016): declare `"push"`, `"serviceworker"`, and `"desktop-notification"` permissions in `manifest.webapp`, avoid newer JavaScript syntax such as optional chaining (`?.`), and register with `"platform": "kaios"` and `"encoding": "aesgcm"`.
+- **KaiOS 3.0 and 4.0** need no `manifest.webapp` push permission and support standard `"encoding": "aes128gcm"` (the default when omitted).
+
+```js
+// kaios-worker.js (ES5/Gecko 48 safe; not tested on a real KaiOS device)
+self.addEventListener('push', function (event) {
+  if (!event.data) return
+  var payload = event.data.json()
+  var notification = payload && payload.notification
+  if (!notification) return
+  event.waitUntil(
+    self.registration.showNotification(notification.title, {
+      body: notification.body,
+      tag: notification.tag,
+      data: { url: notification.navigate },
+    }),
+  )
+})
+
+self.addEventListener('notificationclick', function (event) {
+  event.notification.close()
+  var url = event.notification.data && event.notification.data.url
+  // KaiOS 2.5 uses clients.openApp(); KaiOS 3.0+ uses clients.openWindow(url).
+  event.waitUntil(self.clients.openApp ? self.clients.openApp() : self.clients.openWindow(url))
+})
+```
+
+When registering from a KaiOS 2.5 app, include `"encoding": "aesgcm"`:
+
+```js
+var sub = subscription.toJSON()
+fetch(SERVER + '/' + deviceId(), {
+  method: 'PUT',
+  headers: {
+    Authorization: 'Bearer ' + token,
+    'Content-Type': 'application/json',
+  },
+  body: JSON.stringify({
+    platform: 'kaios',
+    address: {
+      web_push: {
+        endpoint: sub.endpoint,
+        keys: sub.keys,
+        vapid_key: VAPID_KEY,
+        encoding: 'aesgcm',
+      },
+    },
+  }),
+})
+```

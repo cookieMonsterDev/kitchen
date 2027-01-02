@@ -72,6 +72,7 @@ impl Subscription {
     pub fn endpoint(self, origin: &str) -> String {
         let path = match origin.trim_start_matches("https://") {
             host if host.starts_with("updates.push.services.mozilla.com") => "/wpush/v2/",
+            host if host.starts_with("push.kaiostech.com") => "/wpush/v2/",
             host if host.starts_with("fcm.googleapis.com") => "/wp/",
             host if host.contains(".notify.windows.com") => "/w/?token=",
             _ => "/",

@@ -116,6 +116,9 @@ impl AppRules {
 
     /// Which extra database reads this message requires.
     pub fn needs(&self, message: &Message) -> Needs {
+        if message.is_confirmation() {
+            return Needs::default();
+        }
         let options = message.options.as_deref();
         let extras = message.content.extras.as_deref();
         let category = message.category.as_deref();
@@ -178,6 +181,9 @@ impl AppRules {
         was_grouping_wait: bool,
         now: Millis,
     ) -> UserFacts<'a> {
+        if message.is_confirmation() {
+            return UserFacts::plain(devices, asked_device);
+        }
         if passed_user_rules {
             return UserFacts {
                 passed_user_rules: true,

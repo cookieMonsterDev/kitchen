@@ -10,6 +10,7 @@ use aws_lc_rs::{
     agreement::{ECDH_P256, UnparsedPublicKey, agree},
     hmac::{HMAC_SHA256, Key, sign},
 };
+use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use http::{
     HeaderMap, Method,
     header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
@@ -202,21 +203,49 @@ pub(super) fn gone(request: &Arrived) -> Answer {
     }
 }
 
+/// Encryption format negotiated by the request's `Content-Encoding` header.
+enum Encoding {
+    Aes128gcm,
+    Aesgcm {
+        salt: [u8; SALT_BYTES],
+        public_key: [u8; PUBLIC_KEY_BYTES],
+    },
+}
+
 fn check_request(shared: &Shared, request: &Arrived, checked: &mut Checked) -> Result<(), Problem> {
     if request.method != Method::POST {
         return Err(Problem::MethodNotAllowed);
     }
     let subscription = Subscription::of(&request.path).ok_or(Problem::BadPath)?;
     checked.device = subscription.device();
-    check_headers(&request.headers, &mut checked.notes)?;
+    let encoding = check_headers(&request.headers, &mut checked.notes)?;
     authorize(shared, request, subscription)?;
     if request.body.len() > MAX_BODY_BYTES {
         return Err(Problem::PayloadTooLarge);
     }
-    let (text, public_key) = decrypt(subscription.keys(), &subscription.auth(), &request.body)
-        .ok_or(Problem::BadWebPushRequest)?;
-    let salt = &request.body[..SALT_BYTES];
-    if !shared.web_push_keys.is_new(salt) || !shared.web_push_keys.is_new(&public_key) {
+    let (text, salt, public_key) = match encoding {
+        Encoding::Aes128gcm => {
+            let (text, public_key) =
+                decrypt(subscription.keys(), &subscription.auth(), &request.body)
+                    .ok_or(Problem::BadWebPushRequest)?;
+            let salt: [u8; SALT_BYTES] = request.body[..SALT_BYTES]
+                .try_into()
+                .map_err(|_| Problem::BadWebPushRequest)?;
+            (text, salt, public_key)
+        }
+        Encoding::Aesgcm { salt, public_key } => {
+            let text = decrypt_aesgcm(
+                subscription.keys(),
+                &subscription.auth(),
+                &salt,
+                &public_key,
+                &request.body,
+            )
+            .ok_or(Problem::BadWebPushRequest)?;
+            (text, salt, public_key)
+        }
+    };
+    if !shared.web_push_keys.is_new(&salt) || !shared.web_push_keys.is_new(&public_key) {
         checked
             .notes
             .push("a salt or a key that was used before".to_owned());
@@ -226,7 +255,7 @@ fn check_request(shared: &Shared, request: &Arrived, checked: &mut Checked) -> R
     Ok(())
 }
 
-fn check_headers(headers: &HeaderMap, notes: &mut Vec<String>) -> Result<(), Problem> {
+fn check_headers(headers: &HeaderMap, notes: &mut Vec<String>) -> Result<Encoding, Problem> {
     let only = |name: &str| {
         let mut values = headers.get_all(name).iter();
         let value = values
@@ -258,12 +287,6 @@ fn check_headers(headers: &HeaderMap, notes: &mut Vec<String>) -> Result<(), Pro
         return Err(Problem::BadWebPushTopic);
     }
     if headers
-        .get(CONTENT_ENCODING)
-        .is_none_or(|encoding| encoding != "aes128gcm")
-    {
-        return Err(Problem::BadWebPushRequest);
-    }
-    if headers
         .get(CONTENT_TYPE)
         .is_none_or(|kind| kind != "application/octet-stream")
     {
@@ -272,10 +295,35 @@ fn check_headers(headers: &HeaderMap, notes: &mut Vec<String>) -> Result<(), Pro
     if !headers.contains_key(CONTENT_LENGTH) {
         notes.push("no content length, which WNS needs".to_owned());
     }
-    if headers.contains_key("encryption") || headers.contains_key("crypto-key") {
-        notes.push("a header of the old encryption".to_owned());
+    match headers.get(CONTENT_ENCODING).and_then(|v| v.to_str().ok()) {
+        Some("aes128gcm") => {
+            if headers.contains_key("encryption") || headers.contains_key("crypto-key") {
+                notes.push("a header of the old encryption".to_owned());
+            }
+            Ok(Encoding::Aes128gcm)
+        }
+        Some("aesgcm") => {
+            let salt = parse_param::<SALT_BYTES>(headers, "encryption", "salt")
+                .ok_or(Problem::BadWebPushRequest)?;
+            let public_key = parse_param::<PUBLIC_KEY_BYTES>(headers, "crypto-key", "dh")
+                .ok_or(Problem::BadWebPushRequest)?;
+            Ok(Encoding::Aesgcm { salt, public_key })
+        }
+        _ => Err(Problem::BadWebPushRequest),
     }
-    Ok(())
+}
+
+/// Parses a `name=<base64url>` parameter from an `Encryption` or `Crypto-Key` header.
+fn parse_param<const N: usize>(headers: &HeaderMap, header: &str, name: &str) -> Option<[u8; N]> {
+    let raw = headers.get(header)?.to_str().ok()?;
+    let value = raw
+        .split(';')
+        .map(str::trim)
+        .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))?;
+    let bytes = BASE64_URL_SAFE_NO_PAD
+        .decode(value.trim_end_matches('='))
+        .ok()?;
+    bytes.try_into().ok()
 }
 
 /// What a correct token says.
@@ -372,6 +420,56 @@ pub fn decrypt(keys: &Keys, auth: &[u8], body: &[u8]) -> Option<(Vec<u8>, [u8; P
     Some((text, public_key.try_into().ok()?))
 }
 
+/// Decrypts a draft-ietf-webpush-encryption-04 (`aesgcm`) body using the `salt` and `dh` public
+/// key supplied in the `Encryption` and `Crypto-Key` headers.
+pub fn decrypt_aesgcm(
+    keys: &Keys,
+    auth: &[u8],
+    salt: &[u8; SALT_BYTES],
+    public_key: &[u8; PUBLIC_KEY_BYTES],
+    body: &[u8],
+) -> Option<Vec<u8>> {
+    if body.len() < 2 + TAG_BYTES {
+        return None;
+    }
+    let peer = UnparsedPublicKey::new(&ECDH_P256, public_key);
+    let shared = agree(&keys.private, peer, (), |secret| Ok(secret.to_vec())).ok()?;
+    let mac = |key: &[u8], parts: &[&[u8]]| sign(&Key::new(HMAC_SHA256, key), &parts.concat());
+    let prk_combine = mac(auth, &[&shared]);
+    let ikm = mac(prk_combine.as_ref(), &[b"Content-Encoding: auth\0\x01"]);
+    let context = [
+        b"P-256\0\x00\x41".as_slice(),
+        &keys.public,
+        b"\x00\x41",
+        public_key,
+    ]
+    .concat();
+    let prk = mac(salt, &[ikm.as_ref()]);
+    let cek = mac(
+        prk.as_ref(),
+        &[b"Content-Encoding: aesgcm\0", &context, &[1]],
+    );
+    let nonce = mac(
+        prk.as_ref(),
+        &[b"Content-Encoding: nonce\0", &context, &[1]],
+    );
+
+    let key = UnboundKey::new(&AES_128_GCM, &cek.as_ref()[..16]).ok()?;
+    let nonce = Nonce::try_assume_unique_for_key(&nonce.as_ref()[..NONCE_LEN]).ok()?;
+    let mut text = body.to_vec();
+    let plain = LessSafeKey::new(key)
+        .open_in_place(nonce, Aad::empty(), &mut text)
+        .ok()?;
+    if plain.len() < 2 {
+        return None;
+    }
+    let pad_len = u16::from_be_bytes([plain[0], plain[1]]) as usize;
+    if 2 + pad_len > plain.len() || !plain[2..2 + pad_len].iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some(plain[2 + pad_len..].to_vec())
+}
+
 /// The declarative format of the W3C, which Safari and Firefox show without a service worker.
 fn check_notification(content: &Value, notes: &mut Vec<String>) {
     let is_text = |value: &Value| value.as_str().is_some_and(|text| !text.is_empty());
@@ -380,8 +478,9 @@ fn check_notification(content: &Value, notes: &mut Vec<String>) {
         notes.push("a content that is no declarative notification".to_owned());
         return;
     }
+    let is_confirm = notification["data"]["sous_push"]["confirm"].is_string();
     let link = notification["navigate"].as_str().unwrap_or_default();
-    if !link.starts_with("https://") {
+    if !(link.starts_with("https://") || is_confirm && notification.get("navigate").is_none()) {
         notes.push("a notification without an absolute link".to_owned());
     }
     let keys = notification.as_object().into_iter().flatten();

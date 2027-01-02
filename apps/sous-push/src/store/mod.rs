@@ -85,6 +85,7 @@ pub use campaigns::{
 };
 pub use chores::{Chore, ChoreGuard};
 pub use clears::{ReadOutcome, ReadReport, ShownAgain, WhatWasRead};
+pub use confirm::{CONFIRM_TTL_MS, ConfirmOutcome, generate_code as generate_confirm_code};
 pub use counters::{Counter, CounterAsk, LoadedCounters};
 pub use devices::{DeviceRecord, GoneDevice, GoneOutcome, Registered, Registration};
 pub use events::{EventBatchFilter, EventBatchRecord, EventBatchState};

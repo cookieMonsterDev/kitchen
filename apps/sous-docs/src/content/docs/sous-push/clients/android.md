@@ -446,6 +446,93 @@ Call `Reading.clear(this, message.data["sous_push"])` at the start of `PushServi
 
 **Turn on `silent_updates` for Android.** While the app is in the background, Android shows a normal notification without calling `onMessageReceived`, so the list in it clears nothing.
 
+## UnifiedPush (de-Googled Android)
+
+On Android phones without Google Play Services (GrapheneOS, CalyxOS, LineageOS, /e/OS), use [UnifiedPush](../../providers/unifiedpush/) with `org.unifiedpush.android:connector:3.3.6` (`minSdk` 16). Enable `[<app>.web_push]` and `[<app>.unified_push]` in sous-push first.
+
+```kotlin
+// build.gradle.kts: implementation("org.unifiedpush.android:connector:3.3.6")
+package com.example.shop
+
+import android.app.Notification
+import android.app.NotificationManager
+import org.json.JSONObject
+import org.unifiedpush.android.connector.FailedReason
+import org.unifiedpush.android.connector.PushService
+import org.unifiedpush.android.connector.data.PushEndpoint
+import org.unifiedpush.android.connector.data.PushMessage
+
+class UnifiedPushService : PushService() {
+    override fun onNewEndpoint(endpoint: PushEndpoint, instance: String) {
+        val keys = endpoint.pubKeySet ?: return
+        val address = JSONObject().put(
+            "web_push",
+            JSONObject()
+                .put("endpoint", endpoint.url)
+                .put("keys", JSONObject().put("p256dh", keys.pubKey).put("auth", keys.auth))
+                .put("vapid_key", VAPID_PUBLIC_KEY),
+        )
+        // PUT /v1/client/devices/{deviceId} with platform = "android" and `address`
+        registerUnifiedPush(this, address)
+    }
+
+    override fun onMessage(message: PushMessage, instance: String) {
+        if (!message.decrypted) return
+        val root = JSONObject(message.content.decodeToString())
+        val notification = root.optJSONObject("notification") ?: return
+        val sousPush = notification.optJSONObject("data")?.optJSONObject("sous_push")
+
+        // When `[<app>.unified_push]` has `confirm = true`, return the code silently.
+        val confirmCode = sousPush?.optString("confirm").orEmpty()
+        if (confirmCode.isNotEmpty()) {
+            confirmUnifiedPushEndpoint(this, confirmCode) // POST /v1/client/devices/{deviceId}/confirm
+            return
+        }
+
+        val manager = getSystemService(NotificationManager::class.java)
+        val built = Notification.Builder(this, Push.DEFAULT_CHANNEL)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(notification.optString("title"))
+            .setContentText(notification.optString("body"))
+            .setAutoCancel(true)
+            .build()
+        manager.notify(notification.optString("tag"), 0, built)
+    }
+
+    override fun onRegistrationFailed(reason: FailedReason, instance: String) {
+        // INTERNAL_ERROR, NETWORK, ACTION_REQUIRED, or VAPID_REQUIRED
+    }
+
+    override fun onUnregistered(instance: String) {
+        // DELETE /v1/client/devices/{deviceId}
+    }
+}
+```
+
+Declare the service in `AndroidManifest.xml` (do not use the deprecated `MessagingReceiver`):
+
+```xml
+<service android:name=".UnifiedPushService" android:exported="false">
+    <intent-filter>
+        <action android:name="org.unifiedpush.android.connector.PUSH_EVENT" />
+    </intent-filter>
+</service>
+```
+
+Call `UnifiedPush.register` on every app start using **named arguments** (`vapid = VAPID_PUBLIC_KEY`), because the second positional parameter is `instance`:
+
+```kotlin
+UnifiedPush.tryUseCurrentOrDefaultDistributor(this) { success ->
+    if (success) {
+        UnifiedPush.register(context = this, vapid = VAPID_PUBLIC_KEY)
+    }
+}
+```
+
+- The connector library decrypts RFC 8291 (`aes128gcm`) messages for you (`message.decrypted` is `false` if decryption failed).
+- Call `register` on every app start so endpoint updates reach sous-push. With `confirm = true`, re-registering the same endpoint stays confirmed; only a new endpoint triggers a new confirmation push.
+- See [Not tested with a real device](../../providers/platforms/#not-tested-with-a-real-device) for the verification status of this example.
+
 ## Direct connection without Google Play or UnifiedPush
 
 For Android devices without Google Play Services, **recommend UnifiedPush first**: a single distributor (such as ntfy or NextPush) keeps one shared connection for every app on the phone. Use sous-push's [direct WebSocket transport](../../providers/direct/) on Android only when neither Google Play Services nor a UnifiedPush distributor can be used (for example, standalone F-Droid or direct-download apps).

@@ -976,7 +976,19 @@ Available when `[<app>.tracking]` is configured on at least one app; otherwise `
 
 ## Confirm a device
 
-Confirm a UnifiedPush device address (`POST /v1/client/devices/{device}/confirm`) when `[<app>.unified_push]` has `confirm = true`.
+```http
+POST /v1/client/devices/{device}/confirm
+Authorization: Bearer <client-token>
+Content-Type: application/json
+
+{ "code": "<code from notification.data.sous_push.confirm>" }
+```
+
+Confirms a UnifiedPush device endpoint when `[<app>.unified_push]` has `confirm = true`. Answers `204 No Content` on success.
+
+- **Authentication:** requires a [client token](#client-tokens) with `"devices"` in `can` (the default). If `device` is set in the token, it must match `{device}`.
+- **How it works:** when `confirm = true`, registering a new or changed UnifiedPush endpoint stores only the SHA-256 hash of a 256-bit random code and queues an urgent encrypted push carrying `notification.data.sous_push.confirm`. Until confirmed (within 1 hour), regular messages and previews skip the device with `endpoint_not_confirmed`. Re-registering the same endpoint after confirmation stays confirmed.
+- **Errors:** `409 feature_off` (naming `apps.<app>.unified_push` or `apps.<app>.unified_push.confirm`) when off, `403 forbidden` when missing permission or device scope, `404 not_found` when the device does not exist or was removed, `422 invalid_request` when the code is malformed, wrong, already used, or expired. See [UnifiedPush](../../providers/unifiedpush/#optional-endpoint-confirmation).
 
 ## Direct connection
 

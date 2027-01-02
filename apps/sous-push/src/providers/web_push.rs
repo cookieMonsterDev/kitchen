@@ -1,7 +1,8 @@
 //! Web Push: RFC 8030, 8291 and 8292, with the declarative format of W3C.
 
-use std::{borrow::Cow, time::Duration};
+use std::{borrow::Cow, collections::BTreeSet, time::Duration};
 
+use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use http::{
     HeaderMap, HeaderName, HeaderValue, Uri,
@@ -13,8 +14,8 @@ use serde::Deserialize;
 
 use crate::{
     config::{App, WebPushConfig},
-    crypto::encryption::{DeviceKeys, OVERHEAD, encrypt},
-    message::{Address, Content, Device, Origin},
+    crypto::encryption::{DeviceKeys, OVERHEAD, encrypt, encrypt_aesgcm},
+    message::{Address, Content, Device, Origin, WebPushEncoding},
     model::{AppName, Millis, ProviderKind, Urgency, millis},
     reason::{Reason, Refusal},
     transport::{Alpn, Answer, ConnectionLimits, PushRequest, Target},
@@ -33,6 +34,10 @@ const LIMIT: usize = 4096 - OVERHEAD;
 /// Users choose the host, so one target must not take many connections.
 const MAX_CONNECTIONS: usize = 2;
 
+/// Operator-configured UnifiedPush servers (`known_servers`) may speak HTTP/1.1 and carry many
+/// users, so they get up to 8 connections.
+const MAX_KNOWN_CONNECTIONS: usize = 8;
+
 /// A push server that is not known and accepted a message in this time also knows which endpoints
 /// exist.
 const TRUST_TIME: Duration = Duration::from_mins(10);
@@ -40,12 +45,16 @@ const TRUST_TIME: Duration = Duration::from_mins(10);
 const TTL: HeaderName = HeaderName::from_static("ttl");
 const URGENCY: HeaderName = HeaderName::from_static("urgency");
 const TOPIC: HeaderName = HeaderName::from_static("topic");
+const ENCRYPTION: HeaderName = HeaderName::from_static("encryption");
+const CRYPTO_KEY: HeaderName = HeaderName::from_static("crypto-key");
 
 pub struct WebPush {
     app: AppName,
     default_link: Option<Box<str>>,
     /// The public ones of the app.
     vapid_keys: Vec<[u8; 65]>,
+    /// Operator-configured UnifiedPush server origins exempt from the 16-place stranger cap.
+    known_servers: BTreeSet<Box<str>>,
     grouped_text: GroupedText,
     needed: Needed,
 }
@@ -56,6 +65,11 @@ impl WebPush {
             app: app.name.clone(),
             default_link: config.default_link.clone(),
             vapid_keys: config.keys.iter().map(|key| key.public_key()).collect(),
+            known_servers: app
+                .unified_push
+                .as_ref()
+                .map(|unified| unified.known_servers.clone())
+                .unwrap_or_default(),
             grouped_text: GroupedText::from_app(app),
             needed: Needed::of(app),
         }
@@ -136,8 +150,11 @@ impl WebPush {
             push_fields(&mut body, data);
         }
         body.extend_from_slice(b"}}");
-        // The service worker sees the data before the notification is shown.
-        if content.data.is_some() || self.needed.runs_code {
+        // The service worker or UnifiedPush receiver sees the data before showing a notification.
+        if content.data.is_some()
+            || self.needed.runs_code
+            || extras.is_some_and(|extras| extras.confirm.is_some())
+        {
             body.extend_from_slice(br#","mutable":true"#);
         }
         body.push(b'}');
@@ -215,6 +232,7 @@ impl Provider for WebPush {
             p256dh,
             auth,
             vapid_key,
+            encoding,
             ..
         } = address_of(device)?
         else {
@@ -226,7 +244,18 @@ impl Provider for WebPush {
         let (_, authorization) = authorization.ok_or(Reason::VapidKeyMissing)?;
         let (mut headers, body) = self.shared(prepared, now);
         let body = personal.write(&body, prepared.insert_at, false);
-        let body = encrypt(&body, &DeviceKeys { p256dh, auth })?;
+        let body = match encoding {
+            WebPushEncoding::Aes128gcm => encrypt(&body, &DeviceKeys { p256dh, auth })?,
+            WebPushEncoding::Aesgcm => {
+                let encrypted = encrypt_aesgcm(&body, &DeviceKeys { p256dh, auth })?;
+                headers.insert(CONTENT_ENCODING, HeaderValue::from_static("aesgcm"));
+                let salt = BASE64_URL_SAFE_NO_PAD.encode(encrypted.salt);
+                let dh = BASE64_URL_SAFE_NO_PAD.encode(encrypted.public_key);
+                headers.insert(ENCRYPTION, unshared(header(&format!("salt={salt}"))));
+                headers.insert(CRYPTO_KEY, unshared(header(&format!("dh={dh}"))));
+                encrypted.body
+            }
+        };
         // WNS refuses a body without it.
         headers.insert(CONTENT_LENGTH, body.len().into());
         headers.insert(AUTHORIZATION, authorization.clone());
@@ -303,13 +332,19 @@ impl Provider for WebPush {
 
     fn connection_to(&self, key: &TargetKey) -> Target {
         let authority = Origin(key.scope.clone()).authority();
+        let is_known_server = self.known_servers.contains(&*key.scope);
         Target {
             key: key.clone(),
             authority: authority.expect("`target` refuses the others"),
             alpn: Alpn::H2OrHttp1,
             is_from_device: true,
+            is_known_server,
             limits: ConnectionLimits {
-                max_connections: MAX_CONNECTIONS,
+                max_connections: if is_known_server {
+                    MAX_KNOWN_CONNECTIONS
+                } else {
+                    MAX_CONNECTIONS
+                },
                 starts_with_one: false,
             },
         }
@@ -1148,6 +1183,115 @@ mod tests {
         assert_eq!(
             prepared.headers["topic"],
             about().replace_id.text().as_str()
+        );
+    }
+
+    #[test]
+    fn makes_an_aesgcm_request_for_kaios_2_5() {
+        use crate::crypto::encryption::{AESGCM_OVERHEAD, testing::decrypt_aesgcm};
+
+        let mut device = browser("https://push.kaiostech.com:8443/wpush/v2/abc");
+        device.platform = Platform::Kaios;
+        if let Some(Address::WebPush { encoding, .. }) = &mut device.address {
+            *encoding = WebPushEncoding::Aesgcm;
+        }
+        let content = content(json!({ "title": "Hello KaiOS" }));
+        let prepared = provider()
+            .prepare(&content, &about(), Variant::plain(Platform::Kaios))
+            .unwrap();
+        let now = CREATED_AT + 1500;
+        let request = provider()
+            .request(&prepared, &Personal::default(), &device, &access(), now)
+            .unwrap();
+        assert_eq!(request.headers[CONTENT_ENCODING], "aesgcm");
+        assert_eq!(request.headers[AUTHORIZATION], "vapid fake");
+        assert_eq!(request.body.len(), prepared.size + AESGCM_OVERHEAD);
+        assert_eq!(
+            request.headers[CONTENT_LENGTH],
+            request.body.len().to_string().as_str()
+        );
+        let salt_hdr = request.headers[ENCRYPTION].to_str().unwrap();
+        let dh_hdr = request.headers[CRYPTO_KEY].to_str().unwrap();
+        assert!(request.headers[ENCRYPTION].is_sensitive());
+        assert!(request.headers[CRYPTO_KEY].is_sensitive());
+        let salt: [u8; 16] = crate::message::decode_key(salt_hdr.strip_prefix("salt=")).unwrap();
+        let dh: [u8; 65] = crate::message::decode_key(dh_hdr.strip_prefix("dh=")).unwrap();
+        let auth = crate::message::decode_key(Some(WEB_PUSH_KEYS.1)).unwrap();
+        let body = decrypt_aesgcm(&request.body, &salt, &dh, &device_key(), &auth);
+        assert_eq!(body, prepared.body);
+    }
+
+    #[test]
+    fn retries_507_with_backoff_and_retry_after_without_removing_device() {
+        let plain = outcome(OTHER, &answer(507, &[], ""));
+        assert_eq!(
+            plain,
+            later(
+                10,
+                Reason::ProviderUnavailable,
+                Scope::Delivery,
+                "status 507"
+            )
+        );
+        let with_retry = outcome(OTHER, &answer(507, &[("retry-after", "45")], ""));
+        assert!(matches!(
+            with_retry,
+            Outcome::Later {
+                wait,
+                reason: Reason::ProviderUnavailable,
+                scope: Scope::Target,
+                ..
+            } if wait.at_least == Some(Duration::from_secs(45))
+        ));
+    }
+
+    #[test]
+    fn known_servers_are_not_strangers_but_still_check_addresses() {
+        let mut app = App::for_tests(testing::APP);
+        app.unified_push = Some(crate::config::UnifiedPushConfig {
+            confirm: false,
+            known_servers: BTreeSet::from(["https://ntfy.example.org".into()]),
+        });
+        let wp = WebPush::new(&app, app.web_push.as_ref().unwrap());
+        let known_key = wp
+            .target(&browser("https://ntfy.example.org/up123"))
+            .unwrap();
+        let known_target = wp.connection_to(&known_key);
+        assert!(known_target.is_from_device);
+        assert!(known_target.is_known_server);
+        assert!(!known_target.is_stranger());
+        assert!(!known_target.is_one_of_many());
+        assert_eq!(known_target.limits.max_connections, MAX_KNOWN_CONNECTIONS);
+
+        let stranger_key = wp
+            .target(&browser("https://unknown.example/up123"))
+            .unwrap();
+        let stranger_target = wp.connection_to(&stranger_key);
+        assert!(stranger_target.is_from_device);
+        assert!(!stranger_target.is_known_server);
+        assert!(stranger_target.is_stranger());
+        assert!(stranger_target.is_one_of_many());
+        assert_eq!(stranger_target.limits.max_connections, MAX_CONNECTIONS);
+    }
+
+    #[test]
+    fn confirmation_message_includes_confirm_code_and_is_mutable() {
+        use crate::message::Extras;
+
+        let content = Content {
+            title: Some("Confirm push endpoint".into()),
+            extras: Some(Box::new(Extras {
+                confirm: Some("confirm-code-sample".into()),
+                ..Extras::default()
+            })),
+            ..Content::default()
+        };
+        let body: serde_json::Value =
+            serde_json::from_str(&declaration(&content, &about())).unwrap();
+        assert_eq!(body["mutable"], true);
+        assert_eq!(
+            body["notification"]["data"]["sous_push"]["confirm"],
+            "confirm-code-sample"
         );
     }
 }

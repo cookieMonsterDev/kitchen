@@ -291,6 +291,7 @@ impl Provider for Wns {
             authority,
             alpn: Alpn::Http1,
             is_from_device,
+            is_known_server: false,
             limits: ConnectionLimits {
                 max_connections: self.max_connections,
                 starts_with_one: false,

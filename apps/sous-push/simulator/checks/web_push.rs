@@ -19,7 +19,7 @@ use crate::sim::{
     behaviour::Behaviour,
     credentials::application_server_key,
     subscription::{Keys, Subscription},
-    web_push::decrypt,
+    web_push::{decrypt, decrypt_aesgcm},
 };
 
 const SUBSCRIPTION: Subscription = Subscription(300);
@@ -297,5 +297,86 @@ async fn small_push_servers_have_only_http1() {
 
     assert_eq!(answer.status(), 201);
     assert_eq!(answer.version(), http::Version::HTTP_11);
+    assert_eq!(notes(&simulator), [""; 0]);
+}
+
+#[test]
+fn decrypts_the_aesgcm_draft04_vector() {
+    let keys = Keys::new(&decode(concat!(
+        "9FWl15_QUQAWDaD3k3l50Z",
+        "BZQJ4au27F1V4F0uLSD_M",
+    )));
+    let auth = decode("R29vIGdvbyBnJyBqb29iIQ");
+    let salt: [u8; 16] = decode("lngarbyKfMoi9Z75xYXmkg").try_into().unwrap();
+    let dh: [u8; 65] = decode(concat!(
+        "BNoRDbb84JGm8g5Z5CFxurSqsXWJ11ItfXEWYVLE85Y7",
+        "CYkDjXsIEc4aqxYaQ1G8BqkXCJ6DPpDrWtdWj_mugHU",
+    ))
+    .try_into()
+    .unwrap();
+    let mut body = decode("6nqAQUME8hNqw5J3kl8cpVVJylXKYqZOeseZG8UueKpA");
+
+    let text = decrypt_aesgcm(&keys, &auth, &salt, &dh, &body).unwrap();
+    assert_eq!(text, b"I am the walrus");
+
+    let last = body.len() - 1;
+    body[last] ^= 1;
+    assert!(decrypt_aesgcm(&keys, &auth, &salt, &dh, &body).is_none());
+}
+
+#[tokio::test]
+async fn accepts_and_decrypts_an_aesgcm_push() {
+    let (simulator, local) = simulator(Behaviour::default()).await;
+    let origin = local.web_push.as_str();
+    let client = Client::connect(origin).await;
+
+    let salt: [u8; 16] = std::array::from_fn(|_| fastrand::u8(..));
+    let private = PrivateKey::generate(&ECDH_P256).unwrap();
+    let public = private.compute_public_key().unwrap();
+    let theirs = &SUBSCRIPTION.keys().public;
+    let peer = UnparsedPublicKey::new(&ECDH_P256, theirs);
+    let shared = agree(&private, peer, (), |secret| Ok(secret.to_vec())).unwrap();
+    let mac = |key: &[u8], text: &[u8]| sign(&Key::new(HMAC_SHA256, key), text);
+    let prk_combine = mac(&SUBSCRIPTION.auth(), &shared);
+    let ikm = mac(prk_combine.as_ref(), b"Content-Encoding: auth\0\x01");
+    let context = [
+        b"P-256\0\x00\x41".as_slice(),
+        &theirs[..],
+        b"\x00\x41",
+        public.as_ref(),
+    ]
+    .concat();
+    let prk = mac(&salt, ikm.as_ref());
+    let cek = mac(
+        prk.as_ref(),
+        &[b"Content-Encoding: aesgcm\0".as_slice(), &context, &[1]].concat(),
+    );
+    let nonce = mac(
+        prk.as_ref(),
+        &[b"Content-Encoding: nonce\0".as_slice(), &context, &[1]].concat(),
+    );
+    let key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &cek.as_ref()[..16]).unwrap());
+    let nonce = Nonce::try_assume_unique_for_key(&nonce.as_ref()[..12]).unwrap();
+    let mut sealed = [0_u16.to_be_bytes().as_slice(), &notification()].concat();
+    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut sealed)
+        .unwrap();
+
+    let enc_hdr = format!("salt={}", BASE64_URL_SAFE_NO_PAD.encode(salt));
+    let ck_hdr = format!("dh={}", BASE64_URL_SAFE_NO_PAD.encode(public.as_ref()));
+    let request = push(
+        origin,
+        &[
+            ("content-encoding", "aesgcm"),
+            ("encryption", &enc_hdr),
+            ("crypto-key", &ck_hdr),
+        ],
+        Bytes::from(sealed),
+    );
+    let answer = client.send(request).await.unwrap();
+    assert_eq!(answer.status(), 201);
+    let [recorded] = &simulator.records().requests()[..] else {
+        panic!("one request was sent");
+    };
+    assert_eq!(recorded.content["notification"]["title"], "Hello");
     assert_eq!(notes(&simulator), [""; 0]);
 }

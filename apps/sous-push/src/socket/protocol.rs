@@ -52,6 +52,7 @@ impl SocketProvider {
                 authority: Authority::from_static("socket.local"),
                 alpn: Alpn::Http1,
                 is_from_device: false,
+                is_known_server: false,
                 limits: ConnectionLimits {
                     max_connections: 1,
                     starts_with_one: false,

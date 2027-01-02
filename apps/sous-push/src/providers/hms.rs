@@ -76,6 +76,7 @@ impl Hms {
                 authority: authority(&config.url),
                 alpn: Alpn::H2OrHttp1,
                 is_from_device: false,
+                is_known_server: false,
                 limits: ConnectionLimits {
                     max_connections: config.max_connections.get() as usize,
                     starts_with_one: false,

@@ -81,6 +81,9 @@ pub struct MessageFacts {
     pub expires_at: Millis,
     /// Whether a provider got a request for the delivery that this is about.
     pub was_tried: bool,
+    /// Whether this is an internal UnifiedPush endpoint confirmation message, which is allowed to
+    /// be sent to an unconfirmed device.
+    pub is_confirmation: bool,
 }
 
 impl MessageFacts {
@@ -253,7 +256,7 @@ pub fn decide_device(
         let until = now + PAUSE_OF_UNREADABLE;
         return decide_wait(message, until, Reason::StoredDataUnreadable);
     }
-    if !device.device.is_confirmed {
+    if !device.device.is_confirmed && !message.is_confirmation {
         return skip(Reason::EndpointNotConfirmed);
     }
     // Rule 12: provider not configured.
@@ -362,6 +365,7 @@ mod tests {
             due_at: NOW,
             expires_at: NOW + 60_000,
             was_tried: false,
+            is_confirmation: false,
         }
     }
 
@@ -689,6 +693,20 @@ mod tests {
                 NOW
             ),
             END(End::Skipped, Reason::EndpointNotConfirmed)
+        );
+        // Confirmation messages bypass Rule 11b so the device can receive its code.
+        let confirm_facts = MessageFacts {
+            is_confirmation: true,
+            ..facts()
+        };
+        assert_eq!(
+            decide_device(
+                &confirm_facts,
+                &plain_device(&unconfirmed),
+                &TargetState::default(),
+                NOW
+            ),
+            Verdict::Send
         );
 
         // Rule 12: provider not configured

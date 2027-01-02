@@ -44,6 +44,8 @@ pub struct Registration {
     /// The old address of the same phone, which another device may still have. Its provider is not
     /// known.
     pub replaces: Option<Box<str>>,
+    /// SHA-256 hash of a pending UnifiedPush endpoint confirmation code, when `confirm = true`.
+    pub confirm_hash: Option<[u8; 32]>,
 }
 
 /// Without the old address and what the app tells about the user.
@@ -78,6 +80,8 @@ pub struct Registered {
     /// Whether the user had no device with this ID, not even a removed one.
     pub is_new: bool,
     pub registered_at: Millis,
+    /// Whether the stored row still requires UnifiedPush endpoint confirmation.
+    pub needs_confirm: bool,
 }
 
 /// A device as the API shows it, without its address.
@@ -127,8 +131,8 @@ macro_rules! remove_devices {
     ($which:literal) => {
         concat!(
             "
-        UPDATE devices SET address = NULL, address_hash = NULL, details = NULL, removed_at = $1,
-            removed_reason = $2
+        UPDATE devices SET address = NULL, address_hash = NULL, details = NULL,
+            confirm_hash = NULL, removed_at = $1, removed_reason = $2
         ",
             $which,
             "
@@ -154,7 +158,7 @@ pub(super) const FORGET_ADDRESSES: Sql = Sql {
 };
 
 /// `$1`: `[[app, user_id, device_id, address_hash, platform, provider, address, details, language,
-/// time_zone, app_version, version_number, attributes, removed_reason], ...]`, `$2`: now.
+/// time_zone, app_version, version_number, attributes, removed_reason, confirm_hash], ...]`, `$2`: now.
 ///
 /// `changed_at` is `registered_at` when something changed that a rule, a segment or a campaign reads. A
 /// device that existed is never registered at the time of its creation, so that the answer tells it from
@@ -163,11 +167,11 @@ pub(super) const REGISTER: Sql = Sql {
     sqlite: "
         INSERT INTO devices (app, user_id, device_id, address_hash, platform, provider, address,
             details, language, time_zone, app_version, version_number, attributes, created_at,
-            registered_at, changed_at, removed_at, removed_reason)
+            registered_at, changed_at, removed_at, removed_reason, confirm_hash)
         SELECT value->>0, value->>1, value->>2, unhex(value->>3), value->>4, value->>5, value->>6,
             nullif(value->7, 'null'), value->>8, value->>9, value->>10, value->>11,
             nullif(value->12, 'null'), $2, $2, $2, CASE WHEN value->>13 IS NOT NULL THEN $2 END,
-            value->>13
+            value->>13, unhex(value->>14)
         FROM jsonb_each($1) WHERE true
         ON CONFLICT (app, user_id, device_id) DO UPDATE SET address_hash = excluded.address_hash,
             platform = excluded.platform, provider = excluded.provider, address = excluded.address,
@@ -175,21 +179,33 @@ pub(super) const REGISTER: Sql = Sql {
             app_version = excluded.app_version, version_number = excluded.version_number,
             attributes = excluded.attributes, removed_at = excluded.removed_at,
             removed_reason = excluded.removed_reason,
+            confirm_hash = CASE
+                WHEN excluded.confirm_hash IS NULL THEN NULL
+                WHEN devices.removed_at IS NULL AND devices.confirm_hash IS NULL
+                    AND devices.address_hash IS NOT NULL
+                    AND devices.address_hash = excluded.address_hash THEN NULL
+                ELSE excluded.confirm_hash
+            END,
             registered_at = max(excluded.registered_at, devices.created_at + 1),
             changed_at = CASE WHEN devices.removed_at IS NULL
                 AND (devices.platform, devices.provider, devices.language, devices.time_zone,
                     devices.app_version, devices.attributes) IS NOT DISTINCT FROM (excluded.platform,
                     excluded.provider, excluded.language, excluded.time_zone, excluded.app_version,
                     excluded.attributes)
+                AND (devices.confirm_hash IS NULL) = (excluded.confirm_hash IS NULL
+                    OR (devices.confirm_hash IS NULL AND devices.address_hash IS NOT NULL
+                        AND devices.address_hash = excluded.address_hash))
                 THEN devices.changed_at ELSE max(excluded.registered_at, devices.created_at + 1) END
-        RETURNING app, user_id, device_id, created_at, registered_at, changed_at",
+        RETURNING app, user_id, device_id, created_at, registered_at, changed_at,
+            CASE WHEN confirm_hash IS NOT NULL THEN 1 ELSE 0 END",
     postgres: "
         INSERT INTO devices (app, user_id, device_id, address_hash, platform, provider, address,
             details, language, time_zone, app_version, version_number, attributes, created_at,
-            registered_at, changed_at, removed_at, removed_reason)
+            registered_at, changed_at, removed_at, removed_reason, confirm_hash)
         SELECT v->>0, v->>1, v->>2, decode(v->>3, 'hex'), (v->>4)::smallint, (v->>5)::smallint, v->>6,
             nullif(v->7, 'null'), v->>8, v->>9, v->>10, (v->>11)::bigint, nullif(v->12, 'null'),
-            $2::bigint, $2, $2, CASE WHEN v->>13 IS NOT NULL THEN $2 END, v->>13
+            $2::bigint, $2, $2, CASE WHEN v->>13 IS NOT NULL THEN $2 END, v->>13,
+            decode(v->>14, 'hex')
         FROM jsonb_array_elements($1::jsonb) t(v)
         ON CONFLICT (app, user_id, device_id) DO UPDATE SET address_hash = excluded.address_hash,
             platform = excluded.platform, provider = excluded.provider, address = excluded.address,
@@ -197,15 +213,26 @@ pub(super) const REGISTER: Sql = Sql {
             app_version = excluded.app_version, version_number = excluded.version_number,
             attributes = excluded.attributes, removed_at = excluded.removed_at,
             removed_reason = excluded.removed_reason,
+            confirm_hash = CASE
+                WHEN excluded.confirm_hash IS NULL THEN NULL
+                WHEN devices.removed_at IS NULL AND devices.confirm_hash IS NULL
+                    AND devices.address_hash IS NOT NULL
+                    AND devices.address_hash = excluded.address_hash THEN NULL
+                ELSE excluded.confirm_hash
+            END,
             registered_at = greatest(excluded.registered_at, devices.created_at + 1),
             changed_at = CASE WHEN devices.removed_at IS NULL
                 AND (devices.platform, devices.provider, devices.language, devices.time_zone,
                     devices.app_version, devices.attributes) IS NOT DISTINCT FROM (excluded.platform,
                     excluded.provider, excluded.language, excluded.time_zone, excluded.app_version,
                     excluded.attributes)
+                AND (devices.confirm_hash IS NULL) = (excluded.confirm_hash IS NULL
+                    OR (devices.confirm_hash IS NULL AND devices.address_hash IS NOT NULL
+                        AND devices.address_hash = excluded.address_hash))
                 THEN devices.changed_at
                 ELSE greatest(excluded.registered_at, devices.created_at + 1) END
-        RETURNING app, user_id, device_id, created_at, registered_at, changed_at",
+        RETURNING app, user_id, device_id, created_at, registered_at, changed_at,
+            CASE WHEN confirm_hash IS NOT NULL THEN 1 ELSE 0 END",
 };
 
 /// `$1`: `[[app, user_id], ...]`, `$2`: how many devices a user keeps, and how many removed ones. The
@@ -370,6 +397,7 @@ pub(super) struct NewRow<'a>(
     Option<i64>,
     Option<&'a RawValue>,
     Option<&'static str>,
+    Option<String>,
 );
 
 impl<'a> NewRow<'a> {
@@ -384,6 +412,7 @@ impl<'a> NewRow<'a> {
             let text = address.details_with_encryption(registration.encryption.as_deref());
             RawValue::from_string(text).expect("the details of an address are JSON")
         });
+        let confirm_hash = address.and(registration.confirm_hash).map(hex::encode);
         Self(
             &registration.app,
             &registration.user,
@@ -399,6 +428,7 @@ impl<'a> NewRow<'a> {
             registration.version_number,
             registration.attributes.as_deref(),
             lost.map(Reason::code),
+            confirm_hash,
         )
     }
 }
@@ -520,6 +550,7 @@ impl Batch {
             let answer = Registered {
                 is_new: row.try_get::<Millis, _>(3)? == registered_at,
                 registered_at,
+                needs_confirm: row.try_get::<i64, _>(6)? != 0,
             };
             registered.insert(key, answer);
         }

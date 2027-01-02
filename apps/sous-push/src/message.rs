@@ -69,6 +69,9 @@ pub struct Extras {
     pub activity: Option<Activity>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub sealed: BTreeMap<Box<str>, Box<str>>,
+    /// UnifiedPush endpoint confirmation code sent only in internal confirmation pushes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<Box<str>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +151,9 @@ impl Extras {
         for (device, sealed) in &self.sealed {
             bytes += device.len() + sealed.len();
         }
+        if let Some(code) = &self.confirm {
+            bytes += code.len();
+        }
         bytes
     }
 }
@@ -156,6 +162,13 @@ impl Content {
     /// Whether only the app gets it, and nobody sees anything.
     pub fn is_silent(&self) -> bool {
         self.extras.as_ref().is_some_and(|extras| extras.is_silent)
+    }
+
+    /// Whether this is an internal UnifiedPush endpoint confirmation message.
+    pub fn is_confirmation(&self) -> bool {
+        self.extras
+            .as_ref()
+            .is_some_and(|extras| extras.confirm.is_some())
     }
 
     /// The bytes of all texts.
@@ -237,6 +250,10 @@ pub struct Options {
     pub part: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch: Option<u32>,
+    /// True for internal UnifiedPush endpoint confirmation pushes, which bypass confirmation
+    /// gating and do not appear in user message history or `message.*` webhooks.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_confirmation: bool,
 }
 
 /// Positions in `Message::recipients` that a campaign batch no longer serves, stored as `"0-255,300,"`.
@@ -323,6 +340,15 @@ impl Message {
             .as_deref()
             .and_then(|options| options.send_at)
             .unwrap_or_else(|| self.id.created_at())
+    }
+
+    /// Whether this message is an internal UnifiedPush endpoint confirmation push.
+    pub fn is_confirmation(&self) -> bool {
+        self.content.is_confirmation()
+            || self
+                .options
+                .as_deref()
+                .is_some_and(|options| options.is_confirmation)
     }
 
     /// About the bytes that it needs in memory.

@@ -319,7 +319,10 @@ impl<R: Records> Dispatcher<R> {
             }
             let mut state_of = |way: &Way<'_>, device: &Device, facts: &MessageFacts| {
                 let new = || {
-                    let target = way.provider.connection_to(&way.target);
+                    let mut target = way.provider.connection_to(&way.target);
+                    if self.targets.is_known_server(&way.target) {
+                        target.is_known_server = true;
+                    }
                     Rehearsal::new(&target, &**way.provider, &self.hub)
                 };
                 let rehearsal = rehearsals.entry(way.target.clone()).or_insert_with(new);

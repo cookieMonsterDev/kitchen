@@ -741,6 +741,7 @@ async fn an_older_message_does_not_go_out_after_a_newer_one() {
         attributes: None,
         encryption: None,
         replaces: None,
+        confirm_hash: None,
     };
     store.register(vec![phone]).await.unwrap();
     let node = StoreNode::start(&store, SECOND / 2);

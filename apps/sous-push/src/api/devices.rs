@@ -23,9 +23,11 @@ use super::{
 };
 use crate::{
     config::Permission,
-    model::{Platform, ProviderKind, new_device_id, timestamp},
+    message::{Address, Content, Extras, Message, Options, Recipient},
+    model::{Lane, MessageId, Platform, ProviderKind, Urgency, new_device_id, now, timestamp},
     reason::{Explanation, StoredReason},
-    store::{DeviceRecord, Registered},
+    store::{CONFIRM_TTL_MS, DeviceRecord, Registered, generate_confirm_code},
+    story::Story,
 };
 
 const UNKNOWN_DEVICE: &str = "this user has no such device";
@@ -179,13 +181,58 @@ async fn register(
     let app = api.app(app)?;
     let body = request.read(MAX_BODY_BYTES).await?;
     let (user_name, id) = (user.clone(), device.clone());
-    let registration = read_registration(&body, app, &api.addresses, user, device)?;
+    let mut registration = read_registration(&body, app, &api.addresses, user, device)?;
     drop(body);
     let (platform, provider) = (registration.platform, registration.address.provider());
+    let needs_confirm_feature = app
+        .unified_push
+        .as_ref()
+        .is_some_and(|config| config.confirm)
+        && matches!(registration.address, Address::WebPush { .. })
+        && matches!(platform, Platform::Android | Platform::Linux);
+    let confirm_code = needs_confirm_feature.then(|| {
+        let (code, hash) = generate_confirm_code();
+        registration.confirm_hash = Some(hash);
+        code
+    });
     let Registered {
         is_new,
         registered_at,
+        needs_confirm,
     } = api.node.register(registration).await?;
+    if needs_confirm && let Some(code) = confirm_code {
+        let message = Message {
+            id: MessageId::new(),
+            app: app.name.clone(),
+            lane: Lane::Urgent,
+            urgency: Urgency::Urgent,
+            category: None,
+            replace_id: None,
+            expires_at: now() + CONFIRM_TTL_MS,
+            recipients: vec![Recipient {
+                user: user_name.clone(),
+                device: Some(id.clone()),
+            }],
+            content: Content {
+                title: Some("Confirm push endpoint".into()),
+                extras: Some(Box::new(Extras {
+                    confirm: Some(code),
+                    ..Extras::default()
+                })),
+                ..Content::default()
+            },
+            is_partial: false,
+            story: Story::default(),
+            traceparent: None,
+            campaign: None,
+            options: Some(Box::new(Options {
+                is_confirmation: true,
+                ..Options::default()
+            })),
+            done: Default::default(),
+        };
+        api.node.submit(vec![message], None).await?;
+    }
     let view = RegisteredView {
         id: &id,
         user: &user_name,

@@ -168,6 +168,7 @@ impl Facts<'_> {
             attributes: self.attributes.map(check_attributes).transpose()?.flatten(),
             encryption: None,
             replaces: None,
+            confirm_hash: None,
         })
     }
 }

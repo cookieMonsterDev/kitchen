@@ -118,6 +118,10 @@ Choices that are not obvious from the code, with the reason for each and what it
 
 **Direct transport uses WebSocket, not MQTT.** `GET /v1/client/socket` shares the existing HTTP/1.1 listener, client token verification, admission limits, and reverse-proxy TLS termination with the rest of the API, and needs no separate TCP port or MQTT broker state machine. Every platform has a standard WebSocket client, and a single JSON acknowledgement (`{"received": "<id>"}`) gives exact per-message confirmation while reusing the existing `waiting` table (`device_offline`) for offline storage. The price is that clients expecting an MQTT broker cannot connect directly without a WebSocket bridge.
 
+**UnifiedPush endpoint confirmation is off by default, and known distributors are configured by origin.** Optional confirmation (`confirm = true`) sends an urgent internal push carrying a 256-bit random code (stored only as a SHA-256 hash) so abusive clients cannot point sous-push at third-party servers, while staying out of user message history and webhooks. Keeping it off by default matches every other optional feature. Listing operator-trusted distributors in `unified_push.known_servers` exempts them from the 16-place unknown-server cap while keeping full SSRF address checks.
+
+**KaiOS 2.5 uses draft-04 `aesgcm` only when the device registers so.** KaiOS 3.0 and 4.0 support standard RFC 8291 (`aes128gcm`), which stays the default so modern devices need no extra field. KaiOS 2.5 devices (Gecko 48) register with `"encoding": "aesgcm"` and receive draft-04 `Encryption` and `Crypto-Key` headers with standard RFC 8292 VAPID authorization.
+
 ## Devices
 
 **The ID of a device belongs to its user.** If it were unique for the whole app, somebody who guesses the ID of another person's device could take it over, and with it their messages. The price is that an app that switches accounts registers its device again.

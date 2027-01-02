@@ -121,19 +121,23 @@ pub struct Target {
     pub alpn: Alpn,
     /// Whether a device named the host. Then its addresses are checked.
     pub is_from_device: bool,
+    /// Whether the operator listed this origin in `[<app>.unified_push].known_servers`, so it is
+    /// not held to the 16-place stranger limit while still enforcing `is_from_device` SSRF checks.
+    pub is_known_server: bool,
     pub limits: ConnectionLimits,
 }
 
 impl Target {
-    /// Whether a device named the host, and it is none of the large push services. It gets less, so that
-    /// nobody can tie up the server with a slow one.
+    /// Whether a device named the host, and it is none of the large push services or an
+    /// operator-configured known server. It gets less, so that nobody can tie up the server with a
+    /// slow one.
     pub fn is_stranger(&self) -> bool {
-        self.is_from_device && !is_known_service(&self.key.scope)
+        self.is_from_device && !self.is_known_server && !is_known_service(&self.key.scope)
     }
 
     /// Whether a device can name any number of hosts like this one, so that their number needs a limit.
     pub fn is_one_of_many(&self) -> bool {
-        self.is_from_device && !has_fixed_host(&self.key.scope)
+        self.is_from_device && !self.is_known_server && !has_fixed_host(&self.key.scope)
     }
 }
 

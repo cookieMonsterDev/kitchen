@@ -28,6 +28,7 @@ pub(super) fn registration(user: &str, id: &str, address: Address) -> Registrati
         attributes: Some(serde_json::from_str(r#"{"plan":"pro","age":30}"#).unwrap()),
         encryption: None,
         replaces: None,
+        confirm_hash: None,
     }
 }
 

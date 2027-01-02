@@ -54,6 +54,7 @@ pub struct Complete {
     story: Story,
     traceparent: Option<Box<str>>,
     has_fallback: bool,
+    is_confirmation: bool,
 }
 
 /// What completes in a transaction.
@@ -208,6 +209,7 @@ pub async fn count(
         if message.try_get::<i64, _>(1)? == 0 {
             continue;
         }
+        let options = row::optional_json::<Options>(message, 13).ok().flatten();
         complete.push(Complete {
             id,
             campaign_id,
@@ -226,10 +228,12 @@ pub async fn count(
             story: row::story(message, 10, id),
             traceparent: row::optional_text(message, 11)?,
             // Without it, the event only comes later.
-            has_fallback: row::optional_json::<Options>(message, 13)
-                .ok()
-                .flatten()
+            has_fallback: options
+                .as_ref()
                 .is_some_and(|options| options.fallback_after.is_some()),
+            is_confirmation: options
+                .as_ref()
+                .is_some_and(|options| options.is_confirmation),
         });
     }
     Ok(Counted {
@@ -292,10 +296,10 @@ pub async fn complete(
         return Ok(completed);
     }
     let all_ids = Rows::of(messages.iter().map(|message| message.id.hex()));
-    let (campaign_msgs, direct_msgs): (Vec<_>, Vec<_>) = messages
+    let (internal_msgs, direct_msgs): (Vec<_>, Vec<_>) = messages
         .into_iter()
-        .partition(|message| message.campaign_id.is_some());
-    for message in campaign_msgs {
+        .partition(|message| message.campaign_id.is_some() || message.is_confirmation);
+    for message in internal_msgs {
         if let Some(cid) = message.campaign_id {
             completed.campaigns.insert(cid);
         }

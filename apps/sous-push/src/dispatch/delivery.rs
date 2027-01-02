@@ -82,6 +82,7 @@ pub fn facts_of(message: &Message, is_app_known: bool) -> MessageFacts {
         due_at: message.due_at(),
         expires_at: message.expires_at,
         was_tried: false,
+        is_confirmation: message.is_confirmation(),
     }
 }
 
@@ -285,7 +286,7 @@ impl Delivery {
     /// The first time that a provider makes it wait for long. Campaign deliveries never emit
     /// `message.*` events.
     fn delayed_event(&self, until: Millis, reason: Reason, now: Time, hub: &Hub) -> Option<Event> {
-        if self.tracked.message.campaign.is_some() {
+        if self.tracked.message.campaign.is_some() || self.tracked.message.is_confirmation() {
             return None;
         }
         let is_long = |from, until| until - from > DELAY_FOR_EVENT;

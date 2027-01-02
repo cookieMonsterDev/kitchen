@@ -332,6 +332,7 @@ mod tests {
                 attributes: None,
                 encryption: None,
                 replaces: None,
+                confirm_hash: None,
             }])
             .await
             .unwrap();

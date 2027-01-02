@@ -42,13 +42,28 @@ impl Targets {
         self.read().get(key).cloned()
     }
 
+    /// Whether `key` names an operator-configured UnifiedPush server (`known_servers`) for its app.
+    pub(super) fn is_known_server(&self, key: &TargetKey) -> bool {
+        key.provider == ProviderKind::WebPush
+            && self
+                .hub
+                .rules
+                .of(&key.app)
+                .unified_push
+                .as_ref()
+                .is_some_and(|config| config.known_servers.contains(&*key.scope))
+    }
+
     /// The target with this key, which is created when it is new. `None` when there are too many and all
     /// of them are in use.
     pub fn open(&self, key: &TargetKey, provider: &Arc<dyn Provider>) -> Option<Arc<TargetWork>> {
         if let Some(target) = self.find(key) {
             return Some(target);
         }
-        let connection = provider.connection_to(key);
+        let mut connection = provider.connection_to(key);
+        if self.is_known_server(key) {
+            connection.is_known_server = true;
+        }
         let mut open = locks::write(&self.open);
         if let Some(target) = open.get(key) {
             return Some(Arc::clone(target));
@@ -68,7 +83,8 @@ impl Targets {
         let open = self.read();
         let is_new = |key: &&TargetKey| {
             let is_one_of_many = matches!(key.provider, ProviderKind::WebPush | ProviderKind::Wns)
-                && !has_fixed_host(&key.scope);
+                && !has_fixed_host(&key.scope)
+                && !self.is_known_server(key);
             is_one_of_many && !open.contains_key(*key)
         };
         let new = keys.filter(is_new);
@@ -130,12 +146,8 @@ impl Targets {
             let mut any = false;
             for target in matching {
                 any = true;
-                match target.holds_campaign(now) {
-                    Some(held) => {
-                        reason.get_or_insert(held);
-                    }
-                    None => return None,
-                }
+                let held = target.holds_campaign(now)?;
+                reason.get_or_insert(held);
             }
             return any.then_some(reason).flatten();
         }
@@ -175,4 +187,111 @@ fn make_room(open: &mut Open, is_stranger: bool) -> Option<()> {
     let key = target.key().clone();
     open.remove(&key);
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{
+        config::{App, Apps, UnifiedPushConfig},
+        dispatch::{Hub, PLACES, budget::Budget},
+        providers::{Providers, testing::test_connector},
+        rules::{AppRules, Rules},
+        store::Lease,
+        telemetry::Metrics,
+        testing::APP,
+        transport::TargetHandle,
+        webhooks::EventBuilder,
+    };
+
+    fn hub_with_known(known_servers: &[&str]) -> Arc<Hub> {
+        let mut app = App::for_tests(APP);
+        app.unified_push = Some(UnifiedPushConfig {
+            confirm: false,
+            known_servers: known_servers.iter().copied().map(Box::from).collect(),
+        });
+        let rules = Rules::default().with_app(APP, AppRules::from_app(&app));
+        let apps: Apps = [(AppName::from(APP), Arc::new(app))].into_iter().collect();
+        let providers = Arc::new(Providers::new(
+            &apps,
+            reqwest::Client::new(),
+            test_connector(),
+            Metrics::default(),
+        ));
+        Arc::new(Hub {
+            lease: Lease::for_tests(Duration::from_secs(30)),
+            providers,
+            rules: Arc::new(rules),
+            is_stopping: Default::default(),
+            places: Budget::new(PLACES),
+            inbox: Arc::default(),
+            room: tokio::sync::Notify::new(),
+            full: Default::default(),
+            events: EventBuilder::default(),
+            metrics: Metrics::default(),
+        })
+    }
+
+    #[test]
+    fn known_servers_bypass_stranger_limit_and_unknown_servers_stay_capped() {
+        let hub = hub_with_known(&["https://ntfy.example.org"]);
+        let targets = Targets::new(Box::new(|_, _| TargetHandle::default()), Arc::clone(&hub));
+        let provider = hub
+            .providers
+            .get(&APP.into(), ProviderKind::WebPush)
+            .unwrap();
+
+        let known_key = TargetKey {
+            app: APP.into(),
+            provider: ProviderKind::WebPush,
+            scope: "https://ntfy.example.org".into(),
+        };
+        let known = targets.open(&known_key, provider).unwrap();
+        assert!(!known.is_stranger());
+        assert!(!known.is_one_of_many());
+        assert!(
+            known.chunk() > 16,
+            "known server must not be capped at 16 places"
+        );
+
+        let unknown_key = TargetKey {
+            app: APP.into(),
+            provider: ProviderKind::WebPush,
+            scope: "https://stranger.example".into(),
+        };
+        let unknown = targets.open(&unknown_key, provider).unwrap();
+        assert!(unknown.is_stranger());
+        assert!(unknown.is_one_of_many());
+        assert_eq!(
+            unknown.chunk(),
+            16,
+            "unknown server stays capped at 16 places"
+        );
+
+        // Even when all MAX_STRANGERS stranger slots are occupied, known_servers still have room.
+        let strangers: Vec<TargetKey> = (0..MAX_STRANGERS)
+            .map(|i| TargetKey {
+                app: APP.into(),
+                provider: ProviderKind::WebPush,
+                scope: format!("https://s{i}.example").into(),
+            })
+            .collect();
+        assert!(!targets.have_room_for(strangers.iter()));
+        let fresh_known = TargetKey {
+            app: APP.into(),
+            provider: ProviderKind::WebPush,
+            scope: "https://ntfy.example.org".into(),
+        };
+        let mut with_known: Vec<TargetKey> = (0..MAX_STRANGERS - 1)
+            .map(|i| TargetKey {
+                app: APP.into(),
+                provider: ProviderKind::WebPush,
+                scope: format!("https://s{i}.example").into(),
+            })
+            .collect();
+        with_known.push(fresh_known);
+        assert!(targets.have_room_for(with_known.iter()));
+    }
 }

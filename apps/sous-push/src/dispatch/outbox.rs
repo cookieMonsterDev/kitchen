@@ -998,24 +998,33 @@ impl Work for TargetWork {
         };
         let request = guarded(delivery.tracked.message.id, || {
             let provider = &self.provider;
-            let tracking = self
-                .hub
-                .rules
-                .of(&delivery.tracked.message.app)
-                .tracking
-                .as_ref();
-            let track = crate::tracking::token_of(
-                tracking,
-                &delivery.tracked.message,
-                &delivery.device,
-                delivery.position,
-            );
+            let is_confirmation = delivery.tracked.message.is_confirmation();
+            let track = (!is_confirmation)
+                .then(|| {
+                    let tracking = self
+                        .hub
+                        .rules
+                        .of(&delivery.tracked.message.app)
+                        .tracking
+                        .as_ref();
+                    crate::tracking::token_of(
+                        tracking,
+                        &delivery.tracked.message,
+                        &delivery.device,
+                        delivery.position,
+                    )
+                })
+                .flatten();
             let personal = Personal {
                 track: track.as_ref().map(crate::tracking::TrackingToken::as_str),
-                clears: clears::that_fit(
-                    delivery.clears.as_deref().unwrap_or_default(),
-                    &delivery.prepared,
-                ),
+                clears: if is_confirmation {
+                    &[]
+                } else {
+                    clears::that_fit(
+                        delivery.clears.as_deref().unwrap_or_default(),
+                        &delivery.prepared,
+                    )
+                },
                 activity_token: delivery.activity_token.as_deref(),
             };
             provider.request(

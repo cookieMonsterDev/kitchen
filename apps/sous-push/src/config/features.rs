@@ -547,13 +547,15 @@ pub(super) fn unified_push(
     }
     let mut known_servers = BTreeSet::new();
     for (index, server) in entry.known_servers.into_iter().enumerate() {
-        let origin = client_origin(&server).ok_or_else(|| {
-            format!(
-                "known_servers at position {} must be an origin such as https://push.example.org, \
-                 without a path or *",
-                index + 1
-            )
-        })?;
+        let origin = client_origin(&server)
+            .filter(|origin| origin.starts_with("https://"))
+            .ok_or_else(|| {
+                format!(
+                    "known_servers at position {} must be an https origin such as \
+                     https://push.example.org, without a path or *",
+                    index + 1
+                )
+            })?;
         known_servers.insert(origin);
     }
     Ok(UnifiedPushConfig {

@@ -806,6 +806,9 @@ pub(crate) fn push_sous_push(
             }
             buffer.push(b']');
         }
+        if let Some(code) = &extras.confirm {
+            push_field(buffer, "confirm", code);
+        }
     }
     let insert_at = buffer.len();
     buffer.push(b'}');
@@ -1076,6 +1079,7 @@ pub mod testing {
                 authority: "push.example".parse().unwrap(),
                 alpn: Alpn::H2,
                 is_from_device: false,
+                is_known_server: false,
                 limits: ConnectionLimits {
                     max_connections: 1,
                     starts_with_one: false,

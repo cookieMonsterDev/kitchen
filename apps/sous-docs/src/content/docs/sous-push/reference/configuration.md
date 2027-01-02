@@ -426,7 +426,9 @@ known_servers = ["https://ntfy.sh"]
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `unified_push.confirm` | `false` | Require device confirmation before sending to UnifiedPush endpoints |
-| `unified_push.known_servers` | none | Origins of known UnifiedPush distributors (such as `https://ntfy.sh`) |
+| `unified_push.known_servers` | none | Origins of known UnifiedPush distributors (such as `https://ntfy.sh`) that are exempt from the 16-place unknown-server cap |
+
+See [UnifiedPush](../../providers/unifiedpush/) and [KaiOS](../../providers/kaios/).
 
 #### Direct connection (`[<app>.direct]`)
 

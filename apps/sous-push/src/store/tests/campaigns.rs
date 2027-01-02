@@ -63,6 +63,7 @@ fn reg(user: &str, device: &str, provider: ProviderKind, token: &str) -> Registr
         attributes: None,
         encryption: None,
         replaces: None,
+        confirm_hash: None,
     }
 }
 
