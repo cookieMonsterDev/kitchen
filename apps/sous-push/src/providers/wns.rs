@@ -19,9 +19,9 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, GroupedText, Needed, Outcome, Personal, Prepared, Provider, Scope,
-    TargetKey, Variant, address_of, authority, check_limit,
-    json::{push_fields, push_name, push_string},
+    About, Access, Backoff, GroupedText, Needed, NeutralText, Outcome, Personal, Prepared,
+    Provider, Scope, TargetKey, Variant, address_of, authority, check_limit,
+    json::{push_field, push_fields, push_name, push_string},
     push_sous_push, retry_after, status_words,
 };
 
@@ -63,6 +63,7 @@ pub struct Wns {
     max_connections: usize,
     override_authority: Option<Authority>,
     grouped_text: GroupedText,
+    neutral_text: NeutralText,
     needed: Needed,
 }
 
@@ -73,6 +74,7 @@ impl Wns {
             max_connections: config.max_connections.get() as usize,
             override_authority: config.url.as_ref().map(authority),
             grouped_text: GroupedText::from_app(app),
+            neutral_text: NeutralText::from_app(app),
             needed: Needed::of(app),
         }
     }
@@ -102,7 +104,20 @@ impl Provider for Wns {
         let mut headers = HeaderMap::with_capacity(6);
         headers.insert(X_WNS_PRIORITY, HeaderValue::from_static(priority));
 
-        let (body, insert_at, size) = if is_silent {
+        let (body, insert_at, size) = if variant.is_sealed && !is_silent {
+            let language = variant.language.as_deref();
+            let neutral = self.neutral_text.text(language);
+            let (_, sealed_len) = crate::sealing::prepare_sealed(content, language, None, false)?;
+            let (body, insert_at) = build_sealed_raw(about, neutral);
+            let size = body.len() + self.needed.token_len + sealed_len;
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            headers.insert(X_WNS_TYPE, HeaderValue::from_static("wns/raw"));
+            headers.insert(X_WNS_CACHE_POLICY, HeaderValue::from_static("cache"));
+            (body, insert_at, size)
+        } else if is_silent {
             let (body, insert_at) = build_raw(content, about, extras);
             let size = body.len() + self.needed.token_len;
             headers.insert(
@@ -139,6 +154,7 @@ impl Provider for Wns {
             headers,
             size,
             limit: LIMIT,
+            sealed_plain: None,
         })
     }
 
@@ -349,6 +365,21 @@ fn msg_id(headers: &HeaderMap) -> Option<Box<str>> {
         .map(str::trim)
         .filter(|id| !id.is_empty() && id.len() <= MAX_MSG_ID_LEN)
         .map(Into::into)
+}
+
+/// Builds `wns/raw` JSON for backend-sealed passthrough notifications.
+fn build_sealed_raw(about: &About<'_>, neutral_text: &str) -> (Vec<u8>, usize) {
+    let mut body = Vec::with_capacity(neutral_text.len() + 160);
+    body.extend_from_slice(br#"{"sous_push":{"#);
+    push_field(&mut body, "id", &about.id.to_string());
+    push_field(&mut body, "replace_id", &about.replace_id.text());
+    if let Some(category) = about.category {
+        push_field(&mut body, "category", category);
+    }
+    push_field(&mut body, "neutral", neutral_text);
+    let insert_at = body.len();
+    body.extend_from_slice(b"}}");
+    (body, insert_at)
 }
 
 /// Builds the JSON payload for `X-WNS-Type: wns/raw` (silent notifications).
@@ -777,6 +808,7 @@ mod tests {
             track: Some(&track),
             clears: &clear,
             activity_token: None,
+            sealed: None,
         };
 
         // Toast personal splice keeps XML attribute quotes properly escaped.

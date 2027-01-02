@@ -15,8 +15,8 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, GroupedText, Needed, Outcome, Personal, Prepared, Provider, Scope,
-    TargetKey, Variant, address_of, authority, check_limit, documented, header,
+    About, Access, Backoff, GroupedText, Needed, NeutralText, Outcome, Personal, Prepared,
+    Provider, Scope, TargetKey, Variant, address_of, authority, check_limit, documented, header,
     json::{push_field, push_fields, push_i64, push_name, push_number},
     push_sous_push, unshared, words_of,
 };
@@ -94,6 +94,7 @@ pub struct Apns {
     macos_liveactivity_topic: HeaderValue,
     retry_after: Duration,
     grouped_text: GroupedText,
+    neutral_text: NeutralText,
     needed: Needed,
     production: Target,
     sandbox: Target,
@@ -127,6 +128,7 @@ impl Apns {
             )),
             retry_after: config.retry_after,
             grouped_text: GroupedText::from_app(app),
+            neutral_text: NeutralText::from_app(app),
             needed: Needed::of(app),
             production: target(PRODUCTION, &config.url),
             sandbox: target(SANDBOX, &config.sandbox_url),
@@ -181,6 +183,7 @@ impl Provider for Apns {
                 headers,
                 size,
                 limit,
+                sealed_plain: None,
             });
         }
 
@@ -191,14 +194,27 @@ impl Provider for Apns {
         let grouped_body = variant
             .grouped
             .map(|count| self.grouped_text.render(variant.language.as_deref(), count));
-        let (body, insert_at) = payload_with_insert(
-            content,
-            about,
-            variant.language.as_deref(),
-            grouped_body.as_deref(),
-            self.needed.runs_code,
-        );
-        let size = body.len() + self.needed.token_len;
+        let (body, insert_at, sealed_plain, sealed_len) = if variant.is_sealed && !is_silent {
+            let (plain, field_len) = crate::sealing::prepare_sealed(
+                content,
+                variant.language.as_deref(),
+                grouped_body.as_deref(),
+                false,
+            )?;
+            let neutral = self.neutral_text.text(variant.language.as_deref());
+            let (body, insert_at) = sealed_payload_with_insert(about, neutral);
+            (body, insert_at, plain, field_len)
+        } else {
+            let (body, insert_at) = payload_with_insert(
+                content,
+                about,
+                variant.language.as_deref(),
+                grouped_body.as_deref(),
+                self.needed.runs_code,
+            );
+            (body, insert_at, None, 0)
+        };
+        let size = body.len() + self.needed.token_len + sealed_len;
         check_limit(size, LIMIT)?;
         let topic = match variant.platform {
             Platform::Macos => &self.macos_topic,
@@ -223,6 +239,7 @@ impl Provider for Apns {
             headers,
             size,
             limit: LIMIT,
+            sealed_plain,
         })
     }
 
@@ -253,6 +270,11 @@ impl Provider for Apns {
         let target_token = personal.activity_token.unwrap_or(token);
         let path = ["/3/device/", target_token].concat();
         headers.insert(ID, unshared(request_id(prepared.id, device)));
+        let sealed = crate::sealing::seal_for_device(prepared, personal, device)?;
+        let personal = Personal {
+            sealed: sealed.as_deref(),
+            ..*personal
+        };
         let body = if prepared.insert_at > 0 {
             personal.write(&prepared.body, prepared.insert_at, false)
         } else {
@@ -409,6 +431,32 @@ pub fn activity_payload(content: &Content, about: &About<'_>, activity: &Activit
     push_sous_push(&mut body, about.id, None, None, false, false, false);
     body.push(b'}');
     body
+}
+
+/// The outer JSON for a sealed Apple notification: neutral fallback text, `mutable-content: 1`
+/// so the Notification Service Extension runs, and `sous_push` ready for `sealed`, `token` and
+/// `clear`. No plaintext content or data appears outside `sous_push.sealed`.
+pub fn sealed_payload_with_insert(about: &About<'_>, neutral_text: &str) -> (Vec<u8>, usize) {
+    let mut body = Vec::with_capacity(neutral_text.len() + 200);
+    body.extend_from_slice(br#"{"aps":{"alert":{"#);
+    push_field(&mut body, "body", neutral_text);
+    body.push(b'}');
+    push_field(&mut body, "sound", "default");
+    push_number(&mut body, "mutable-content", 1);
+    let level = match about.urgency {
+        Urgency::Low => "passive",
+        Urgency::Normal => "active",
+        Urgency::Urgent => "time-sensitive",
+    };
+    push_field(&mut body, "interruption-level", level);
+    if let Some(category) = about.category {
+        push_field(&mut body, "thread-id", category);
+    }
+    body.push(b'}');
+    push_name(&mut body, "sous_push");
+    let insert_at = push_sous_push(&mut body, about.id, None, None, false, false, false);
+    body.push(b'}');
+    (body, insert_at)
 }
 
 /// The JSON for an Apple device. FCM passes the same on to Apple.
@@ -1234,5 +1282,59 @@ mod tests {
             prepared.headers["apns-collapse-id"],
             about().replace_id.text().as_str()
         );
+    }
+
+    #[test]
+    fn seals_payload_with_rfc8291_neutral_fallback_and_no_plaintext_on_wire() {
+        use crate::{
+            config::EncryptionConfig,
+            crypto::{encryption::testing::device_key, envelope::testing::unseal},
+            message::{Keys, decode_key},
+        };
+
+        let mut app = App::for_tests(testing::APP);
+        app.encryption = Some(EncryptionConfig {
+            neutral_text: std::collections::BTreeMap::from([
+                ("en".into(), "You have a new message".into()),
+                ("de".into(), "Neue Nachricht".into()),
+            ]),
+            required: true,
+        });
+        let apns = Apns::new(&app, app.apns.as_ref().unwrap());
+        let secret_text = "Confidential diagnosis 9911";
+        let msg = content(json!({
+            "title": "Private alert",
+            "text": secret_text,
+            "data": { "patient": "secret-id" },
+        }));
+        let variant = Variant {
+            platform: Platform::Ios,
+            language: Some("de".into()),
+            grouped: None,
+            is_sealed: true,
+        };
+        let prepared = apns.prepare(&msg, &about(), variant).unwrap();
+        let mut dev = testing::device("ann", "iphone", testing::apns("aabb"));
+        let auth = decode_key(Some(testing::WEB_PUSH_KEYS.1)).unwrap();
+        dev.encryption = Some(Box::new(Keys {
+            p256dh: decode_key(Some(testing::WEB_PUSH_KEYS.0)).unwrap(),
+            auth,
+        }));
+        let req = apns
+            .request(&prepared, &Personal::default(), &dev, &access(), CREATED_AT)
+            .unwrap();
+        assert_eq!(req.body.len(), prepared.size);
+        assert!(!String::from_utf8_lossy(&req.body).contains(secret_text));
+        assert!(!String::from_utf8_lossy(&req.body).contains("secret-id"));
+
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body["aps"]["alert"]["body"], "Neue Nachricht");
+        assert_eq!(body["aps"]["mutable-content"], 1);
+        let sealed = body["sous_push"]["sealed"].as_str().unwrap();
+        let decrypted = unseal(sealed, &device_key(), &auth).unwrap();
+        let plain: serde_json::Value = serde_json::from_slice(&decrypted).unwrap();
+        assert_eq!(plain["title"], "Private alert");
+        assert_eq!(plain["text"], secret_text);
+        assert_eq!(plain["data"]["patient"], "secret-id");
     }
 }

@@ -254,3 +254,47 @@ async fn notes_what_apple_does_not_refuse() {
         assert_eq!(notes(&simulator), [note]);
     }
 }
+
+#[tokio::test]
+async fn records_raw_bytes_and_checks_sealed_envelope_helpers() {
+    use crate::sim::subscription::Subscription;
+
+    let (simulator, local) = simulator(Behaviour::default()).await;
+    let client = Client::connect(&local.apns).await;
+
+    // Missing mutable-content on a sealed alert push is noted by the simulator.
+    let without_mutable = json!({
+        "aps": { "alert": { "body": "New message" } },
+        "sous_push": { "id": "msg_01", "sealed": "opaque-envelope" },
+    })
+    .to_string();
+    let answer = client
+        .send(push(&local.apns, DEVICE, &[], &without_mutable))
+        .await;
+    assert_eq!(answer.unwrap().status(), 200);
+    assert_eq!(
+        notes(&simulator),
+        ["sealed without aps.mutable-content = 1"]
+    );
+
+    // Valid sealed payload with mutable-content = 1 records raw bytes and extracts sealed blob.
+    let with_mutable = json!({
+        "aps": { "alert": { "body": "New message" }, "mutable-content": 1 },
+        "sous_push": { "id": "msg_02", "sealed": "opaque-envelope-v2" },
+    })
+    .to_string();
+    let answer = client
+        .send(push(&local.apns, DEVICE, &[], &with_mutable))
+        .await;
+    assert_eq!(answer.unwrap().status(), 200);
+    assert!(notes(&simulator).is_empty());
+
+    let recorded = simulator.records().requests().pop().unwrap();
+    assert_eq!(
+        recorded.sealed_envelope().as_deref(),
+        Some("opaque-envelope-v2")
+    );
+    assert!(recorded.contains_raw_bytes(b"opaque-envelope-v2"));
+    assert!(!recorded.contains_raw_bytes(b"plaintext-not-present"));
+    assert!(recorded.decrypt_envelope(Subscription(1)).is_none());
+}

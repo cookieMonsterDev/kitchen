@@ -19,8 +19,8 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, GroupedText, Needed, Outcome, Personal, Prepared, Provider, Scope,
-    TargetKey, Variant, address_of, authority, check_limit, documented,
+    About, Access, Backoff, GroupedText, Needed, NeutralText, Outcome, Personal, Prepared,
+    Provider, Scope, TargetKey, Variant, address_of, authority, check_limit, documented,
     json::{push_field, push_fields, push_name, push_number, push_string},
     push_sous_push, status_words, text_with_subtitle_of, words_of,
 };
@@ -97,6 +97,7 @@ pub struct Harmonyos {
     path: PathAndQuery,
     default_category: Box<str>,
     grouped_text: GroupedText,
+    neutral_text: NeutralText,
     needed: Needed,
     target: Target,
 }
@@ -108,6 +109,7 @@ impl Harmonyos {
             path: path.parse().expect("a project ID fits in a path"),
             default_category: config.category.clone(),
             grouped_text: GroupedText::from_app(app),
+            neutral_text: NeutralText::from_app(app),
             needed: Needed::of(app),
             target: Target {
                 key: TargetKey {
@@ -144,31 +146,40 @@ impl Provider for Harmonyos {
             return Err(Reason::NotSupported.into());
         }
         let is_silent = extras.is_some_and(|extras| extras.is_silent);
+        let is_background = is_silent || variant.is_sealed;
         let language = variant.language.as_deref();
         let grouped_body = variant
             .grouped
             .map(|count| self.grouped_text.render(language, count));
-        let (body, insert_at) = if is_silent {
-            build_background(content, about, extras)
+        let (body, insert_at, sealed_plain, sealed_len) = if variant.is_sealed && !is_silent {
+            let (plain, field_len) =
+                crate::sealing::prepare_sealed(content, language, grouped_body.as_deref(), true)?;
+            let neutral = self.neutral_text.text(language);
+            let (body, insert_at) = build_sealed_background(about, neutral);
+            (body, insert_at, plain, field_len)
+        } else if is_silent {
+            let (body, insert_at) = build_background(content, about, extras);
+            (body, insert_at, None, 0)
         } else {
             let category = resolve_category(about.category, &self.default_category);
-            build_notification(
+            let (body, insert_at) = build_notification(
                 content,
                 about,
                 category,
                 language,
                 grouped_body.as_deref(),
                 extras,
-            )
+            );
+            (body, insert_at, None, 0)
         };
-        let token_overhead = if is_silent && self.needed.token_len > 0 {
+        let token_overhead = if is_background && self.needed.token_len > 0 {
             self.needed.token_len + 4
         } else {
             self.needed.token_len
         };
-        let size = body.len() + MAX_PUSH_OPTIONS_LEN + token_overhead;
+        let size = body.len() + MAX_PUSH_OPTIONS_LEN + token_overhead + sealed_len;
         check_limit(size, LIMIT)?;
-        let push_type = HeaderValue::from_static(if is_silent { "6" } else { "0" });
+        let push_type = HeaderValue::from_static(if is_background { "6" } else { "0" });
         let headers = [
             (CONTENT_TYPE, HeaderValue::from_static("application/json")),
             (PUSH_TYPE_HEADER, push_type),
@@ -183,6 +194,7 @@ impl Provider for Harmonyos {
             headers,
             size,
             limit: LIMIT,
+            sealed_plain,
         })
     }
 
@@ -202,11 +214,16 @@ impl Provider for Harmonyos {
         let Address::Harmonyos { token } = address_of(device)? else {
             return Err(Reason::ProviderNotConfigured.into());
         };
-        let is_silent = prepared
+        let is_background = prepared
             .headers
             .get(&PUSH_TYPE_HEADER)
             .is_some_and(|value| value == "6");
-        let personalized = personal.write(&prepared.body, prepared.insert_at, is_silent);
+        let sealed = crate::sealing::seal_for_device(prepared, personal, device)?;
+        let personal = Personal {
+            sealed: sealed.as_deref(),
+            ..*personal
+        };
+        let personalized = personal.write(&prepared.body, prepared.insert_at, is_background);
         let body = with_target_and_ttl(&personalized, prepared.expires_at, now, Some(token));
         let mut headers = prepared.headers.clone();
         headers.insert(AUTHORIZATION, access.authorization.clone());
@@ -447,6 +464,31 @@ fn build_notification(
     (body, insert_at)
 }
 
+/// Builds `{"payload":{"extraData":"{...}"}}` for a sealed HarmonyOS notification (`push-type: 6`)
+/// so the app decrypts `sous_push.sealed` on device and falls back to `sous_push.neutral`.
+fn build_sealed_background(about: &About<'_>, neutral_text: &str) -> (Vec<u8>, usize) {
+    let mut data = Vec::with_capacity(neutral_text.len() + 160);
+    data.extend_from_slice(br#"{"sous_push":{"#);
+    push_field(&mut data, "id", &about.id.to_string());
+    push_field(&mut data, "replace_id", &about.replace_id.text());
+    if let Some(category) = about.category {
+        push_field(&mut data, "category", category);
+    }
+    push_field(&mut data, "neutral", neutral_text);
+    let sous_insert_at = data.len();
+    data.extend_from_slice(b"}}");
+
+    let prefix = std::str::from_utf8(&data[..sous_insert_at]).expect("JSON is UTF-8");
+    let suffix = std::str::from_utf8(&data[sous_insert_at..]).expect("JSON is UTF-8");
+    let mut body = Vec::with_capacity(data.len() + 64);
+    body.extend_from_slice(br#"{"payload":{"extraData":""#);
+    push_escaped_inner(&mut body, prefix);
+    let insert_at = body.len();
+    push_escaped_inner(&mut body, suffix);
+    body.extend_from_slice(br#""}}"#);
+    (body, insert_at)
+}
+
 /// Builds `{"payload":{"extraData":"{...}"}}` for `push-type: 6` background messages and returns
 /// the byte offset inside the escaped JSON string where [`Personal::write`] splices per-device
 /// fields.
@@ -664,6 +706,7 @@ mod tests {
             track: Some(&track),
             clears: &clear,
             activity_token: None,
+            sealed: None,
         };
         let request = provider
             .request(&prepared, &personal, &device(), &access(), CREATED_AT)

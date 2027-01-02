@@ -22,8 +22,8 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, GroupedText, Needed, Outcome, Personal, Prepared, Provider, Scope,
-    TargetKey, Variant, address_of, check_limit, header,
+    About, Access, Backoff, GroupedText, Needed, NeutralText, Outcome, Personal, Prepared,
+    Provider, Scope, TargetKey, Variant, address_of, check_limit, header,
     json::{push_field, push_fields, push_name},
     push_sous_push, seconds_left, text_with_subtitle_of, unshared, words_of,
 };
@@ -56,6 +56,7 @@ pub struct WebPush {
     /// Operator-configured UnifiedPush server origins exempt from the 16-place stranger cap.
     known_servers: BTreeSet<Box<str>>,
     grouped_text: GroupedText,
+    neutral_text: NeutralText,
     needed: Needed,
 }
 
@@ -71,8 +72,32 @@ impl WebPush {
                 .map(|unified| unified.known_servers.clone())
                 .unwrap_or_default(),
             grouped_text: GroupedText::from_app(app),
+            neutral_text: NeutralText::from_app(app),
             needed: Needed::of(app),
         }
+    }
+
+    /// Declarative Web Push JSON for a backend-sealed passthrough message: neutral title,
+    /// `mutable: true` so the service worker decrypts `notification.data.sous_push.sealed`, and
+    /// outer transport encryption still runs in [`WebPush::request`].
+    fn declaration_sealed(&self, about: &About<'_>, language: Option<&str>) -> (Vec<u8>, usize) {
+        let neutral = self.neutral_text.text(language);
+        let mut body = Vec::with_capacity(neutral.len() + 240);
+        body.extend_from_slice(br#"{"web_push":8030,"notification":{"#);
+        push_field(&mut body, "title", neutral);
+        if let Some(link) = self.default_link.as_deref() {
+            push_field(&mut body, "navigate", link);
+        }
+        if let Some(lang) = language {
+            push_field(&mut body, "lang", lang);
+        }
+        push_field(&mut body, "tag", &about.replace_id.text());
+        push_name(&mut body, "data");
+        body.push(b'{');
+        push_name(&mut body, "sous_push");
+        let insert_at = push_sous_push(&mut body, about.id, None, None, false, false, false);
+        body.extend_from_slice(br#"}},"mutable":true}"#);
+        (body, insert_at)
     }
 
     /// The JSON that browsers show themselves, or hand to the service worker of the site. The format
@@ -183,13 +208,23 @@ impl Provider for WebPush {
         let grouped_body = variant
             .grouped
             .map(|count| self.grouped_text.render(variant.language.as_deref(), count));
-        let (body, insert_at) = self.declaration(
-            content,
-            about,
-            variant.language.as_deref(),
-            grouped_body.as_deref(),
-        );
-        let size = body.len() + self.needed.token_len;
+        let (body, insert_at, sealed_len) = if variant.is_sealed && content.is_backend_sealed() {
+            let (body, insert_at) = self.declaration_sealed(about, variant.language.as_deref());
+            let sealed_len = crate::sealing::sealed_field_len(
+                crate::sealing::max_backend_sealed_len(content, false),
+                false,
+            );
+            (body, insert_at, sealed_len)
+        } else {
+            let (body, insert_at) = self.declaration(
+                content,
+                about,
+                variant.language.as_deref(),
+                grouped_body.as_deref(),
+            );
+            (body, insert_at, 0)
+        };
+        let size = body.len() + self.needed.token_len + sealed_len;
         check_limit(size, LIMIT)?;
         let urgency = match about.urgency {
             Urgency::Low => "low",
@@ -210,6 +245,7 @@ impl Provider for WebPush {
             headers,
             size,
             limit: LIMIT,
+            sealed_plain: None,
         })
     }
 
@@ -1292,6 +1328,64 @@ mod tests {
         assert_eq!(
             body["notification"]["data"]["sous_push"]["confirm"],
             "confirm-code-sample"
+        );
+    }
+
+    #[test]
+    fn passes_backend_sealed_payload_through_with_neutral_title_and_outer_web_push_encryption() {
+        use crate::{
+            config::EncryptionConfig,
+            crypto::encryption::testing::{decrypt, device_key},
+            message::{Extras, decode_key},
+        };
+
+        let mut app = App::for_tests(testing::APP);
+        app.encryption = Some(EncryptionConfig {
+            neutral_text: std::collections::BTreeMap::from([(
+                "en".into(),
+                "Encrypted web alert".into(),
+            )]),
+            required: true,
+        });
+        let wp = WebPush::new(&app, app.web_push.as_ref().unwrap());
+        let msg = Content {
+            extras: Some(Box::new(Extras {
+                sealed: std::collections::BTreeMap::from([(
+                    "phone".into(),
+                    "opaque-backend-blob".into(),
+                )]),
+                ..Extras::default()
+            })),
+            ..Content::default()
+        };
+        let prepared = wp
+            .prepare(
+                &msg,
+                &about(),
+                Variant {
+                    platform: Platform::Web,
+                    language: None,
+                    grouped: None,
+                    is_sealed: true,
+                },
+            )
+            .unwrap();
+        let personal = Personal {
+            sealed: Some("opaque-backend-blob"),
+            ..Personal::default()
+        };
+        let dev = browser("https://updates.push.services.mozilla.com/wpush/v2/sub1");
+        let req = wp
+            .request(&prepared, &personal, &dev, &access(), CREATED_AT)
+            .unwrap();
+        let auth = decode_key(Some(testing::WEB_PUSH_KEYS.1)).unwrap();
+        let decrypted = decrypt(&req.body, &device_key(), &auth);
+        let parsed: serde_json::Value = serde_json::from_slice(&decrypted).unwrap();
+        assert_eq!(parsed["notification"]["title"], "Encrypted web alert");
+        assert_eq!(parsed["mutable"], true);
+        assert_eq!(
+            parsed["notification"]["data"]["sous_push"]["sealed"],
+            "opaque-backend-blob"
         );
     }
 }

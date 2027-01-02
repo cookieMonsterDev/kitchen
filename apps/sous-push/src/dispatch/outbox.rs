@@ -1015,6 +1015,18 @@ impl Work for TargetWork {
                     )
                 })
                 .flatten();
+            let backend_sealed = (!is_confirmation)
+                .then(|| {
+                    delivery
+                        .tracked
+                        .message
+                        .content
+                        .extras
+                        .as_deref()
+                        .and_then(|extras| extras.sealed.get(&delivery.device.id))
+                        .map(|blob| &**blob)
+                })
+                .flatten();
             let personal = Personal {
                 track: track.as_ref().map(crate::tracking::TrackingToken::as_str),
                 clears: if is_confirmation {
@@ -1026,6 +1038,7 @@ impl Work for TargetWork {
                     )
                 },
                 activity_token: delivery.activity_token.as_deref(),
+                sealed: backend_sealed,
             };
             provider.request(
                 &delivery.prepared,

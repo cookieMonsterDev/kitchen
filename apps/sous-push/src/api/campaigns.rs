@@ -221,7 +221,7 @@ impl CampaignRequest<'_> {
             replace_id,
             schedule,
             lifetime,
-        } = shared.check(app, "campaign", now, &loaded_templates)?;
+        } = shared.check(app, "campaign", now, &loaded_templates, false)?;
         let send = BatchContent {
             app: app.name.clone(),
             content,

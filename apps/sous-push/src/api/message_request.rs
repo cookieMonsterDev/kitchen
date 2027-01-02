@@ -263,7 +263,13 @@ impl MessageRequest<'_> {
             silent: self.silent,
             sealed: self.sealed,
         };
-        let checked = shared.check(app, "message", id.created_at(), context.templates)?;
+        let checked = shared.check(
+            app,
+            "message",
+            id.created_at(),
+            context.templates,
+            group.is_some(),
+        )?;
         let has_fallback = self.fallback_after.is_some();
         rules::needed::check(app, is_only_when_needed, has_fallback, checked.lifetime)?;
         let expires_at = if let Some(send_at) = checked.schedule.send_at {
@@ -356,6 +362,7 @@ impl SharedFields<'_> {
         what: &str,
         now: Millis,
         loaded_templates: &HashMap<Box<str>, TemplateRecord>,
+        has_group: bool,
     ) -> Result<CheckedFields, ApiError> {
         let urgency = match &self.urgency {
             Some(name) => name.parse().map_err(|_| {
@@ -432,9 +439,17 @@ impl SharedFields<'_> {
             silent: is_silent,
             has_visible_text: has_inline_text || has_template,
         })?;
-        if self.sealed.is_some() {
-            sealing::check()?;
-        }
+        let has_plaintext_fields = has_inline_text
+            || has_template
+            || self.data.is_some()
+            || self.link.is_some()
+            || !checked_rich.is_empty();
+        let sealed = self
+            .sealed
+            .map(|raw| sealing::check(app, what, raw, has_plaintext_fields, has_group))
+            .transpose()?
+            .unwrap_or_default();
+        let is_backend_sealed = !sealed.is_empty();
         let lifetime = self.expires_in.map_or(app.default_expiry, |seconds| {
             Duration::from_secs(seconds.into())
         });
@@ -452,8 +467,9 @@ impl SharedFields<'_> {
             self.link,
             is_silent,
             rendered_template.is_some(),
+            is_backend_sealed,
         )?;
-        if !checked_rich.is_empty() || rendered_template.is_some() {
+        if !checked_rich.is_empty() || rendered_template.is_some() || is_backend_sealed {
             let (translations, fallback_language) = match rendered_template {
                 Some((translations, fallback)) => (translations, Some(fallback)),
                 None => (Default::default(), None),
@@ -466,6 +482,7 @@ impl SharedFields<'_> {
                 is_silent: checked_rich.is_silent,
                 translations,
                 fallback_language,
+                sealed,
                 ..Extras::default()
             }));
         }
@@ -480,6 +497,7 @@ impl SharedFields<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_content(
     app: &App,
     what: &str,
@@ -488,13 +506,18 @@ fn check_content(
     link: Option<Text<'_>>,
     is_silent: bool,
     has_template: bool,
+    is_backend_sealed: bool,
 ) -> Result<Content, ApiError> {
     let texts = [("title", &title), ("subtitle", &subtitle), ("text", &text)];
     let given = texts.map(|(name, text)| (name, text.as_deref().unwrap_or_default()));
     for (name, text) in given {
         check_text(name, text)?;
     }
-    if !is_silent && !has_template && given.iter().all(|(_, text)| text.is_empty()) {
+    if !is_silent
+        && !has_template
+        && !is_backend_sealed
+        && given.iter().all(|(_, text)| text.is_empty())
+    {
         let message = format!("a {what} needs a title, a subtitle or a text");
         return Err(ApiError::invalid_request(message));
     }
@@ -506,7 +529,7 @@ fn check_content(
             }
         }
         // Browsers show no notification without one.
-        None if !is_silent => {
+        None if !is_silent && !is_backend_sealed => {
             let web_push = app.web_push.as_ref();
             if web_push.is_some_and(|config| config.default_link.is_none()) {
                 let message = format!(

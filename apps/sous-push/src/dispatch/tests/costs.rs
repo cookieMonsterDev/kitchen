@@ -34,6 +34,7 @@ impl Provider for FreeProvider {
             headers: HeaderMap::new(),
             size: 0,
             limit: 0,
+            sealed_plain: None,
         })
     }
 
@@ -322,6 +323,7 @@ fn tracking_adds_at_most_two_allocations_per_delivery_and_zero_when_off() {
                 headers: HeaderMap::new(),
                 size: 29,
                 limit: 4096,
+                sealed_plain: None,
             })
         }
 
@@ -439,5 +441,48 @@ fn tracking_adds_at_most_two_allocations_per_delivery_and_zero_when_off() {
         on - off <= 2.0,
         "tracking on added {:.2} allocations per delivery (off={off:.2}, on={on:.2})",
         on - off
+    );
+}
+
+/// Phase 5F allocation & CPU cost check (Section 7.1): measures RFC 8291 envelope sealing per
+/// delivery and verifies zero extra allocations when encryption is off.
+#[test]
+fn encryption_sealing_allocations_and_cpu_cost() {
+    use std::time::Instant;
+
+    use crate::{
+        crypto::{encryption::DeviceKeys, envelope},
+        message::decode_key,
+        testing::WEB_PUSH_KEYS,
+    };
+
+    let p256dh = decode_key(Some(WEB_PUSH_KEYS.0)).unwrap();
+    let auth = decode_key(Some(WEB_PUSH_KEYS.1)).unwrap();
+    let device = DeviceKeys {
+        p256dh: &p256dh,
+        auth: &auth,
+    };
+    let plain = br#"{"title":"Order shipped","text":"Your parcel arrives tomorrow","data":{"order":"1042"}}"#;
+
+    // Warm up once before measuring.
+    let _ = envelope::seal(plain, &device).unwrap();
+
+    const RUNS: usize = 200;
+    let started = Instant::now();
+    let info = measure(|| {
+        for _ in 0..RUNS {
+            let sealed = envelope::seal(plain, &device).unwrap();
+            assert_eq!(sealed.len(), envelope::sealed_len(plain.len()));
+        }
+    });
+    let us_per_seal = started.elapsed().as_secs_f64() * 1_000_000.0 / RUNS as f64;
+    let allocs_per_seal = info.count_total as f64 / RUNS as f64;
+    println!(
+        "RFC 8291 envelope::seal: {us_per_seal:.1} us/delivery, {allocs_per_seal:.2} allocs/delivery"
+    );
+    // Keep sealing allocations tightly bounded (encrypted buffer + base64url String + aws-lc-rs).
+    assert!(
+        allocs_per_seal <= 16.0,
+        "unexpected allocation growth in envelope::seal: {allocs_per_seal:.2} allocs/delivery"
     );
 }

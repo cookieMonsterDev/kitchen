@@ -667,3 +667,146 @@ class DirectPushService : Service() {
 ```
 
 See [Not tested with a real device](../../providers/platforms/#not-tested-with-a-real-device) for the verification status of this Android direct WebSocket example.
+
+## Encryption
+
+When `[<app>.encryption]` is enabled, sous-push sends Android FCM messages as data-only messages so `FirebaseMessagingService.onMessageReceived` runs even when the app is in the background. `data["sous_push"]` is a JSON string carrying `sealed` (RFC 8291 `aes128gcm` in unpadded base64url) and `neutral` (the fallback text to show if decryption fails). See [Payload encryption](../../guides/encryption/).
+
+Generate a P-256 ECDH key pair and a 16-byte random auth secret once, store them securely on the device, and include the 65-byte uncompressed public key (`0x04 || X || Y`, unpadded base64url) and `auth` secret in the `encryption` object when registering the device:
+
+```kotlin
+// PushEncryption.kt
+package com.example.shop
+
+import android.util.Base64
+import org.json.JSONObject
+import java.math.BigInteger
+import java.nio.charset.StandardCharsets
+import java.security.AlgorithmParameters
+import java.security.KeyFactory
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.PrivateKey
+import java.security.SecureRandom
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.ECParameterSpec
+import java.security.spec.ECPoint
+import java.security.spec.ECPublicKeySpec
+import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
+import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+object PushEncryption {
+    private const val HEADER_LEN = 86
+    private const val TAG_LEN = 16
+
+    fun generateCredentials(): Pair<KeyPair, ByteArray> {
+        val generator = KeyPairGenerator.getInstance("EC")
+        generator.initialize(ECGenParameterSpec("secp256r1"))
+        val auth = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        return generator.generateKeyPair() to auth
+    }
+
+    /** Fields for the `"encryption"` object of `PUT /v1/client/devices/{device}`. */
+    fun registrationFields(publicKey: ECPublicKey, auth: ByteArray): JSONObject =
+        JSONObject()
+            .put("p256dh", encodeBase64Url(uncompressedPoint(publicKey)))
+            .put("auth", encodeBase64Url(auth))
+
+    /** Decrypts a base64url RFC 8291 (`aes128gcm`, single record) `sous_push.sealed` envelope. */
+    fun unseal(
+        encoded: String,
+        privateKey: PrivateKey,
+        devicePublicKey: ECPublicKey,
+        auth: ByteArray,
+    ): JSONObject? = runCatching {
+        val raw = Base64.decode(encoded, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        if (raw.size <= HEADER_LEN + TAG_LEN || raw[20].toInt() != 65) return null
+
+        val salt = raw.copyOfRange(0, 16)
+        val serverPubBytes = raw.copyOfRange(21, 86)
+        val ciphertextWithTag = raw.copyOfRange(HEADER_LEN, raw.size)
+
+        val serverPubKey = decodeUncompressedPoint(serverPubBytes)
+        val shared = KeyAgreement.getInstance("ECDH").run {
+            init(privateKey)
+            doPhase(serverPubKey, true)
+            generateSecret()
+        }
+
+        val devicePubBytes = uncompressedPoint(devicePublicKey)
+        val prkKey = hmacSha256(auth, shared)
+        val keyInfo = "WebPush: info\u0000".toByteArray(StandardCharsets.UTF_8) +
+            devicePubBytes + serverPubBytes + byteArrayOf(0x01)
+        val ikm = hmacSha256(prkKey, keyInfo)
+        val prk = hmacSha256(salt, ikm)
+        val cek = hmacSha256(prk, "Content-Encoding: aes128gcm\u0000\u0001".toByteArray(StandardCharsets.UTF_8))
+            .copyOfRange(0, 16)
+        val nonce = hmacSha256(prk, "Content-Encoding: nonce\u0000\u0001".toByteArray(StandardCharsets.UTF_8))
+            .copyOfRange(0, 12)
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(cek, "AES"), GCMParameterSpec(128, nonce))
+        val plain = cipher.doFinal(ciphertextWithTag)
+
+        var end = plain.size
+        while (end > 0 && plain[end - 1].toInt() == 0) end--
+        if (end == 0 || plain[end - 1].toInt() != 0x02) return null
+
+        JSONObject(String(plain, 0, end - 1, StandardCharsets.UTF_8))
+    }.getOrNull()
+
+    private fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray =
+        Mac.getInstance("HmacSHA256").run {
+            init(SecretKeySpec(key, "HmacSHA256"))
+            doFinal(data)
+        }
+
+    private fun uncompressedPoint(key: ECPublicKey): ByteArray {
+        val x = fixedWidth32(key.w.affineX)
+        val y = fixedWidth32(key.w.affineY)
+        return byteArrayOf(0x04) + x + y
+    }
+
+    private fun fixedWidth32(value: BigInteger): ByteArray {
+        val raw = value.toByteArray()
+        return when {
+            raw.size == 32 -> raw
+            raw.size > 32 -> raw.copyOfRange(raw.size - 32, raw.size)
+            else -> ByteArray(32 - raw.size) + raw
+        }
+    }
+
+    private fun decodeUncompressedPoint(bytes: ByteArray): ECPublicKey {
+        require(bytes.size == 65 && bytes[0].toInt() == 0x04)
+        val x = BigInteger(1, bytes.copyOfRange(1, 33))
+        val y = BigInteger(1, bytes.copyOfRange(33, 65))
+        val params = AlgorithmParameters.getInstance("EC").apply {
+            init(ECGenParameterSpec("secp256r1"))
+        }.getParameterSpec(ECParameterSpec::class.java)
+        return KeyFactory.getInstance("EC").generatePublic(ECPublicKeySpec(ECPoint(x, y), params)) as ECPublicKey
+    }
+
+    private fun encodeBase64Url(bytes: ByteArray): String =
+        Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+}
+```
+
+In `FirebaseMessagingService.onMessageReceived`, decrypt `sous_push.sealed` when present and fall back to `sous_push.neutral` if decryption fails:
+
+```kotlin
+val sous = message.data["sous_push"]?.let(::JSONObject)
+val sealed = sous?.optString("sealed").orEmpty()
+if (sealed.isNotEmpty()) {
+    val plain = PushEncryption.unseal(sealed, privateKey, publicKey, authSecret)
+    val title = plain?.optString("title").orEmpty()
+    val body = plain?.optString("text")?.takeIf { it.isNotEmpty() }
+        ?: sous?.optString("neutral", "New message").orEmpty()
+    val tag = sous?.optString("replace_id", sous.optString("id")).orEmpty()
+    showLocalNotification(tag = tag, title = title, body = body)
+    return
+}
+```

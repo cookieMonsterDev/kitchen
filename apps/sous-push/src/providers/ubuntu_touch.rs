@@ -19,8 +19,8 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, GroupedText, Needed, Outcome, Personal, Prepared, Provider, Scope,
-    TargetKey, Variant, address_of, authority, check_limit, documented,
+    About, Access, Backoff, GroupedText, Needed, NeutralText, Outcome, Personal, Prepared,
+    Provider, Scope, TargetKey, Variant, address_of, authority, check_limit, documented,
     json::{push_bool, push_field, push_fields, push_name, push_number, push_string},
     push_sous_push, status_words, text_with_subtitle_of, words_of,
 };
@@ -53,6 +53,7 @@ pub struct UbuntuTouch {
     default_action: Option<Box<str>>,
     clear_pending: bool,
     grouped_text: GroupedText,
+    neutral_text: NeutralText,
     needed: Needed,
     target: Target,
 }
@@ -65,6 +66,7 @@ impl UbuntuTouch {
             default_action,
             clear_pending: config.clear_pending,
             grouped_text: GroupedText::from_app(app),
+            neutral_text: NeutralText::from_app(app),
             needed: Needed::of(app),
             target: Target {
                 key: TargetKey {
@@ -100,13 +102,25 @@ impl Provider for UbuntuTouch {
         if extras.is_some_and(|extras| extras.activity.is_some()) {
             return Err(Reason::NotSupported.into());
         }
+        let is_silent = extras.is_some_and(|extras| extras.is_silent);
         let language = variant.language.as_deref();
         let grouped_body = variant
             .grouped
             .map(|count| self.grouped_text.render(language, count));
-        let (body, insert_at, data_len) =
-            self.build_body(content, about, language, grouped_body.as_deref(), extras);
-        let size = data_len + self.needed.token_len;
+        let (body, insert_at, data_len, sealed_plain, sealed_len) = if variant.is_sealed
+            && !is_silent
+        {
+            let (plain, field_len) =
+                crate::sealing::prepare_sealed(content, language, grouped_body.as_deref(), false)?;
+            let neutral = self.neutral_text.text(language);
+            let (body, insert_at, data_len) = self.build_sealed_body(about, neutral);
+            (body, insert_at, data_len, plain, field_len)
+        } else {
+            let (body, insert_at, data_len) =
+                self.build_body(content, about, language, grouped_body.as_deref(), extras);
+            (body, insert_at, data_len, None, 0)
+        };
+        let size = data_len + self.needed.token_len + sealed_len;
         check_limit(size, DATA_LIMIT)?;
         let headers = [(CONTENT_TYPE, HeaderValue::from_static("application/json"))]
             .into_iter()
@@ -119,6 +133,7 @@ impl Provider for UbuntuTouch {
             headers,
             size,
             limit: DATA_LIMIT,
+            sealed_plain,
         })
     }
 
@@ -137,6 +152,11 @@ impl Provider for UbuntuTouch {
     ) -> Result<PushRequest, Refusal> {
         let Address::UbuntuTouch { token } = address_of(device)? else {
             return Err(Reason::ProviderNotConfigured.into());
+        };
+        let sealed = crate::sealing::seal_for_device(prepared, personal, device)?;
+        let personal = Personal {
+            sealed: sealed.as_deref(),
+            ..*personal
         };
         let personalized = personal.write(&prepared.body, prepared.insert_at, false);
         let body = with_expire_and_token(&personalized, prepared.expires_at, now, Some(token));
@@ -208,6 +228,56 @@ impl Provider for UbuntuTouch {
 }
 
 impl UbuntuTouch {
+    /// Builds the sealed outer JSON with neutral fallback card summary and `data.message.sous_push`
+    /// ready for `sealed`, `token` and `clear`. No plaintext appears outside `sous_push.sealed`.
+    fn build_sealed_body(&self, about: &About<'_>, neutral_text: &str) -> (Vec<u8>, usize, usize) {
+        let replace_tag = about.replace_id.text();
+        let mut body = Vec::with_capacity(neutral_text.len() + 320);
+        body.push(b'{');
+        push_field(&mut body, "appid", &self.app_id);
+        push_field(&mut body, "replace_tag", &replace_tag);
+        if self.clear_pending {
+            push_bool(&mut body, "clear_pending", true);
+        }
+        push_name(&mut body, "data");
+        let data_start = body.len();
+        body.push(b'{');
+        push_name(&mut body, "message");
+        body.push(b'{');
+        push_name(&mut body, "sous_push");
+        let insert_at = push_sous_push(&mut body, about.id, None, None, false, false, false);
+        body.push(b'}');
+
+        push_name(&mut body, "notification");
+        body.push(b'{');
+        push_field(&mut body, "tag", &replace_tag);
+        push_name(&mut body, "card");
+        body.push(b'{');
+        push_field(&mut body, "summary", neutral_text);
+        if let Some(action) = self.default_action.as_deref() {
+            push_name(&mut body, "actions");
+            body.push(b'[');
+            push_string(&mut body, action);
+            body.push(b']');
+        }
+        let seconds = (about.id.created_at() / 1000).max(0);
+        push_name(&mut body, "timestamp");
+        body.extend_from_slice(seconds.to_string().as_bytes());
+        push_bool(&mut body, "persist", true);
+        push_bool(&mut body, "popup", true);
+        body.push(b'}');
+        if about.urgency != Urgency::Low {
+            push_bool(&mut body, "sound", true);
+            push_bool(&mut body, "vibrate", true);
+        }
+        body.push(b'}');
+
+        body.push(b'}');
+        let data_len = body.len() - data_start;
+        body.push(b'}');
+        (body, insert_at, data_len)
+    }
+
     /// Builds the shared outer JSON (without `expire_on` and `token`), returning `(body, insert_at,
     /// data_len)` where `insert_at` sits before the closing `}` of `data.message.sous_push`.
     fn build_body(
@@ -583,6 +653,7 @@ mod tests {
             track: Some(&track),
             clears: &clear,
             activity_token: None,
+            sealed: None,
         };
         let request = provider
             .request(&prepared, &personal, &device(), &access(), CREATED_AT)

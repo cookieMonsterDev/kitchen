@@ -165,6 +165,7 @@ mod tests {
                 headers: HeaderMap::new(),
                 size: body.len(),
                 limit: body.len() + room,
+                sealed_plain: None,
             };
             let fitting = that_fit(&clears, &prepared);
             let written = |clears| {

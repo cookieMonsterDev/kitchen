@@ -97,7 +97,7 @@ curl https://push.example.com/v1/apps/shop/messages \
 | `send_at_local` | Optional. Wall-clock local date and time without offset (`YYYY-MM-DDTHH:MM` or `YYYY-MM-DDTHH:MM:SS`), at most 365 days ahead. Uses the user's time zone (falling back to `apps.<app>.time_zone`, then UTC) with `Disambiguation::Compatible`. See [Scheduling](../../guides/scheduling/) |
 | `only_when_needed` | Optional. `true` waits a moment, and sends only if the user is not online then. Needs [`[<app>.only_when_needed]`](../configuration/#only-when-needed-apponly_when_needed) (`409 feature_off`), and a message that lives longer than the wait. Not in campaigns (`422`). See [Only when needed](../../guides/only-when-needed/) |
 | `fallback_after` | Optional. 60 to 86400 seconds in which the user can open the message before the event `message.fallback` is sent. Needs [`[<app>.fallback]`](../configuration/#fallback-appfallback) (`409 feature_off`). Not in campaigns (`422`). See [Fallback](../../guides/fallback/) |
-| `sealed` | Optional. Map of device IDs to backend-encrypted payloads (`encryption` feature) |
+| `sealed` | Optional. Map of up to 1,000 device IDs to opaque backend-encrypted strings (1 to 8,192 bytes each) when [`[<app>.encryption]`](../configuration/#encryption-appencryption) is enabled (`409 feature_off` when off). Passed through untouched in `sous_push.sealed`; cannot be combined with plaintext fields, `group`, or campaigns (`422`). See [Payload encryption](../../guides/encryption/) |
 | `data` | Optional. An object with at most 100 texts for your app. The names `aps`, `from`, `message_type`, `gcm` and `sous_push`, and those that begin with `google` or `gcm.`, are reserved |
 | `link` | Optional. A complete URL of at most 2,000 bytes that opens after a click. Required when the app has Web Push without a [`default_link`](../configuration/#web-push) |
 | `category` | Optional. The kind of the message, such as `orders`, 1 to 64 bytes. It must be in the [configuration](../configuration/#categories) if the app lists categories |
@@ -123,7 +123,7 @@ The size is checked before the answer, for each provider of the app, also when t
 | Firebase | 4,096 bytes for the texts and `data`, names and values together. The payload that Firebase passes to an Apple device must also fit into 4,096 bytes |
 | Web Push | 3,993 bytes, because the encryption needs the rest of 4,096 |
 
-sous-push adds some fields of its own, such as the ID of the message, so there is a little less room for your texts. A [preview](#preview-a-message) shows the exact size.
+sous-push adds some fields of its own, such as the ID of the message, so there is a little less room for your texts. When [`[<app>.encryption]`](../configuration/#encryption-appencryption) is enabled, size checks also include the 103-byte RFC 8291 overhead, base64url expansion, and neutral outer wrapper. A [preview](#preview-a-message) shows the exact size.
 
 ### Recipients
 
@@ -422,7 +422,7 @@ curl --request PUT https://push.example.com/v1/apps/shop/users/ann/devices/ann-p
 | `time_zone` | Optional. An IANA name such as `Europe/Zurich` |
 | `app_version` | Optional. 1 to 64 bytes |
 | `attributes` | Optional. An object with at most 50 texts, numbers and booleans of your own. A name has 1 to 64 characters, a text at most 256 |
-| `encryption` | Optional. Device P-256 public key (`p256dh`, `auth`) for sealed payloads |
+| `encryption` | Optional. Device P-256 uncompressed public key (`p256dh`) and 16-byte random secret (`auth`), both unpadded base64url, for [server-encrypted payloads](../../guides/encryption/). Requires [`[<app>.encryption]`](../configuration/#encryption-appencryption) (`409 feature_off` when off) |
 | `replaces` | Optional. The old address of this installation, if the app knows that it changed. The device that has it is removed |
 
 A registration replaces everything that was known of the device. A field that you leave out is empty after that, so send all of them each time. `language`, `time_zone`, `app_version` and `attributes` are stored and [shown](#read-a-user-and-their-devices), and do not change what is sent.

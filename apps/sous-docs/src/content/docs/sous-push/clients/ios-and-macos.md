@@ -463,3 +463,170 @@ final class NotificationService: UNNotificationServiceExtension {
 ```
 
 The identifiers work because sous-push sends each message with an `apns-collapse-id`, which iOS uses as the [identifier of the notification](https://developer.apple.com/documentation/usernotifications/unnotificationrequest/identifier).
+
+## Encryption
+
+When `[<app>.encryption]` is enabled, sous-push encrypts each notification per device with RFC 8291 (`aes128gcm`), sets `aps.mutable-content = 1`, puts the app's neutral fallback text in `aps.alert.body`, and carries the base64url ciphertext in `userInfo["sous_push"]["sealed"]`. See [Payload encryption](../../guides/encryption/).
+
+Generate a P-256 key pair and a 16-byte random auth secret once on the device, store both in a shared App Group Keychain item so the Notification Service Extension can read them, and include the public key (`p256dh`) and `auth` secret in the `encryption` object when registering the device:
+
+```swift
+// PushEncryption.swift (shared between the app target and the Notification Service Extension)
+import CryptoKit
+import Foundation
+import Security
+
+enum PushEncryption {
+    struct DecryptedPayload: Decodable, Sendable {
+        let title: String?
+        let subtitle: String?
+        let text: String?
+        let sound: String?
+        let badge: Int?
+    }
+
+    static func generateCredentials() -> (privateKey: P256.KeyAgreement.PrivateKey, auth: Data) {
+        let privateKey = P256.KeyAgreement.PrivateKey()
+        var authBytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, authBytes.count, &authBytes)
+        return (privateKey, Data(authBytes))
+    }
+
+    /// Fields for the `"encryption"` object of `PUT /v1/client/devices/{device}`.
+    static func registrationFields(
+        privateKey: P256.KeyAgreement.PrivateKey,
+        auth: Data
+    ) -> [String: String] {
+        [
+            "p256dh": base64URL(privateKey.publicKey.x963Representation),
+            "auth": base64URL(auth),
+        ]
+    }
+
+    /// Decrypts a base64url RFC 8291 (`aes128gcm`, single record) `sous_push.sealed` envelope.
+    static func unseal(
+        _ encoded: String,
+        privateKey: P256.KeyAgreement.PrivateKey,
+        auth: Data
+    ) throws -> DecryptedPayload? {
+        guard let raw = decodeBase64URL(encoded), raw.count > 86 + 16 else { return nil }
+        let salt = raw[0..<16]
+        let keyLen = raw[20]
+        guard keyLen == 65 else { return nil }
+        let serverPubBytes = raw[21..<86]
+        let body = raw[86...]
+        let ciphertext = body.dropLast(16)
+        let tag = body.suffix(16)
+
+        let serverPublicKey = try P256.KeyAgreement.PublicKey(x963Representation: serverPubBytes)
+        let sharedSecret = try privateKey.sharedSecretFromKeyAgreement(with: serverPublicKey)
+        let sharedData = sharedSecret.withUnsafeBytes { Data($0) }
+
+        let prkKey = HMAC<SHA256>.authenticationCode(
+            for: sharedData,
+            using: SymmetricKey(data: auth)
+        )
+        var keyInfo = Data("WebPush: info\0".utf8)
+        keyInfo.append(privateKey.publicKey.x963Representation)
+        keyInfo.append(serverPubBytes)
+        keyInfo.append(0x01)
+        let ikm = HMAC<SHA256>.authenticationCode(
+            for: keyInfo,
+            using: SymmetricKey(data: Data(prkKey))
+        )
+
+        let prk = HMAC<SHA256>.authenticationCode(
+            for: Data(ikm),
+            using: SymmetricKey(data: Data(salt))
+        )
+        let prkSymmetric = SymmetricKey(data: Data(prk))
+        let cek = Data(
+            HMAC<SHA256>.authenticationCode(
+                for: Data("Content-Encoding: aes128gcm\0\u{01}".utf8),
+                using: prkSymmetric
+            )
+        ).prefix(16)
+        let nonceBytes = Data(
+            HMAC<SHA256>.authenticationCode(
+                for: Data("Content-Encoding: nonce\0\u{01}".utf8),
+                using: prkSymmetric
+            )
+        ).prefix(12)
+
+        let box = try AES.GCM.SealedBox(
+            nonce: AES.GCM.Nonce(data: nonceBytes),
+            ciphertext: ciphertext,
+            tag: tag
+        )
+        var plain = try AES.GCM.open(box, using: SymmetricKey(data: cek))
+        while plain.last == 0x00 {
+            plain.removeLast()
+        }
+        guard plain.last == 0x02 else { return nil }
+        plain.removeLast()
+        return try JSONDecoder().decode(DecryptedPayload.self, from: plain)
+    }
+
+    private static func base64URL(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func decodeBase64URL(_ text: String) -> Data? {
+        var standard = text
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = standard.count % 4
+        if remainder > 0 {
+            standard.append(String(repeating: "=", count: 4 - remainder))
+        }
+        return Data(base64Encoded: standard)
+    }
+}
+```
+
+In your **Notification Service Extension**, decrypt `sous_push.sealed` synchronously before delivering the content. If decryption fails or the key is unavailable, pass `request.content` through unchanged so iOS displays the neutral fallback text:
+
+```swift
+// EncryptedNotificationService.swift, in the Notification Service Extension target
+import CryptoKit
+import Foundation
+import UserNotifications
+
+final class EncryptedNotificationService: UNNotificationServiceExtension {
+    override func didReceive(
+        _ request: UNNotificationRequest,
+        withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void
+    ) {
+        guard
+            let mutable = request.content.mutableCopy() as? UNMutableNotificationContent,
+            let sousPush = request.content.userInfo["sous_push"] as? [String: Any],
+            let sealed = sousPush["sealed"] as? String,
+            let (privateKey, auth) = loadCredentialsFromSharedKeychain(),
+            let payload = try? PushEncryption.unseal(sealed, privateKey: privateKey, auth: auth)
+        else {
+            // Fall back to the neutral text in aps.alert.body.
+            contentHandler(request.content)
+            return
+        }
+
+        if let title = payload.title { mutable.title = title }
+        if let subtitle = payload.subtitle { mutable.subtitle = subtitle }
+        if let text = payload.text { mutable.body = text }
+        if let badge = payload.badge { mutable.badge = NSNumber(value: badge) }
+        if let sound = payload.sound {
+            mutable.sound = sound == "default"
+                ? .default
+                : UNNotificationSound(named: UNNotificationSoundName(sound))
+        }
+        contentHandler(mutable)
+    }
+
+    private func loadCredentialsFromSharedKeychain() -> (P256.KeyAgreement.PrivateKey, Data)? {
+        // Read the private key rawRepresentation and 16-byte auth secret from your App Group Keychain.
+        nil
+    }
+}
+```

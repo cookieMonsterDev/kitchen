@@ -19,8 +19,8 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, GroupedText, Needed, Outcome, Personal, Prepared, Provider, Scope,
-    TargetKey, Variant, address_of, apns, authority, check_limit, documented,
+    About, Access, Backoff, GroupedText, Needed, NeutralText, Outcome, Personal, Prepared,
+    Provider, Scope, TargetKey, Variant, address_of, apns, authority, check_limit, documented,
     json::{push_comma, push_field, push_fields, push_name, push_number, push_string},
     push_sous_push, seconds_left, text_with_subtitle_of, words_of,
 };
@@ -75,6 +75,7 @@ pub struct Fcm {
     path: PathAndQuery,
     messages_per_minute: NonZeroU32,
     grouped_text: GroupedText,
+    neutral_text: NeutralText,
     needed: Needed,
     target: Target,
 }
@@ -86,6 +87,7 @@ impl Fcm {
             path: path.parse().expect("a project ID fits in a path"),
             messages_per_minute: config.messages_per_minute,
             grouped_text: GroupedText::from_app(app),
+            neutral_text: NeutralText::from_app(app),
             needed: Needed::of(app),
             target: Target {
                 key: target_key(app),
@@ -133,22 +135,36 @@ impl Provider for Fcm {
                 headers: [(CONTENT_TYPE, json)].into_iter().collect(),
                 size,
                 limit: LIMIT,
+                sealed_plain: None,
             });
         }
 
+        let is_silent = content.is_silent();
         let language = variant.language.as_deref();
         let grouped_body = variant
             .grouped
             .map(|count| self.grouped_text.render(language, count));
-        let (body, size, insert_at) = match variant.platform {
-            Platform::Ios | Platform::Macos => for_apple(
-                content,
-                about,
-                language,
-                grouped_body.as_deref(),
-                self.needed.runs_code,
-            ),
-            _ => for_android(content, about, language, grouped_body.as_deref()),
+        let (body, size, insert_at, sealed_plain) = if variant.is_sealed && !is_silent {
+            let (plain, field_len) =
+                crate::sealing::prepare_sealed(content, language, grouped_body.as_deref(), false)?;
+            let neutral = self.neutral_text.text(language);
+            let (body, base_size, insert_at) = match variant.platform {
+                Platform::Ios | Platform::Macos => for_apple_sealed(about, neutral),
+                _ => for_android_sealed(about, neutral),
+            };
+            (body, base_size + field_len, insert_at, plain)
+        } else {
+            let (body, size, insert_at) = match variant.platform {
+                Platform::Ios | Platform::Macos => for_apple(
+                    content,
+                    about,
+                    language,
+                    grouped_body.as_deref(),
+                    self.needed.runs_code,
+                ),
+                _ => for_android(content, about, language, grouped_body.as_deref()),
+            };
+            (body, size, insert_at, None)
         };
         let size = size + self.needed.token_len;
         check_limit(size, LIMIT)?;
@@ -161,6 +177,7 @@ impl Provider for Fcm {
             headers: [(CONTENT_TYPE, json)].into_iter().collect(),
             size,
             limit: LIMIT,
+            sealed_plain,
         })
     }
 
@@ -182,14 +199,21 @@ impl Provider for Fcm {
         let Address::Fcm { id, kind } = address_of(device)? else {
             return Err(Reason::ProviderNotConfigured.into());
         };
-        let mut body = Vec::with_capacity(prepared.body.len() + id.len() + 40);
+        let sealed = crate::sealing::seal_for_device(prepared, personal, device)?;
+        let personal = Personal {
+            sealed: sealed.as_deref(),
+            ..*personal
+        };
+        let mut body = Vec::with_capacity(
+            prepared.body.len() + id.len() + sealed.as_deref().map_or(0, str::len) + 56,
+        );
         body.extend_from_slice(START.as_bytes());
         let name = match kind {
             FcmId::Token => "token",
             FcmId::Fid => "fid",
         };
         push_field(&mut body, name, id);
-        push_shared(&mut body, prepared, personal, now);
+        push_shared(&mut body, prepared, &personal, now);
         let mut headers = prepared.headers.clone();
         headers.insert(AUTHORIZATION, access.authorization.clone());
         Ok(PushRequest {
@@ -286,6 +310,66 @@ fn push_shared(body: &mut Vec<u8>, prepared: &Prepared, personal: &Personal<'_>,
     };
     push_comma(body);
     body.extend_from_slice(shared);
+}
+
+/// Data-only FCM Android body for a sealed notification so `FirebaseMessagingService` always runs
+/// in the background, decrypts `sous_push.sealed`, and falls back to `sous_push.neutral` on failure.
+fn for_android_sealed(about: &About<'_>, neutral_text: &str) -> (Vec<u8>, usize, usize) {
+    let mut size = 0;
+    let mut push = |body: &mut Vec<u8>, name: &str, text: &str| {
+        push_field(body, name, text);
+        size += name.len() + text.len();
+    };
+    let mut body = Vec::with_capacity(neutral_text.len() + 240);
+    body.extend_from_slice(ANDROID_START.as_bytes());
+    let priority = match about.urgency {
+        Urgency::Low => "NORMAL",
+        Urgency::Normal | Urgency::Urgent => "HIGH",
+    };
+    push_field(&mut body, "priority", priority);
+    body.push(b'}');
+
+    push_name(&mut body, "data");
+    body.push(b'{');
+    let mut reference = Vec::with_capacity(neutral_text.len() + 140);
+    reference.push(b'{');
+    push_field(&mut reference, "id", &about.id.to_string());
+    push_field(&mut reference, "replace_id", &about.replace_id.text());
+    if let Some(category) = about.category {
+        push_field(&mut reference, "category", category);
+    }
+    push_field(&mut reference, "neutral", neutral_text);
+    reference.push(b'}');
+    let reference = str::from_utf8(&reference).expect("JSON is text");
+    push(&mut body, "sous_push", reference);
+    // Right before `}"` at the end of the escaped JSON string value of `sous_push`.
+    let insert_at = body.len() - 2;
+    body.extend_from_slice(b"}}}");
+    (body, size, insert_at)
+}
+
+/// Sealed Apple body routed through FCM (`mutable-content: 1`, neutral alert text, `sous_push`).
+fn for_apple_sealed(about: &About<'_>, neutral_text: &str) -> (Vec<u8>, usize, usize) {
+    let (payload, payload_insert_at) = apns::sealed_payload_with_insert(about, neutral_text);
+    let mut body = Vec::with_capacity(payload.len() + 200);
+    body.extend_from_slice(START.as_bytes());
+    push_name(&mut body, "apns");
+    body.push(b'{');
+    push_name(&mut body, "headers");
+    body.push(b'{');
+    push_field(&mut body, "apns-priority", apns::priority(about.urgency));
+    push_field(
+        &mut body,
+        "apns-expiration",
+        &apns::expiration(about).to_string(),
+    );
+    push_field(&mut body, "apns-collapse-id", &about.replace_id.text());
+    body.push(b'}');
+    push_name(&mut body, "payload");
+    let insert_at = body.len() + payload_insert_at;
+    body.extend_from_slice(&payload);
+    body.extend_from_slice(b"}}}");
+    (body, payload.len(), insert_at)
 }
 
 /// The shared part of a body, its size as FCM counts it, and the insert offset for personal fields.
@@ -1216,5 +1300,108 @@ mod tests {
             body["message"]["apns"]["payload"]["aps"]["alert"],
             json!({ "body": "4 new messages" })
         );
+    }
+
+    #[test]
+    fn seals_android_and_apple_payloads_with_rfc8291_and_no_plaintext_on_wire() {
+        use crate::{
+            config::EncryptionConfig,
+            crypto::{encryption::testing::device_key, envelope::testing::unseal},
+            message::{Keys, decode_key},
+        };
+
+        let mut app = App::for_tests(testing::APP);
+        app.encryption = Some(EncryptionConfig {
+            neutral_text: std::collections::BTreeMap::from([(
+                "en".into(),
+                "You have a new message".into(),
+            )]),
+            required: true,
+        });
+        let fcm = Fcm::new(&app, app.fcm.as_ref().unwrap());
+        let secret_text = "Confidential invoice 8822";
+        let msg = content(json!({
+            "title": "Invoice ready",
+            "text": secret_text,
+            "data": { "invoice": "inv-8822" },
+        }));
+        let auth = decode_key(Some(testing::WEB_PUSH_KEYS.1)).unwrap();
+        let keys = Keys {
+            p256dh: decode_key(Some(testing::WEB_PUSH_KEYS.0)).unwrap(),
+            auth,
+        };
+
+        // Android: data-only message carrying sous_push.sealed + neutral.
+        let mut android_dev = testing::device("ann", "pixel", testing::fcm("tok-1"));
+        android_dev.encryption = Some(Box::new(keys.clone()));
+        let prepared = fcm
+            .prepare(
+                &msg,
+                &about(),
+                Variant {
+                    platform: Platform::Android,
+                    language: None,
+                    grouped: None,
+                    is_sealed: true,
+                },
+            )
+            .unwrap();
+        let req = fcm
+            .request(
+                &prepared,
+                &Personal::default(),
+                &android_dev,
+                &access(),
+                CREATED_AT,
+            )
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&req.body).contains(secret_text));
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert!(body["message"].get("notification").is_none());
+        let sous: Value =
+            serde_json::from_str(body["message"]["data"]["sous_push"].as_str().unwrap()).unwrap();
+        assert_eq!(sous["neutral"], "You have a new message");
+        let decrypted = unseal(sous["sealed"].as_str().unwrap(), &device_key(), &auth).unwrap();
+        let plain: Value = serde_json::from_slice(&decrypted).unwrap();
+        assert_eq!(plain["text"], secret_text);
+
+        // Apple through FCM: aps.mutable-content = 1 + neutral alert + sous_push.sealed.
+        let mut apple_dev = testing::device("ann", "iphone", testing::fcm("tok-2"));
+        apple_dev.platform = Platform::Ios;
+        apple_dev.encryption = Some(Box::new(keys));
+        let prepared = fcm
+            .prepare(
+                &msg,
+                &about(),
+                Variant {
+                    platform: Platform::Ios,
+                    language: None,
+                    grouped: None,
+                    is_sealed: true,
+                },
+            )
+            .unwrap();
+        let req = fcm
+            .request(
+                &prepared,
+                &Personal::default(),
+                &apple_dev,
+                &access(),
+                CREATED_AT,
+            )
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&req.body).contains(secret_text));
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        let payload = &body["message"]["apns"]["payload"];
+        assert_eq!(payload["aps"]["alert"]["body"], "You have a new message");
+        assert_eq!(payload["aps"]["mutable-content"], 1);
+        let decrypted = unseal(
+            payload["sous_push"]["sealed"].as_str().unwrap(),
+            &device_key(),
+            &auth,
+        )
+        .unwrap();
+        let plain: Value = serde_json::from_slice(&decrypted).unwrap();
+        assert_eq!(plain["data"]["invoice"], "inv-8822");
     }
 }

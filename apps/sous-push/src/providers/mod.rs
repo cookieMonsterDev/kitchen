@@ -153,11 +153,14 @@ pub struct Personal<'a> {
     /// Live Activity start or update token for this device (APNs `/3/device/<token>` and FCM
     /// `apns.live_activity_token`).
     pub activity_token: Option<&'a str>,
+    /// RFC 8291 base64url ciphertext (server-sealed) or opaque backend-sealed value placed inside
+    /// `sous_push.sealed`.
+    pub sealed: Option<&'a str>,
 }
 
 impl Personal<'_> {
     pub fn is_empty(&self) -> bool {
-        self.track.is_none() && self.clears.is_empty()
+        self.track.is_none() && self.clears.is_empty() && self.sealed.is_none()
     }
 
     /// Inserts personal fields into `body` at `insert_at` (before the closing `}` of `sous_push`).
@@ -168,14 +171,25 @@ impl Personal<'_> {
         }
         use base64::Engine as _;
         let track_cap = self.track.map_or(0, |track| 16 + track.len());
+        let sealed_cap = self.sealed.map_or(0, |sealed| 18 + sealed.len());
         let clears_cap = if self.clears.is_empty() {
             0
         } else {
             16 + self.clears.len() * 28
         };
-        let mut out = Vec::with_capacity(body.len() + track_cap + clears_cap);
+        let mut out = Vec::with_capacity(body.len() + track_cap + sealed_cap + clears_cap);
         out.extend_from_slice(&body[..insert_at]);
         let quote: &[u8] = if is_escaped { br#"\""# } else { b"\"" };
+        if let Some(sealed) = self.sealed {
+            out.push(b',');
+            out.extend_from_slice(quote);
+            out.extend_from_slice(b"sealed");
+            out.extend_from_slice(quote);
+            out.push(b':');
+            out.extend_from_slice(quote);
+            push_personal_text(&mut out, sealed, is_escaped);
+            out.extend_from_slice(quote);
+        }
         if let Some(track) = self.track {
             out.push(b',');
             out.extend_from_slice(quote);
@@ -247,6 +261,15 @@ pub struct Prepared {
     /// In bytes, as the provider counts them.
     pub size: usize,
     pub limit: usize,
+    /// Plaintext JSON payload prepared once per variant for server-side RFC 8291 sealing in
+    /// [`Provider::request`]. `None` for unencrypted or backend-sealed messages.
+    pub sealed_plain: Option<Bytes>,
+}
+
+impl Prepared {
+    pub fn is_sealed(&self) -> bool {
+        self.sealed_plain.is_some()
+    }
 }
 
 /// One provider with one set of credentials and one host. Connections, limits and pauses belong to it.
@@ -449,6 +472,9 @@ pub struct TooLarge {
 /// The providers of all apps, and their access tokens.
 pub struct Providers {
     apps: HashMap<AppName, Vec<Arc<dyn Provider>>>,
+    /// Apps with `[<app>.encryption]` enabled, mapped to the language key of their longest
+    /// `neutral_text` (for worst-case sealed payload size checks).
+    encrypted_apps: HashMap<AppName, Option<Box<str>>>,
     access: AccessTokens,
     http: reqwest::Client,
     connector: Connector,
@@ -457,8 +483,21 @@ pub struct Providers {
 impl Providers {
     pub fn new(apps: &Apps, http: reqwest::Client, connector: Connector, metrics: Metrics) -> Self {
         let providers = apps.iter().map(|(name, app)| (name.clone(), all_of(app)));
+        let encrypted_apps = apps
+            .iter()
+            .filter_map(|(name, app)| {
+                let encryption = app.encryption.as_ref()?;
+                let longest = encryption
+                    .neutral_text
+                    .iter()
+                    .max_by_key(|(_, text)| text.len())
+                    .map(|(lang, _)| lang.clone());
+                Some((name.clone(), longest))
+            })
+            .collect();
         Self {
             apps: providers.collect(),
+            encrypted_apps,
             access: AccessTokens::new(apps, http.clone(), metrics),
             http,
             connector,
@@ -497,18 +536,34 @@ impl Providers {
         self.apps.get(app).map_or(&[], Vec::as_slice)
     }
 
-    /// Whether every provider of the app takes this message. Small messages are not prepared for that.
+    /// Whether every provider of the app takes this message. Small unencrypted messages are not
+    /// prepared for that; encrypted and backend-sealed messages are always checked with their full
+    /// RFC 8291 + base64url + outer wrapper overhead.
     pub fn check_size(&self, message: &Message) -> Result<(), TooLarge> {
-        let has_small_limit = self
-            .enabled(&message.app)
-            .iter()
-            .any(|provider| provider.kind() == ProviderKind::UbuntuTouch);
-        let skip_under = if has_small_limit { 1200 } else { ALWAYS_FITS };
-        if largest_size(message) <= skip_under {
-            return Ok(());
+        let encrypted_lang = self.encrypted_apps.get(&message.app);
+        let is_encrypted = encrypted_lang.is_some();
+        let is_backend_sealed = message.content.is_backend_sealed();
+        let activity = message
+            .content
+            .extras
+            .as_deref()
+            .and_then(|extras| extras.activity.as_ref());
+        let is_encryptable =
+            !message.content.is_silent() && activity.is_none() && !message.is_confirmation();
+        let check_sealed = is_backend_sealed || (is_encrypted && is_encryptable);
+
+        if !check_sealed {
+            let has_small_limit = self
+                .enabled(&message.app)
+                .iter()
+                .any(|provider| provider.kind() == ProviderKind::UbuntuTouch);
+            let skip_under = if has_small_limit { 1200 } else { ALWAYS_FITS };
+            if largest_size(message) <= skip_under {
+                return Ok(());
+            }
         }
         let about = About::from(message);
-        let languages: Vec<Option<Box<str>>> = match message.content.extras.as_deref() {
+        let mut languages: Vec<Option<Box<str>>> = match message.content.extras.as_deref() {
             Some(extras) if !extras.translations.is_empty() => extras
                 .translations
                 .keys()
@@ -516,11 +571,16 @@ impl Providers {
                 .collect(),
             _ => vec![None],
         };
-        let activity = message
-            .content
-            .extras
-            .as_deref()
-            .and_then(|extras| extras.activity.as_ref());
+        if check_sealed && let Some(Some(longest_neutral)) = encrypted_lang {
+            if languages.len() == 1 && languages[0].is_none() {
+                languages[0] = Some(longest_neutral.clone());
+            } else if !languages
+                .iter()
+                .any(|lang| lang.as_deref() == Some(&**longest_neutral))
+            {
+                languages.push(Some(longest_neutral.clone()));
+            }
+        }
         let is_broadcast =
             activity.is_some_and(|a| a.event != ActivityEvent::Start && a.channel.is_some());
         for provider in self.enabled(&message.app) {
@@ -531,6 +591,13 @@ impl Providers {
                     _ => continue,
                 }
             }
+            let is_sealed = if is_backend_sealed {
+                true
+            } else if is_encrypted && is_encryptable {
+                !matches!(provider.kind(), ProviderKind::WebPush | ProviderKind::Wns)
+            } else {
+                false
+            };
             for &platform in provider.kind().platforms() {
                 if activity.is_some() && !matches!(platform, Platform::Ios | Platform::Macos) {
                     continue;
@@ -540,7 +607,7 @@ impl Providers {
                         platform,
                         language: language.clone(),
                         grouped: None,
-                        is_sealed: false,
+                        is_sealed,
                     };
                     let prepared = provider.prepare(&message.content, &about, variant);
                     let size = prepared.err().and_then(|refusal| refusal.size);
@@ -664,7 +731,13 @@ fn largest_size(message: &Message) -> usize {
                 + activity.state.get().len()
                 + 160
         });
-        longest_translation + rich + actions + clear + activity
+        let sealed = extras
+            .sealed
+            .values()
+            .map(|blob| escaped_len(blob))
+            .max()
+            .unwrap_or(0);
+        longest_translation + rich + actions + clear + activity + sealed
     });
     let data = content.data.as_ref().map_or(0, |data| data.get().len());
     data + base + extras
@@ -717,6 +790,36 @@ impl Needed {
             // Only such code can take a notification away that was read elsewhere.
             runs_code: has_tracking || app.is_on(Feature::ClearEverywhere),
         }
+    }
+}
+
+/// Configured `[<app>.encryption].neutral_text` fallback strings plus optional fallback language.
+#[derive(Clone, Default)]
+pub(crate) struct NeutralText {
+    texts: std::collections::BTreeMap<Box<str>, Box<str>>,
+    fallback_language: Option<Box<str>>,
+}
+
+impl NeutralText {
+    pub(crate) fn from_app(app: &App) -> Self {
+        let texts = app
+            .encryption
+            .as_ref()
+            .map(|encryption| encryption.neutral_text.clone())
+            .unwrap_or_default();
+        let fallback_language = app
+            .templates
+            .as_ref()
+            .map(|templates| templates.fallback_language.clone());
+        Self {
+            texts,
+            fallback_language,
+        }
+    }
+
+    pub(crate) fn text(&self, language: Option<&str>) -> &str {
+        crate::sealing::resolve_localized(&self.texts, language, self.fallback_language.as_deref())
+            .unwrap_or("New message")
     }
 }
 
@@ -905,6 +1008,7 @@ pub mod testing {
         pub fn fake(app: &str, providers: Vec<Arc<dyn Provider>>) -> Self {
             Self {
                 apps: [(app.into(), providers)].into(),
+                encrypted_apps: HashMap::new(),
                 access: AccessTokens::always_ready(),
                 http: reqwest::Client::new(),
                 connector: test_connector(),
@@ -1012,6 +1116,7 @@ pub mod testing {
                 headers: HeaderMap::new(),
                 size,
                 limit: self.max_size,
+                sealed_plain: None,
             })
         }
 

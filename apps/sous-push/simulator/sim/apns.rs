@@ -493,6 +493,14 @@ fn check_sous_push(content: &Value, push_type: &str, notes: &mut Vec<String>) {
     let Some(sous) = content.get("sous_push").and_then(Value::as_object) else {
         return;
     };
+    if let Some(sealed) = sous.get("sealed") {
+        if sealed.as_str().is_none_or(str::is_empty) {
+            notes.push("sous_push.sealed must be a non-empty string".to_owned());
+        }
+        if push_type == "alert" && content["aps"]["mutable-content"] != 1 {
+            notes.push("sealed without aps.mutable-content = 1".to_owned());
+        }
+    }
     if let Some(image) = sous.get("image") {
         if !image
             .as_str()

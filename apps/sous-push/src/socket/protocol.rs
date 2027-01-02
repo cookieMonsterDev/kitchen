@@ -15,8 +15,8 @@ use crate::{
     message::{Address, Content, Device},
     model::{MessageId, Millis, ProviderKind},
     providers::{
-        About, Access, Backoff, GroupedText, Needed, Outcome, Personal, Prepared, Provider, Scope,
-        TargetKey, Variant, check_limit,
+        About, Access, Backoff, GroupedText, Needed, NeutralText, Outcome, Personal, Prepared,
+        Provider, Scope, TargetKey, Variant, check_limit,
         json::{push_bool, push_field, push_name, push_number},
         push_sous_push,
     },
@@ -34,6 +34,7 @@ pub const STATUS_OFFLINE: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 /// Direct WebSocket provider for one app.
 pub struct SocketProvider {
     grouped_text: GroupedText,
+    neutral_text: NeutralText,
     needed: Needed,
     target: Target,
 }
@@ -42,6 +43,7 @@ impl SocketProvider {
     pub fn new(app: &App) -> Self {
         Self {
             grouped_text: GroupedText::from_app(app),
+            neutral_text: NeutralText::from_app(app),
             needed: Needed::of(app),
             target: Target {
                 key: TargetKey {
@@ -77,99 +79,120 @@ impl Provider for SocketProvider {
         if extras.is_some_and(|extras| extras.activity.is_some()) {
             return Err(Reason::NotSupported.into());
         }
+        let is_silent = extras.is_some_and(|extras| extras.is_silent);
         let language = variant.language.as_deref();
         let grouped_body = variant
             .grouped
             .map(|count| self.grouped_text.render(language, count));
-        let (title, subtitle, text) = if let Some(grouped) = grouped_body.as_deref() {
-            (content.title.as_deref(), None, Some(grouped))
-        } else if let Some(translated) =
-            language.and_then(|lang| extras.and_then(|extras| extras.translations.get(lang)))
-        {
-            (
-                translated.title.as_deref().or(content.title.as_deref()),
-                translated
-                    .subtitle
-                    .as_deref()
-                    .or(content.subtitle.as_deref()),
-                translated.text.as_deref().or(content.text.as_deref()),
-            )
+        let (buf, insert_at, sealed_plain, sealed_len) = if variant.is_sealed && !is_silent {
+            let (plain, field_len) =
+                crate::sealing::prepare_sealed(content, language, grouped_body.as_deref(), false)?;
+            let neutral = self.neutral_text.text(language);
+            let mut buf = Vec::with_capacity(neutral.len() + 200);
+            buf.push(b'{');
+            push_field(&mut buf, "id", &about.id.to_string());
+            push_field(&mut buf, "replace_id", &about.replace_id.text());
+            push_field(&mut buf, "urgency", about.urgency.name());
+            if let Some(category) = about.category {
+                push_field(&mut buf, "category", category);
+            }
+            push_field(&mut buf, "neutral", neutral);
+            push_name(&mut buf, "sous_push");
+            let insert_at = push_sous_push(&mut buf, about.id, None, None, false, false, false);
+            buf.push(b'}');
+            (buf, insert_at, plain, field_len)
         } else {
-            (
-                content.title.as_deref(),
-                content.subtitle.as_deref(),
-                content.text.as_deref(),
-            )
+            let (title, subtitle, text) = if let Some(grouped) = grouped_body.as_deref() {
+                (content.title.as_deref(), None, Some(grouped))
+            } else if let Some(translated) =
+                language.and_then(|lang| extras.and_then(|extras| extras.translations.get(lang)))
+            {
+                (
+                    translated.title.as_deref().or(content.title.as_deref()),
+                    translated
+                        .subtitle
+                        .as_deref()
+                        .or(content.subtitle.as_deref()),
+                    translated.text.as_deref().or(content.text.as_deref()),
+                )
+            } else {
+                (
+                    content.title.as_deref(),
+                    content.subtitle.as_deref(),
+                    content.text.as_deref(),
+                )
+            };
+
+            let mut buf = Vec::with_capacity(256);
+            buf.push(b'{');
+            push_field(&mut buf, "id", &about.id.to_string());
+            push_field(&mut buf, "replace_id", &about.replace_id.text());
+            push_field(&mut buf, "urgency", about.urgency.name());
+            if let Some(category) = about.category {
+                push_field(&mut buf, "category", category);
+            }
+            if let Some(title) = title {
+                push_field(&mut buf, "title", title);
+            }
+            if let Some(subtitle) = subtitle {
+                push_field(&mut buf, "subtitle", subtitle);
+            }
+            if let Some(text) = text {
+                push_field(&mut buf, "text", text);
+            }
+            if let Some(link) = content.link.as_deref() {
+                push_field(&mut buf, "link", link);
+            }
+            if let Some(extras) = extras {
+                if let Some(image) = extras.image.as_deref() {
+                    push_field(&mut buf, "image", image);
+                }
+                if !extras.actions.is_empty() {
+                    push_name(&mut buf, "actions");
+                    buf.push(b'[');
+                    for (index, action) in extras.actions.iter().enumerate() {
+                        if index > 0 {
+                            buf.push(b',');
+                        }
+                        buf.push(b'{');
+                        push_field(&mut buf, "id", &action.id);
+                        push_field(&mut buf, "title", &action.title);
+                        if let Some(link) = action.link.as_deref() {
+                            push_field(&mut buf, "link", link);
+                        }
+                        buf.push(b'}');
+                    }
+                    buf.push(b']');
+                }
+                if let Some(sound) = extras.sound.as_deref() {
+                    push_field(&mut buf, "sound", sound);
+                }
+                if let Some(badge) = extras.badge {
+                    push_number(&mut buf, "badge", badge);
+                }
+                if extras.is_silent {
+                    push_bool(&mut buf, "silent", true);
+                }
+            }
+            if let Some(data) = content.data.as_deref() {
+                push_name(&mut buf, "data");
+                buf.extend_from_slice(data.get().as_bytes());
+            }
+            push_name(&mut buf, "sous_push");
+            let insert_at = push_sous_push(
+                &mut buf,
+                about.id,
+                content.link.as_deref(),
+                extras,
+                false,
+                false,
+                true,
+            );
+            buf.push(b'}');
+            (buf, insert_at, None, 0)
         };
 
-        let mut buf = Vec::with_capacity(256);
-        buf.push(b'{');
-        push_field(&mut buf, "id", &about.id.to_string());
-        push_field(&mut buf, "replace_id", &about.replace_id.text());
-        push_field(&mut buf, "urgency", about.urgency.name());
-        if let Some(category) = about.category {
-            push_field(&mut buf, "category", category);
-        }
-        if let Some(title) = title {
-            push_field(&mut buf, "title", title);
-        }
-        if let Some(subtitle) = subtitle {
-            push_field(&mut buf, "subtitle", subtitle);
-        }
-        if let Some(text) = text {
-            push_field(&mut buf, "text", text);
-        }
-        if let Some(link) = content.link.as_deref() {
-            push_field(&mut buf, "link", link);
-        }
-        if let Some(extras) = extras {
-            if let Some(image) = extras.image.as_deref() {
-                push_field(&mut buf, "image", image);
-            }
-            if !extras.actions.is_empty() {
-                push_name(&mut buf, "actions");
-                buf.push(b'[');
-                for (index, action) in extras.actions.iter().enumerate() {
-                    if index > 0 {
-                        buf.push(b',');
-                    }
-                    buf.push(b'{');
-                    push_field(&mut buf, "id", &action.id);
-                    push_field(&mut buf, "title", &action.title);
-                    if let Some(link) = action.link.as_deref() {
-                        push_field(&mut buf, "link", link);
-                    }
-                    buf.push(b'}');
-                }
-                buf.push(b']');
-            }
-            if let Some(sound) = extras.sound.as_deref() {
-                push_field(&mut buf, "sound", sound);
-            }
-            if let Some(badge) = extras.badge {
-                push_number(&mut buf, "badge", badge);
-            }
-            if extras.is_silent {
-                push_bool(&mut buf, "silent", true);
-            }
-        }
-        if let Some(data) = content.data.as_deref() {
-            push_name(&mut buf, "data");
-            buf.extend_from_slice(data.get().as_bytes());
-        }
-        push_name(&mut buf, "sous_push");
-        let insert_at = push_sous_push(
-            &mut buf,
-            about.id,
-            content.link.as_deref(),
-            extras,
-            false,
-            false,
-            true,
-        );
-        buf.push(b'}');
-
-        let size = buf.len() + self.needed.token_len;
+        let size = buf.len() + self.needed.token_len + sealed_len;
         check_limit(size, MAX_PAYLOAD_BYTES)?;
 
         let headers = [(CONTENT_TYPE, HeaderValue::from_static("application/json"))]
@@ -183,6 +206,7 @@ impl Provider for SocketProvider {
             headers,
             size,
             limit: MAX_PAYLOAD_BYTES,
+            sealed_plain,
         })
     }
 
@@ -196,6 +220,11 @@ impl Provider for SocketProvider {
     ) -> Result<PushRequest, Refusal> {
         let Some(Address::Socket) = device.address.as_ref() else {
             return Err(Reason::ProviderNotConfigured.into());
+        };
+        let sealed = crate::sealing::seal_for_device(prepared, personal, device)?;
+        let personal = Personal {
+            sealed: sealed.as_deref(),
+            ..*personal
         };
         let body = personal.write(&prepared.body, prepared.insert_at, false);
         Ok(PushRequest {
@@ -340,6 +369,7 @@ mod tests {
             track: Some("trk_token_example"),
             clears: &[clear_id],
             activity_token: None,
+            sealed: None,
         };
         let req = provider
             .request(
@@ -448,5 +478,69 @@ mod tests {
         assert_eq!(offline_due_at(now + 500, now), now + 500);
         // Already expired: returns ends_at.
         assert_eq!(offline_due_at(now - 100, now), now - 100);
+    }
+
+    #[test]
+    fn seals_socket_frame_with_rfc8291_and_hides_plaintext() {
+        use crate::{
+            config::EncryptionConfig,
+            crypto::{encryption::testing::device_key, envelope::testing::unseal},
+            message::{Keys, decode_key},
+            testing::WEB_PUSH_KEYS,
+        };
+
+        let mut app = direct_app();
+        app.encryption = Some(EncryptionConfig {
+            neutral_text: BTreeMap::from([("en".into(), "Encrypted direct alert".into())]),
+            required: true,
+        });
+        let provider = SocketProvider::new(&app);
+        let id = MessageId::new();
+        let msg = Content {
+            title: Some("Top secret".into()),
+            text: Some("Socket confidential text".into()),
+            ..Content::default()
+        };
+        let prepared = provider
+            .prepare(
+                &msg,
+                &about(id),
+                Variant {
+                    platform: Platform::Linux,
+                    language: None,
+                    grouped: None,
+                    is_sealed: true,
+                },
+            )
+            .unwrap();
+        let mut dev = device("ann", "linux-1", Address::Socket);
+        let auth = decode_key(Some(WEB_PUSH_KEYS.1)).unwrap();
+        dev.encryption = Some(Box::new(Keys {
+            p256dh: decode_key(Some(WEB_PUSH_KEYS.0)).unwrap(),
+            auth,
+        }));
+        let req = provider
+            .request(
+                &prepared,
+                &Personal::default(),
+                &dev,
+                &crate::providers::testing::access(),
+                id.created_at(),
+            )
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&req.body).contains("Socket confidential text"));
+        let frame: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(frame["neutral"], "Encrypted direct alert");
+        assert!(frame.get("title").is_none());
+        assert!(frame.get("text").is_none());
+        let decrypted = unseal(
+            frame["sous_push"]["sealed"].as_str().unwrap(),
+            &device_key(),
+            &auth,
+        )
+        .unwrap();
+        let plain: Value = serde_json::from_slice(&decrypted).unwrap();
+        assert_eq!(plain["title"], "Top secret");
+        assert_eq!(plain["text"], "Socket confidential text");
     }
 }

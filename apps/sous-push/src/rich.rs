@@ -103,8 +103,8 @@ pub fn is_supported(content: &Content, provider: Option<ProviderKind>) -> bool {
     !(content.is_silent() && provider == Some(ProviderKind::WebPush))
 }
 
-/// Rule 13 (`is_supported`) with full device and encryption context: handles both silent updates
-/// and iOS/macOS Live Activities (including the rule that Live Activities cannot be encrypted).
+/// Rule 13 (`is_supported`) with full device and encryption context: handles Live Activities,
+/// silent updates and Windows WNS toasts, none of which can be end-to-end encrypted.
 pub fn is_supported_for(content: &Content, device: &Device, encryption_required: bool) -> bool {
     let provider = device.provider();
     if let Some(activity) = content
@@ -124,6 +124,16 @@ pub fn is_supported_for(content: &Content, device: &Device, encryption_required:
             }
             _ => false,
         };
+    }
+    if content.is_silent() && encryption_required {
+        return false;
+    }
+    if provider == Some(ProviderKind::Wns)
+        && !content.is_silent()
+        && !content.is_backend_sealed()
+        && encryption_required
+    {
+        return false;
     }
     is_supported(content, provider)
 }

@@ -405,7 +405,7 @@ required = false
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `neutral_text` | required | Non-sensitive placeholder text per language shown if the app cannot decrypt |
-| `required` | `false` | Require sealed payloads on messages for this app |
+| `required` | `false` | When `true`, devices without a key fail with `encryption_key_missing`, and Live Activities, silent updates, and Windows toasts are skipped with `not_supported`. See [Payload encryption](../../guides/encryption/) |
 
 #### UnifiedPush and KaiOS (`[<app>.unified_push]`, `[<app>.kaios]`)
 

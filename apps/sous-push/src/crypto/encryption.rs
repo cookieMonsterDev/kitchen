@@ -187,12 +187,16 @@ fn expand<const LENGTH: usize>(secret: &Prk, info: &[&[u8]]) -> [u8; LENGTH] {
 pub mod testing {
     use super::*;
 
-    /// Reads what [`encrypt`] made, as a browser does.
-    pub fn decrypt(body: &[u8], device_key: &PrivateKey, auth: &[u8; 16]) -> Vec<u8> {
-        let (salt, rest) = body.split_at(16);
-        assert_eq!(rest[..5], [0, 0, 16, 0, 65], "record size and key length");
-        let (server_key, sealed) = rest[5..].split_at(65);
-        let device_public = device_key.compute_public_key().unwrap();
+    /// Reads what [`encrypt`] made, as a browser does. Returns `None` if the header, key, tag or
+    /// delimiter is invalid.
+    pub fn try_decrypt(body: &[u8], device_key: &PrivateKey, auth: &[u8; 16]) -> Option<Vec<u8>> {
+        let (header, sealed) = body.split_at_checked(HEADER_LENGTH)?;
+        let (salt, rest) = header.split_at(16);
+        if rest[..5] != [0, 0, 16, 0, 65] {
+            return None;
+        }
+        let server_key = &rest[5..];
+        let device_public = device_key.compute_public_key().ok()?;
         let shared: [u8; 32] = agree(
             device_key,
             UnparsedPublicKey::new(&ECDH_P256, server_key),
@@ -203,19 +207,29 @@ pub mod testing {
                 Ok(expand(&secret, &info))
             },
         )
-        .unwrap();
+        .ok()?;
         let secret = Salt::new(HKDF_SHA256, salt).extract(&shared);
         let content_key: [u8; 16] = expand(&secret, &[b"Content-Encoding: aes128gcm\0"]);
         let nonce = expand(&secret, &[b"Content-Encoding: nonce\0"]);
-        let content_key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &content_key).unwrap());
+        let content_key = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &content_key).ok()?);
         let mut sealed = sealed.to_vec();
         let nonce = Nonce::assume_unique_for_key(nonce);
         let plain = content_key
             .open_in_place(nonce, Aad::empty(), &mut sealed)
-            .unwrap();
-        let (end, plain) = plain.split_last().unwrap();
-        assert_eq!(*end, END);
-        plain.to_vec()
+            .ok()?;
+        let mut length = plain.len();
+        while length > 0 && plain[length - 1] == 0 {
+            length -= 1;
+        }
+        if length == 0 || plain[length - 1] != END {
+            return None;
+        }
+        Some(plain[..length - 1].to_vec())
+    }
+
+    /// Reads what [`encrypt`] made, as a browser does.
+    pub fn decrypt(body: &[u8], device_key: &PrivateKey, auth: &[u8; 16]) -> Vec<u8> {
+        try_decrypt(body, device_key, auth).expect("valid RFC 8291 ciphertext")
     }
 
     /// Reads what [`encrypt_aesgcm`] made, as a KaiOS 2.5 client does.

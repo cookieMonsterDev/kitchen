@@ -164,6 +164,13 @@ impl Content {
         self.extras.as_ref().is_some_and(|extras| extras.is_silent)
     }
 
+    /// Whether the backend supplied pre-encrypted per-device payloads (`sealed`).
+    pub fn is_backend_sealed(&self) -> bool {
+        self.extras
+            .as_ref()
+            .is_some_and(|extras| !extras.sealed.is_empty())
+    }
+
     /// Whether this is an internal UnifiedPush endpoint confirmation message.
     pub fn is_confirmation(&self) -> bool {
         self.extras

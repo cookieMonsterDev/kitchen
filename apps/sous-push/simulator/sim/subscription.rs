@@ -95,10 +95,20 @@ impl Subscription {
         json!({
             "endpoint": self.endpoint(origin),
             "expirationTime": null,
-            "keys": {
-                "p256dh": BASE64_URL_SAFE_NO_PAD.encode(&self.keys().public),
-                "auth": BASE64_URL_SAFE_NO_PAD.encode(self.auth()),
-            },
+            "keys": self.encryption_json(),
         })
+    }
+
+    /// The `encryption` object (`p256dh` and `auth`) registered for any non-Web Push device.
+    pub fn encryption_json(self) -> Value {
+        json!({
+            "p256dh": BASE64_URL_SAFE_NO_PAD.encode(&self.keys().public),
+            "auth": BASE64_URL_SAFE_NO_PAD.encode(self.auth()),
+        })
+    }
+
+    /// Decrypts a base64url RFC 8291 (`aes128gcm`) `sous_push.sealed` envelope for this device.
+    pub fn unseal(self, encoded: &str) -> Option<Vec<u8>> {
+        super::web_push::decrypt_envelope(self.keys(), &self.auth(), encoded)
     }
 }

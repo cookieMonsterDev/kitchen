@@ -40,6 +40,7 @@ UnifiedPush and KaiOS use the Web Push column below (with RFC 8291 `aes128gcm` f
 | `sound` | yes | yes | yes | yes (not for `MARKETING`) | yes | yes (`<audio>`) | not supported | yes |
 | `badge` | yes | yes | omitted (needs launcher `class`) | yes (`setNum`, up to 99) | yes (`emblem-counter`) | omitted (not in Windows App SDK) | not supported | yes |
 | `silent` | background push | data message | data message | background message (`push-type: 6`) | `data.message` only (no card) | raw notification (`wns/raw`) | `not_supported` | yes (`"silent": true`) |
+| `encryption` | RFC 8291 (`mutable-content: 1`, neutral fallback) | RFC 8291 (data message) | RFC 8291 (data message) | RFC 8291 (`push-type: 6`) | RFC 8291 (neutral card + push-helper) | toast cannot be encrypted (`wns/raw` for `sealed`) | built-in wire encryption (no double-encryption) | RFC 8291 (`sous_push.sealed`) |
 
 [Sending](../../guides/sending/) explains the fields. The page of each provider has its limits and how the fields arrive there.
 
@@ -79,6 +80,7 @@ This is how far each example was checked:
 | Kotlin for Android | compiled for Android 17 with Firebase Messaging 25.1.2 and 26.0.3 |
 | Kotlin for Android (UnifiedPush) | not compiled or tested on a real Android device (checked against `org.unifiedpush.android:connector:3.3.6` source signatures) |
 | Kotlin for Android (direct WebSocket) | not compiled or tested on a real Android device |
+| Swift (`UNNotificationServiceExtension`) and Kotlin RFC 8291 decryption | checked with `swiftc -typecheck` (iOS 17 SDK); not run on a real phone |
 | JavaScript for websites | ran in Chromium against a real sous-push, with a made-up subscription and a push from the developer tools. Not tried in Firefox and Safari. |
 | JavaScript for KaiOS | not run on a KaiOS device or simulator |
 | Swift and Kotlin for Flutter | compiled with the interfaces of Flutter's stable version |

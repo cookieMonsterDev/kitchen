@@ -42,6 +42,70 @@ impl Recorded {
     pub fn is_accepted(&self) -> bool {
         self.outcome.is_accepted()
     }
+
+    /// Extracts the `sous_push.sealed` string from any provider's recorded request, if present.
+    pub fn sealed_envelope(&self) -> Option<String> {
+        match self.service {
+            Service::Apns | Service::ApnsSandbox => self.content["sous_push"]["sealed"]
+                .as_str()
+                .map(str::to_owned),
+            Service::Fcm => {
+                if let Some(apns) =
+                    self.content["message"]["apns"]["payload"]["sous_push"]["sealed"].as_str()
+                {
+                    return Some(apns.to_owned());
+                }
+                let raw = self.content["message"]["data"]["sous_push"].as_str()?;
+                let sous: Value = serde_json::from_str(raw).ok()?;
+                sous["sealed"].as_str().map(str::to_owned)
+            }
+            Service::Hms => {
+                let raw = self.content["message"]["data"].as_str()?;
+                let data: Value = serde_json::from_str(raw).ok()?;
+                data["sous_push"]["sealed"].as_str().map(str::to_owned)
+            }
+            Service::Harmonyos => {
+                let raw = self.content["payload"]["extraData"].as_str()?;
+                let data: Value = serde_json::from_str(raw).ok()?;
+                data["sous_push"]["sealed"].as_str().map(str::to_owned)
+            }
+            Service::UbuntuTouch => self.content["data"]["message"]["sous_push"]["sealed"]
+                .as_str()
+                .map(str::to_owned),
+            Service::Wns => self.content["sous_push"]["sealed"]
+                .as_str()
+                .map(str::to_owned),
+            Service::WebPush => self.content["notification"]["data"]["sous_push"]["sealed"]
+                .as_str()
+                .map(str::to_owned),
+            _ => None,
+        }
+    }
+
+    /// Extracts and decrypts `sous_push.sealed` with `subscription`'s RFC 8291 private key and auth
+    /// secret, parsing the decrypted plaintext JSON.
+    pub fn decrypt_envelope(
+        &self,
+        subscription: super::subscription::Subscription,
+    ) -> Option<Value> {
+        let sealed = self.sealed_envelope()?;
+        let plain = subscription.unseal(&sealed)?;
+        serde_json::from_slice(&plain).ok()
+    }
+
+    /// Returns true if `needle` appears anywhere in the raw wire body or headers of this request.
+    pub fn contains_raw_bytes(&self, needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        if self.body.windows(needle.len()).any(|win| win == needle) {
+            return true;
+        }
+        self.headers.iter().any(|(name, value)| {
+            name.as_bytes().windows(needle.len()).any(|w| w == needle)
+                || value.as_bytes().windows(needle.len()).any(|w| w == needle)
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

@@ -19,8 +19,8 @@ use crate::{
 };
 
 use super::{
-    About, Access, Backoff, GroupedText, Needed, Outcome, Personal, Prepared, Provider, Scope,
-    TargetKey, Variant, address_of, authority, check_limit, documented,
+    About, Access, Backoff, GroupedText, Needed, NeutralText, Outcome, Personal, Prepared,
+    Provider, Scope, TargetKey, Variant, address_of, authority, check_limit, documented,
     json::{push_bool, push_field, push_fields, push_name, push_number, push_string},
     push_sous_push, status_words, text_with_subtitle_of, words_of,
 };
@@ -56,6 +56,7 @@ const MAX_REQUEST_ID_LEN: usize = 255;
 pub struct Hms {
     path: PathAndQuery,
     grouped_text: GroupedText,
+    neutral_text: NeutralText,
     needed: Needed,
     target: Target,
 }
@@ -66,6 +67,7 @@ impl Hms {
         Self {
             path: path.parse().expect("a client ID fits in a path"),
             grouped_text: GroupedText::from_app(app),
+            neutral_text: NeutralText::from_app(app),
             needed: Needed::of(app),
             target: Target {
                 key: TargetKey {
@@ -101,18 +103,29 @@ impl Provider for Hms {
         if extras.is_some_and(|extras| extras.activity.is_some()) {
             return Err(Reason::NotSupported.into());
         }
+        let is_silent = content.is_silent();
         let language = variant.language.as_deref();
         let grouped_body = variant
             .grouped
             .map(|count| self.grouped_text.render(language, count));
-        let (body, insert_at) = build_body(content, about, language, grouped_body.as_deref());
+        let (body, insert_at, sealed_plain, sealed_len) = if variant.is_sealed && !is_silent {
+            let (plain, field_len) =
+                crate::sealing::prepare_sealed(content, language, grouped_body.as_deref(), true)?;
+            let neutral = self.neutral_text.text(language);
+            let (body, insert_at) = build_sealed_body(about, neutral);
+            (body, insert_at, plain, field_len)
+        } else {
+            let (body, insert_at) = build_body(content, about, language, grouped_body.as_deref());
+            (body, insert_at, None, 0)
+        };
         // `Personal::write` with `is_escaped = true` adds 4 backslashes for `,\"token\":\"...\"`.
         let escaped_token_len = if self.needed.token_len > 0 {
             self.needed.token_len + 4
         } else {
             0
         };
-        let size = (body.len() - OUTER_WRAPPER_LEN) + MAX_TTL_FIELD_LEN + escaped_token_len;
+        let size =
+            (body.len() - OUTER_WRAPPER_LEN) + MAX_TTL_FIELD_LEN + escaped_token_len + sealed_len;
         check_limit(size, LIMIT)?;
         let content_type = HeaderValue::from_static("application/json; charset=UTF-8");
         Ok(Prepared {
@@ -123,6 +136,7 @@ impl Provider for Hms {
             headers: [(CONTENT_TYPE, content_type)].into_iter().collect(),
             size,
             limit: LIMIT,
+            sealed_plain,
         })
     }
 
@@ -141,6 +155,11 @@ impl Provider for Hms {
     ) -> Result<PushRequest, Refusal> {
         let Address::Hms { token } = address_of(device)? else {
             return Err(Reason::ProviderNotConfigured.into());
+        };
+        let sealed = crate::sealing::seal_for_device(prepared, personal, device)?;
+        let personal = Personal {
+            sealed: sealed.as_deref(),
+            ..*personal
         };
         let personalized = personal.write(&prepared.body, prepared.insert_at, true);
         let body = with_ttl_and_token(&personalized, prepared.expires_at, now, Some(token));
@@ -277,6 +296,37 @@ fn with_ttl_and_token(body: &[u8], expires_at: Millis, now: Millis, token: Optio
     }
     out.extend_from_slice(b"}}");
     out.into()
+}
+
+/// Builds a data-only HMS request body for a sealed notification so the app's `HmsMessageService`
+/// receives `sous_push.sealed` in `message.data` and decrypts it on device.
+fn build_sealed_body(about: &About<'_>, neutral_text: &str) -> (Vec<u8>, usize) {
+    let mut body = Vec::with_capacity(neutral_text.len() + 260);
+    body.extend_from_slice(START.as_bytes());
+    push_field(&mut body, "urgency", "NORMAL");
+    body.push(b'}');
+
+    let mut data = Vec::with_capacity(neutral_text.len() + 160);
+    data.extend_from_slice(br#"{"sous_push":{"#);
+    push_field(&mut data, "id", &about.id.to_string());
+    push_field(&mut data, "replace_id", &about.replace_id.text());
+    if let Some(category) = about.category {
+        push_field(&mut data, "category", category);
+    }
+    push_field(&mut data, "neutral", neutral_text);
+    let sous_insert_at = data.len();
+    data.extend_from_slice(b"}}");
+
+    let prefix = std::str::from_utf8(&data[..sous_insert_at]).expect("JSON is UTF-8");
+    let suffix = std::str::from_utf8(&data[sous_insert_at..]).expect("JSON is UTF-8");
+    push_name(&mut body, "data");
+    body.push(b'"');
+    push_escaped_inner(&mut body, prefix);
+    let insert_at = body.len();
+    push_escaped_inner(&mut body, suffix);
+    body.push(b'"');
+    body.extend_from_slice(b"}}");
+    (body, insert_at)
 }
 
 /// Builds the shared HMS request body (without `ttl` and `token`) and the byte offset inside the
@@ -579,6 +629,7 @@ mod tests {
             track: Some(&track),
             clears: &clear,
             activity_token: None,
+            sealed: None,
         };
         let request = provider
             .request(&prepared, &personal, &device(), &access(), CREATED_AT)
@@ -786,5 +837,58 @@ mod tests {
             secret.to_owned(),
         ];
         assert_hides(&provider, &device(), secret, &bodies);
+    }
+
+    #[test]
+    fn seals_hms_payload_as_data_message_with_rfc8291() {
+        use crate::{
+            config::EncryptionConfig,
+            crypto::{encryption::testing::device_key, envelope::testing::unseal},
+            message::{Keys, decode_key},
+        };
+
+        let mut app = hms_app();
+        app.encryption = Some(EncryptionConfig {
+            neutral_text: std::collections::BTreeMap::from([(
+                "en".into(),
+                "New encrypted message".into(),
+            )]),
+            required: true,
+        });
+        let provider = Hms::new(&app, app.hms.as_ref().unwrap());
+        let msg = content(json!({ "title": "Secret", "text": "HMS private payload" }));
+        let prepared = provider
+            .prepare(
+                &msg,
+                &about(),
+                Variant {
+                    platform: Platform::Android,
+                    language: None,
+                    grouped: None,
+                    is_sealed: true,
+                },
+            )
+            .unwrap();
+        let mut dev = device();
+        let auth = decode_key(Some(crate::testing::WEB_PUSH_KEYS.1)).unwrap();
+        dev.encryption = Some(Box::new(Keys {
+            p256dh: decode_key(Some(crate::testing::WEB_PUSH_KEYS.0)).unwrap(),
+            auth,
+        }));
+        let req = provider
+            .request(&prepared, &Personal::default(), &dev, &access(), CREATED_AT)
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&req.body).contains("HMS private payload"));
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        let data: Value = serde_json::from_str(body["message"]["data"].as_str().unwrap()).unwrap();
+        assert_eq!(data["sous_push"]["neutral"], "New encrypted message");
+        let decrypted = unseal(
+            data["sous_push"]["sealed"].as_str().unwrap(),
+            &device_key(),
+            &auth,
+        )
+        .unwrap();
+        let plain: Value = serde_json::from_slice(&decrypted).unwrap();
+        assert_eq!(plain["text"], "HMS private payload");
     }
 }

@@ -381,6 +381,15 @@ fn authorize(
     Ok(())
 }
 
+/// Decrypts a base64url (unpadded) RFC 8291 (`aes128gcm`) `sous_push.sealed` envelope.
+pub fn decrypt_envelope(keys: &Keys, auth: &[u8], encoded: &str) -> Option<Vec<u8>> {
+    let raw = BASE64_URL_SAFE_NO_PAD
+        .decode(encoded.trim_end_matches('='))
+        .ok()?;
+    let (plain, _) = decrypt(keys, auth, &raw)?;
+    Some(plain)
+}
+
 /// Returns the text and the public key that was made for the message.
 pub fn decrypt(keys: &Keys, auth: &[u8], body: &[u8]) -> Option<(Vec<u8>, [u8; PUBLIC_KEY_BYTES])> {
     let (head, sealed) = body.split_at_checked(HEADER_BYTES)?;

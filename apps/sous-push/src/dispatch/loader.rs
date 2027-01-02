@@ -305,11 +305,23 @@ impl<'a> Look<'a> {
             }
             _ => (false, None, None),
         };
+        let sealing = match provider {
+            Some(provider) if is_supported && !activity_unknown => crate::sealing::device_sealing(
+                &self.message.content,
+                provider.kind(),
+                &device,
+                self.rules.encryption.as_ref(),
+            ),
+            _ => crate::sealing::DeviceSealing {
+                is_sealed: false,
+                problem: None,
+            },
+        };
         let found = provider
-            .filter(|_| is_supported && !activity_unknown)
+            .filter(|_| is_supported && !activity_unknown && sealing.problem.is_none())
             .map(|provider| {
                 guarded(id, || {
-                    let way = self.way_to(&device, provider, grouped)?;
+                    let way = self.way_to(&device, provider, grouped, sealing.is_sealed)?;
                     let state = state_of(&way, &device, &self.facts);
                     Ok((way, state))
                 })
@@ -324,7 +336,7 @@ impl<'a> Look<'a> {
             is_configured: provider.is_some(),
             is_supported,
             activity_unknown,
-            encryption_problem: None,
+            encryption_problem: sealing.problem,
             refusal: refusal.as_ref(),
         };
         let verdict = decide_device(&self.facts, &facts, &state.unwrap_or_default(), now);
@@ -342,11 +354,12 @@ impl<'a> Look<'a> {
         device: &Device,
         provider: &'a Arc<dyn Provider>,
         grouped: Option<u32>,
+        is_sealed: bool,
     ) -> Result<Way<'a>, Refusal> {
         Ok(Way {
             provider,
             target: provider.target(device)?,
-            prepared: self.prepare(provider, device, grouped)?,
+            prepared: self.prepare(provider, device, grouped, is_sealed)?,
         })
     }
 
@@ -355,18 +368,26 @@ impl<'a> Look<'a> {
         provider: &Arc<dyn Provider>,
         device: &Device,
         grouped: Option<u32>,
+        is_sealed: bool,
     ) -> Result<Arc<Prepared>, Refusal> {
         let kind = provider.kind();
-        let language = if grouped.is_some() {
+        let fallback = self
+            .rules
+            .templates
+            .as_ref()
+            .map(|templates| templates.fallback_language.as_ref());
+        let language = if is_sealed {
+            crate::sealing::match_language(
+                device.language.as_deref(),
+                &self.message.content,
+                grouped,
+                self.rules.grouping.as_ref(),
+                self.rules.encryption.as_ref(),
+                fallback,
+            )
+        } else if grouped.is_some() {
             self.rules.grouping.as_ref().and_then(|config| {
-                grouping::match_language(
-                    &config.text,
-                    device.language.as_deref(),
-                    self.rules
-                        .templates
-                        .as_ref()
-                        .map(|templates| templates.fallback_language.as_ref()),
-                )
+                grouping::match_language(&config.text, device.language.as_deref(), fallback)
             })
         } else {
             crate::templates::match_language(&self.message.content, device.language.as_deref())
@@ -376,7 +397,7 @@ impl<'a> Look<'a> {
                 && other.1.platform == device.platform
                 && other.1.language.as_deref() == language
                 && other.1.grouped == grouped
-                && !other.1.is_sealed
+                && other.1.is_sealed == is_sealed
         };
         if let Some((_, _, prepared)) = self.prepared.iter().find(is_it) {
             return prepared.clone();
@@ -385,7 +406,7 @@ impl<'a> Look<'a> {
             platform: device.platform,
             language: language.map(Box::from),
             grouped,
-            is_sealed: false,
+            is_sealed,
         };
         let about = About::from(self.message);
         let prepare = || provider.prepare(&self.message.content, &about, variant.clone());
