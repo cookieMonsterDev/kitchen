@@ -4,7 +4,7 @@ description: What sous-push does, how a message goes through it, what it cannot 
 order: 1
 ---
 
-sous-push is a self-hosted server that sends push notifications to iPhones, iPads, Macs, Android devices and browsers. Your backend makes one request for a message. sous-push finds the devices of its users, sends the message through Apple, Firebase and the push services of browsers, and tries again when one of them has a problem.
+sous-push is a self-hosted server that sends push notifications to iPhones, iPads, Macs, Android devices (with Google Play or UnifiedPush), HarmonyOS Next, KaiOS, Ubuntu Touch, Linux mobile, Windows and browsers. Your backend makes one request for a message or campaign. sous-push finds the devices of its users, enforces rules like preferences, quiet hours and frequency limits, sends through each device's provider, and tries again when one of them has a problem.
 
 When a notification does not arrive, it is usually hard to find out why. In sous-push, every message can explain itself: what happened to it and when, with a reason for each delay and for each device that did not get it.
 
@@ -36,10 +36,10 @@ All three use the same reasons. Each has a code for your program, a sentence for
 
 ## What it cannot do
 
-- **Apple, Google and the push services of browsers still deliver the messages.** sous-push talks to them for you and does not replace them. You need an account at Apple and a Firebase project for apps. Browsers need no account.
-- **"Accepted" does not mean "shown".** It means that the provider took the message. The provider does not tell sous-push whether the device was reached, whether the user has turned notifications off, or whether anybody looked.
+- **Apple, Google, Huawei, Microsoft, KaiOS, UBports, UnifiedPush distributors and the push services of browsers still deliver the messages on their respective platforms.** sous-push talks to them for you and does not replace them. You still need the provider account for platforms that require one (such as Apple, Firebase, Huawei or Microsoft). Browsers need no account, and optional [direct WebSocket transport](../../providers/direct/) delivers straight from sous-push without a third-party relay.
+- **"Accepted" does not mean "shown".** Accepted by a provider means that the provider took the message—not that the device received or showed it. A provider does not tell sous-push whether the device was reached, whether the user has turned notifications off, or whether anybody looked (unless you turn on [tracking](../../guides/tracking/) or use direct WebSocket delivery).
 - **A message can arrive twice.** This can happen after a crash or when a provider does not answer. It is rare, limited, and often invisible, but nobody can rule it out. [Sending](../../guides/sending/#when-a-message-can-arrive-twice) has the details.
-- **It sends to the users and devices that a request names.** Your backend decides who they are, when to send, and what the message says in which language.
+- **No web interface, A/B tests, email/SMS, in-app messages or mobile SDKs.** sous-push is an HTTP API and small copy-paste client examples. For email or SMS when a push is not opened, use [fallback webhooks](../../guides/fallback/).
 
 ## What it needs
 

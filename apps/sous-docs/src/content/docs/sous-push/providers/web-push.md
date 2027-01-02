@@ -4,7 +4,7 @@ description: Create a VAPID key for messages to browsers, configure it in sous-p
 order: 4
 ---
 
-Messages to browsers use Web Push, an open standard. Each browser has a push service of its maker, and gives your site an address there. You need no account, only a key pair that you create yourself, called a VAPID key. It shows the push services that a message is from you.
+Messages to browsers use Web Push, an open standard. Each browser has a push service of its maker (Google, Mozilla, Apple or Microsoft), which still delivers the messages and gives your site an address there; `accepted` means the push service accepted the request—not that the browser received or showed the notification. You need no account, only a key pair that you create yourself, called a VAPID key. It shows the push services that a message is from you.
 
 ## Create a VAPID key
 

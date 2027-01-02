@@ -4,7 +4,7 @@ description: Create a service account for Firebase Cloud Messaging, configure it
 order: 3
 ---
 
-Messages to Android apps go through Firebase Cloud Messaging, FCM. It costs nothing and needs a Firebase project, the same one that the app is built with. sous-push signs in to it with a service account.
+Messages to Android apps go through Firebase Cloud Messaging, FCM. Google still delivers every message on those devices, and `accepted` means Google accepted the request—not that the device received or showed the notification. It costs nothing and needs a Firebase project, the same one that the app is built with. sous-push signs in to it with a service account.
 
 ## Create a service account
 

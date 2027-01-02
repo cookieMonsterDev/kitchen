@@ -25,7 +25,17 @@ Requests and answers are JSON. A body needs `Content-Type: application/json`. An
 | `GET /v1/apps/{app}/users/{user}` | `users:read` | [Read a user and their devices](#read-a-user-and-their-devices) |
 | `GET /v1/apps/{app}/users/{user}/devices/{device}` | `users:read` | [Read one device](#read-a-user-and-their-devices) |
 | `DELETE /v1/apps/{app}/users/{user}` | `users:erase` | [Erase a user](#erase-a-user) |
-| `GET /v1/apps/{app}/providers` | `providers:read` | [Look at the providers](#look-at-the-providers) |
+| `GET /v1/apps/{app}/users/{user}/preferences` | `users:read` | [Read category preferences](#preferences) |
+| `PATCH /v1/apps/{app}/users/{user}/preferences` | `users:write` | [Update category preferences](#preferences) |
+| `POST /v1/apps/{app}/topics/{topic}/subscriptions` | `users:write` | [Subscribe or unsubscribe a batch](#topics) |
+| `GET /v1/apps/{app}/users/{user}/topics` | `users:read` | [List a user's topics](#topics) |
+| `PUT /v1/apps/{app}/users/{user}/topics/{topic}` | `users:write` | [Subscribe a user to a topic](#topics) |
+| `DELETE /v1/apps/{app}/users/{user}/topics/{topic}` | `users:write` | [Unsubscribe a user from a topic](#topics) |
+| `GET /v1/apps/{app}/segments` | `content:read` | [List segments](#segments-and-audiences) |
+| `PUT /v1/apps/{app}/segments/{name}` | `content:write` | [Create or update a segment](#segments-and-audiences) |
+| `GET /v1/apps/{app}/segments/{name}` | `content:read` | [Read a segment](#segments-and-audiences) |
+| `DELETE /v1/apps/{app}/segments/{name}` | `content:write` | [Delete a segment](#segments-and-audiences) |
+| `POST /v1/apps/{app}/audiences/preview` | `content:read` | [Preview an audience](#segments-and-audiences) |
 | `POST /v1/apps/{app}/campaigns` | `campaigns:write` | [Start a campaign](#start-a-campaign) |
 | `POST /v1/apps/{app}/campaigns/preview` | `campaigns:read` or `campaigns:write` | [Preview a campaign](#preview-a-campaign) |
 | `GET /v1/apps/{app}/campaigns` | `campaigns:read` | [List campaigns](#list-campaigns) |
@@ -37,15 +47,36 @@ Requests and answers are JSON. A body needs `Content-Type: application/json`. An
 | `GET /v1/apps/{app}/templates/{name}` | `content:read` | [Read a template](#templates) |
 | `DELETE /v1/apps/{app}/templates/{name}` | `content:write` | [Delete a template](#templates) |
 | `POST /v1/apps/{app}/templates/{name}/preview` | `content:read` | [Preview a template](#templates) |
+| `POST /v1/apps/{app}/activities` | `messages:send` | [Start a Live Activity](#live-activities) |
+| `POST /v1/apps/{app}/activities/preview` | `messages:send` | [Preview starting a Live Activity](#live-activities) |
+| `POST /v1/apps/{app}/activities/{name}/updates` | `messages:send` | [Update a Live Activity](#live-activities) |
+| `POST /v1/apps/{app}/activities/{name}/updates/preview` | `messages:send` | [Preview updating a Live Activity](#live-activities) |
+| `POST /v1/apps/{app}/activities/{name}/end` | `messages:send` | [End a Live Activity](#live-activities) |
+| `POST /v1/apps/{app}/activities/{name}/end/preview` | `messages:send` | [Preview ending a Live Activity](#live-activities) |
+| `GET /v1/apps/{app}/activity-channels` | `content:read` | [List Live Activity broadcast channels](#live-activities) |
+| `POST /v1/apps/{app}/activity-channels` | `content:write` | [Create a Live Activity broadcast channel](#live-activities) |
+| `DELETE /v1/apps/{app}/activity-channels/{name}` | `content:write` | [Delete a Live Activity broadcast channel](#live-activities) |
 | `PUT /v1/apps/{app}/users/{user}/status` | `users:write` | [Say whether a user is online](#user-status) |
 | `POST /v1/apps/{app}/user-status-events` | signature | [Take the events of sous-realtime](#user-status) |
 | `POST /v1/apps/{app}/users/{user}/read` | `users:write` | [Report what a user has read](#read-and-clear) |
+| `POST /v1/apps/{app}/huawei-receipts` | HMAC signature | [Receive HarmonyOS delivery receipts](#huawei-receipts) |
+| `GET /v1/apps/{app}/providers` | `providers:read` | [Look at the providers](#look-at-the-providers) |
 | `GET /v1/event-batches` | `events:read` | [List events that were not delivered](#send-events-again) |
 | `POST /v1/event-batches/{id}/redeliver` | `events:write` | [Send events again](#send-events-again) |
 | `POST /v1/client/devices` | [client token](#client-tokens) | [Register a device](#register-a-device-from-the-app) from the app |
 | `PUT /v1/client/devices/{device}` | [client token](#client-tokens) | The same with your own ID |
 | `DELETE /v1/client/devices/{device}` | [client token](#client-tokens) | [Remove a device](#register-a-device-from-the-app) from the app |
-| `POST /v1/client/read` | [client token](#client-tokens) | [Report what the user has read](#read-and-clear) from the app |
+| `POST /v1/client/devices/{device}/confirm` | [client token](#client-tokens) | [Confirm a UnifiedPush device endpoint](#confirm-a-device) |
+| `PUT /v1/client/devices/{device}/activity-start-tokens/{kind}` | [client token](#client-tokens) | [Store a Live Activity push-to-start token](#live-activities) |
+| `PUT /v1/client/devices/{device}/activities/{name}` | [client token](#client-tokens) | [Store a Live Activity update token](#live-activities) |
+| `DELETE /v1/client/devices/{device}/activities/{name}` | [client token](#client-tokens) | [Delete a Live Activity update token](#live-activities) |
+| `PUT /v1/client/topics/{topic}` | [client token](#client-tokens) (`topics`) | [Subscribe to a topic](#topics) from the app |
+| `DELETE /v1/client/topics/{topic}` | [client token](#client-tokens) (`topics`) | [Unsubscribe from a topic](#topics) from the app |
+| `GET /v1/client/preferences` | [client token](#client-tokens) (`preferences`) | [Read category preferences](#preferences) from the app |
+| `PATCH /v1/client/preferences` | [client token](#client-tokens) (`preferences`) | [Update category preferences](#preferences) from the app |
+| `POST /v1/client/read` | [client token](#client-tokens) (`read`) | [Report what the user has read](#read-and-clear) from the app |
+| `POST /v1/client/track` | tracking token | [Report delivery and open events](#tracking) |
+| `GET /v1/client/socket` | [client token](#client-tokens) (`socket`) | [Open a direct WebSocket connection](#direct-connection) |
 | `GET /health/live`, `GET /health/ready` | none | [Check the health](#check-the-health) |
 
 A server speaks HTTP/1.1.
@@ -119,9 +150,13 @@ The size is checked before the answer, for each provider of the app, also when t
 
 | Provider | Limit |
 | --- | --- |
-| Apple | 4,096 bytes for the whole payload |
+| Apple | 4,096 bytes for the whole payload (5,120 bytes for Live Activity broadcast channels) |
 | Firebase | 4,096 bytes for the texts and `data`, names and values together. The payload that Firebase passes to an Apple device must also fit into 4,096 bytes |
-| Web Push | 3,993 bytes, because the encryption needs the rest of 4,096 |
+| Web Push, UnifiedPush and KaiOS | 3,993 bytes, because the encryption needs the rest of 4,096 |
+| Huawei HMS and HarmonyOS Next | 4,096 bytes |
+| Ubuntu Touch | 2,048 bytes for `data` |
+| Windows (WNS) | 5,000 bytes for the toast XML or raw body |
+| Direct WebSocket | 4,096 bytes |
 
 sous-push adds some fields of its own, such as the ID of the message, so there is a little less room for your texts. When [`[<app>.encryption]`](../configuration/#encryption-appencryption) is enabled, size checks also include the 103-byte RFC 8291 overhead, base64url expansion, and neutral outer wrapper. A [preview](#preview-a-message) shows the exact size.
 
@@ -425,7 +460,7 @@ curl --request PUT https://push.example.com/v1/apps/shop/users/ann/devices/ann-p
 | `encryption` | Optional. Device P-256 uncompressed public key (`p256dh`) and 16-byte random secret (`auth`), both unpadded base64url, for [server-encrypted payloads](../../guides/encryption/). Requires [`[<app>.encryption]`](../configuration/#encryption-appencryption) (`409 feature_off` when off) |
 | `replaces` | Optional. The old address of this installation, if the app knows that it changed. The device that has it is removed |
 
-A registration replaces everything that was known of the device. A field that you leave out is empty after that, so send all of them each time. `language`, `time_zone`, `app_version` and `attributes` are stored and [shown](#read-a-user-and-their-devices), and do not change what is sent.
+A registration replaces everything that was known of the device. A field that you leave out is empty after that, so send all of them each time. `language` selects [template](#templates) languages, `time_zone` drives local-time scheduling and quiet hours, and `app_version` and `attributes` can be matched in [segments](#segments-and-audiences).
 
 The answer is `201` for a new device and `200` for a known one:
 
@@ -642,7 +677,8 @@ Decide by `code`; the text of `message` may change. It names the field, but neve
 | `404` | `unknown_app` | The API key has no such app | no |
 | `404` | `not_found` | There is no such message, device, batch or path | no |
 | `405` | `method_not_allowed` | The path does not have this method | no |
-| `409` | `feature_off` | The app has no credentials for this provider | after a change of the configuration |
+| `409` | `feature_off` | The app has not enabled this provider or optional feature | after a change of the configuration |
+| `409` | `channel_exists` | A Live Activity broadcast channel with this name already exists | no |
 | `409` | `credentials_refused` | Google does not let the service account [read topics](#import-devices) | after a change of its roles |
 | `409` | `idempotency_conflict` | The `Idempotency-Key` was used for another request | with another key |
 | `409` | `already_sending` | Nothing could be [cancelled](#cancel-a-message), because it is being sent | no |

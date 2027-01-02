@@ -4,11 +4,21 @@ description: Use the native code for iOS and Android from an app in React Native
 order: 4
 ---
 
-sous-push has no package for React Native or Flutter. Both have native projects inside, in the folders `ios` and `android`, and the code for [iOS](../ios-and-macos/) and [Android](../android/) runs there. JavaScript or Dart only tells it when to start and gets the link of a message that the user opened.
+sous-push has no package for React Native or Flutter. Both have native projects inside, in the folders `ios` and `android`, and the code for [iOS](../ios-and-macos/) and [Android](../android/) runs there. JavaScript or Dart only triggers registration, read reporting and Live Activity channel joins, and receives opened notification links.
 
-## What changes in the native code
+## What runs natively vs in JavaScript or Dart
 
-Set up the native projects as those two pages describe: the capability in Xcode, and the permissions, the service and the settings of Firebase in the manifest. Then add `Push.swift`, `Push.kt` and `PushService.kt`, with one change: only JavaScript or Dart knows the session of the user, so it asks your backend for the [client token](../../guides/devices/) and passes it on with each call.
+Set up the native projects as the [iOS](../ios-and-macos/) and [Android](../android/) pages describe: Push Notifications (and Background Modes / Notification Service Extension / Live Activities as needed) in Xcode, and the permissions, `PushService` and Firebase settings in Android's manifest. Add `Push.swift`, `Push.kt`, `PushService.kt`, plus whichever optional files you use (`Tracking`, `Reading`, `PushEncryption`, `LiveActivities`).
+
+| Capability | Native side (iOS and Android) | JavaScript or Dart |
+| --- | --- | --- |
+| Registration | `Push.swift` and `Push.kt` register and remove the device | Passes the backend's [client token](../../guides/devices/) into `turnOn`, `start`, `signOut` |
+| Tracking | `Tracking.report` runs automatically in `AppDelegate` / `NotificationService` (iOS) and `PushService` / `MainActivity` (Android) | Nothing to call |
+| Clear everywhere | `Reading.clear` runs natively on incoming pushes and silent updates; `Reading.report` posts to `/v1/client/read` | Calls `reportRead` when the user opens a screen or chat |
+| RFC 8291 encryption | `PushEncryption` keeps the P-256 private key and `auth` secret natively, sends `encryption` fields in `Push.register`, and decrypts in `EncryptedNotificationService` (iOS) or `PushService.onMessageReceived` (Android) | Never touches keys or ciphertext |
+| Live Activities (iOS) | `LiveActivities.startObserving()` runs at launch in `AppDelegate` and syncs start and update tokens | Optionally calls `joinActivityChannel` on iOS 18+ (no-op on Android) |
+
+Only JavaScript or Dart knows the session of the user, so replace `clientToken()` in `Push.swift` and `Push.kt` to read the token passed across the bridge:
 
 In `Push.swift`, replace `clientToken()` with this:
 
@@ -27,17 +37,11 @@ In `Push.kt`, replace it with this:
     private fun clientToken() = token
 ```
 
-These functions are then all that JavaScript or Dart needs:
-
-| Call it | iOS | Android |
-| --- | --- | --- |
-| from a button that says what the messages are about | `await Push.turnOn()` | `Push.turnOn(activity)` |
-| at each start of the app and each time a user signs in | `await Push.start()` | `Push.start(context)` |
-| before a user signs out | `await Push.signOut()` | `Push.signOut(context)`, not on the main thread |
+If `[<app>.encryption]` is enabled, generate and persist the device credentials once in `Push.swift` / `Push.kt` using `PushEncryption.generateCredentials()` (in an App Group Keychain on iOS so the Notification Service Extension can read them) and include `PushEncryption.registrationFields(...)` under `"encryption"` inside `Push.register`.
 
 ## Flutter
 
-Flutter calls native code through a [method channel](https://docs.flutter.dev/platform-integration/platform-channels). This is the Dart side, where `clientToken()` is yours:
+Flutter calls native code through a [method channel](https://docs.flutter.dev/platform-integration/platform-channels). This is the Dart side, where `clientToken()` asks your backend for a token with `"devices"` (and `"read"` if you use `reportRead`) in `can`:
 
 ```dart
 // push.dart
@@ -60,6 +64,20 @@ Future<void> startPush() async =>
 Future<void> signOutPush() async =>
     _channel.invokeMethod<void>('signOut', await clientToken());
 
+/// Tells sous-push what the user read here (`{'replace_key': 'chat-12'}` or `{'messages': [id]}`).
+Future<void> reportRead(Map<String, Object> what) async =>
+    _channel.invokeMethod<void>('reportRead', {
+      'token': await clientToken(),
+      'what': what,
+    });
+
+/// Starts a Live Activity subscribed to an Apple broadcast channel on iOS 18+ (no-op on Android).
+Future<void> joinActivityChannel(String channelId, String orderId) async =>
+    _channel.invokeMethod<void>('joinActivityChannel', {
+      'channelId': channelId,
+      'orderId': orderId,
+    });
+
 /// Call it once, at the start of the app. A message that started the app waits for it.
 void onPushOpened(void Function(Uri link) show) {
   _channel.setMethodCallHandler((call) async {
@@ -68,7 +86,7 @@ void onPushOpened(void Function(Uri link) show) {
 }
 ```
 
-On iOS, the app delegate connects the channel to `Push`. This is the form for Flutter 3.41 and later:
+On iOS, the app delegate connects the channel to `Push`, `Reading`, `Tracking` and `LiveActivities`. This is the form for Flutter 3.41 and later:
 
 ```swift
 // AppDelegate.swift
@@ -93,6 +111,7 @@ import UserNotifications
         didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
+        LiveActivities.startObserving()
         return super.application(application, didFinishLaunchingWithOptions: options)
     }
 
@@ -102,13 +121,40 @@ import UserNotifications
         let channel = FlutterMethodChannel(name: "shop.example/push", binaryMessenger: messenger)
         channel.setMethodCallHandler { call, result in
             Task { @MainActor in
-                Push.token = call.arguments as? String ?? ""
                 do {
                     switch call.method {
-                    case "turnOn": try await Push.turnOn()
-                    case "start": await Push.start()
-                    case "signOut": try await Push.signOut()
-                    default: return result(FlutterMethodNotImplemented)
+                    case "turnOn":
+                        Push.token = call.arguments as? String ?? ""
+                        try await Push.turnOn()
+                    case "start":
+                        Push.token = call.arguments as? String ?? ""
+                        await Push.start()
+                    case "signOut":
+                        Push.token = call.arguments as? String ?? ""
+                        try await Push.signOut()
+                    case "reportRead":
+                        guard let args = call.arguments as? [String: Any],
+                              let token = args["token"] as? String,
+                              let what = args["what"] as? [String: Any]
+                        else {
+                            return result(FlutterError(code: "args", message: "missing token or what", details: nil))
+                        }
+                        let payload = ReadPayload(
+                            messages: what["messages"] as? [String],
+                            replace_key: what["replace_key"] as? String,
+                            group: what["group"] as? String
+                        )
+                        try await Reading.report(payload, clientToken: token)
+                    case "joinActivityChannel":
+                        if #available(iOS 18.0, *),
+                           let args = call.arguments as? [String: String],
+                           let channelID = args["channelId"],
+                           let orderId = args["orderId"]
+                        {
+                            try LiveActivities.joinChannel(channelID, orderId: orderId)
+                        }
+                    default:
+                        return result(FlutterMethodNotImplemented)
                     }
                     result(nil)
                 } catch {
@@ -132,6 +178,15 @@ import UserNotifications
         }
     }
 
+    override func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        Reading.clear(from: userInfo)
+        completionHandler(.noData)
+    }
+
     override func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,
@@ -146,14 +201,21 @@ import UserNotifications
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let content = response.notification.request.content.userInfo
+        Task { await Tracking.report("opened", from: content) }
         let message = content["sous_push"] as? [String: Any]
         link = message?["link"] as? String
         completionHandler()
     }
 }
+
+private struct ReadPayload: Encodable, Sendable {
+    let messages: [String]?
+    let replace_key: String?
+    let group: String?
+}
 ```
 
-On Android, the main activity does the same:
+On Android, the main activity does the same, calling `Push`, `Reading` and `Tracking` off the main thread where they use the network:
 
 ```kotlin
 // MainActivity.kt
@@ -177,22 +239,38 @@ class MainActivity : FlutterActivity() {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         val channel = MethodChannel(messenger, "shop.example/push")
         channel.setMethodCallHandler { call, result ->
-            Push.token = call.arguments as? String ?: ""
             when (call.method) {
-                "turnOn" -> Push.turnOn(this)
-                "start" -> Push.start(this)
-                "signOut" -> return@setMethodCallHandler signOut(result)
-                else -> return@setMethodCallHandler result.notImplemented()
+                "turnOn" -> {
+                    Push.token = call.arguments as? String ?: ""
+                    Push.turnOn(this)
+                    result.success(null)
+                }
+                "start" -> {
+                    Push.token = call.arguments as? String ?: ""
+                    Push.start(this)
+                    result.success(null)
+                }
+                "signOut" -> {
+                    Push.token = call.arguments as? String ?: ""
+                    runBackground(result) { Push.signOut(this) }
+                }
+                "reportRead" -> {
+                    val args = call.arguments as? Map<*, *>
+                    val token = args?.get("token") as? String ?: ""
+                    val what = (args?.get("what") as? Map<*, *>)?.let(::JSONObject) ?: JSONObject()
+                    runBackground(result) { Reading.report(what, token) }
+                }
+                "joinActivityChannel" -> result.success(null) // Live Activities are iOS-only.
+                else -> result.notImplemented()
             }
-            result.success(null)
         }
         this.channel = channel
     }
 
-    private fun signOut(result: MethodChannel.Result) {
+    private fun runBackground(result: MethodChannel.Result, work: () -> Unit) {
         thread {
             val problem = try {
-                Push.signOut(this)
+                work()
                 null
             } catch (error: IOException) {
                 error.message
@@ -222,6 +300,7 @@ class MainActivity : FlutterActivity() {
 
     private fun open(intent: Intent) {
         val message = intent.getStringExtra("sous_push") ?: return
+        thread { Tracking.report("opened", message) }
         val link = try {
             JSONObject(message).optString("link")
         } catch (_: JSONException) {
@@ -234,11 +313,11 @@ class MainActivity : FlutterActivity() {
 }
 ```
 
-A tap can start the app before Dart listens. Nothing is lost then: Flutter [keeps the last message of a channel](https://api.flutter.dev/flutter/dart-ui/ChannelBuffers-class.html) until `onPushOpened` is called.
+A tap can start the app before Dart listens. Nothing is lost then: Flutter [keeps the last message of a channel](https://api.flutter.dev/flutter/dart-ui/ChannelBuffers-class.html) until `onPushOpened` is called. For RFC 8291 encryption and delivered tracking in the background, add `EncryptedNotificationService.swift` (or `NotificationService.swift`) to your Xcode extension target and `PushService.kt` (with `PushEncryption.unseal`, `Reading.clear`, and `Tracking.report("delivered", ...)`) to `android/`.
 
 ## React Native
 
-React Native calls native code through a [native module](https://reactnative.dev/docs/turbo-native-modules-introduction). Its guide shows the files that each platform needs around it, which follow the version of React Native. This is the description of the module, and `codegenConfig` in `package.json` must name its folder:
+React Native calls native code through a [Turbo Native Module](https://reactnative.dev/docs/turbo-native-modules-introduction). Put this specification in `specs/NativePush.ts` and point `codegenConfig` in `package.json` at `specs`:
 
 ```ts
 // NativePush.ts
@@ -249,6 +328,8 @@ export interface Spec extends TurboModule {
   turnOn(token: string): Promise<void>
   start(token: string): Promise<void>
   signOut(token: string): Promise<void>
+  reportRead(token: string, whatJson: string): Promise<void>
+  joinActivityChannel(channelId: string, orderId: string): Promise<void>
   takeLink(): string | null
   readonly onOpened: CodegenTypes.EventEmitter<string>
 }
@@ -256,11 +337,200 @@ export interface Spec extends TurboModule {
 export default TurboModuleRegistry.getEnforcing<Spec>('NativePush')
 ```
 
-- `turnOn`, `start` and `signOut` save the token in `Push.token` and call the function of the same name from the table above.
-- Your `AppDelegate` gets the methods of the delegate on the iOS page, and your `MainActivity` those of the activity on the Android page. Leave out the call of `Push.start()` when the app starts: there is no token yet.
-- `show()` in both saves the link and [sends the event](https://reactnative.dev/docs/the-new-architecture/native-modules-custom-events) `onOpened`. `takeLink()` returns the saved link once. JavaScript needs both, since a tap can start the app before JavaScript listens.
+### iOS native module
 
-The rest of the app then uses these functions:
+Implement the logic in Swift (`NativePushBridge.swift`) and call it from your generated `NativePush.mm` TurboModule wrapper (forwarding `emitOnOpened` from `onLink`). Keep the `UNUserNotificationCenterDelegate`, `didRegisterForRemoteNotificationsWithDeviceToken`, `didReceiveRemoteNotification` (`Reading.clear`), and `LiveActivities.startObserving()` in your `AppDelegate`, calling `NativePushBridge.recordOpened(userInfo)` on notification taps:
+
+```swift
+// NativePushBridge.swift
+import Foundation
+
+@MainActor
+@objc final class NativePushBridge: NSObject {
+    @objc static let shared = NativePushBridge()
+    @objc var onLink: ((String) -> Void)?
+    private var pendingLink: String?
+
+    @objc func recordOpened(_ userInfo: [AnyHashable: Any]) {
+        Task { await Tracking.report("opened", from: userInfo) }
+        guard let message = userInfo["sous_push"] as? [String: Any],
+              let link = message["link"] as? String
+        else { return }
+        pendingLink = link
+        onLink?(link)
+    }
+
+    @objc func takeLink() -> String? {
+        defer { pendingLink = nil }
+        return pendingLink
+    }
+
+    @objc func turnOn(
+        _ token: String,
+        resolve: @escaping @Sendable () -> Void,
+        reject: @escaping @Sendable (String) -> Void
+    ) {
+        Task {
+            Push.token = token
+            do { try await Push.turnOn(); resolve() } catch { reject("\(error)") }
+        }
+    }
+
+    @objc func start(_ token: String, resolve: @escaping @Sendable () -> Void) {
+        Task {
+            Push.token = token
+            await Push.start()
+            resolve()
+        }
+    }
+
+    @objc func signOut(
+        _ token: String,
+        resolve: @escaping @Sendable () -> Void,
+        reject: @escaping @Sendable (String) -> Void
+    ) {
+        Task {
+            Push.token = token
+            do { try await Push.signOut(); resolve() } catch { reject("\(error)") }
+        }
+    }
+
+    @objc func reportRead(
+        _ token: String,
+        whatJson: String,
+        resolve: @escaping @Sendable () -> Void,
+        reject: @escaping @Sendable (String) -> Void
+    ) {
+        Task {
+            do {
+                let data = Data(whatJson.utf8)
+                let what = try JSONDecoder().decode(ReadPayload.self, from: data)
+                try await Reading.report(what, clientToken: token)
+                resolve()
+            } catch {
+                reject("\(error)")
+            }
+        }
+    }
+
+    private struct ReadPayload: Codable, Sendable {
+        let messages: [String]?
+        let replace_key: String?
+        let group: String?
+    }
+
+    @objc func joinActivityChannel(
+        _ channelID: String,
+        orderId: String,
+        resolve: @escaping @Sendable () -> Void,
+        reject: @escaping @Sendable (String) -> Void
+    ) {
+        if #available(iOS 18.0, *) {
+            do {
+                try LiveActivities.joinChannel(channelID, orderId: orderId)
+            } catch {
+                return reject("\(error)")
+            }
+        }
+        resolve()
+    }
+}
+```
+
+### Android native module
+
+On Android, extend the codegen-generated `NativePushSpec` and register the module in your `ReactPackage`. In `MainActivity.onCreate` and `onNewIntent`, call `NativePushModule.handleIntent(intent)` (leave out `Push.start(this)` on app launch because JavaScript passes the token after sign-in):
+
+```kotlin
+// NativePushModule.kt
+package com.example.shop
+
+import android.content.Intent
+import com.facebook.react.bridge.Promise
+import com.facebook.react.bridge.ReactApplicationContext
+import java.io.IOException
+import kotlin.concurrent.thread
+import org.json.JSONException
+import org.json.JSONObject
+
+class NativePushModule(
+    reactContext: ReactApplicationContext,
+) : NativePushSpec(reactContext) {
+    init {
+        active = this
+    }
+
+    override fun turnOn(token: String, promise: Promise) {
+        Push.token = token
+        val activity = reactApplicationContext.currentActivity
+        if (activity != null) {
+            Push.turnOn(activity)
+        } else {
+            Push.start(reactApplicationContext)
+        }
+        promise.resolve(null)
+    }
+
+    override fun start(token: String, promise: Promise) {
+        Push.token = token
+        Push.start(reactApplicationContext)
+        promise.resolve(null)
+    }
+
+    override fun signOut(token: String, promise: Promise) {
+        Push.token = token
+        runBackground(promise) { Push.signOut(reactApplicationContext) }
+    }
+
+    override fun reportRead(token: String, whatJson: String, promise: Promise) {
+        runBackground(promise) { Reading.report(JSONObject(whatJson), token) }
+    }
+
+    override fun joinActivityChannel(channelId: String, orderId: String, promise: Promise) {
+        promise.resolve(null) // Live Activities are iOS-only.
+    }
+
+    override fun takeLink(): String? = synchronized(lock) {
+        val link = pendingLink
+        pendingLink = null
+        link
+    }
+
+    private fun runBackground(promise: Promise, work: () -> Unit) {
+        thread {
+            try {
+                work()
+                promise.resolve(null)
+            } catch (error: Exception) {
+                promise.reject("push", error.message ?: IOException().message, error)
+            }
+        }
+    }
+
+    companion object {
+        private val lock = Any()
+        @Volatile private var active: NativePushModule? = null
+        private var pendingLink: String? = null
+
+        fun handleIntent(intent: Intent?) {
+            val message = intent?.getStringExtra("sous_push") ?: return
+            thread { Tracking.report("opened", message) }
+            val link = try {
+                JSONObject(message).optString("link")
+            } catch (_: JSONException) {
+                return
+            }
+            if (link.isEmpty()) return
+            synchronized(lock) { pendingLink = link }
+            active?.emitOnOpened(link)
+        }
+    }
+}
+```
+
+### JavaScript and TypeScript usage
+
+The rest of your React Native app calls these helpers:
 
 ```ts
 // push.ts
@@ -286,6 +556,18 @@ export async function startPush() {
 /** Call it before a user signs out. */
 export async function signOutPush() {
   await NativePush.signOut(await clientToken())
+}
+
+/** Tells sous-push what the user read here (`{ replace_key: 'chat-12' }`, `{ group: 'chat-12' }`, or `{ messages: [id] }`). */
+export async function reportRead(
+  what: { replace_key: string } | { group: string } | { messages: string[] },
+) {
+  await NativePush.reportRead(await clientToken(), JSON.stringify(what))
+}
+
+/** Starts a Live Activity subscribed to an Apple broadcast channel on iOS 18+ (no-op on Android). */
+export async function joinActivityChannel(channelId: string, orderId: string) {
+  await NativePush.joinActivityChannel(channelId, orderId)
 }
 
 /** Call it once, at the start of the app. */

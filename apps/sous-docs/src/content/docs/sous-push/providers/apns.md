@@ -4,7 +4,7 @@ description: Create a key for the Apple Push Notification service, configure it 
 order: 2
 ---
 
-Messages to iPhone, iPad and Mac apps go through the Apple Push Notification service, APNs. It needs a key from your developer account, which does not expire. For this, you must be a member of the Apple Developer Program.
+Messages to iPhone, iPad and Mac apps go through the Apple Push Notification service, APNs. Apple still delivers every message on those devices, and `accepted` means Apple accepted the request—not that the device received or showed the notification. It needs a key from your developer account, which does not expire. For this, you must be a member of the Apple Developer Program.
 
 ## Create a key
 

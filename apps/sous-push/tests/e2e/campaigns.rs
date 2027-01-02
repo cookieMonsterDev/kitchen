@@ -1,6 +1,6 @@
 //! Campaigns: the API, the preview, "why not", events, local times and the loss of a node.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use reqwest::Method;
@@ -472,6 +472,60 @@ async fn local_time_campaign_separates_three_time_zones() {
     assert_eq!(cancelled["status"], "cancelled");
 }
 
+async fn verify_campaign_after_failover(
+    api: &Api,
+    providers: &Providers,
+    receiver: &WebhookReceiver,
+    id: &str,
+    expected_devices: u32,
+) {
+    let finished = crate::support::within(
+        Duration::from_secs(45),
+        "campaign finished after failover",
+        async || {
+            let view = api.get(&format!("{CAMPAIGNS}/{id}")).await.expect(200);
+            (view["status"] == "finished").then_some(view)
+        },
+    )
+    .await;
+    assert_eq!(finished["counts"]["devices"], expected_devices);
+    assert_eq!(finished["counts"]["failed"], 0);
+    assert_eq!(finished["counts"]["stopped"], 0);
+    assert!(finished["counts"]["accepted"].as_u64().unwrap() >= u64::from(expected_devices));
+
+    let accepted = providers.accepted(Service::Apns);
+    let repeats = providers.repeats();
+    assert!(
+        repeats <= u64::from(expected_devices),
+        "repeats exceeded audience size: {repeats}"
+    );
+    assert_eq!(
+        accepted.len() as u64 - repeats,
+        u64::from(expected_devices),
+        "every recipient must be delivered at least once"
+    );
+    let mut collapse_ids: HashMap<&str, Option<&str>> = HashMap::new();
+    for push in &accepted {
+        let cid = push.header("apns-collapse-id");
+        assert!(cid.is_some_and(|v| !v.is_empty()), "missing collapse id");
+        if let Some(prev) = collapse_ids.insert(push.device.as_str(), cid) {
+            assert_eq!(prev, cid, "repeat must keep the same apns-collapse-id");
+        }
+    }
+    for i in 1..=expected_devices {
+        let token = apns_token(i);
+        assert!(
+            collapse_ids.contains_key(token.as_str()),
+            "missing delivery for device {i}"
+        );
+    }
+
+    let event = receiver.event_of(id, "campaign.finished").await;
+    assert_eq!(event["failed"], 0);
+    assert_eq!(event["stopped"], 0);
+    assert!(event["accepted"].as_u64().unwrap() >= u64::from(expected_devices));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn second_node_finishes_campaign_after_first_node_stops() {
     let database = Database::new();
@@ -502,13 +556,7 @@ async fn second_node_finishes_campaign_after_first_node_stops() {
     let second = config.start().await;
     let api2 = second.api();
 
-    let finished = eventually("campaign finished by second node", async || {
-        let view = api2.get(&format!("{CAMPAIGNS}/{id}")).await.expect(200);
-        (view["status"] == "finished").then_some(view)
-    })
-    .await;
-    assert_eq!(finished["counts"]["devices"], 30);
-    assert!(finished["counts"]["accepted"].as_u64().unwrap() >= 30);
+    verify_campaign_after_failover(&api2, &providers, &receiver, &id, 30).await;
 }
 
 /// Multi-node live failover on PostgreSQL: node 1 is killed while node 2 is already running and
@@ -545,16 +593,6 @@ mod with_postgres {
 
         first.kill();
 
-        let finished = crate::support::within(
-            Duration::from_secs(30),
-            "second node finishes campaign",
-            async || {
-                let view = api2.get(&format!("{CAMPAIGNS}/{id}")).await.expect(200);
-                (view["status"] == "finished").then_some(view)
-            },
-        )
-        .await;
-        assert_eq!(finished["counts"]["devices"], 30);
-        assert!(finished["counts"]["accepted"].as_u64().unwrap() >= 30);
+        verify_campaign_after_failover(&api2, &providers, &receiver, &id, 30).await;
     }
 }

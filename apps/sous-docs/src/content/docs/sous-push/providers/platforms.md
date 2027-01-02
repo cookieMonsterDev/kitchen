@@ -17,7 +17,7 @@ sous-push does not deliver messages itself. Apple, Google, Huawei, Microsoft, Ka
 | HarmonyOS 5+ (HarmonyOS Next) | Huawei, Push Kit v3 | an AppGallery Connect service account (optional) | [HarmonyOS Next](../harmonyos/), then [the app](../../clients/harmonyos/) |
 | Ubuntu Touch phones and tablets | UBports (`push.ubports.com`) | your app ID, no credentials (optional) | [Ubuntu Touch](../ubuntu-touch/) |
 | Windows desktop apps (Windows App SDK) | Microsoft, WNS | a Microsoft Entra ID app registration (optional) | [Windows (WNS)](../windows/) |
-| Linux mobile (Nura, Mobian, PureOS), Linux desktop, standalone Android | sous-push directly (WebSocket) | `[<app>.direct]` (optional) | [Direct WebSocket](../direct/), then [Linux](../../clients/linux/) or [Android](../../clients/android/#direct-connection-without-google-play-or-unifiedpush) |
+| Linux mobile (postmarketOS / Nura, Mobian, PureOS), Linux desktop, standalone Android | sous-push directly (WebSocket) | `[<app>.direct]` (optional) | [Direct WebSocket](../direct/), then [Linux](../../clients/linux/) or [Android](../../clients/android/#direct-connection-without-google-play-or-unifiedpush) |
 
 A provider can be used alone. An app in sous-push with only `[shop.web_push]` is complete.
 
@@ -40,6 +40,7 @@ UnifiedPush and KaiOS use the Web Push column below (with RFC 8291 `aes128gcm` f
 | `sound` | yes | yes | yes | yes (not for `MARKETING`) | yes | yes (`<audio>`) | not supported | yes |
 | `badge` | yes | yes | omitted (needs launcher `class`) | yes (`setNum`, up to 99) | yes (`emblem-counter`) | omitted (not in Windows App SDK) | not supported | yes |
 | `silent` | background push | data message | data message | background message (`push-type: 6`) | `data.message` only (no card) | raw notification (`wns/raw`) | `not_supported` | yes (`"silent": true`) |
+| `live_activities` | yes (iOS, including broadcast channels) | not supported | not supported | not supported | not supported | not supported | not supported | not supported |
 | `encryption` | RFC 8291 (`mutable-content: 1`, neutral fallback) | RFC 8291 (data message) | RFC 8291 (data message) | RFC 8291 (`push-type: 6`) | RFC 8291 (neutral card + push-helper) | toast cannot be encrypted (`wns/raw` for `sealed`) | built-in wire encryption (no double-encryption) | RFC 8291 (`sous_push.sealed`) |
 
 [Sending](../../guides/sending/) explains the fields. The page of each provider has its limits and how the fields arrive there.
@@ -74,18 +75,18 @@ This is the one list of what was never tried outside of tests. The tests of sous
 
 This is how far each example was checked:
 
-| Example | Check |
-| --- | --- |
-| Swift for iOS and macOS | compiled for iOS 17 and macOS 14 with Xcode 27. `Push.swift` also ran on a Mac and registered a made-up device token with a real sous-push. |
-| Kotlin for Android | compiled for Android 17 with Firebase Messaging 25.1.2 and 26.0.3 |
-| Kotlin for Android (UnifiedPush) | not compiled or tested on a real Android device (checked against `org.unifiedpush.android:connector:3.3.6` source signatures) |
-| Kotlin for Android (direct WebSocket) | not compiled or tested on a real Android device |
-| Swift (`UNNotificationServiceExtension`) and Kotlin RFC 8291 decryption | checked with `swiftc -typecheck` (iOS 17 SDK); not run on a real phone |
-| JavaScript for websites | ran in Chromium against a real sous-push, with a made-up subscription and a push from the developer tools. Not tried in Firefox and Safari. |
-| JavaScript for KaiOS | not run on a KaiOS device or simulator |
-| Swift and Kotlin for Flutter | compiled with the interfaces of Flutter's stable version |
-| Dart for Flutter | not compiled |
-| TypeScript for React Native | checked with the types of React Native 0.89. The native module behind it is described, not written. |
-| ArkTS for HarmonyOS Next | not compiled or tested with DevEco Studio or a real HarmonyOS device |
-| QML for Ubuntu Touch | not run on an Ubuntu Touch device |
-| Python + `libnotify` / `systemd` for Linux mobile and desktop | not run on a Linux phone or desktop notification daemon |
+| Example | Status | Check |
+| --- | --- | --- |
+| Swift for iOS and macOS (`Push`, `ShopApp`, `LiveActivities`, `Tracking`, `Reading`, `PushEncryption`, `NotificationService`, `EncryptedNotificationService`) | Compiled | Type-checked with `swiftc -typecheck -swift-version 6` against the iOS 17 and macOS 14 SDKs. `Push.swift` also ran on a Mac and registered a made-up device token with a real sous-push. |
+| Kotlin for Android (`Push`, `PushService`, `MainActivity`, `Tracking`, `Reading`, `PushEncryption`, `AndroidManifest.xml`) | Compiled | Compiled with `kotlinc -Wextra` against Android SDK 37.0 (with Firebase Messaging stubs, and earlier with Firebase Messaging 25.1.2 and 26.0.3); manifest validated with `xmllint`. |
+| Swift and Kotlin for React Native (`NativePushBridge.swift`, `NativePushModule.kt`) | Compiled | Type-checked with `swiftc -typecheck -swift-version 6` (iOS 17 SDK) and compiled with `kotlinc -Wextra` (Android SDK 37.0 with React Native spec stubs). |
+| TypeScript for React Native (`NativePush.ts`, `push.ts`) | Type-checked (earlier) | Earlier registration-only version checked with React Native 0.89 types; updated module with `reportRead` and `joinActivityChannel` was not re-run against React Native codegen. |
+| Swift and Kotlin for Flutter (`AppDelegate.swift`, `MainActivity.kt`) | Not re-compiled | Earlier registration-only version compiled against Flutter's stable interfaces; updated version adding `Tracking`, `Reading` and `LiveActivities` was not re-compiled against Flutter SDK headers/jars. |
+| Dart for Flutter (`push.dart`) | Not compiled | `dart` / Flutter SDK was not installed in the check environment. |
+| Kotlin for Android (UnifiedPush) | Not compiled | Checked against `org.unifiedpush.android:connector:3.3.6` source signatures; not compiled with Gradle or tested on a real Android device. |
+| Kotlin for Android (direct WebSocket) | Not compiled | Uses OkHttp WebSocket APIs; not compiled with Gradle or tested on a real Android device. |
+| JavaScript for websites (`push.js`, `page.js`, `push-worker.js`, tracking, clearing) | Syntax-checked & ran in Chromium | All blocks checked with `node --check`; registration and push display ran in Chromium against a real sous-push with a made-up subscription. Not tried in Firefox or Safari. |
+| JavaScript for KaiOS (`kaios-worker.js`) | Syntax-checked | Checked with `node --check`; not run on a KaiOS device or simulator. |
+| Python + `libnotify` / `systemd` for Linux mobile and desktop | Syntax-checked | Checked with `python3 -m py_compile`; not run on a Linux phone or desktop notification daemon. |
+| ArkTS for HarmonyOS Next (`EntryAbility.ets`) | Not compiled | DevEco Studio / HarmonyOS SDK was not installed; not tested on a real HarmonyOS device. |
+| QML for Ubuntu Touch | Not compiled | Clickable / Ubuntu Touch SDK was not installed; not run on an Ubuntu Touch device. |

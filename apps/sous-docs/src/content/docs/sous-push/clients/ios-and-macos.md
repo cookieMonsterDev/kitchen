@@ -285,14 +285,16 @@ enum LiveActivities {
 
     /// Call once at app launch to upload the push-to-start token and track every started activity.
     static func startObserving() {
-        Task {
-            for await tokenData in Activity<DeliveryAttributes>.pushToStartTokenUpdates {
-                let token = tokenData.map { String(format: "%02x", $0) }.joined()
-                try? await send(
-                    "PUT",
-                    path: "activity-start-tokens/DeliveryAttributes",
-                    body: ["token": token]
-                )
+        if #available(iOS 17.2, *) {
+            Task {
+                for await tokenData in Activity<DeliveryAttributes>.pushToStartTokenUpdates {
+                    let token = tokenData.map { String(format: "%02x", $0) }.joined()
+                    try? await send(
+                        "PUT",
+                        path: "activity-start-tokens/DeliveryAttributes",
+                        body: ["token": token]
+                    )
+                }
             }
         }
         Task {
@@ -446,7 +448,7 @@ Apple limits silent updates, so the next notification clears the same. To run yo
 
 ```swift
 // NotificationService.swift, in the extension
-import UserNotifications
+@preconcurrency import UserNotifications
 
 final class NotificationService: UNNotificationServiceExtension {
     override func didReceive(

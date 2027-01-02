@@ -2,13 +2,15 @@
 
 use std::time::{Duration, Instant};
 
+use jiff::{SignedDuration, Timestamp, tz::TimeZone};
 use serde_json::{Value, json};
 
 use crate::{
     sim::{behaviour::Service, record::Recorded},
     support::{
-        ANN, Api, BOB, Providers, android, eventually, ipad, list, message_to,
-        on_apple_through_fcm, sandbox, start_server, text, with,
+        ANN, Api, BOB, Database, Providers, ServerConfig, WebhookReceiver, android, eventually,
+        ipad, list, message_to, on_apple_through_fcm, only_delivery, sandbox, start_server, steps,
+        story, text, with,
     },
 };
 
@@ -44,11 +46,25 @@ fn compare(previewed: &Value, delivery: &Value, world: &str) {
         "fail" => "failed",
         "wait" => "waiting",
         "expire" => "expired",
+        "skip" => "skipped",
         other => panic!("an unknown verdict {other}"),
     };
     assert_eq!(delivery["status"], promised, "{world}");
-    let reason = &list(&delivery["story"]).last().unwrap()["reason"]["code"];
-    assert_eq!(&previewed["reason"]["code"], reason, "{world}");
+    let last_reason = &list(&delivery["story"]).last().unwrap()["reason"];
+    assert_eq!(
+        &previewed["reason"]["code"], &last_reason["code"],
+        "{world}"
+    );
+    if !previewed["reason"].is_null() {
+        assert!(
+            !text(&previewed["reason"]["sentence"]).is_empty(),
+            "preview missing sentence: {world}"
+        );
+        assert!(
+            !text(&last_reason["sentence"]).is_empty(),
+            "story missing sentence: {world}"
+        );
+    }
 }
 
 /// When a message expires, or in how many seconds, as a provider gets it.
@@ -338,4 +354,108 @@ async fn why_not_is_answered_for_each_user() {
     let old = old.expect(200);
     assert_eq!(old["certainty"], "unknown", "it can have been deleted");
     assert_eq!(old["reason"]["code"], "records_deleted");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_matches_real_sending_with_rules_and_every_reason_has_sentence() {
+    let now = TimeZone::UTC.to_datetime(Timestamp::now());
+    let hour = now.hour();
+    let from = format!("{:02}:00", (hour + 23) % 24);
+    let to = format!("{:02}:00", (hour + 2) % 24);
+
+    let database = Database::new();
+    let providers = Providers::start().await;
+    let receiver = WebhookReceiver::start().await;
+    let server = ServerConfig::new(&database, &providers, &receiver)
+        .shop(|app| {
+            app.set("categories.orders", "name", "Orders")
+                .set("categories.news", "name", "News")
+                .set("categories.news", "default", "off")
+                .set("categories.security", "name", "Security")
+                .set("categories.security", "required", true)
+                .set("quiet_hours", "from", from)
+                .set("quiet_hours", "to", to)
+                .set("quiet_hours", "then", "drop")
+                .set(
+                    "",
+                    "limits",
+                    json!([{ "name": "orders_hour", "category": "orders", "messages": 1, "per": "hour" }]),
+                )
+        })
+        .start()
+        .await;
+    let api = server.api();
+    api.register(ANN, "phone", &with(ipad(1), json!({ "time_zone": "UTC" })))
+        .await;
+    api.register(
+        BOB,
+        "phone",
+        &with(ipad(2), json!({ "time_zone": "Pacific/Auckland" })),
+    )
+    .await;
+
+    let cases = [
+        (
+            "category_off",
+            with(message_to(BOB), json!({ "category": "news" })),
+        ),
+        (
+            "quiet_hours_dropped",
+            with(message_to(ANN), json!({ "category": "orders" })),
+        ),
+        (
+            "urgent_bypasses_quiet_hours",
+            with(
+                message_to(ANN),
+                json!({ "category": "orders", "urgency": "urgent" }),
+            ),
+        ),
+        (
+            "first_orders_allowed",
+            with(message_to(BOB), json!({ "category": "orders" })),
+        ),
+        (
+            "second_orders_hits_limit",
+            with(message_to(BOB), json!({ "category": "orders" })),
+        ),
+        ("no_device", message_to("carol-no-device")),
+    ];
+
+    for (label, request) in cases {
+        let preview = api.preview(&request).await;
+        let id = api.send(&request).await;
+        let finished = api.finished(&id).await;
+        let previewed = &list(&preview["devices"])[0];
+        let delivery = only_delivery(&finished);
+        compare(previewed, &delivery, label);
+    }
+
+    // Scheduled delay: preview reports `wait` + `scheduled` with sentence, and real delivery
+    // records `waiting scheduled` with sentence before succeeding.
+    let send_at = (Timestamp::now() + SignedDuration::from_secs(2)).to_string();
+    let scheduled_req = with(
+        message_to(BOB),
+        json!({ "category": "security", "send_at": send_at, "expires_in": 60 }),
+    );
+    let preview = api.preview(&scheduled_req).await;
+    let previewed = &list(&preview["devices"])[0];
+    assert_eq!(previewed["verdict"], "wait");
+    assert_eq!(previewed["reason"]["code"], "scheduled");
+    assert!(!text(&previewed["reason"]["sentence"]).is_empty());
+
+    let id = api.send(&scheduled_req).await;
+    let finished = api.finished(&id).await;
+    assert_eq!(finished["status"], "accepted");
+    let delivery = only_delivery(&finished);
+    assert!(
+        steps(&delivery)
+            .iter()
+            .any(|step| step == "waiting scheduled"),
+        "{delivery}"
+    );
+    let wait_entry = story(&delivery)
+        .into_iter()
+        .find(|entry| entry["reason"]["code"] == "scheduled")
+        .unwrap();
+    assert!(!text(&wait_entry["reason"]["sentence"]).is_empty());
 }

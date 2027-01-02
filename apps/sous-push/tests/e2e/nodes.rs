@@ -1,6 +1,7 @@
 //! Nodes that end or stand still in the middle of their work.
 
 use std::{
+    collections::HashMap,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
@@ -80,13 +81,31 @@ async fn check(api: &Api, providers: &Providers, ids: &[String], once: &[String]
         taken_over += usize::from(steps.contains(&"waiting node_stopped".to_owned()));
     }
     let repeats = providers.repeats();
-    let accepted = providers.accepted(Service::Apns).len();
-    println!("{accepted} pushes, {repeats} repeats, {taken_over} messages taken over");
+    let accepted = providers.accepted(Service::Apns);
+    println!(
+        "{} pushes, {repeats} repeats, {taken_over} messages taken over",
+        accepted.len()
+    );
+    assert!(
+        repeats <= 8_192,
+        "repeats exceeded documented per-node crash limit: {repeats}"
+    );
     assert_eq!(
-        accepted as u64 - repeats,
+        accepted.len() as u64 - repeats,
         ids.len() as u64,
         "nothing is lost"
     );
+    let mut collapse_ids: HashMap<&str, Option<&str>> = HashMap::new();
+    for push in &accepted {
+        let Some(message_id) = push.message_id.as_deref() else {
+            continue;
+        };
+        let cid = push.header("apns-collapse-id");
+        assert!(cid.is_some_and(|v| !v.is_empty()), "missing collapse id");
+        if let Some(prev) = collapse_ids.insert(message_id, cid) {
+            assert_eq!(prev, cid, "repeat of {message_id} changed apns-collapse-id");
+        }
+    }
     for id in once {
         assert_eq!(providers.accepted_of(id).len(), 1, "{id} arrived again");
     }
